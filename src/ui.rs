@@ -12,6 +12,7 @@ use ratatui::{
 
 use crate::{
     app::{App, Level, MetricsView, Mode, Source, TableView, TextKind, TextView, View, scalable},
+    doctor::{Report, Severity},
     metrics::{MetricKey, Metrics, fmt_cpu, fmt_mem, pct},
 };
 
@@ -49,7 +50,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let base = app.views.iter().rposition(|v| !matches!(v, View::Help));
     if let Some(i) = base {
         match &mut app.views[i] {
-            View::Table(t) => draw_table(f, t, main),
+            View::Table(t) => match &t.report {
+                Some(r) if matches!(t.source, Source::Doctor { .. }) => {
+                    let h = doctor_summary_height(r).min(main.height / 2);
+                    let [top, rest] = Layout::vertical([Constraint::Length(h), Constraint::Fill(1)]).areas(main);
+                    draw_doctor_summary(f, r, t.min_level, top);
+                    draw_table(f, t, rest);
+                }
+                _ => draw_table(f, t, main),
+            },
             View::Text(t) => draw_text(f, t, main),
             View::Metrics(m) => draw_metrics(f, &app.metrics, m, main),
             View::Help => {}
@@ -140,6 +149,13 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             }
             Source::Contexts => h.extend([("enter", "switch"), ("esc", "back")]),
             Source::PortForwards => h.extend([("ctrl-d", "stop"), ("esc", "back")]),
+            Source::Doctor { .. } => h.extend([
+                ("enter/d", "describe"),
+                ("y", "yaml"),
+                ("v", "level"),
+                ("ctrl-r", "rescan"),
+                ("esc", "back"),
+            ]),
         },
         Some(View::Text(t)) => {
             h.extend([("j/k", "scroll"), ("g/G", "top/bottom"), ("n/N", "next/prev")]);
@@ -183,6 +199,9 @@ fn draw_prompt(f: &mut Frame, app: &App, area: Rect) {
 fn status_color(cols: &[usize], t: &TableView, row: &crate::k8s::Row) -> Color {
     let col =
         |name: &str| cols.iter().copied().find(|&i| t.data.columns[i].name == name).and_then(|i| row.cells.get(i));
+    if let Some(level) = col("LEVEL").and_then(|l| Severity::from_label(l)) {
+        return severity_color(level);
+    }
     let status = col("STATUS").or_else(|| col("STATE")).map(String::as_str).unwrap_or("");
     let bad = ["Error", "Crash", "Fail", "BackOff", "Evicted", "OOM", "NotReady", "Unknown", "Lost", "Invalid"];
     let pending = ["Pending", "Creating", "Terminating", "Init", "Waiting", "Released", "Unschedulable"];
@@ -404,6 +423,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 (":ctx [name]", "list / switch contexts"),
                 (":pf", "active port-forwards (ctrl-d to stop)"),
                 (":top", "cluster CPU/MEM charts (metrics-server)"),
+                (":doctor [ns|all]", "scan for problems and grade the cluster"),
                 (":q, ctrl-c", "quit"),
                 ("/", "filter rows / search text"),
                 ("esc", "clear filter, go back"),
@@ -633,4 +653,87 @@ fn chart(
         .x_axis(Axis::default().bounds([-window, 0.0]).labels(x_labels).style(Style::new().fg(Color::Gray)))
         .y_axis(Axis::default().bounds([0.0, y_max]).labels(y_labels).style(Style::new().fg(Color::Gray)));
     f.render_widget(chart, area);
+}
+
+fn severity_color(s: Severity) -> Color {
+    match s {
+        Severity::Error => Color::Red,
+        Severity::Warn => Color::Yellow,
+        Severity::Info => Color::DarkGray,
+    }
+}
+
+fn grade_color(g: char) -> Color {
+    match g {
+        'A' | 'B' => Color::Green,
+        'C' | 'D' => Color::Yellow,
+        _ => Color::Red,
+    }
+}
+
+/// Kinds are laid out two per line.
+fn doctor_summary_height(r: &Report) -> u16 {
+    let kind_lines = r.kinds.len().div_ceil(2) as u16;
+    let skipped = u16::from(!r.skipped.is_empty());
+    2 + 1 + kind_lines + skipped
+}
+
+fn draw_doctor_summary(f: &mut Frame, r: &Report, min: Severity, area: Rect) {
+    let scope = r.namespace.as_deref().unwrap_or("all namespaces");
+    let title = Line::from(vec![
+        Span::styled(" Doctor ", Style::new().fg(ACCENT).bold()),
+        Span::styled(
+            format!("{scope} · scanned {} ", r.generated.with_timezone(&chrono::Local).format("%H:%M:%S")),
+            Style::new().fg(Color::Gray),
+        ),
+    ]);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(title.alignment(Alignment::Center));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let shown = match min {
+        Severity::Info => "all",
+        Severity::Warn => "warn+",
+        Severity::Error => "errors",
+    };
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!(" Grade {} ", r.grade), Style::new().fg(Color::Black).bg(grade_color(r.grade)).bold()),
+        Span::styled(format!(" {:.0}%   ", r.score), Style::new().fg(grade_color(r.grade)).bold()),
+        Span::styled(format!("{} errors  ", r.count(Severity::Error)), Style::new().fg(Color::Red)),
+        Span::styled(format!("{} warnings  ", r.count(Severity::Warn)), Style::new().fg(Color::Yellow)),
+        Span::styled(format!("{} info", r.count(Severity::Info)), Style::new().fg(Color::DarkGray)),
+        Span::styled(format!("   showing: {shown} (v)"), Style::new().fg(Color::Gray)),
+    ])];
+
+    let half = (inner.width as usize / 2).max(40);
+    let cell = |k: &crate::doctor::KindScore| -> Vec<Span<'static>> {
+        let bar_w = 10;
+        let filled = ((k.score / 100.0) * bar_w as f64).round() as usize;
+        let c = grade_color(crate::doctor::grade(k.score));
+        let text = format!(" {:<22}", k.kind);
+        let counts = format!(" {:>4.0}% {:>3} obj {:>2}E {:>2}W", k.score, k.objects, k.error, k.warn);
+        let used = text.len() + bar_w + counts.len();
+        vec![
+            Span::raw(text),
+            Span::styled("█".repeat(filled), Style::new().fg(c)),
+            Span::styled("░".repeat(bar_w - filled), Style::new().fg(Color::DarkGray)),
+            Span::styled(counts, Style::new().fg(Color::Gray)),
+            Span::raw(" ".repeat(half.saturating_sub(used))),
+        ]
+    };
+    for pair in r.kinds.chunks(2) {
+        let mut spans = cell(&pair[0]);
+        if let Some(k) = pair.get(1) {
+            spans.extend(cell(k));
+        }
+        lines.push(Line::from(spans));
+    }
+    if !r.skipped.is_empty() {
+        let s = r.skipped.iter().map(|(k, why)| format!("{k}: {why}")).collect::<Vec<_>>().join("; ");
+        lines.push(Line::styled(format!(" skipped: {s}"), Style::new().fg(Color::Red)));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
 }

@@ -13,6 +13,7 @@ use tokio::{
 };
 
 use crate::{
+    doctor::{self, Report, Severity},
     k8s::{self, Column, Kube, ListQuery, Resource, Row, TableData},
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot, fmt_cpu, fmt_mem, pct},
 };
@@ -22,6 +23,10 @@ const FLASH_TTL: Duration = Duration::from_secs(5);
 
 /// Results delivered from background tasks to the UI loop.
 pub enum Msg {
+    Doctor {
+        id: u64,
+        report: Box<Report>,
+    },
     Discovered(Result<Vec<Resource>, String>),
     Version(String),
     Table {
@@ -71,9 +76,16 @@ pub struct Flash {
 
 pub enum Source {
     List(ListQuery),
-    Containers { ns: String, pod: String },
+    Containers {
+        ns: String,
+        pod: String,
+    },
     Contexts,
     PortForwards,
+    /// Health scan of a namespace (`None` = all namespaces).
+    Doctor {
+        namespace: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -94,6 +106,9 @@ pub struct TableView {
     pub state: TableState,
     pub sort: Option<(SortKey, bool)>,
     pub wide: bool,
+    /// Doctor views: the latest scan, and the lowest severity shown.
+    pub report: Option<Report>,
+    pub min_level: Severity,
     inflight: bool,
 }
 
@@ -109,6 +124,8 @@ impl TableView {
             state: TableState::default().with_selected(0),
             sort: None,
             wide: false,
+            report: None,
+            min_level: Severity::Info,
             inflight: false,
         }
     }
@@ -132,6 +149,7 @@ impl TableView {
             Source::Containers { ns, pod } => format!("Containers({ns}/{pod})"),
             Source::Contexts => "Contexts".into(),
             Source::PortForwards => "PortForwards".into(),
+            Source::Doctor { namespace } => format!("Doctor({})", namespace.as_deref().unwrap_or("all")),
         }
     }
 
@@ -141,6 +159,7 @@ impl TableView {
             Source::Containers { .. } => "containers".into(),
             Source::Contexts => "contexts".into(),
             Source::PortForwards => "port-forwards".into(),
+            Source::Doctor { .. } => "doctor".into(),
         }
     }
 
@@ -153,6 +172,11 @@ impl TableView {
         let f = self.filter.to_lowercase();
         let mut idx: Vec<usize> = (0..self.data.rows.len())
             .filter(|&i| f.is_empty() || self.data.rows[i].cells.iter().any(|c| c.to_lowercase().contains(&f)))
+            .filter(|&i| {
+                // Doctor rows start with their severity label.
+                !matches!(self.source, Source::Doctor { .. })
+                    || self.data.rows[i].cells.first().and_then(|c| Severity::from_label(c)) >= Some(self.min_level)
+            })
             .collect();
         if let Some((key, desc)) = self.sort {
             let rows = &self.data.rows;
@@ -551,6 +575,13 @@ impl App {
                 t.select_by_key(Some((None, current_ctx)));
             }
             Source::PortForwards => {}
+            Source::Doctor { namespace } => {
+                t.inflight = true;
+                let ns = namespace.clone();
+                self.spawn(
+                    async move { Msg::Doctor { id, report: Box::new(doctor::run(&kube, ns.as_deref()).await) } },
+                );
+            }
         }
     }
 
@@ -732,6 +763,26 @@ impl App {
                     self.load(i);
                 }
             }
+            Msg::Doctor { id, report } => {
+                if let Some(t) = self.find_table(id) {
+                    let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+                    t.inflight = false;
+                    t.loaded = true;
+                    t.data = report.to_table();
+                    t.error = None;
+                    t.report = Some(*report);
+                    t.select_by_key(key);
+                    let r = t.report.as_ref().unwrap();
+                    let msg = format!(
+                        "Scan done: grade {} ({:.0}%), {} errors, {} warnings",
+                        r.grade,
+                        r.score,
+                        r.count(Severity::Error),
+                        r.count(Severity::Warn)
+                    );
+                    self.flash(Level::Info, msg);
+                }
+            }
             Msg::Bounds { id, bounds } => {
                 for v in &mut self.views {
                     if let View::Metrics(m) = v
@@ -752,7 +803,7 @@ impl App {
         let i = self.views.len() - 1;
         if let Some(View::Table(t)) = self.views.get(i)
             && !t.inflight
-            && !matches!(t.source, Source::Contexts)
+            && !matches!(t.source, Source::Contexts | Source::Doctor { .. })
         {
             self.load(i);
         }
@@ -795,7 +846,7 @@ impl App {
         if input.is_empty() || input.contains(' ') {
             return None;
         }
-        let builtins = ["ctx", "contexts", "pf", "portforwards", "top", "pulse", "help", "quit"];
+        let builtins = ["ctx", "contexts", "doctor", "pf", "portforwards", "top", "pulse", "help", "quit"];
         builtins
             .iter()
             .map(|s| s.to_string())
@@ -840,6 +891,16 @@ impl App {
                     self.push_table(Source::Contexts);
                 }
             },
+            "doctor" | "dr" => {
+                let namespace = match arg {
+                    Some("all" | "-A" | "*") => None,
+                    Some(ns) => Some(ns.to_string()),
+                    None => self.namespace.clone(),
+                };
+                self.views.truncate(1);
+                self.push_table(Source::Doctor { namespace });
+                self.flash(Level::Info, "Scanning...");
+            }
             "top" | "pulse" => {
                 self.views.truncate(1);
                 self.open_metrics(MetricKey::Cluster, "Cluster".into());
@@ -984,6 +1045,14 @@ impl App {
             KeyCode::Char('A') => toggle_sort(t, SortKey::Age),
             KeyCode::Char('C') => toggle_sort(t, SortKey::Cpu),
             KeyCode::Char('M') => toggle_sort(t, SortKey::Mem),
+            KeyCode::Char('v') if matches!(t.source, Source::Doctor { .. }) => {
+                t.min_level = match t.min_level {
+                    Severity::Info => Severity::Warn,
+                    Severity::Warn => Severity::Error,
+                    Severity::Error => Severity::Info,
+                };
+                t.state.select(Some(0));
+            }
             KeyCode::Char('r') if ctrl => self.load(i),
             KeyCode::Esc => {
                 if !t.filter.is_empty() {
@@ -1026,6 +1095,19 @@ impl App {
             Source::Contexts => {
                 if key.code == KeyCode::Enter {
                     self.switch_context(row.name);
+                }
+            }
+            Source::Doctor { .. } => {
+                // Rows are LEVEL, KIND, ...: open the object the finding is about.
+                let kind = row.cells.get(1).cloned().unwrap_or_default();
+                let Some(res) = self.find_resource(&kind) else {
+                    return self.flash(Level::Warn, format!("Unknown kind {kind}"));
+                };
+                let ns = row.namespace.clone();
+                match key.code {
+                    KeyCode::Enter | KeyCode::Char('d') => self.open_describe(res, ns, row.name),
+                    KeyCode::Char('y') => self.open_yaml(res, ns, row.name),
+                    _ => {}
                 }
             }
             Source::PortForwards => {
