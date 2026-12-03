@@ -20,6 +20,7 @@ use crate::{
     cost::{self, CostReport, Prices},
     doctor::{self, Report, Severity},
     events::{self, EventQuery},
+    explain::{self, Item, note},
     helm,
     k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
     manifests,
@@ -372,6 +373,8 @@ pub struct TextView {
     /// Logs: what is streamed (kept to restart the stream), and whether to show timestamps.
     pub log: Option<LogSpec>,
     pub timestamps: bool,
+    /// Where the text came from, for ctrl-k.
+    pub how: Vec<Item>,
     task: Option<AbortHandle>,
 }
 
@@ -392,6 +395,7 @@ impl TextView {
             log: None,
             timestamps: false,
             task: None,
+            how: Vec::new(),
         }
     }
 
@@ -1237,6 +1241,14 @@ impl App {
     fn open_helm_text(&mut self, ns: String, name: String, revision: i64, manifest: bool) {
         let what = if manifest { "Manifest" } else { "Values" };
         let id = self.open_text(format!("{what} {ns}/{name} (revision {revision})"), TextKind::Yaml);
+        let sub = if manifest { "manifest" } else { "values --all" };
+        let c = self.cmds();
+        let how = vec![
+            note("Decoded from the release's Secret (helm's own storage):"),
+            c.helm(&format!("get {sub} {} -n {} --revision {revision}", explain::q(&name), explain::q(&ns))),
+            c.kubectl(&format!("get secret sh.helm.release.v1.{name}.v{revision} -n {} -o yaml", explain::q(&ns))),
+        ];
+        self.set_how(id, how);
         let k = self.kube.clone();
         self.spawn(async move {
             let result = helm::revision(&k, &ns, &name, revision)
@@ -1279,6 +1291,8 @@ impl App {
 
     fn open_yaml(&mut self, res: Resource, ns: Option<String>, name: String) {
         let id = self.open_text(format!("YAML {}/{}", res.kind, name), TextKind::Yaml);
+        let how = explain::yaml(&self.cmds(), &res, ns.as_deref(), &name);
+        self.set_how(id, how);
         let k = self.kube.clone();
         self.spawn(async move {
             let result = k.get_yaml(&res, ns.as_deref(), &name).await.map_err(|e| e.to_string());
@@ -1288,6 +1302,8 @@ impl App {
 
     fn open_describe(&mut self, res: Resource, ns: Option<String>, name: String) {
         let id = self.open_text(format!("Describe {}/{}", res.kind, name), TextKind::Describe);
+        let how = explain::describe(&self.cmds(), &res, ns.as_deref(), &name);
+        self.set_how(id, how);
         let k = self.kube.clone();
         self.spawn(async move {
             let result = k.describe(&res, ns.as_deref(), &name).await.map_err(|e| e.to_string());
@@ -1297,6 +1313,8 @@ impl App {
 
     fn open_logs(&mut self, spec: LogSpec) {
         let id = self.open_text(spec.title(), TextKind::Logs);
+        let how = explain::logs(&self.cmds(), &spec);
+        self.set_how(id, how);
         self.start_logs(id, spec);
     }
 
@@ -1670,6 +1688,7 @@ impl App {
             run: PaletteRun::Command(cmd.into()),
         };
         items.extend([
+            cmd("How this view gets its data (kubectl equivalent)", "kubectl"),
             cmd("Overview: cluster health at a glance", "overview"),
             cmd("Doctor: scan this namespace for problems", "doctor"),
             cmd("Doctor: scan all namespaces", "doctor all"),
@@ -2040,6 +2059,121 @@ impl App {
         }
     }
 
+    /// Command builder for the current context.
+    fn cmds(&self) -> explain::Cmds<'_> {
+        explain::Cmds { context: &self.kube.context }
+    }
+
+    fn set_how(&mut self, id: u64, how: Vec<Item>) {
+        if let Some(t) = self.find_text(id) {
+            t.how = how;
+        }
+    }
+
+    /// ctrl-k: how the view on screen got its data, as kubectl commands.
+    fn explain(&mut self) {
+        let c = self.cmds();
+        let ns_of = |ns: &Option<String>| ns.as_deref().map(str::to_string);
+        let (title, items): (String, Vec<Item>) = match self.views.last() {
+            Some(View::Table(t)) => {
+                let columns: Vec<String> = t.data.columns.iter().map(|c| c.name.clone()).collect();
+                let row = t.selected();
+                let mut items = match &t.source {
+                    Source::List(q) => {
+                        let mut items = explain::list(&c, q, &columns);
+                        if let Some(r) = row {
+                            let ns = r.namespace.clone().or(q.namespace.clone());
+                            items.push(note(""));
+                            items.extend(explain::object(&c, &q.resource, ns.as_deref(), &r.name));
+                        }
+                        items
+                    }
+                    Source::Containers { ns, pod } => vec![
+                        note("Containers come from the pod's spec and status; CPU/MEM from metrics-server:"),
+                        c.kubectl(&format!(
+                            "get pod {} -n {} -o jsonpath={}",
+                            explain::q(pod),
+                            explain::q(ns),
+                            explain::q(r#"{range .status.containerStatuses[*]}{.name}{"\t"}{.image}{"\t"}{.ready}{"\t"}{.restartCount}{"\n"}{end}"#)
+                        )),
+                        c.kubectl(&format!("top pod {} -n {} --containers", explain::q(pod), explain::q(ns))),
+                    ],
+                    Source::Contexts => vec![note("Contexts are read from your kubeconfig:"), Item::Cmd("kubectl config get-contexts".into())],
+                    Source::PortForwards => {
+                        let mut items = vec![note("Forwards run inside podlight. Each one is the same as:")];
+                        for r in &t.data.rows {
+                            let cell = |i: usize| r.cells.get(i).cloned().unwrap_or_default();
+                            items.push(c.kubectl(&format!("port-forward -n {} pod/{} {}:{}", cell(0), cell(2), cell(3), cell(4))));
+                        }
+                        items
+                    }
+                    Source::Doctor { namespace } => explain::scans(&c, namespace.as_deref(), "The doctor report"),
+                    Source::Cost { namespace, .. } => explain::scans(&c, namespace.as_deref(), "Cost"),
+                    Source::Helm { namespace } => vec![
+                        note("Releases are read from helm's storage Secrets; no helm binary is needed:"),
+                        c.helm(&format!("list{}", explain::ns_flag(true, namespace.as_deref()))),
+                        c.kubectl(&format!("get secrets -l owner=helm{}", explain::ns_flag(true, namespace.as_deref()))),
+                    ],
+                    Source::HelmHistory { ns, name } => vec![
+                        c.helm(&format!("history {} -n {}", explain::q(name), explain::q(ns))),
+                        c.kubectl(&format!("get secrets -n {} -l owner=helm,name={}", explain::q(ns), explain::q(name))),
+                    ],
+                    Source::Events(q) => explain::events(&c, q),
+                    Source::Rbac(q) => explain::rbac(&c, q),
+                    Source::Dir(path) => {
+                        let mut items = vec![note("A local directory; each file's objects are read from the YAML:"), Item::Cmd(format!("ls {}", explain::q(&path.display().to_string())))];
+                        if let Some(r) = row.filter(|r| r.cells.get(1).is_some_and(|c| c != "dir")) {
+                            items.push(c.kubectl(&format!("diff -f {}", explain::q(&r.name))));
+                            items.push(c.kubectl(&format!("apply -f {}", explain::q(&r.name))));
+                        }
+                        items
+                    }
+                    Source::UsedBy { ns, kind, name } => vec![
+                        note(format!("podlight reads every pod in {ns} and keeps those whose spec references {kind} {name}:")),
+                        c.kubectl(&format!("get pods -n {} -o yaml", explain::q(ns))),
+                    ],
+                };
+                if t.faults || !t.filter.is_empty() {
+                    items.push(note(""));
+                    items.push(note("The filter (/ or ctrl-z) runs inside podlight, on the rows above."));
+                }
+                (t.title(), items)
+            }
+            Some(View::Text(t)) if !t.how.is_empty() => (t.title.clone(), t.how.clone()),
+            Some(View::Text(t)) => (
+                t.title.clone(),
+                vec![note(
+                    "Put together by podlight from several API calls or local work; no single kubectl command prints it.",
+                )],
+            ),
+            Some(View::Metrics(m)) => {
+                let (cmd, path) = match &m.key {
+                    MetricKey::Cluster => ("top nodes".to_string(), "/apis/metrics.k8s.io/v1beta1/nodes".to_string()),
+                    MetricKey::Node(n) => {
+                        (format!("top node {}", explain::q(n)), format!("/apis/metrics.k8s.io/v1beta1/nodes/{n}"))
+                    }
+                    MetricKey::Pod(ns, p) => (
+                        format!("top pod {} -n {} --containers", explain::q(p), explain::q(ns)),
+                        format!("/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods/{p}"),
+                    ),
+                };
+                let items = vec![
+                    note("metrics-server, polled every 5 seconds; the history is kept by podlight since it started."),
+                    c.kubectl(&cmd),
+                    c.raw(&path),
+                ];
+                (m.title.clone(), items)
+            }
+            Some(View::Overview(o)) => {
+                ("Overview".into(), explain::scans(&c, ns_of(&o.namespace).as_deref(), "The overview"))
+            }
+            Some(View::Pulses(p)) => ("Pulses".into(), explain::scans(&c, ns_of(&p.namespace).as_deref(), "Pulses")),
+            Some(View::Help) | None => return,
+        };
+        let id = self.open_text(format!("How: {title}"), TextKind::Describe);
+        self.on_msg(Msg::Text { id, result: Ok(explain::render(&title, &items)) });
+    }
+
     /// Called when an interactive command has exited.
     pub fn external_done(&mut self, ok: bool) {
         if let Some((message, action)) = self.after_external.take()
@@ -2205,6 +2339,10 @@ impl App {
                 }
                 return false;
             }
+            "kubectl" | "how" => {
+                self.explain();
+                return false;
+            }
             "pulses" | "pulse" | "pu" => {
                 let namespace = match arg {
                     Some("all" | "-A" | "*") | None => None,
@@ -2318,6 +2456,7 @@ impl App {
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return self.mode = Mode::Palette { query: String::new(), selected: 0 };
             }
+            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => return self.explain(),
             KeyCode::Char('?') => {
                 if matches!(self.views.last(), Some(View::Help)) {
                     self.views.pop();
@@ -2965,6 +3104,8 @@ impl App {
                     KeyCode::Char('x') if res.kind == "Secret" => {
                         let ns = ns.unwrap_or_default();
                         let id = self.open_text(format!("Secret(decoded) {ns}/{name}"), TextKind::Yaml);
+                        let how = explain::object(&self.cmds(), &res, Some(&ns), &name).split_off(4);
+                        self.set_how(id, how);
                         let k = self.kube.clone();
                         self.spawn(async move {
                             let result = k.decoded_secret(&ns, &name).await.map_err(|e| e.to_string());

@@ -7,6 +7,7 @@ mod cost;
 mod describe;
 mod doctor;
 mod events;
+mod explain;
 mod helm;
 mod k8s;
 mod manifests;

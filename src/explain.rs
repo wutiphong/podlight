@@ -1,0 +1,345 @@
+//! "How did this get on screen?": for each view, the API requests podlight
+//! makes and the kubectl (or helm) commands that fetch the same data, so a
+//! view can be reproduced or scripted outside podlight.
+
+use crate::{
+    events::EventQuery,
+    k8s::{ListQuery, LogSpec, LogTarget, Resource},
+    rbac,
+};
+
+/// A line of the explanation: prose, or a command to copy.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    Note(String),
+    Cmd(String),
+}
+
+pub fn note(s: impl Into<String>) -> Item {
+    Item::Note(s.into())
+}
+
+/// Quote a shell word when it needs it.
+pub fn q(s: &str) -> String {
+    let plain = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "._/:=,@-+%".contains(c));
+    if plain { s.to_string() } else { format!("'{}'", s.replace('\'', r"'\''")) }
+}
+
+/// Builds commands for one kubeconfig context.
+pub struct Cmds<'a> {
+    pub context: &'a str,
+}
+
+impl Cmds<'_> {
+    pub fn kubectl(&self, args: &str) -> Item {
+        Item::Cmd(format!("kubectl --context {} {args}", q(self.context)))
+    }
+
+    pub fn helm(&self, args: &str) -> Item {
+        Item::Cmd(format!("helm --kube-context {} {args}", q(self.context)))
+    }
+
+    /// `kubectl get --raw` for an API path.
+    pub fn raw(&self, path: &str) -> Item {
+        self.kubectl(&format!("get --raw {}", q(path)))
+    }
+}
+
+/// `-n NS`, `-A`, or nothing for cluster-scoped resources.
+pub fn ns_flag(namespaced: bool, ns: Option<&str>) -> String {
+    match ns {
+        _ if !namespaced => String::new(),
+        Some(ns) => format!(" -n {}", q(ns)),
+        None => " -A".into(),
+    }
+}
+
+/// A resource list (`:pods`, `:deploy all`, drill-downs with selectors).
+pub fn list(c: &Cmds, l: &ListQuery, columns: &[String]) -> Vec<Item> {
+    let res = &l.resource;
+    let ns = l.namespace.as_deref().filter(|_| res.namespaced);
+    let mut path = res.base_path(ns);
+    let mut sel = String::new();
+    let mut query = Vec::new();
+    if let Some(ls) = &l.label_selector {
+        sel.push_str(&format!(" -l {}", q(ls)));
+        query.push(format!("labelSelector={}", crate::k8s::url_escape(ls)));
+    }
+    if let Some(fs) = &l.field_selector {
+        sel.push_str(&format!(" --field-selector {}", q(fs)));
+        query.push(format!("fieldSelector={}", crate::k8s::url_escape(fs)));
+    }
+    if !query.is_empty() {
+        path = format!("{path}?{}", query.join("&"));
+    }
+    let mut out = vec![
+        note(format!("The rows are a list from the API server, GET {path},")),
+        note("asked for as a Table, the same server-side columns `kubectl get` prints."),
+        note(""),
+        note("Same table with kubectl:"),
+        c.kubectl(&format!("get {}{}{sel}", res.kubectl_name(), ns_flag(res.namespaced, l.namespace.as_deref()))),
+        note("The raw API response (JSON):"),
+        c.raw(&path),
+    ];
+    let has = |name: &str| columns.iter().any(|c| c == name);
+    if has("CPU") || has("MEM") {
+        out.push(note(""));
+        out.push(note("CPU and MEM come from metrics-server, polled every 5 seconds:"));
+        let what = if res.kind == "Node" { "nodes".to_string() } else { "pods".to_string() };
+        let nsf = if res.kind == "Node" { String::new() } else { ns_flag(true, l.namespace.as_deref()) };
+        out.push(c.kubectl(&format!("top {what}{nsf}")));
+    }
+    if has("WARN") {
+        out.push(note(""));
+        out.push(note("WARN counts each pod's Warning events of the last hour:"));
+        out.push(c.kubectl(&format!(
+            "get events{} --field-selector type=Warning,involvedObject.kind=Pod",
+            ns_flag(true, l.namespace.as_deref())
+        )));
+    }
+    out
+}
+
+/// Commands for one object (the selected row).
+pub fn object(c: &Cmds, res: &Resource, ns: Option<&str>, name: &str) -> Vec<Item> {
+    let nsf = ns_flag(res.namespaced, ns);
+    let r = res.kubectl_name();
+    let mut out = vec![
+        note(format!("Selected: {} {name}", res.kind)),
+        c.kubectl(&format!("describe {r} {}{nsf}", q(name))),
+        c.kubectl(&format!("get {r} {}{nsf} -o yaml", q(name))),
+        c.kubectl(&format!(
+            "get events{} --field-selector involvedObject.kind={},involvedObject.name={}",
+            ns_flag(true, ns),
+            res.kind,
+            q(name)
+        )),
+    ];
+    match res.kind.as_str() {
+        "Pod" => {
+            out.push(c.kubectl(&format!("logs {}{nsf} --tail 500 --timestamps -f", q(name))));
+            out.push(c.kubectl(&format!("top pod {}{nsf} --containers", q(name))));
+        }
+        "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" => {
+            out.push(c.kubectl(&format!("logs {}/{}{nsf} --all-pods --prefix --tail 500 -f", res.singular, q(name))));
+        }
+        "Node" => out.push(c.kubectl(&format!("top node {}", q(name)))),
+        "Secret" => out.push(c.kubectl(&format!(
+            "get secret {}{nsf} -o go-template={}",
+            q(name),
+            q(r#"{{range $k, $v := .data}}{{$k}}: {{$v | base64decode}}{{"\n"}}{{end}}"#)
+        ))),
+        _ => {}
+    }
+    out
+}
+
+pub fn yaml(c: &Cmds, res: &Resource, ns: Option<&str>, name: &str) -> Vec<Item> {
+    vec![
+        note(format!("GET {} (managedFields left out)", res.object_path(ns.filter(|_| res.namespaced), name))),
+        c.kubectl(&format!("get {} {}{} -o yaml", res.kubectl_name(), q(name), ns_flag(res.namespaced, ns))),
+    ]
+}
+
+pub fn describe(c: &Cmds, res: &Resource, ns: Option<&str>, name: &str) -> Vec<Item> {
+    vec![
+        note(
+            "kubectl describe when kubectl is installed, else podlight's built-in describe (the object + its events):",
+        ),
+        c.kubectl(&format!("describe {} {}{}", res.kubectl_name(), q(name), ns_flag(res.namespaced, ns))),
+    ]
+}
+
+pub fn logs(c: &Cmds, spec: &LogSpec) -> Vec<Item> {
+    let mut flags = String::new();
+    if spec.all_containers {
+        flags.push_str(" --all-containers --prefix");
+    }
+    if spec.previous {
+        flags.push_str(" --previous");
+    }
+    match spec.since {
+        Some(s) => flags.push_str(&format!(" --since {s}s")),
+        None => flags.push_str(" --tail 500"),
+    }
+    flags.push_str(" --timestamps");
+    if !spec.previous {
+        flags.push_str(" -f");
+    }
+    let ns = format!(" -n {}", q(&spec.ns));
+    let cmd = match &spec.target {
+        LogTarget::Pod { pod, container: Some(ct) } => format!("logs {}{ns} -c {}{flags}", q(pod), q(ct)),
+        LogTarget::Pod { pod, container: None } => format!("logs {}{ns}{flags}", q(pod)),
+        LogTarget::Workload { res, name } => {
+            format!("logs {}/{}{ns} --all-pods --prefix --max-log-requests 20{flags}", res.singular, q(name))
+        }
+    };
+    let mut out = vec![note("Streamed from the pods' log endpoint, merged by timestamp:"), c.kubectl(&cmd)];
+    if let LogTarget::Workload { .. } = spec.target {
+        out.push(note("(--all-pods needs kubectl 1.31+; older: kubectl logs -l <the workload's selector> --prefix)"));
+    }
+    out
+}
+
+pub fn events(c: &Cmds, ev: &EventQuery) -> Vec<Item> {
+    let mut fields = Vec::new();
+    if ev.warnings_only {
+        fields.push("type=Warning".to_string());
+    }
+    if let Some((kind, name)) = &ev.object {
+        fields.push(format!("involvedObject.kind={kind}"));
+        fields.push(format!("involvedObject.name={name}"));
+    }
+    let fs = if fields.is_empty() { String::new() } else { format!(" --field-selector {}", q(&fields.join(","))) };
+    vec![
+        note("Events from the core API, newest first:"),
+        c.kubectl(&format!("get events{}{fs} --sort-by=.lastTimestamp", ns_flag(true, ev.namespace.as_deref()))),
+    ]
+}
+
+pub fn rbac(c: &Cmds, r: &rbac::Query) -> Vec<Item> {
+    let nsf = |ns: &Option<String>| ns_flag(ns.is_some(), ns.as_deref());
+    match r {
+        rbac::Query::Rules { kind, ns, name } => {
+            vec![c.kubectl(&format!("describe {} {}{}", kind.to_lowercase(), q(name), nsf(ns)))]
+        }
+        rbac::Query::Binding { kind, ns, name } => {
+            vec![c.kubectl(&format!("describe {} {}{}", kind.to_lowercase(), q(name), nsf(ns)))]
+        }
+        rbac::Query::Policies { kind, ns, name } => {
+            let who = match kind.as_str() {
+                "ServiceAccount" => format!("--as system:serviceaccount:{}:{name}", ns.as_deref().unwrap_or("default")),
+                "Group" => format!("--as anyone --as-group {}", q(name)),
+                _ => format!("--as {}", q(name)),
+            };
+            vec![
+                note("podlight walks every RoleBinding and ClusterRoleBinding that names the subject:"),
+                c.kubectl("get rolebindings,clusterrolebindings -A -o wide"),
+                note("What the API server would allow it (impersonation needs permission):"),
+                c.kubectl(&format!("auth can-i --list {who}{}", nsf(ns))),
+            ]
+        }
+        rbac::Query::WhoCan { verb, resource, ns } => vec![
+            note("kubectl has no who-can; podlight reads every binding and the rules of the roles they grant:"),
+            c.kubectl("get rolebindings,clusterrolebindings -A -o wide"),
+            c.kubectl("get roles,clusterroles -A -o yaml"),
+            note("Check one subject:"),
+            c.kubectl(&format!("auth can-i {} {} --as <user>{}", q(verb), q(resource), nsf(ns))),
+            note("(the krew plugin `kubectl who-can` gives the same answer)"),
+        ],
+    }
+}
+
+/// Lists behind the doctor, cost, pulses and overview views.
+pub fn scans(c: &Cmds, ns: Option<&str>, what: &str) -> Vec<Item> {
+    let nsf = ns_flag(true, ns);
+    let mut out =
+        vec![note(format!("{what} is computed by podlight from these lists; no single kubectl command prints it:"))];
+    match what {
+        "Cost" => {
+            out.push(c.kubectl(&format!("get pods,replicasets,jobs{nsf} -o yaml")));
+            out.push(c.kubectl("get nodes -o yaml"));
+            out.push(c.kubectl(&format!("top pods{nsf}")));
+        }
+        "Pulses" => {
+            out.push(c.kubectl(&format!("get pods,deployments,statefulsets,daemonsets,jobs,pvc,events{nsf}")));
+            out.push(c.kubectl("get nodes"));
+            out.push(c.kubectl("top nodes"));
+        }
+        _ => {
+            out.push(c.kubectl(&format!(
+                "get pods,deployments,statefulsets,daemonsets,jobs,cronjobs,services,configmaps,secrets,pvc,ingresses{nsf} -o yaml"
+            )));
+            out.push(c.kubectl("get nodes -o yaml"));
+            out.push(c.kubectl(&format!("top pods{nsf}")));
+            out.push(c.kubectl("top nodes"));
+        }
+    }
+    out
+}
+
+/// The explanation as text-view lines: notes as they are, commands indented.
+pub fn render(title: &str, items: &[Item]) -> String {
+    let mut lines = vec![format!("How this view gets its data: {title}"), String::new()];
+    for i in items {
+        match i {
+            Item::Note(n) => lines.push(n.clone()),
+            Item::Cmd(c) => lines.push(format!("  {c}")),
+        }
+    }
+    lines.push(String::new());
+    lines.push("Y copies this page; ctrl-s saves it.".into());
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmds() -> Cmds<'static> {
+        Cmds { context: "kind-dev" }
+    }
+
+    fn cmd_lines(items: &[Item]) -> Vec<&str> {
+        items.iter().filter_map(|i| if let Item::Cmd(c) = i { Some(c.as_str()) } else { None }).collect()
+    }
+
+    #[test]
+    fn explains_lists() {
+        let pods = Resource::new("pods", "Pod", "", "v1", true, &["po"]);
+        let q1 = ListQuery {
+            resource: pods,
+            namespace: Some("shop".into()),
+            label_selector: Some("app=web".into()),
+            field_selector: None,
+        };
+        let cols = ["NAME".to_string(), "CPU".into(), "WARN".into()];
+        let items = list(&cmds(), &q1, &cols);
+        let cmds_ = cmd_lines(&items);
+        assert_eq!(cmds_[0], "kubectl --context kind-dev get pods -n shop -l app=web");
+        assert_eq!(
+            cmds_[1],
+            "kubectl --context kind-dev get --raw '/api/v1/namespaces/shop/pods?labelSelector=app%3Dweb'"
+        );
+        assert_eq!(cmds_[2], "kubectl --context kind-dev top pods -n shop");
+        assert!(cmds_[3].contains("type=Warning,involvedObject.kind=Pod"));
+
+        let deploys = Resource::new("deployments", "Deployment", "apps", "v1", true, &["deploy"]);
+        let all = ListQuery { resource: deploys.clone(), namespace: None, label_selector: None, field_selector: None };
+        assert_eq!(cmd_lines(&list(&cmds(), &all, &[]))[0], "kubectl --context kind-dev get deployments.apps -A");
+        let nodes = Resource::new("nodes", "Node", "", "v1", false, &["no"]);
+        let n =
+            ListQuery { resource: nodes, namespace: Some("shop".into()), label_selector: None, field_selector: None };
+        assert_eq!(cmd_lines(&list(&cmds(), &n, &[]))[0], "kubectl --context kind-dev get nodes");
+
+        let obj = object(&cmds(), &deploys, Some("shop"), "web");
+        assert!(
+            cmd_lines(&obj)
+                .contains(&"kubectl --context kind-dev logs deployment/web -n shop --all-pods --prefix --tail 500 -f")
+        );
+    }
+
+    #[test]
+    fn explains_logs_and_quotes() {
+        let spec = LogSpec {
+            ns: "shop".into(),
+            target: LogTarget::Pod { pod: "web-1".into(), container: Some("app".into()) },
+            all_containers: false,
+            previous: true,
+            since: Some(300),
+        };
+        assert_eq!(
+            cmd_lines(&logs(&cmds(), &spec))[0],
+            "kubectl --context kind-dev logs web-1 -n shop -c app --previous --since 300s --timestamps"
+        );
+        assert_eq!(q("it's here"), r"'it'\''s here'");
+        assert_eq!(q("arn:aws:eks:us-east-1:1:cluster/x"), "arn:aws:eks:us-east-1:1:cluster/x");
+        let ev = EventQuery { namespace: None, warnings_only: true, object: None };
+        assert_eq!(
+            cmd_lines(&events(&cmds(), &ev))[0],
+            "kubectl --context kind-dev get events -A --field-selector type=Warning --sort-by=.lastTimestamp"
+        );
+        let text = render("Pods", &[note("x"), Item::Cmd("kubectl get pods".into())]);
+        assert!(text.contains("\n  kubectl get pods\n"));
+    }
+}

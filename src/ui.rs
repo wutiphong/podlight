@@ -556,6 +556,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":dir [path]", "local manifests: view, diff, apply, edit"),
                 (":new KIND", "starter manifest in $EDITOR, then offer to apply it"),
                 ("ctrl-p", "action menu: what you can do here, and every command (type to search)"),
+                ("ctrl-k, :kubectl", "how this view gets its data: the API call and kubectl command"),
                 (":q, ctrl-c", "quit"),
                 ("/", "filter rows / search text"),
                 ("/!x  /-f x", "rows without x / fuzzy match on name"),
