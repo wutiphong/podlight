@@ -44,12 +44,12 @@ All features below are tested on a kind cluster and pushed to `main`.
 | UX | Overview home: doctor grade, cost, nodes, problem list | `:overview` | `c1805fc` |
 | UX | Details pane beside the table: facts, containers, conditions, events, doctor | `i` | `354dbd9` |
 | UX | `--readonly` mode: refuses every change to the cluster, READ-ONLY badge | `--readonly` | `28413a7` |
-| UX | Command history: back / forward, previous command, recall at `:` | `[` `]` `-` | "Add command history" |
-| Browsing | Events view (newest first, warnings only), events of any object, WARN column on pods | `:events` `:warnings` `E` `W` | "Add events view and pod warning marker" |
-| Actions | Set container image, resize CPU/memory (pods in place) | `I` `R` | "Add set image and resize resources" |
-| Port-forward | Auto-forward from the `podlight.io/port-forwards` annotation, several pairs per prompt, open in a browser | `F` `:pf` `enter` | "Add annotation auto-forward and open in browser" |
-| Browsing | RBAC: role rules, binding subjects, ServiceAccount policies, who-can | `enter` `:who-can` | "Add RBAC views and who-can" |
-| UX | Config file: aliases, hotkeys, plugins, skin, custom columns | `~/.config/podlight/config.yaml` | "Add config file" |
+| UX | Command history: back / forward, previous command, recall at `:` | `[` `]` `-` | `2323065` |
+| Browsing | Events view (newest first, warnings only), events of any object, WARN column on pods | `:events` `:warnings` `E` `W` | `7cd433f` |
+| Actions | Set container image, resize CPU/memory (pods in place) | `I` `R` | `b7819d0` |
+| Port-forward | Auto-forward from the `podlight.io/port-forwards` annotation, several pairs per prompt, open in a browser | `F` `:pf` `enter` | `3185401` |
+| Browsing | RBAC: role rules, binding subjects, ServiceAccount policies, who-can | `enter` `:who-can` | `ad798f4` |
+| UX | Config file: aliases, hotkeys, plugins, skin, custom columns | `~/.config/podlight/config.yaml` | `f8fda31` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `20bc73c` |
 
 ## Roadmap
@@ -66,7 +66,7 @@ Items come from comparing podlight with other Kubernetes tools, most worthwhile 
 | 20 | Historical charts from Prometheus with a time range | P3 | todo |
 | 21 | Kubeconfig from a ServiceAccount, force finalize | P3 | todo |
 
-P1 items 1–8 are done (see the table above).
+P1 items 1–8 and P2 items 9–14 are done (see the table above).
 
 ## Known limitations
 
