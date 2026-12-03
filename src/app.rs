@@ -1,6 +1,7 @@
 //! Application state, key handling, and background task orchestration.
 
 use std::{
+    collections::BTreeSet,
     future::Future,
     time::{Duration, Instant},
 };
@@ -15,7 +16,7 @@ use tokio::{
 use crate::{
     cost::{self, CostReport, Prices},
     doctor::{self, Report, Severity},
-    k8s::{self, Column, Kube, ListQuery, Resource, Row, TableData},
+    k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot, fmt_cpu, fmt_mem, pct},
 };
 
@@ -121,6 +122,8 @@ pub struct TableView {
     pub min_level: Severity,
     /// Cost views: the latest estimate.
     pub cost: Option<CostReport>,
+    /// Rows marked with space for bulk actions, as (namespace, name).
+    pub marked: BTreeSet<(Option<String>, String)>,
     inflight: bool,
 }
 
@@ -139,6 +142,7 @@ impl TableView {
             report: None,
             min_level: Severity::Info,
             cost: None,
+            marked: BTreeSet::new(),
             inflight: false,
         }
     }
@@ -257,6 +261,9 @@ pub struct TextView {
     pub ended: Option<String>,
     /// Height of the text area at last render, for paging and clamping.
     pub height: usize,
+    /// Logs: what is streamed (kept to restart the stream), and whether to show timestamps.
+    pub log: Option<LogSpec>,
+    pub timestamps: bool,
     task: Option<AbortHandle>,
 }
 
@@ -274,8 +281,15 @@ impl TextView {
             loading: true,
             ended: None,
             height: 20,
+            log: None,
+            timestamps: false,
             task: None,
         }
+    }
+
+    /// A line as shown: log timestamps are hidden unless toggled on.
+    pub fn display<'a>(&self, line: &'a str) -> &'a str {
+        if self.kind == TextKind::Logs && !self.timestamps { k8s::strip_timestamp(line) } else { line }
     }
 
     pub fn max_scroll(&self) -> usize {
@@ -293,7 +307,7 @@ impl TextView {
         }
         let q = self.search.to_lowercase();
         let n = self.lines.len();
-        let hit = |i: usize| self.lines[i].to_lowercase().contains(&q);
+        let hit = |i: usize| self.display(&self.lines[i]).to_lowercase().contains(&q);
         let found =
             if forward { (self.scroll + 1..n).find(|&i| hit(i)) } else { (0..self.scroll).rev().find(|&i| hit(i)) };
         if let Some(i) = found {
@@ -344,10 +358,30 @@ impl View {
     }
 }
 
+/// An object picked for an action: (namespace, name).
+pub type Target = (Option<String>, String);
+
 pub enum Action {
-    Delete { res: Resource, ns: Option<String>, name: String },
+    Delete { res: Resource, targets: Vec<Target> },
+    Restart { res: Resource, targets: Vec<Target> },
+    Drain { node: String },
+    TriggerCronJob { ns: String, name: String },
+    SuspendCronJob { ns: String, name: String, suspend: bool },
     Scale { res: Resource, ns: Option<String>, name: String },
     PortForward { ns: String, pod: String, target: String },
+}
+
+/// Kinds `kubectl rollout restart` works on.
+pub fn restartable(kind: &str) -> bool {
+    matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet")
+}
+
+/// "Deployment web" or "3 Deployments".
+fn describe_targets(kind: &str, targets: &[Target]) -> String {
+    match targets {
+        [(_, name)] => format!("{kind} {name}"),
+        t => format!("{} {kind}s", t.len()),
+    }
 }
 
 /// Kinds whose replica count can be changed through the `/scale` subresource.
@@ -661,27 +695,53 @@ impl App {
         });
     }
 
-    fn open_logs(&mut self, ns: String, pod: String, container: Option<String>, previous: bool) {
-        let label = match &container {
-            Some(c) => format!("{ns}/{pod}:{c}"),
-            None => format!("{ns}/{pod}"),
-        };
-        let title = if previous { format!("Logs(previous) {label}") } else { format!("Logs {label}") };
-        let id = self.open_text(title, TextKind::Logs);
+    fn open_logs(&mut self, spec: LogSpec) {
+        let id = self.open_text(spec.title(), TextKind::Logs);
+        self.start_logs(id, spec);
+    }
+
+    /// Start (or restart) the log stream of text view `id`.
+    fn start_logs(&mut self, id: u64, spec: LogSpec) {
         let k = self.kube.clone();
         let tx = self.tx.clone();
+        let s = spec.clone();
         let handle = self.spawn(async move {
-            let container = match container {
-                Some(c) => Some(c),
-                None => k.default_container(&ns, &pod).await.ok().flatten(),
-            };
-            let r = k
-                .stream_logs(&ns, &pod, container, previous, |lines| tx.send(Msg::LogLines { id, lines }).is_ok())
-                .await;
+            let r = k.stream_logs(&s, |lines| tx.send(Msg::LogLines { id, lines }).is_ok()).await;
             Msg::LogEnd { id, error: r.err().map(|e| e.to_string()) }
         });
-        if let Some(View::Text(t)) = self.views.last_mut() {
-            t.task = Some(handle);
+        if let Some(t) = self.find_text(id) {
+            if let Some(old) = t.task.replace(handle) {
+                old.abort();
+            }
+            t.log = Some(spec);
+            t.lines.clear();
+            t.scroll = 0;
+            t.follow = true;
+            t.loading = true;
+            t.ended = None;
+        }
+    }
+
+    /// Write the text view's lines to a file and say where.
+    fn save_text(&mut self) {
+        let Some(View::Text(t)) = self.views.last() else { return };
+        let dir = std::env::var_os("PODLIGHT_DUMP_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("podlight"));
+        let stem: String =
+            t.title.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
+        let ext = match t.kind {
+            TextKind::Logs => "log",
+            TextKind::Yaml => "yaml",
+            TextKind::Describe => "txt",
+        };
+        let path = dir.join(format!("{stem}-{}.{ext}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+        let mut body = t.lines.join("\n");
+        body.push('\n');
+        let res = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, body));
+        match res {
+            Ok(()) => self.flash(Level::Info, format!("Saved {} lines to {}", t.lines.len(), path.display())),
+            Err(e) => self.flash(Level::Error, format!("Saving {}: {e}", path.display())),
         }
     }
 
@@ -727,6 +787,7 @@ impl App {
                     match result {
                         Ok(data) => {
                             let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+                            t.marked.retain(|m| data.rows.iter().any(|r| r.namespace == m.0 && r.name == m.1));
                             t.data = data;
                             t.error = None;
                             t.select_by_key(key);
@@ -1063,6 +1124,21 @@ impl App {
             KeyCode::Char('f') if t.kind == TextKind::Logs => {
                 t.follow = !t.follow;
             }
+            KeyCode::Char('s') if ctrl => self.save_text(),
+            KeyCode::Char('t') if t.kind == TextKind::Logs => t.timestamps = !t.timestamps,
+            KeyCode::Char(c @ '0'..='5') if t.kind == TextKind::Logs => {
+                let since = [None, Some(60), Some(300), Some(900), Some(1800), Some(3600)][(c as u8 - b'0') as usize];
+                if let Some(mut spec) = t.log.clone() {
+                    spec.since = since;
+                    let id = t.id;
+                    self.start_logs(id, spec);
+                    let what = match since {
+                        None => format!("last {} lines", k8s::TAIL_LINES),
+                        Some(s) => format!("last {}", fmt_window(s)),
+                    };
+                    self.flash(Level::Info, format!("Logs: {what}"));
+                }
+            }
             KeyCode::Char('w') => t.wrap = !t.wrap,
             KeyCode::Char('/') => self.mode = Mode::Filter,
             KeyCode::Char(c @ ('n' | 'N')) => {
@@ -1115,8 +1191,19 @@ impl App {
             KeyCode::Esc => {
                 if !t.filter.is_empty() {
                     t.filter.clear();
+                } else if !t.marked.is_empty() {
+                    t.marked.clear();
                 } else {
                     self.pop();
+                }
+            }
+            KeyCode::Char(' ') if matches!(t.source, Source::List(_)) => {
+                if let Some(r) = t.selected() {
+                    let key = (r.namespace.clone(), r.name.clone());
+                    if !t.marked.remove(&key) {
+                        t.marked.insert(key);
+                    }
+                    t.move_by(1);
                 }
             }
             KeyCode::Char('q') => {
@@ -1197,8 +1284,20 @@ impl App {
                 let (ns, pod) = (ns.clone(), pod.clone());
                 let pods = self.pods();
                 match key.code {
-                    KeyCode::Enter | KeyCode::Char('l') => self.open_logs(ns, pod, Some(row.name), false),
-                    KeyCode::Char('p') => self.open_logs(ns, pod, Some(row.name), true),
+                    KeyCode::Enter | KeyCode::Char('l' | 'p') => self.open_logs(LogSpec {
+                        ns,
+                        target: LogTarget::Pod { pod, container: Some(row.name) },
+                        all_containers: false,
+                        previous: key.code == KeyCode::Char('p'),
+                        since: None,
+                    }),
+                    KeyCode::Char('a') => self.open_logs(LogSpec {
+                        ns,
+                        target: LogTarget::Pod { pod, container: None },
+                        all_containers: true,
+                        previous: false,
+                        since: None,
+                    }),
                     KeyCode::Char('s') => self.shell(ns, pod, Some(row.name)),
                     KeyCode::Char('F') => self.begin_forward("Pod".into(), ns, pod, Some(row.name)),
                     KeyCode::Char('y') => self.open_yaml(pods, Some(ns), pod),
@@ -1216,13 +1315,59 @@ impl App {
                     KeyCode::Char('y') => self.open_yaml(res, ns, name),
                     KeyCode::Char('d') if ctrl => {
                         if res.can("delete") {
+                            let targets = self.targets();
                             self.mode = Mode::Confirm {
-                                message: format!("Delete {} {}?", res.kind, name),
-                                action: Action::Delete { res, ns, name },
+                                message: format!("Delete {}?", describe_targets(&res.kind, &targets)),
+                                action: Action::Delete { res, targets },
                             };
                         } else {
                             self.flash(Level::Warn, format!("{} cannot be deleted", res.kind));
                         }
+                    }
+                    KeyCode::Char('r') if restartable(&res.kind) => {
+                        let targets = self.targets();
+                        self.mode = Mode::Confirm {
+                            message: format!("Restart {}?", describe_targets(&res.kind, &targets)),
+                            action: Action::Restart { res, targets },
+                        };
+                    }
+                    KeyCode::Char(c @ ('c' | 'u')) if res.kind == "Node" => self.cordon(self.targets(), c == 'c'),
+                    KeyCode::Char('r') if res.kind == "Node" => {
+                        self.mode = Mode::Confirm {
+                            message: format!(
+                                "Drain node {name}? It is cordoned, then every pod except DaemonSet and static pods is evicted."
+                            ),
+                            action: Action::Drain { node: name },
+                        };
+                    }
+                    KeyCode::Char('t') if res.kind == "CronJob" => {
+                        self.mode = Mode::Confirm {
+                            message: format!("Run CronJob {name} now (creates a Job)?"),
+                            action: Action::TriggerCronJob { ns: ns.unwrap_or_default(), name },
+                        };
+                    }
+                    KeyCode::Char('s') if res.kind == "CronJob" => {
+                        let suspended = t
+                            .data
+                            .columns
+                            .iter()
+                            .position(|c| c.name.eq_ignore_ascii_case("suspend"))
+                            .and_then(|i| row.cells.get(i))
+                            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                        let verb = if suspended { "Resume" } else { "Suspend" };
+                        self.mode = Mode::Confirm {
+                            message: format!("{verb} CronJob {name}?"),
+                            action: Action::SuspendCronJob { ns: ns.unwrap_or_default(), name, suspend: !suspended },
+                        };
+                    }
+                    KeyCode::Char('x') if res.kind == "Secret" => {
+                        let ns = ns.unwrap_or_default();
+                        let id = self.open_text(format!("Secret(decoded) {ns}/{name}"), TextKind::Yaml);
+                        let k = self.kube.clone();
+                        self.spawn(async move {
+                            let result = k.decoded_secret(&ns, &name).await.map_err(|e| e.to_string());
+                            Msg::Text { id, result }
+                        });
                     }
                     KeyCode::Char('d') => self.open_describe(res, ns, name),
                     KeyCode::Char('e') => {
@@ -1233,10 +1378,20 @@ impl App {
                         }
                         self.external = Some(cmd);
                     }
-                    KeyCode::Char('l') | KeyCode::Char('p') if is_pod => {
-                        let prev = key.code == KeyCode::Char('p');
-                        self.open_logs(ns.unwrap_or_default(), name, None, prev);
-                    }
+                    KeyCode::Char(c @ ('l' | 'p' | 'a')) if is_pod => self.open_logs(LogSpec {
+                        ns: ns.unwrap_or_default(),
+                        target: LogTarget::Pod { pod: name, container: None },
+                        all_containers: c == 'a',
+                        previous: c == 'p',
+                        since: None,
+                    }),
+                    KeyCode::Char(c @ ('l' | 'p')) if k8s::has_pod_selector(&res.kind) => self.open_logs(LogSpec {
+                        ns: ns.unwrap_or_default(),
+                        target: LogTarget::Workload { res, name },
+                        all_containers: false,
+                        previous: c == 'p',
+                        since: None,
+                    }),
                     KeyCode::Char('s') if is_pod => self.shell(ns.unwrap_or_default(), name, None),
                     KeyCode::Char('s') if scalable(&res.kind) => self.begin_scale(res, ns, name),
                     KeyCode::Char('F') if is_pod || res.kind == "Service" => {
@@ -1253,12 +1408,76 @@ impl App {
                         self.open_metrics(MetricKey::Node(name.clone()), format!("Node {name}"))
                     }
                     KeyCode::Char('l' | 's' | 'p') => {
-                        self.flash(Level::Warn, "Logs/shell are available on pods (Enter to drill down)")
+                        self.flash(Level::Warn, "Logs/shell are available on pods and workloads (Enter to drill down)")
                     }
                     _ => {}
                 }
             }
         }
+    }
+
+    /// The marked rows of a list, or else the selected one.
+    fn targets(&self) -> Vec<Target> {
+        let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
+        let Source::List(q) = &t.source else { return Vec::new() };
+        let resolve = |(ns, name): (Option<String>, String)| (ns.or_else(|| q.namespace.clone()), name);
+        if t.marked.is_empty() {
+            t.selected().map(|r| resolve((r.namespace.clone(), r.name.clone()))).into_iter().collect()
+        } else {
+            t.marked.iter().cloned().map(resolve).collect()
+        }
+    }
+
+    /// Clear marks once a bulk action has been started.
+    fn clear_marks(&mut self) {
+        for v in &mut self.views {
+            if let View::Table(t) = v {
+                t.marked.clear();
+            }
+        }
+    }
+
+    fn cordon(&mut self, nodes: Vec<Target>, on: bool) {
+        let verb = if on { "Cordon" } else { "Uncordon" };
+        self.clear_marks();
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let mut errors = Vec::new();
+            for (_, n) in &nodes {
+                if let Err(e) = k.cordon(n, on).await {
+                    errors.push(format!("{n}: {e}"));
+                }
+            }
+            let what = describe_targets("node", &nodes);
+            match errors.is_empty() {
+                true => Msg::Flash(Level::Info, format!("{verb}ed {what}")),
+                false => Msg::Flash(Level::Error, format!("{verb} failed: {}", errors.join("; "))),
+            }
+        });
+    }
+
+    /// Run `op` on each target in the background and flash a summary.
+    fn bulk<F, Fut>(&mut self, verb: &'static str, kind: String, targets: Vec<Target>, op: F)
+    where
+        F: Fn(Kube, Option<String>, String) -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<()>> + Send,
+    {
+        self.clear_marks();
+        let what = describe_targets(&kind, &targets);
+        self.flash(Level::Info, format!("{verb} {what}..."));
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let mut errors = Vec::new();
+            for (ns, name) in &targets {
+                if let Err(e) = op(k.clone(), ns.clone(), name.clone()).await {
+                    errors.push(format!("{name}: {e}"));
+                }
+            }
+            match errors.is_empty() {
+                true => Msg::Flash(Level::Info, format!("{verb} {what}: done")),
+                false => Msg::Flash(Level::Error, format!("{verb} failed: {}", errors.join("; "))),
+            }
+        });
     }
 
     fn shell(&mut self, ns: String, pod: String, container: Option<String>) {
@@ -1440,25 +1659,75 @@ impl App {
                     Err(e) => self.flash(Level::Error, format!("Port-forward: {e:#}")),
                 }
             }
-            Action::Delete { .. } => self.run_action(action),
+            _ => self.run_action(action),
         }
     }
 
     fn run_action(&mut self, action: Action) {
         match action {
-            Action::Delete { res, ns, name } => {
+            Action::Delete { res, targets } => {
+                let kind = res.kind.clone();
+                self.bulk("Deleting", kind, targets, move |k, ns, name| {
+                    let res = res.clone();
+                    async move { k.delete(&res, ns.as_deref(), &name).await }
+                });
+            }
+            Action::Restart { res, targets } => {
+                let kind = res.kind.clone();
+                self.bulk("Restarting", kind, targets, move |k, ns, name| {
+                    let res = res.clone();
+                    async move { k.restart(&res, ns.as_deref(), &name).await }
+                });
+            }
+            Action::Drain { node } => {
                 let k = self.kube.clone();
-                self.flash(Level::Info, format!("Deleting {} {name}...", res.kind));
+                self.flash(Level::Info, format!("Draining {node}..."));
                 self.spawn(async move {
-                    match k.delete(&res, ns.as_deref(), &name).await {
-                        Ok(()) => Msg::Flash(Level::Info, format!("Deleted {} {name}", res.kind)),
-                        Err(e) => Msg::Flash(Level::Error, format!("Delete failed: {e}")),
+                    match k.drain(&node).await {
+                        Ok(r) if r.failed.is_empty() => Msg::Flash(
+                            Level::Info,
+                            format!("Drained {node}: {} evicted, {} DaemonSet/static left", r.evicted, r.skipped),
+                        ),
+                        Ok(r) => Msg::Flash(
+                            Level::Warn,
+                            format!(
+                                "Drain {node}: {} evicted, {} refused: {}",
+                                r.evicted,
+                                r.failed.len(),
+                                r.failed.join("; ")
+                            ),
+                        ),
+                        Err(e) => Msg::Flash(Level::Error, format!("Drain failed: {e}")),
+                    }
+                });
+            }
+            Action::TriggerCronJob { ns, name } => {
+                let k = self.kube.clone();
+                self.spawn(async move {
+                    match k.trigger_cronjob(&ns, &name).await {
+                        Ok(job) => Msg::Flash(Level::Info, format!("Created Job {job} from CronJob {name}")),
+                        Err(e) => Msg::Flash(Level::Error, format!("Trigger failed: {e}")),
+                    }
+                });
+            }
+            Action::SuspendCronJob { ns, name, suspend } => {
+                let k = self.kube.clone();
+                self.spawn(async move {
+                    let verb = if suspend { "Suspended" } else { "Resumed" };
+                    match k.suspend_cronjob(&ns, &name, suspend).await {
+                        Ok(()) => Msg::Flash(Level::Info, format!("{verb} CronJob {name}")),
+                        Err(e) => Msg::Flash(Level::Error, format!("Suspend/resume failed: {e}")),
                     }
                 });
             }
             Action::Scale { .. } | Action::PortForward { .. } => {}
         }
     }
+}
+
+/// "5m", "1h".
+fn fmt_window(secs: i64) -> String {
+    if secs % 3600 == 0 { format!("{}h", secs / 3600) } else { format!("{}m", secs / 60) }
 }
 
 /// Append live CPU/MEM columns (before AGE) to pod and node tables.
@@ -1505,4 +1774,18 @@ fn toggle_sort(t: &mut TableView, key: SortKey) {
         Some((k, desc)) if k == key => Some((key, !desc)),
         _ => Some((key, false)),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_descriptions() {
+        assert_eq!(describe_targets("Deployment", &[(None, "web".into())]), "Deployment web");
+        let two = [(None, "a".into()), (None, "b".into())];
+        assert_eq!(describe_targets("Deployment", &two), "2 Deployments");
+        assert_eq!(fmt_window(300), "5m");
+        assert_eq!(fmt_window(3600), "1h");
+    }
 }

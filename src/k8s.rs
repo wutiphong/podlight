@@ -10,12 +10,18 @@ use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Utc};
 use futures::{AsyncBufReadExt, StreamExt, future::join_all};
 use k8s_openapi::{
-    api::core::v1::{Pod, Service},
-    apimachinery::pkg::util::intstr::IntOrString,
+    api::{
+        batch::v1::{CronJob, Job},
+        core::v1::{Node, Pod, Secret, Service},
+    },
+    apimachinery::pkg::{
+        apis::meta::v1::{ObjectMeta, OwnerReference},
+        util::intstr::IntOrString,
+    },
 };
 use kube::{
     Api, Client, Config,
-    api::{ListParams, LogParams},
+    api::{EvictParams, ListParams, LogParams, Patch, PatchParams, PostParams},
     config::{KubeConfigOptions, Kubeconfig},
 };
 use serde_json::Value;
@@ -366,34 +372,203 @@ impl Kube {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    /// Stream a container's logs, calling `on_lines` with batches of lines.
-    pub async fn stream_logs(
-        &self,
-        ns: &str,
-        pod: &str,
-        container: Option<String>,
-        previous: bool,
-        mut on_lines: impl FnMut(Vec<String>) -> bool,
-    ) -> Result<()> {
-        let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
-        let lp = LogParams { container, follow: !previous, previous, tail_lines: Some(500), ..Default::default() };
-        let mut lines = api.log_stream(pod, &lp).await?.lines().ready_chunks(256);
-        while let Some(batch) = lines.next().await {
-            let batch = batch.into_iter().collect::<Result<Vec<_>, _>>()?;
-            if !on_lines(batch) {
-                break;
+    /// The (pod, container) pairs a log request covers.
+    pub async fn log_sources(&self, spec: &LogSpec) -> Result<Vec<(String, String)>> {
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), &spec.ns);
+        let pods = match &spec.target {
+            LogTarget::Pod { pod, container: Some(c) } => return Ok(vec![(pod.clone(), c.clone())]),
+            LogTarget::Pod { pod, container: None } => vec![api.get(pod).await?],
+            LogTarget::Workload { res, name } => {
+                let obj = self.get_json(res, Some(&spec.ns), name).await?;
+                let sel = selector_of(&res.kind, &obj).ok_or_else(|| anyhow!("{} {name} has no selector", res.kind))?;
+                let mut pods = api.list(&ListParams::default().labels(&sel)).await?.items;
+                if pods.is_empty() {
+                    return Err(anyhow!("{} {name} has no pods", res.kind));
+                }
+                pods.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+                pods.truncate(MAX_LOG_PODS);
+                pods
+            }
+        };
+        let mut out = Vec::new();
+        for p in pods {
+            let name = p.metadata.name.clone().unwrap_or_default();
+            let ann = p.metadata.annotations.as_ref().and_then(|a| a.get("kubectl.kubernetes.io/default-container"));
+            let containers: Vec<String> = p.spec.iter().flat_map(|s| &s.containers).map(|c| c.name.clone()).collect();
+            if spec.all_containers {
+                out.extend(containers.into_iter().map(|c| (name.clone(), c)));
+            } else if let Some(c) = ann.cloned().or_else(|| containers.into_iter().next()) {
+                out.push((name, c));
             }
         }
+        Ok(out)
+    }
+
+    /// Stream logs for `spec`, calling `on_lines` with batches of lines until it
+    /// returns false. Lines start with the RFC 3339 timestamp the API server adds
+    /// (see [`strip_timestamp`]); with several sources each line is also tagged
+    /// with its pod and container.
+    pub async fn stream_logs(&self, spec: &LogSpec, on_lines: impl Fn(Vec<String>) -> bool) -> Result<()> {
+        let sources = self.log_sources(spec).await?;
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), &spec.ns);
+        let multi_pod = sources.iter().any(|(p, _)| *p != sources[0].0);
+        let tagged = sources.len() > 1;
+        let stream = |pod: String, container: String| {
+            let api = api.clone();
+            let on_lines = &on_lines;
+            async move {
+                let lp = LogParams {
+                    container: Some(container.clone()),
+                    follow: !spec.previous,
+                    previous: spec.previous,
+                    since_seconds: spec.since,
+                    tail_lines: if spec.since.is_some() { None } else { Some(TAIL_LINES) },
+                    timestamps: true,
+                    ..Default::default()
+                };
+                let tag = if multi_pod { format!("[{pod}/{container}] ") } else { format!("[{container}] ") };
+                let res: Result<()> = async {
+                    let mut lines = api.log_stream(&pod, &lp).await?.lines().ready_chunks(256);
+                    while let Some(batch) = lines.next().await {
+                        let mut batch = batch.into_iter().collect::<Result<Vec<_>, _>>()?;
+                        if tagged {
+                            for l in &mut batch {
+                                // Keep the timestamp first: "<ts> [tag] message".
+                                let (ts, msg) = l.split_once(' ').unwrap_or(("", l.as_str()));
+                                *l = format!("{ts} {tag}{msg}");
+                            }
+                        }
+                        if !on_lines(batch) {
+                            break;
+                        }
+                    }
+                    Ok(())
+                }
+                .await;
+                match res {
+                    Err(e) if tagged => {
+                        on_lines(vec![format!("{tag}-- {e} --")]);
+                        Ok(())
+                    }
+                    r => r,
+                }
+            }
+        };
+        let results = join_all(sources.into_iter().map(|(p, c)| stream(p, c))).await;
+        results.into_iter().collect()
+    }
+
+    /// Merge-patch any object.
+    async fn merge_patch(&self, res: &Resource, ns: Option<&str>, name: &str, body: Value) -> Result<()> {
+        let req = http::Request::patch(res.object_path(ns, name))
+            .header(http::header::CONTENT_TYPE, "application/merge-patch+json")
+            .body(serde_json::to_vec(&body)?)?;
+        self.client.request_text(req).await?;
         Ok(())
     }
 
-    /// Container to use when none is given: the kubectl default-container annotation, else the first.
-    pub async fn default_container(&self, ns: &str, pod: &str) -> Result<Option<String>> {
-        let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
-        let p = api.get(pod).await?;
-        let ann =
-            p.metadata.annotations.as_ref().and_then(|a| a.get("kubectl.kubernetes.io/default-container").cloned());
-        Ok(ann.or_else(|| p.spec.and_then(|s| s.containers.first().map(|c| c.name.clone()))))
+    /// Rolling restart, as `kubectl rollout restart` does it: bump an
+    /// annotation on the pod template.
+    pub async fn restart(&self, res: &Resource, ns: Option<&str>, name: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let body = serde_json::json!({
+            "spec": { "template": { "metadata": { "annotations": { "kubectl.kubernetes.io/restartedAt": now } } } }
+        });
+        self.merge_patch(res, ns, name, body).await
+    }
+
+    /// Mark a node (un)schedulable.
+    pub async fn cordon(&self, node: &str, on: bool) -> Result<()> {
+        let body = serde_json::json!({ "spec": { "unschedulable": on } });
+        Api::<Node>::all(self.client.clone()).patch(node, &PatchParams::default(), &Patch::Merge(&body)).await?;
+        Ok(())
+    }
+
+    /// Cordon a node and evict its pods, skipping DaemonSet and static pods as
+    /// `kubectl drain --ignore-daemonsets` does. Evictions respect
+    /// PodDisruptionBudgets; refused ones are returned as errors.
+    pub async fn drain(&self, node: &str) -> Result<DrainResult> {
+        self.cordon(node, true).await?;
+        let lp = ListParams::default().fields(&format!("spec.nodeName={node}"));
+        let pods = Api::<Pod>::all(self.client.clone()).list(&lp).await?.items;
+        let mut result = DrainResult::default();
+        let mut targets = Vec::new();
+        for p in pods {
+            let daemon = p.metadata.owner_references.iter().flatten().any(|o| o.kind == "DaemonSet");
+            let mirror = p.metadata.annotations.as_ref().is_some_and(|a| a.contains_key("kubernetes.io/config.mirror"));
+            if daemon || mirror {
+                result.skipped += 1;
+            } else {
+                targets.push((p.metadata.namespace.unwrap_or_default(), p.metadata.name.unwrap_or_default()));
+            }
+        }
+        let evictions = targets.iter().map(|(ns, name)| async move {
+            let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
+            api.evict(name, &EvictParams::default()).await.map_err(|e| format!("{ns}/{name}: {}", short_error(e)))
+        });
+        for r in join_all(evictions).await {
+            match r {
+                Ok(_) => result.evicted += 1,
+                Err(e) => result.failed.push(e),
+            }
+        }
+        Ok(result)
+    }
+
+    /// Create a Job from a CronJob's template now, like `kubectl create job --from=cronjob/NAME`.
+    pub async fn trigger_cronjob(&self, ns: &str, name: &str) -> Result<String> {
+        let cj = Api::<CronJob>::namespaced(self.client.clone(), ns).get(name).await?;
+        let tmpl = cj.spec.job_template;
+        let suffix = format!("manual-{}", Utc::now().format("%m%d%H%M%S"));
+        let base: String = name.chars().take(63 - suffix.len() - 1).collect();
+        let job_name = format!("{}-{suffix}", base.trim_end_matches('-'));
+        let meta = tmpl.metadata.unwrap_or_default();
+        let mut annotations = meta.annotations.unwrap_or_default();
+        annotations.insert("cronjob.kubernetes.io/instantiate".into(), "manual".into());
+        let job = Job {
+            metadata: ObjectMeta {
+                name: Some(job_name.clone()),
+                namespace: Some(ns.into()),
+                labels: meta.labels,
+                annotations: Some(annotations),
+                owner_references: Some(vec![OwnerReference {
+                    api_version: "batch/v1".into(),
+                    kind: "CronJob".into(),
+                    name: name.into(),
+                    uid: cj.metadata.uid.unwrap_or_default(),
+                    controller: Some(true),
+                    block_owner_deletion: Some(true),
+                }]),
+                ..Default::default()
+            },
+            spec: tmpl.spec,
+            ..Default::default()
+        };
+        Api::<Job>::namespaced(self.client.clone(), ns).create(&PostParams::default(), &job).await?;
+        Ok(job_name)
+    }
+
+    pub async fn suspend_cronjob(&self, ns: &str, name: &str, suspend: bool) -> Result<()> {
+        let body = serde_json::json!({ "spec": { "suspend": suspend } });
+        Api::<CronJob>::namespaced(self.client.clone(), ns)
+            .patch(name, &PatchParams::default(), &Patch::Merge(&body))
+            .await?;
+        Ok(())
+    }
+
+    /// A Secret's data, base64-decoded, as YAML-like text.
+    pub async fn decoded_secret(&self, ns: &str, name: &str) -> Result<String> {
+        let sec = Api::<Secret>::namespaced(self.client.clone(), ns).get(name).await?;
+        let ty = sec.type_.unwrap_or_else(|| "Opaque".into());
+        let mut out = format!("# Secret {ns}/{name} (type {ty}), values decoded\n");
+        let data = sec.data.unwrap_or_default();
+        if data.is_empty() {
+            out.push_str("# (no data)\n");
+        }
+        for (k, v) in data {
+            out.push_str(&decoded_entry(&k, &v.0));
+        }
+        Ok(out)
     }
 
     /// kubectl prefix args for this context, used for interactive commands.
@@ -533,6 +708,87 @@ fn encode(s: &str) -> String {
 }
 
 /// Label selector string (`a=b,c=d`) from a workload's spec.
+/// Lines fetched when a log view opens without a time window.
+pub const TAIL_LINES: i64 = 500;
+/// Pods streamed at most for one workload's logs.
+pub const MAX_LOG_PODS: usize = 20;
+
+/// What a log view streams.
+#[derive(Clone)]
+pub struct LogSpec {
+    pub ns: String,
+    pub target: LogTarget,
+    /// Every container rather than the default one.
+    pub all_containers: bool,
+    pub previous: bool,
+    /// Only lines newer than this many seconds; `None` = the last [`TAIL_LINES`].
+    pub since: Option<i64>,
+}
+
+#[derive(Clone)]
+pub enum LogTarget {
+    /// One pod; `None` = its default container (or all, with `all_containers`).
+    Pod { pod: String, container: Option<String> },
+    /// Every pod a workload selects.
+    Workload { res: Resource, name: String },
+}
+
+impl LogSpec {
+    pub fn title(&self) -> String {
+        let ns = &self.ns;
+        let what = match &self.target {
+            LogTarget::Pod { pod, container: Some(c) } => format!("{ns}/{pod}:{c}"),
+            LogTarget::Pod { pod, container: None } if self.all_containers => format!("{ns}/{pod} (all containers)"),
+            LogTarget::Pod { pod, container: None } => format!("{ns}/{pod}"),
+            LogTarget::Workload { res, name } => format!("{} {ns}/{name}", res.kind),
+        };
+        if self.previous { format!("Logs(previous) {what}") } else { format!("Logs {what}") }
+    }
+}
+
+/// Kinds whose pods can be found through a label selector.
+pub fn has_pod_selector(kind: &str) -> bool {
+    matches!(
+        kind,
+        "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" | "Service" | "ReplicationController"
+    )
+}
+
+/// Split the RFC 3339 timestamp off a log line fetched with `timestamps=true`.
+pub fn strip_timestamp(line: &str) -> &str {
+    match line.split_once(' ') {
+        Some((ts, rest)) if ts.len() >= 20 && ts.ends_with('Z') && ts.as_bytes()[0].is_ascii_digit() => rest,
+        _ => line,
+    }
+}
+
+#[derive(Default)]
+pub struct DrainResult {
+    pub evicted: usize,
+    /// DaemonSet and static pods, left in place.
+    pub skipped: usize,
+    pub failed: Vec<String>,
+}
+
+fn short_error(e: kube::Error) -> String {
+    match e {
+        kube::Error::Api(s) => s.message.clone(),
+        e => e.to_string(),
+    }
+}
+
+/// One `key: value` entry of a decoded secret; multi-line values become a block.
+fn decoded_entry(key: &str, value: &[u8]) -> String {
+    match std::str::from_utf8(value) {
+        Ok(s) if s.contains('\n') => {
+            let body: String = s.trim_end_matches('\n').lines().map(|l| format!("  {l}\n")).collect();
+            format!("{key}: |\n{body}")
+        }
+        Ok(s) => format!("{key}: {s}\n"),
+        Err(_) => format!("{key}: <binary, {} bytes>\n", value.len()),
+    }
+}
+
 pub fn selector_of(kind: &str, obj: &Value) -> Option<String> {
     let sel = match kind {
         "Service" | "ReplicationController" => &obj["spec"]["selector"],
@@ -601,4 +857,37 @@ pub fn container_rows(pod: &Value) -> TableData {
         }
     }
     TableData { columns, rows }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_log_timestamps() {
+        assert_eq!(strip_timestamp("2026-12-04T00:01:11.123456789Z hello world"), "hello world");
+        assert_eq!(strip_timestamp("2026-12-04T00:01:11Z [app] x"), "[app] x");
+        // Not a timestamp: left alone.
+        assert_eq!(strip_timestamp("hello world"), "hello world");
+        assert_eq!(strip_timestamp("[app] -- stream error --"), "[app] -- stream error --");
+    }
+
+    #[test]
+    fn decodes_secret_entries() {
+        assert_eq!(decoded_entry("user", b"admin"), "user: admin\n");
+        assert_eq!(decoded_entry("cert", b"line1\nline2\n"), "cert: |\n  line1\n  line2\n");
+        assert_eq!(decoded_entry("key", &[0xff, 0xfe, 0x00]), "key: <binary, 3 bytes>\n");
+    }
+
+    #[test]
+    fn log_titles() {
+        let spec = LogSpec {
+            ns: "default".into(),
+            target: LogTarget::Pod { pod: "web-1".into(), container: None },
+            all_containers: true,
+            previous: false,
+            since: None,
+        };
+        assert_eq!(spec.title(), "Logs default/web-1 (all containers)");
+    }
 }

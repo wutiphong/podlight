@@ -11,15 +11,18 @@ use ratatui::{
 };
 
 use crate::{
-    app::{App, Level, MetricsView, Mode, Source, TableView, TextKind, TextView, View, scalable},
+    app::{App, Level, MetricsView, Mode, Source, TableView, TextKind, TextView, View, restartable, scalable},
     cost::CostReport,
     doctor::{Report, Severity},
+    k8s::has_pod_selector,
     metrics::{MetricKey, Metrics, fmt_cpu, fmt_mem, pct},
 };
 
 const ACCENT: Color = Color::Cyan;
 const KEY: Color = Color::Magenta;
 const LABEL: Color = Color::Yellow;
+/// Rows marked for a bulk action.
+const MARK: Color = Color::LightMagenta;
 
 const LOGO_LETTERS: [[&str; 6]; 8] = [
     [" ____  ", "|  _ \\ ", "| |_) |", "|  __/ ", "|_|    ", "       "],
@@ -136,11 +139,23 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 h.extend([("enter", "view"), ("d", "describe"), ("y", "yaml"), ("e", "edit")]);
                 let kind = q.resource.kind.as_str();
                 if kind == "Pod" {
-                    h.extend([("l", "logs"), ("p", "logs-prev"), ("s", "shell")]);
+                    h.extend([("l", "logs"), ("p", "logs-prev"), ("a", "all-containers"), ("s", "shell")]);
+                } else if has_pod_selector(kind) {
+                    h.push(("l", "logs"));
                 }
                 if scalable(kind) {
                     h.push(("s", "scale"));
                 }
+                if restartable(kind) {
+                    h.push(("r", "restart"));
+                }
+                match kind {
+                    "Node" => h.extend([("c", "cordon"), ("u", "uncordon"), ("r", "drain")]),
+                    "CronJob" => h.extend([("t", "trigger"), ("s", "suspend/resume")]),
+                    "Secret" => h.push(("x", "decode")),
+                    _ => {}
+                }
+                h.push(("space", "mark"));
                 if kind == "Pod" || kind == "Service" {
                     h.push(("F", "port-fwd"));
                 }
@@ -151,7 +166,8 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 h.extend([("N", "sort name"), ("A", "sort age"), ("esc", "back")]);
             }
             Source::Containers { .. } => {
-                h.extend([("enter/l", "logs"), ("p", "logs-prev"), ("s", "shell"), ("F", "port-fwd")]);
+                h.extend([("enter/l", "logs"), ("p", "logs-prev"), ("a", "all-containers"), ("s", "shell")]);
+                h.push(("F", "port-fwd"));
                 h.extend([("d", "describe pod"), ("y", "pod yaml"), ("esc", "back")]);
             }
             Source::Contexts => h.extend([("enter", "switch"), ("esc", "back")]),
@@ -170,9 +186,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
         },
         Some(View::Text(t)) => {
             h.extend([("j/k", "scroll"), ("g/G", "top/bottom"), ("n/N", "next/prev")]);
-            h.extend([("w", "wrap"), ("esc", "back")]);
+            h.extend([("w", "wrap"), ("ctrl-s", "save"), ("esc", "back")]);
             if t.kind == TextKind::Logs {
-                h.push(("f", "follow"));
+                h.extend([("f", "follow"), ("t", "timestamps"), ("0-5", "tail/1m/5m/15m/30m/1h")]);
             }
         }
         Some(View::Metrics(_)) => h.push(("esc", "back")),
@@ -248,6 +264,9 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
     if !t.filter.is_empty() {
         title.push(Span::styled(format!("</{}> ", t.filter), Style::new().fg(LABEL)));
     }
+    if !t.marked.is_empty() {
+        title.push(Span::styled(format!("({} marked) ", t.marked.len()), Style::new().fg(MARK).bold()));
+    }
     if let Some((k, desc)) = t.sort {
         use crate::app::SortKey;
         let k = match k {
@@ -285,9 +304,13 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
         .style(Style::new().fg(Color::White).bold());
     let rows = vis.iter().map(|&r| {
         let row = &t.data.rows[r];
-        let color = status_color(&cols, t, row);
-        Row::new(cols.iter().map(|&c| Cell::from(row.cells.get(c).cloned().unwrap_or_default())))
-            .style(Style::new().fg(color))
+        let marked = t.marked.contains(&(row.namespace.clone(), row.name.clone()));
+        let style = if marked {
+            Style::new().fg(MARK).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(status_color(&cols, t, row))
+        };
+        Row::new(cols.iter().map(|&c| Cell::from(row.cells.get(c).cloned().unwrap_or_default()))).style(style)
     });
     let table = Table::new(rows, widths.iter().map(|&w| Constraint::Length(w as u16)))
         .header(header)
@@ -344,8 +367,18 @@ fn highlight(spans: Vec<Span<'static>>, q: &str) -> Vec<Span<'static>> {
 
 fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
     let mut flags = Vec::new();
+    let window;
     if t.kind == TextKind::Logs {
         flags.push(if t.follow { "follow:on" } else { "follow:off" });
+        if t.timestamps {
+            flags.push("timestamps");
+        }
+        window = match t.log.as_ref().and_then(|l| l.since) {
+            Some(s) if s % 3600 == 0 => format!("since:{}h", s / 3600),
+            Some(s) => format!("since:{}m", s / 60),
+            None => format!("tail:{}", crate::k8s::TAIL_LINES),
+        };
+        flags.push(&window);
     }
     if t.wrap {
         flags.push("wrap");
@@ -372,7 +405,7 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
         .iter()
         .take(t.height)
         .map(|l| {
-            let l = l.replace('\t', "    ");
+            let l = t.display(l).replace('\t', "    ");
             let spans = match t.kind {
                 TextKind::Logs => vec![Span::raw(l)],
                 _ => colorize(&l),
@@ -449,6 +482,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 ("enter", "drill down (ns→pods, deploy→pods, pod→containers, …)"),
                 ("d / y / e", "describe / yaml / edit ($EDITOR via kubectl)"),
                 ("ctrl-d", "delete (with confirmation)"),
+                ("space", "mark rows; ctrl-d / r / c / u act on all marked (esc clears)"),
                 ("0", "all namespaces"),
                 ("N / A / w", "sort by name / age, toggle wide columns"),
                 ("C / M", "sort by CPU / memory (pods, nodes)"),
@@ -459,15 +493,26 @@ fn draw_help(f: &mut Frame, area: Rect) {
         (
             "PODS & WORKLOADS",
             &[
-                ("l / p", "logs / previous logs"),
+                ("l / p", "logs / previous logs (pods, and all pods of a workload)"),
+                ("a", "logs of every container in the pod"),
                 ("s", "shell into container"),
                 ("F", "port-forward (pods, containers, services)"),
                 ("s", "scale (deploy, sts, rs)"),
+                ("r", "rollout restart (deploy, sts, ds)"),
+                ("t / s", "cronjob: run now / suspend or resume"),
+                ("c / u / r", "node: cordon / uncordon / drain"),
+                ("x", "secret: show decoded values"),
             ],
         ),
         (
             "TEXT & LOGS",
-            &[("j/k space g/G", "scroll"), ("/ n N", "search, next, previous"), ("f / w", "follow logs / wrap lines")],
+            &[
+                ("j/k space g/G", "scroll"),
+                ("/ n N", "search, next, previous"),
+                ("f / w / t", "follow logs / wrap lines / timestamps"),
+                ("0 1-5", "logs: last 500 lines / 1m 5m 15m 30m 1h"),
+                ("ctrl-s", "save to a file ($PODLIGHT_DUMP_DIR)"),
+            ],
         ),
     ];
     let mut lines = Vec::new();

@@ -10,52 +10,103 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 
 ## Features
 
+**Browsing**
 - Lists any resource the cluster serves, CRDs included. It uses the API server's Table format, so columns match `kubectl get`.
 - Resources are found through API discovery, so short names work: `:po`, `:deploy`, `:svc`, `:ns`, `:no`, `:cm`.
 - Refreshes every 2 seconds and keeps your selection.
 - Drill down with Enter: namespace → pods, deployment/sts/ds/rs/job/service → its pods (by selector), node → pods on it, pod → containers.
-- Logs: streaming with follow, previous logs, search, and wrap.
-- Describe, YAML (without managedFields), edit, shell (`kubectl exec`), and delete with a confirmation.
-- Scale deployments, statefulsets and replicasets through the `/scale` subresource. The prompt shows the current replica count.
-- Port-forward pods, containers or services. It runs inside podlight, with no kubectl process. For a service it picks a running pod behind it and resolves named target ports. `:pf` lists active forwards, and `ctrl-d` stops one.
-- CPU/MEM from metrics-server:
-  - The header shows cluster usage as a percentage of allocatable, with a sparkline.
-  - Pod tables get `CPU`/`MEM` columns, and node tables get `CPU`/`%CPU`/`MEM`/`%MEM`.
-  - `m` opens line charts for a pod (with request/limit lines) or a node (with allocatable). `:top` does the same for the whole cluster.
-  - History is sampled every 5 seconds, and the last 15 minutes are kept.
-  - Pod metrics are fetched only for what is on screen: the namespace of the pod list, containers view or pod chart. Other views fetch node metrics only, and switching views fetches again right away.
-  - Without metrics-server, the header shows `n/a` and everything else works as before.
-- **Doctor** scans the cluster for problems and risky configuration and grades it from A to F. Open it with `:doctor [ns|all]` in the UI, or run `podlight doctor` from the shell (details below).
-- **Cost** estimates what each workload or namespace costs per month and how much of it is requested but idle. Open it with `:cost [ns|all]` in the UI, or run `podlight cost` from the shell (details below).
-- Filter rows, sort by name or age, wide columns, and switch between contexts.
+- Filter rows, sort by name, age, CPU or memory, wide columns, and switch between contexts.
 - Rows are colored by status: red for errors, yellow for pending, gray for completed.
 
+**Actions**
+- Describe, YAML (without managedFields), edit (`kubectl edit`), and delete with a confirmation.
+- Mark rows with `space`. Delete, restart, cordon and uncordon then act on every marked row at once.
+- Rollout restart deployments, statefulsets and daemonsets. Like `kubectl rollout restart`, it bumps an annotation on the pod template.
+- Scale deployments, statefulsets and replicasets through the `/scale` subresource. The prompt shows the current replica count.
+- Nodes: cordon, uncordon and drain. Drain cordons the node and evicts every pod except DaemonSet and static pods through the Eviction API, so PodDisruptionBudgets are respected and refused evictions are reported.
+- CronJobs: run one now (creates a Job from its template, like `kubectl create job --from=cronjob/NAME`), and suspend or resume its schedule.
+- Secrets: show the decoded values. Multi-line values are shown as blocks, binary values as their size.
+
+**Logs and shell**
+- Logs of a pod, of one container, of every container in a pod, or of every pod in a workload (deployment, sts, ds, rs, job, service; up to 20 pods). Lines from several sources are tagged with `[pod/container]`.
+- Follow, previous logs, search, wrap, timestamps on/off, and a time window: the last 500 lines, or the last 1m, 5m, 15m, 30m or 1h.
+- Save any log, YAML or describe view to a file with `ctrl-s`. Files go to `$PODLIGHT_DUMP_DIR`, or to a `podlight` folder in the system temp directory; the full path is shown after saving.
+- Shell into a container (`kubectl exec`, bash if available, else sh).
+
+**Port-forward**
+- Port-forward pods, containers or services. It runs inside podlight, with no kubectl process.
+- For a service it picks a running pod behind it and resolves named target ports.
+- `:pf` lists active forwards, and `ctrl-d` stops one.
+
+**Metrics** (from metrics-server)
+- The header shows cluster usage as a percentage of allocatable, with a sparkline.
+- Pod tables get `CPU`/`MEM` columns, and node tables get `CPU`/`%CPU`/`MEM`/`%MEM`.
+- `m` opens line charts for a pod (with request/limit lines) or a node (with allocatable). `:top` does the same for the whole cluster.
+- History is sampled every 5 seconds, and the last 15 minutes are kept.
+- Pod metrics are fetched only for what is on screen: the namespace of the pod list, containers view or pod chart. Other views fetch node metrics only, and switching views fetches again right away.
+- Without metrics-server, the header shows `n/a` and everything else works as before.
+
+**Reports** (also available as CLI subcommands)
+- **Doctor** scans for problems and risky configuration and grades the cluster from A to F: `:doctor [ns|all]`, or `podlight doctor`. See [Doctor](#doctor).
+- **Cost** estimates what each workload or namespace costs per month and how much of it is requested but idle: `:cost [ns|all]`, or `podlight cost`. See [Cost](#cost).
+
 ## Keys
+
+**General**
 
 | Key | Action |
 | --- | --- |
 | `:pods`, `:deploy kube-system`, `:svc all` | open a resource (with an optional namespace) |
 | `:ctx` / `:ctx NAME` | list or switch contexts |
-| `/` | filter the table or search text |
-| `enter` | drill down |
-| `d` `y` `e` | describe, YAML, edit |
-| `l` `p` `s` | logs, previous logs, shell (pods and containers) |
-| `s` | scale (deploy, sts, rs) |
-| `F` | port-forward (pods, containers, services) and prompt for `LOCAL:REMOTE` |
 | `:pf` | list active port-forwards (`ctrl-d` stops one) |
-| `m` | CPU/MEM charts for a pod or node |
 | `:top` | cluster CPU/MEM charts |
-| `C` `M` | sort pods or nodes by CPU or memory |
-| `:cost [ns\|all]` | monthly cost estimate. `b` switches between per-namespace and per-workload; Enter opens a namespace or describes a workload; `C`/`M` sort by cost or idle cost |
 | `:doctor [ns\|all]` | health scan. `v` cycles the levels shown; Enter or `d` describes the object, `y` shows its YAML; `ctrl-r` rescans |
-| `ctrl-d` | delete |
-| `0` | all namespaces |
-| `N` `A` `w` | sort by name, sort by age, wide columns |
-| `j/k` `g/G` `PgUp/PgDn` | move |
-| `f` `w` `n/N` | in text views: follow, wrap, next/previous match |
-| `esc` | clear the filter, or go back |
+| `:cost [ns\|all]` | monthly cost estimate. `b` switches between per-namespace and per-workload; Enter opens a namespace or describes a workload; `C`/`M` sort by cost or idle cost |
+| `/` | filter the table or search text |
+| `esc` | clear the filter, then the marks, or go back |
 | `?` | help |
 | `:q`, `ctrl-c` | quit |
+
+**Tables**
+
+| Key | Action |
+| --- | --- |
+| `j/k` `g/G` `PgUp/PgDn` | move |
+| `enter` | drill down |
+| `d` `y` `e` | describe, YAML, edit |
+| `ctrl-d` | delete (the marked rows, or the selected one) |
+| `space` | mark or unmark a row |
+| `0` | all namespaces |
+| `N` `A` `C` `M` `w` | sort by name, age, CPU, memory; wide columns |
+| `m` | CPU/MEM charts for a pod or node |
+| `ctrl-r` | refresh now |
+
+**By resource**
+
+| Resource | Key | Action |
+| --- | --- | --- |
+| Pod, container | `l` `p` | logs, previous logs |
+| Pod, container | `a` | logs of every container |
+| Pod, container | `s` | shell |
+| Pod, container, Service | `F` | port-forward, prompting for `LOCAL:REMOTE` |
+| Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, Service | `l` `p` | logs of all its pods |
+| Deployment, StatefulSet, ReplicaSet | `s` | scale |
+| Deployment, StatefulSet, DaemonSet | `r` | rollout restart |
+| Node | `c` `u` `r` | cordon, uncordon, drain |
+| CronJob | `t` `s` | run now, suspend or resume |
+| Secret | `x` | show decoded values |
+
+**Logs and text views**
+
+| Key | Action |
+| --- | --- |
+| `j/k` `space` `g/G` | scroll |
+| `/` `n` `N` | search, next match, previous match |
+| `f` | follow (logs) |
+| `w` | wrap lines |
+| `t` | show or hide timestamps (logs) |
+| `0` `1`–`5` | last 500 lines; last 1m, 5m, 15m, 30m, 1h (logs) |
+| `ctrl-s` | save to a file |
 
 ## Doctor
 
