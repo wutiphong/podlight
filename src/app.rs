@@ -9,7 +9,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 use tokio::{sync::mpsc::UnboundedSender, task::AbortHandle};
 
-use crate::k8s::{self, Column, Kube, ListQuery, Resource, Row, TableData};
+use crate::{
+    k8s::{self, Column, Kube, ListQuery, Resource, Row, TableData},
+    metrics::{self, Bounds, MetricKey, Metrics, Snapshot, fmt_cpu, fmt_mem, pct},
+};
 
 const MAX_LOG_LINES: usize = 10_000;
 const FLASH_TTL: Duration = Duration::from_secs(5);
@@ -27,6 +30,8 @@ pub enum Msg {
     Prompt { prompt: String, initial: String, action: Action },
     Connected(Result<Kube, String>),
     Flash(Level, String),
+    Metrics(Result<Snapshot, String>),
+    Bounds { id: u64, bounds: Bounds },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -53,6 +58,8 @@ pub enum Source {
 pub enum SortKey {
     Name,
     Age,
+    Cpu,
+    Mem,
 }
 
 pub struct TableView {
@@ -140,6 +147,9 @@ impl TableView {
                     SortKey::Name => rows[a].name.cmp(&rows[b].name),
                     // Newest first when ascending by age.
                     SortKey::Age => rows[b].created.cmp(&rows[a].created),
+                    // Heaviest first.
+                    SortKey::Cpu => rows[b].cpu.partial_cmp(&rows[a].cpu).unwrap_or(std::cmp::Ordering::Equal),
+                    SortKey::Mem => rows[b].mem.partial_cmp(&rows[a].mem).unwrap_or(std::cmp::Ordering::Equal),
                 };
                 if desc { o.reverse() } else { o }
             });
@@ -253,7 +263,17 @@ impl Drop for TextView {
 pub enum View {
     Table(TableView),
     Text(TextView),
+    Metrics(MetricsView),
     Help,
+}
+
+/// CPU/memory charts for the cluster, a node, or a pod.
+pub struct MetricsView {
+    pub id: u64,
+    pub key: MetricKey,
+    pub title: String,
+    /// Pod requests/limits, loaded after the view opens.
+    pub bounds: Option<Bounds>,
 }
 
 impl View {
@@ -265,6 +285,7 @@ impl View {
                 TextKind::Describe => "describe".into(),
                 TextKind::Logs => "logs".into(),
             },
+            View::Metrics(_) => "metrics".into(),
             View::Help => "help".into(),
         }
     }
@@ -325,6 +346,8 @@ pub struct App {
     pub external: Option<Vec<String>>,
     pub should_quit: bool,
     pub port_forwards: Vec<PortForward>,
+    pub metrics: Metrics,
+    metrics_task: Option<AbortHandle>,
     tx: UnboundedSender<Msg>,
     next_id: u64,
 }
@@ -342,6 +365,8 @@ impl App {
             external: None,
             should_quit: false,
             port_forwards: Vec::new(),
+            metrics: Metrics::default(),
+            metrics_task: None,
             tx,
             next_id: 0,
         };
@@ -367,7 +392,21 @@ impl App {
         .abort_handle()
     }
 
-    fn connect_tasks(&self) {
+    fn connect_tasks(&mut self) {
+        // Poll metrics-server for as long as this connection is active.
+        let (k, tx) = (self.kube.clone(), self.tx.clone());
+        let poller = tokio::spawn(async move {
+            loop {
+                let r = metrics::fetch(&k).await.map_err(|e| format!("{e:#}"));
+                if tx.send(Msg::Metrics(r)).is_err() {
+                    break;
+                }
+                tokio::time::sleep(metrics::POLL_INTERVAL).await;
+            }
+        });
+        if let Some(old) = self.metrics_task.replace(poller.abort_handle()) {
+            old.abort();
+        }
         let k = self.kube.clone();
         self.spawn(async move { Msg::Discovered(k.discover().await.map_err(|e| e.to_string())) });
         let k = self.kube.clone();
@@ -594,7 +633,16 @@ impl App {
             Msg::Discovered(Ok(list)) => self.resources = list,
             Msg::Discovered(Err(e)) => self.flash(Level::Error, format!("Discovery failed: {e}")),
             Msg::Version(v) => self.server_version = v,
-            Msg::Table { id, result } => {
+            Msg::Table { id, mut result } => {
+                let kind = self.views.iter().find_map(|v| match v {
+                    View::Table(TableView { id: vid, source: Source::List(q), .. }) if *vid == id => {
+                        Some(q.resource.kind.clone())
+                    }
+                    _ => None,
+                });
+                if let (Some(kind), Ok(data)) = (kind, result.as_mut()) {
+                    add_metric_columns(&self.metrics, &kind, data);
+                }
                 if let Some(t) = self.find_table(id) {
                     t.inflight = false;
                     t.loaded = true;
@@ -647,12 +695,23 @@ impl App {
                 self.namespace = Some(kube.default_ns.clone());
                 self.kube = kube;
                 self.server_version = "n/a".into();
+                self.metrics = Metrics::default();
                 self.connect_tasks();
                 let pods = self.pods();
                 self.set_root_list(pods);
             }
             Msg::Connected(Err(e)) => self.flash(Level::Error, e),
             Msg::Flash(level, text) => self.flash(level, text),
+            Msg::Metrics(r) => self.metrics.ingest(r),
+            Msg::Bounds { id, bounds } => {
+                for v in &mut self.views {
+                    if let View::Metrics(m) = v
+                        && m.id == id
+                    {
+                        m.bounds = Some(bounds);
+                    }
+                }
+            }
         }
     }
 
@@ -707,7 +766,7 @@ impl App {
         if input.is_empty() || input.contains(' ') {
             return None;
         }
-        let builtins = ["ctx", "contexts", "pf", "portforwards", "help", "quit"];
+        let builtins = ["ctx", "contexts", "pf", "portforwards", "top", "pulse", "help", "quit"];
         builtins
             .iter()
             .map(|s| s.to_string())
@@ -750,6 +809,10 @@ impl App {
                     self.push_table(Source::Contexts);
                 }
             },
+            "top" | "pulse" => {
+                self.views.truncate(1);
+                self.open_metrics(MetricKey::Cluster, "Cluster".into());
+            }
             "pf" | "portforward" | "portforwards" => {
                 self.views.truncate(1);
                 self.push_table(Source::PortForwards);
@@ -775,7 +838,7 @@ impl App {
         let buf = match view {
             View::Table(t) => &mut t.filter,
             View::Text(t) => &mut t.search,
-            View::Help => return,
+            View::Help | View::Metrics(_) => return,
         };
         let mut keep = true;
         match key.code {
@@ -892,6 +955,8 @@ impl App {
             KeyCode::Char('w') => t.wide = !t.wide,
             KeyCode::Char('N') => toggle_sort(t, SortKey::Name),
             KeyCode::Char('A') => toggle_sort(t, SortKey::Age),
+            KeyCode::Char('C') => toggle_sort(t, SortKey::Cpu),
+            KeyCode::Char('M') => toggle_sort(t, SortKey::Mem),
             KeyCode::Char('r') if ctrl => self.load(i),
             KeyCode::Esc => {
                 if !t.filter.is_empty() {
@@ -994,6 +1059,13 @@ impl App {
                         self.begin_forward(res.kind.clone(), ns.unwrap_or_default(), name, None)
                     }
                     KeyCode::Char('F') => self.flash(Level::Warn, "Port-forward works on pods, containers and services"),
+                    KeyCode::Char('m') if is_pod => {
+                        let ns = ns.unwrap_or_default();
+                        self.open_metrics(MetricKey::Pod(ns.clone(), name.clone()), format!("Pod {ns}/{name}"))
+                    }
+                    KeyCode::Char('m') if res.kind == "Node" => {
+                        self.open_metrics(MetricKey::Node(name.clone()), format!("Node {name}"))
+                    }
                     KeyCode::Char('l' | 's' | 'p') => {
                         self.flash(Level::Warn, "Logs/shell are available on pods (Enter to drill down)")
                     }
@@ -1056,6 +1128,23 @@ impl App {
             }
             _ => self.open_yaml(res, ns, name),
         }
+    }
+
+    fn open_metrics(&mut self, key: MetricKey, title: String) {
+        if let Some(e) = self.metrics.error.clone() {
+            self.flash(Level::Warn, e);
+        }
+        let id = self.id();
+        if let MetricKey::Pod(ns, name) = &key {
+            let (k, ns, name) = (self.kube.clone(), ns.clone(), name.clone());
+            self.spawn(async move {
+                match metrics::pod_bounds(&k, &ns, &name).await {
+                    Ok(bounds) => Msg::Bounds { id, bounds },
+                    Err(e) => Msg::Flash(Level::Warn, format!("Pod limits: {e}")),
+                }
+            });
+        }
+        self.views.push(View::Metrics(MetricsView { id, key, title, bounds: None }));
     }
 
     /// Look up the current replica count, then prompt for a new one.
@@ -1152,6 +1241,45 @@ impl App {
                 });
             }
             Action::Scale { .. } | Action::PortForward { .. } => {}
+        }
+    }
+}
+
+/// Append live CPU/MEM columns (before AGE) to pod and node tables.
+fn add_metric_columns(m: &Metrics, kind: &str, data: &mut TableData) {
+    if !m.ready() || !matches!(kind, "Pod" | "Node") {
+        return;
+    }
+    let at = match data.columns.last() {
+        Some(c) if c.name == "AGE" => data.columns.len() - 1,
+        _ => data.columns.len(),
+    };
+    let names: &[&str] = if kind == "Pod" { &["CPU", "MEM"] } else { &["CPU", "%CPU", "MEM", "%MEM"] };
+    for (i, n) in names.iter().enumerate() {
+        data.columns.insert(at + i, Column { name: n.to_string(), priority: 0 });
+    }
+    let pct_s = |p: Option<f64>| p.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "n/a".into());
+    for row in &mut data.rows {
+        let (usage, alloc) = if kind == "Pod" {
+            (m.pod(row.namespace.as_deref().unwrap_or_default(), &row.name), None)
+        } else {
+            (m.latest.nodes.get(&row.name).copied(), m.latest.node_alloc.get(&row.name).copied())
+        };
+        row.cpu = usage.map(|u| u.cpu);
+        row.mem = usage.map(|u| u.mem);
+        let cells: Vec<String> = match usage {
+            None => names.iter().map(|_| "n/a".to_string()).collect(),
+            Some(u) if kind == "Pod" => vec![fmt_cpu(u.cpu), fmt_mem(u.mem)],
+            Some(u) => vec![
+                fmt_cpu(u.cpu),
+                pct_s(alloc.and_then(|a| pct(u.cpu, a.cpu))),
+                fmt_mem(u.mem),
+                pct_s(alloc.and_then(|a| pct(u.mem, a.mem))),
+            ],
+        };
+        for (i, c) in cells.into_iter().enumerate() {
+            let pos = (at + i).min(row.cells.len());
+            row.cells.insert(pos, c);
         }
     }
 }

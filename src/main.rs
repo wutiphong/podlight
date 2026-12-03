@@ -1,5 +1,6 @@
 mod app;
 mod k8s;
+mod metrics;
 mod ui;
 
 use std::{io::stdout, time::Duration};

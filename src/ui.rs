@@ -6,10 +6,16 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table, Wrap},
+    symbols::Marker,
+    widgets::{
+        Axis, Block, BorderType, Borders, Cell, Chart, Clear, Dataset, GraphType, Paragraph, Row, Table, Wrap,
+    },
 };
 
-use crate::app::{App, Level, Mode, Source, TableView, TextKind, TextView, View, scalable};
+use crate::{
+    app::{App, Level, MetricsView, Mode, Source, TableView, TextKind, TextView, View, scalable},
+    metrics::{MetricKey, Metrics, fmt_cpu, fmt_mem, pct},
+};
 
 const ACCENT: Color = Color::Cyan;
 const KEY: Color = Color::Magenta;
@@ -28,7 +34,7 @@ const LOGO_LETTERS: [[&str; 5]; 7] = [
 pub fn draw(f: &mut Frame, app: &mut App) {
     let prompt = matches!(app.mode, Mode::Command(_) | Mode::Filter | Mode::Input { .. });
     let [header, prompt_area, main, footer] = Layout::vertical([
-        Constraint::Length(6),
+        Constraint::Length(8),
         Constraint::Length(if prompt { 3 } else { 0 }),
         Constraint::Fill(1),
         Constraint::Length(1),
@@ -46,6 +52,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         match &mut app.views[i] {
             View::Table(t) => draw_table(f, t, main),
             View::Text(t) => draw_text(f, t, main),
+            View::Metrics(m) => draw_metrics(f, &app.metrics, m, main),
             View::Help => {}
         }
     }
@@ -79,12 +86,14 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         kv("Namespace:", ns),
         kv("K8s Rev:", &app.server_version),
         kv("Kubebox:", concat!("v", env!("CARGO_PKG_VERSION"))),
+        gauge_line("CPU:", &app.metrics, |u| u.cpu),
+        gauge_line("MEM:", &app.metrics, |u| u.mem),
     ];
     f.render_widget(Paragraph::new(lines), info);
 
-    // Key hints in columns of up to 6 rows.
+    // Key hints in columns of up to 8 rows.
     let hints_list = key_hints(app);
-    let cols = hints_list.chunks(6).collect::<Vec<_>>();
+    let cols = hints_list.chunks(8).collect::<Vec<_>>();
     let col_areas = Layout::horizontal(cols.iter().map(|_| Constraint::Length(24))).split(hints);
     for (chunk, a) in cols.iter().zip(col_areas.iter()) {
         let lines = chunk
@@ -124,6 +133,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 if kind == "Pod" || kind == "Service" {
                     h.push(("F", "port-fwd"));
                 }
+                if kind == "Pod" || kind == "Node" {
+                    h.extend([("m", "metrics"), ("C", "sort cpu"), ("M", "sort mem")]);
+                }
                 h.extend([("ctrl-d", "delete"), ("0", "all ns"), ("w", "wide")]);
                 h.extend([("N", "sort name"), ("A", "sort age"), ("esc", "back")]);
             }
@@ -141,6 +153,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 h.push(("f", "follow"));
             }
         }
+        Some(View::Metrics(_)) => h.push(("esc", "back")),
         _ => h.push(("esc", "close")),
     }
     h.push(("ctrl-c", "quit"));
@@ -212,7 +225,13 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
         title.push(Span::styled(format!("</{}> ", t.filter), Style::new().fg(LABEL)));
     }
     if let Some((k, desc)) = t.sort {
-        let k = if k == crate::app::SortKey::Name { "name" } else { "age" };
+        use crate::app::SortKey;
+        let k = match k {
+            SortKey::Name => "name",
+            SortKey::Age => "age",
+            SortKey::Cpu => "cpu",
+            SortKey::Mem => "mem",
+        };
         title.push(Span::styled(format!("↕{k}{} ", if desc { "↓" } else { "↑" }), Style::new().fg(Color::Gray)));
     }
     let block = Block::bordered()
@@ -388,6 +407,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
             (":<resource> [ns]", "open resource (e.g. :deploy, :po kube-system, :svc all)"),
             (":ctx [name]", "list / switch contexts"),
             (":pf", "active port-forwards (ctrl-d to stop)"),
+            (":top", "cluster CPU/MEM charts (metrics-server)"),
             (":q, ctrl-c", "quit"),
             ("/", "filter rows / search text"),
             ("esc", "clear filter, go back"),
@@ -400,6 +420,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
             ("ctrl-d", "delete (with confirmation)"),
             ("0", "all namespaces"),
             ("N / A / w", "sort by name / age, toggle wide columns"),
+            ("C / M", "sort by CPU / memory (pods, nodes)"),
+            ("m", "CPU/MEM charts for the pod or node"),
             ("ctrl-r", "refresh now"),
         ]),
         ("PODS & WORKLOADS", &[
@@ -453,4 +475,170 @@ fn draw_confirm(f: &mut Frame, message: &str) {
         .alignment(Alignment::Center),
     ];
     f.render_widget(Paragraph::new(lines).block(block), r);
+}
+
+fn usage_color(p: f64) -> Color {
+    match p {
+        p if p >= 90.0 => Color::Red,
+        p if p >= 70.0 => Color::Yellow,
+        _ => Color::Green,
+    }
+}
+
+/// Unicode sparkline of the last `width` values scaled to `max`.
+fn sparkline(values: &[f64], max: f64, width: usize) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let start = values.len().saturating_sub(width);
+    values[start..]
+        .iter()
+        .map(|v| {
+            let r = if max > 0.0 { (v / max).clamp(0.0, 1.0) } else { 0.0 };
+            BARS[((r * 7.0).round() as usize).min(7)]
+        })
+        .collect()
+}
+
+/// Header line: cluster utilisation as a percentage of allocatable, with a trend.
+fn gauge_line(label: &str, m: &Metrics, pick: fn(&crate::metrics::Usage) -> f64) -> Line<'static> {
+    let head = Span::styled(format!(" {label:<12}"), Style::new().fg(LABEL).bold());
+    if !m.ready() {
+        let text = if m.available.is_none() { "..." } else { "n/a (no metrics-server)" };
+        return Line::from(vec![head, Span::styled(text, Style::new().fg(Color::DarkGray))]);
+    }
+    let total = pick(&m.latest.cluster_alloc());
+    let used = pick(&m.latest.cluster_usage());
+    let p = pct(used, total).unwrap_or(0.0);
+    let hist: Vec<f64> = m
+        .samples(&MetricKey::Cluster)
+        .map(|h| h.iter().map(|s| pct(pick(&s.usage), total).unwrap_or(0.0)).collect())
+        .unwrap_or_default();
+    Line::from(vec![
+        head,
+        Span::styled(format!("{p:>3.0}% "), Style::new().fg(usage_color(p)).bold()),
+        Span::styled(sparkline(&hist, 100.0, 20), Style::new().fg(usage_color(p))),
+    ])
+}
+
+fn draw_metrics(f: &mut Frame, m: &Metrics, v: &MetricsView, area: Rect) {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Line::from(format!(" Metrics {} ", v.title)).alignment(Alignment::Center).fg(ACCENT).bold());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let samples = m.samples(&v.key);
+    if samples.is_none_or(|s| s.is_empty()) {
+        let msg = match (&m.error, m.available) {
+            (Some(e), _) => e.clone(),
+            (None, None) => "Waiting for metrics-server...".into(),
+            _ => "No metrics for this object yet (metrics-server reports every ~15s).".into(),
+        };
+        let color = if m.error.is_some() { Color::Red } else { Color::DarkGray };
+        return f.render_widget(Paragraph::new(msg).fg(color).wrap(Wrap { trim: true }), inner);
+    }
+    let samples = samples.unwrap();
+
+    // Capacity lines: allocatable for nodes/cluster, requests/limits for pods.
+    let alloc = match &v.key {
+        MetricKey::Cluster => Some(m.latest.cluster_alloc()),
+        MetricKey::Node(n) => m.latest.node_alloc.get(n).copied(),
+        MetricKey::Pod(..) => None,
+    };
+    let b = v.bounds.unwrap_or_default();
+    let cpu_refs = [
+        ("request", b.cpu_req, Color::Yellow),
+        ("limit", b.cpu_lim, Color::Red),
+        ("allocatable", alloc.map(|a| a.cpu), Color::Red),
+    ];
+    let mem_refs = [
+        ("request", b.mem_req, Color::Yellow),
+        ("limit", b.mem_lim, Color::Red),
+        ("allocatable", alloc.map(|a| a.mem), Color::Red),
+    ];
+
+    let [top, bottom] = Layout::vertical([Constraint::Fill(1), Constraint::Fill(1)]).areas(inner);
+    let now = chrono::Utc::now();
+    let points = |pick: fn(&crate::metrics::Usage) -> f64, scale: f64| -> Vec<(f64, f64)> {
+        samples
+            .iter()
+            .map(|s| (-((now - s.at).num_milliseconds() as f64) / 1000.0, pick(&s.usage) / scale))
+            .collect()
+    };
+    let mib = 1024.0 * 1024.0;
+    chart(f, top, "CPU", &points(|u| u.cpu, 1.0), &cpu_refs, 1.0, Color::Cyan, fmt_cpu);
+    chart(f, bottom, "MEM", &points(|u| u.mem, mib), &mem_refs, mib, Color::Magenta, fmt_mem);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chart(
+    f: &mut Frame,
+    area: Rect,
+    name: &str,
+    data: &[(f64, f64)],
+    refs: &[(&str, Option<f64>, Color)],
+    scale: f64,
+    color: Color,
+    fmt: fn(f64) -> String,
+) {
+    let vals: Vec<f64> = data.iter().map(|p| p.1).collect();
+    let cur = vals.last().copied().unwrap_or(0.0);
+    let max = vals.iter().copied().fold(0.0, f64::max);
+    let avg = vals.iter().sum::<f64>() / vals.len().max(1) as f64;
+    let window = data.first().map(|p| -p.0).unwrap_or(0.0).max(60.0);
+
+    // Only draw reference lines that are in the same ballpark as usage,
+    // otherwise a huge node capacity would flatten the graph to zero.
+    let refs: Vec<(&str, f64, Color)> = refs
+        .iter()
+        .filter_map(|(n, v, c)| v.map(|v| (*n, v / scale, *c)))
+        .collect();
+    let shown: Vec<&(&str, f64, Color)> = refs.iter().filter(|r| r.1 <= max.max(1e-9) * 4.0).collect();
+    let y_max = shown.iter().map(|r| r.1).fold(max, f64::max).max(1e-6) * 1.15;
+
+    let ref_lines: Vec<Vec<(f64, f64)>> = shown.iter().map(|r| vec![(-window, r.1), (0.0, r.1)]).collect();
+    let mut datasets = vec![
+        Dataset::default()
+            .name(format!("{name} usage"))
+            .marker(Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(Style::new().fg(color))
+            .data(data),
+    ];
+    for (r, pts) in shown.iter().zip(&ref_lines) {
+        datasets.push(
+            Dataset::default()
+                .name(format!("{} {}", r.0, fmt(r.1 * scale)))
+                .marker(Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(Style::new().fg(r.2))
+                .data(pts),
+        );
+    }
+
+    let mut title = vec![
+        Span::styled(format!(" {name} "), Style::new().fg(color).bold()),
+        Span::raw(format!("now {}  avg {}  max {} ", fmt(cur * scale), fmt(avg * scale), fmt(max * scale))),
+    ];
+    for (n, v, c) in &refs {
+        let p = pct(cur, *v).map(|p| format!(" ({p:.0}%)")).unwrap_or_default();
+        title.push(Span::styled(format!(" {n} {}{p} ", fmt(v * scale)), Style::new().fg(*c)));
+    }
+    let x_labels = vec![
+        Span::raw(format!("-{}s", window.round() as i64)),
+        Span::raw(format!("-{}s", (window / 2.0).round() as i64)),
+        Span::raw("now"),
+    ];
+    let y_labels = vec![
+        Span::raw(fmt(0.0)),
+        Span::raw(fmt(y_max * scale / 2.0)),
+        Span::raw(fmt(y_max * scale)),
+    ];
+    // The title already carries the legend; the box would hide the newest points.
+    let chart = Chart::new(datasets)
+        .legend_position(None)
+        .block(Block::new().borders(Borders::TOP).border_style(Style::new().fg(Color::DarkGray)).title(Line::from(title)))
+        .x_axis(Axis::default().bounds([-window, 0.0]).labels(x_labels).style(Style::new().fg(Color::Gray)))
+        .y_axis(Axis::default().bounds([0.0, y_max]).labels(y_labels).style(Style::new().fg(Color::Gray)));
+    f.render_widget(chart, area);
 }

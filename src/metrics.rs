@@ -1,0 +1,270 @@
+//! metrics-server support: polling, quantity parsing, and per-object history
+//! used for table columns, the header gauge, and the chart view.
+
+use std::collections::{HashMap, VecDeque};
+
+use anyhow::{Result, anyhow};
+use chrono::{DateTime, Duration, Utc};
+use serde_json::Value;
+
+use crate::k8s::Kube;
+
+/// How often metrics-server is polled.
+pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// How much history to keep per object.
+const HISTORY: Duration = Duration::minutes(15);
+
+/// CPU in millicores and memory in bytes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
+    pub cpu: f64,
+    pub mem: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub nodes: HashMap<String, Usage>,
+    pub node_alloc: HashMap<String, Usage>,
+    /// Keyed by (namespace, name); summed over containers.
+    pub pods: HashMap<(String, String), Usage>,
+}
+
+impl Snapshot {
+    pub fn cluster_usage(&self) -> Usage {
+        sum(self.nodes.values().copied())
+    }
+
+    pub fn cluster_alloc(&self) -> Usage {
+        sum(self.node_alloc.values().copied())
+    }
+}
+
+fn sum(it: impl Iterator<Item = Usage>) -> Usage {
+    it.fold(Usage::default(), |a, u| Usage { cpu: a.cpu + u.cpu, mem: a.mem + u.mem })
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub enum MetricKey {
+    Cluster,
+    Node(String),
+    Pod(String, String),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    pub at: DateTime<Utc>,
+    pub usage: Usage,
+}
+
+/// Requests and limits summed over a pod's containers. A limit is `None`
+/// when any container leaves it unset (the pod is then unbounded).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Bounds {
+    pub cpu_req: Option<f64>,
+    pub cpu_lim: Option<f64>,
+    pub mem_req: Option<f64>,
+    pub mem_lim: Option<f64>,
+}
+
+#[derive(Default)]
+pub struct Metrics {
+    /// `None` until the first poll finishes.
+    pub available: Option<bool>,
+    pub error: Option<String>,
+    pub latest: Snapshot,
+    pub history: HashMap<MetricKey, VecDeque<Sample>>,
+}
+
+impl Metrics {
+    pub fn ingest(&mut self, result: Result<Snapshot, String>) {
+        let snap = match result {
+            Ok(s) => s,
+            Err(e) => {
+                self.available = Some(false);
+                self.error = Some(e);
+                return;
+            }
+        };
+        let now = Utc::now();
+        self.available = Some(true);
+        self.error = None;
+
+        let mut push = |key: MetricKey, usage: Usage| {
+            self.history.entry(key).or_default().push_back(Sample { at: now, usage });
+        };
+        push(MetricKey::Cluster, snap.cluster_usage());
+        for (n, u) in &snap.nodes {
+            push(MetricKey::Node(n.clone()), *u);
+        }
+        for ((ns, n), u) in &snap.pods {
+            push(MetricKey::Pod(ns.clone(), n.clone()), *u);
+        }
+        // Trim old samples and forget objects that have disappeared.
+        let cutoff = now - HISTORY;
+        self.history.retain(|_, h| {
+            while h.front().is_some_and(|s| s.at < cutoff) {
+                h.pop_front();
+            }
+            !h.is_empty()
+        });
+        self.latest = snap;
+    }
+
+    pub fn samples(&self, key: &MetricKey) -> Option<&VecDeque<Sample>> {
+        self.history.get(key)
+    }
+
+    pub fn pod(&self, ns: &str, name: &str) -> Option<Usage> {
+        self.latest.pods.get(&(ns.to_string(), name.to_string())).copied()
+    }
+
+    pub fn ready(&self) -> bool {
+        self.available == Some(true)
+    }
+}
+
+/// Parse a Kubernetes quantity (`250m`, `1.5`, `128Mi`, `2G`, `1e3`) into base units.
+pub fn parse_quantity(q: &str) -> Option<f64> {
+    let q = q.trim();
+    let split = q
+        .find(|c: char| c.is_ascii_alphabetic() && c != 'e' && c != 'E')
+        .unwrap_or(q.len());
+    let (num, suffix) = q.split_at(split);
+    let n: f64 = num.parse().ok()?;
+    let mult = match suffix {
+        "" => 1.0,
+        "n" => 1e-9,
+        "u" => 1e-6,
+        "m" => 1e-3,
+        "k" => 1e3,
+        "M" => 1e6,
+        "G" => 1e9,
+        "T" => 1e12,
+        "P" => 1e15,
+        "E" => 1e18,
+        "Ki" => 1024.0,
+        "Mi" => 1024f64.powi(2),
+        "Gi" => 1024f64.powi(3),
+        "Ti" => 1024f64.powi(4),
+        "Pi" => 1024f64.powi(5),
+        "Ei" => 1024f64.powi(6),
+        _ => return None,
+    };
+    Some(n * mult)
+}
+
+fn usage_of(v: &Value) -> Usage {
+    let q = |k: &str| v[k].as_str().and_then(parse_quantity).unwrap_or(0.0);
+    Usage { cpu: q("cpu") * 1000.0, mem: q("memory") }
+}
+
+async fn get(kube: &Kube, path: &str) -> Result<Value> {
+    let req = http::Request::get(path).header(http::header::ACCEPT, "application/json").body(Vec::new())?;
+    Ok(serde_json::from_str(&kube.client.request_text(req).await?)?)
+}
+
+fn items(v: &Value) -> impl Iterator<Item = &Value> {
+    v["items"].as_array().into_iter().flatten()
+}
+
+fn meta(v: &Value, key: &str) -> String {
+    v["metadata"][key].as_str().unwrap_or_default().to_string()
+}
+
+pub async fn fetch(kube: &Kube) -> Result<Snapshot> {
+    let (nodes, pods, alloc) = tokio::join!(
+        get(kube, "/apis/metrics.k8s.io/v1beta1/nodes"),
+        get(kube, "/apis/metrics.k8s.io/v1beta1/pods"),
+        get(kube, "/api/v1/nodes"),
+    );
+    let nodes = nodes.map_err(|e| {
+        let e = e.to_string();
+        if e.contains("404") {
+            anyhow!("metrics-server is not installed (metrics.k8s.io API not found)")
+        } else {
+            anyhow!("metrics-server unavailable: {e}")
+        }
+    })?;
+    let mut snap = Snapshot::default();
+    for n in items(&nodes) {
+        snap.nodes.insert(meta(n, "name"), usage_of(&n["usage"]));
+    }
+    // Pod metrics may be forbidden even when node metrics are not.
+    if let Ok(pods) = pods {
+        for p in items(&pods) {
+            let usage = sum(items_of(&p["containers"]).map(|c| usage_of(&c["usage"])));
+            snap.pods.insert((meta(p, "namespace"), meta(p, "name")), usage);
+        }
+    }
+    if let Ok(alloc) = alloc {
+        for n in items(&alloc) {
+            snap.node_alloc.insert(meta(n, "name"), usage_of(&n["status"]["allocatable"]));
+        }
+    }
+    Ok(snap)
+}
+
+fn items_of(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten()
+}
+
+/// Requests/limits of a pod, for the reference lines in its chart.
+pub async fn pod_bounds(kube: &Kube, ns: &str, name: &str) -> Result<Bounds> {
+    let pod = get(kube, &format!("/api/v1/namespaces/{ns}/pods/{name}")).await?;
+    let containers: Vec<&Value> = items_of(&pod["spec"]["containers"]).collect();
+    let total = |section: &str, key: &str, scale: f64| -> Option<f64> {
+        containers
+            .iter()
+            .map(|c| c["resources"][section][key].as_str().and_then(parse_quantity).map(|v| v * scale))
+            .sum::<Option<f64>>()
+    };
+    Ok(Bounds {
+        cpu_req: total("requests", "cpu", 1000.0),
+        cpu_lim: total("limits", "cpu", 1000.0),
+        mem_req: total("requests", "memory", 1.0),
+        mem_lim: total("limits", "memory", 1.0),
+    })
+}
+
+pub fn fmt_cpu(m: f64) -> String {
+    if m >= 10_000.0 { format!("{:.1}", m / 1000.0) } else { format!("{}m", m.round() as i64) }
+}
+
+pub fn fmt_mem(b: f64) -> String {
+    let mi = b / 1024f64.powi(2);
+    if b > 0.0 && mi < 1.0 {
+        return format!("{}Ki", (b / 1024.0).round() as i64);
+    }
+    if mi >= 10_240.0 { format!("{:.1}Gi", mi / 1024.0) } else { format!("{}Mi", mi.round() as i64) }
+}
+
+pub fn pct(used: f64, total: f64) -> Option<f64> {
+    (total > 0.0).then(|| used / total * 100.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantities() {
+        assert_eq!(parse_quantity("250m"), Some(0.25));
+        assert_eq!(parse_quantity("2"), Some(2.0));
+        assert!((parse_quantity("123456789n").unwrap() - 0.123456789).abs() < 1e-12);
+        assert_eq!(parse_quantity("128Mi"), Some(128.0 * 1024.0 * 1024.0));
+        assert_eq!(parse_quantity("1G"), Some(1e9));
+        assert_eq!(parse_quantity("1e3"), Some(1000.0));
+        assert_eq!(parse_quantity("16374812Ki"), Some(16374812.0 * 1024.0));
+        assert_eq!(parse_quantity("bogus"), None);
+    }
+
+    #[test]
+    fn formatting() {
+        assert_eq!(fmt_cpu(12.4), "12m");
+        assert_eq!(fmt_cpu(12_500.0), "12.5");
+        assert_eq!(fmt_mem(64.0 * 1024.0 * 1024.0), "64Mi");
+        assert_eq!(fmt_mem(20.0 * 1024f64.powi(3)), "20.0Gi");
+        assert_eq!(fmt_mem(300.0 * 1024.0), "300Ki");
+        assert_eq!(fmt_mem(0.0), "0Mi");
+    }
+}

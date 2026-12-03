@@ -468,6 +468,9 @@ pub struct Row {
     pub namespace: Option<String>,
     pub created: Option<DateTime<Utc>>,
     pub cells: Vec<String>,
+    /// Live usage from metrics-server (millicores, bytes), for sorting.
+    pub cpu: Option<f64>,
+    pub mem: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -502,7 +505,7 @@ fn parse_table(v: &Value) -> TableData {
         .map(|r| {
             let (name, namespace, created) = meta_of(&r["object"]);
             let cells = r["cells"].as_array().into_iter().flatten().map(cell_to_string).collect();
-            Row { name, namespace, created, cells }
+            Row { name, namespace, created, cells, ..Default::default() }
         })
         .collect();
     TableData { columns, rows }
@@ -521,7 +524,7 @@ fn parse_list(v: &Value) -> TableData {
         .map(|o| {
             let (name, namespace, created) = meta_of(o);
             let age = created.map(age_string).unwrap_or_default();
-            Row { cells: vec![name.clone(), age], name, namespace, created }
+            Row { cells: vec![name.clone(), age], name, namespace, created, ..Default::default() }
         })
         .collect();
     TableData { columns, rows }
@@ -627,8 +630,7 @@ pub fn container_rows(pod: &Value) -> TableData {
                     ports,
                 ],
                 name,
-                namespace: None,
-                created: None,
+                ..Default::default()
             });
         }
     }
