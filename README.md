@@ -207,6 +207,10 @@ podlight cost -A --by-namespace
 PODLIGHT_CURRENCY=฿ podlight cost -n prod --cpu-price 1.1 --mem-price 0.15 -o json
 ```
 
+## Roadmap
+
+What is done, what is planned and known limitations: [ROADMAP.md](ROADMAP.md).
+
 ## Layout
 
 - `src/k8s.rs`: connection, discovery, Table listing, YAML, delete, describe, log streaming
