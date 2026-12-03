@@ -158,6 +158,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 let kind = q.resource.kind.as_str();
                 if kind == "Pod" {
                     h.extend([("l", "logs"), ("p", "logs-prev"), ("a", "all-containers"), ("s", "shell")]);
+                    h.extend([("T", "attach"), ("D", "debug")]);
                 } else if has_pod_selector(kind) {
                     h.push(("l", "logs"));
                 }
@@ -194,6 +195,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             }
             Source::Containers { .. } => {
                 h.extend([("enter/l", "logs"), ("p", "logs-prev"), ("a", "all-containers"), ("s", "shell")]);
+                h.extend([("T", "attach"), ("D", "debug")]);
                 h.push(("F", "port-fwd"));
                 h.extend([("d", "describe pod"), ("y", "pod yaml"), ("esc", "back")]);
             }
@@ -541,6 +543,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 ("l / p", "logs / previous logs (pods, and all pods of a workload)"),
                 ("a", "logs of every container in the pod"),
                 ("s", "shell into container"),
+                ("T / D", "attach to the container / add an ephemeral debug container"),
                 ("F", "port-forward (pods, containers, services)"),
                 ("s", "scale (deploy, sts, rs)"),
                 ("r", "rollout restart (deploy, sts, ds)"),

@@ -627,6 +627,14 @@ impl Kube {
         Ok(out)
     }
 
+    /// Container to use when none is given: the kubectl default-container annotation, else the first.
+    pub async fn default_container(&self, ns: &str, pod: &str) -> Result<Option<String>> {
+        let p = Api::<Pod>::namespaced(self.client.clone(), ns).get(pod).await?;
+        let ann =
+            p.metadata.annotations.as_ref().and_then(|a| a.get("kubectl.kubernetes.io/default-container").cloned());
+        Ok(ann.or_else(|| p.spec.and_then(|s| s.containers.first().map(|c| c.name.clone()))))
+    }
+
     /// What the details pane shows for one object: key facts, conditions,
     /// containers (pods) and the latest events.
     pub async fn details(&self, res: &Resource, ns: Option<&str>, name: &str) -> Result<Details> {

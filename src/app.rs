@@ -23,6 +23,8 @@ use crate::{
 };
 
 const MAX_LOG_LINES: usize = 10_000;
+/// Image for ephemeral debug containers, unless PODLIGHT_DEBUG_IMAGE says otherwise.
+const DEBUG_IMAGE: &str = "busybox:1.37";
 const FLASH_TTL: Duration = Duration::from_secs(5);
 
 /// Results delivered from background tasks to the UI loop.
@@ -77,6 +79,13 @@ pub enum Msg {
     },
     Connected(Result<Kube, String>),
     Flash(Level, String),
+    /// Run an interactive command resolved in the background.
+    RunExternal(Vec<String>),
+    /// Ask before running an interactive command (resolved in the background).
+    ConfirmExternal {
+        message: String,
+        cmd: Vec<String>,
+    },
     Metrics(Result<Snapshot, String>),
     Bounds {
         id: u64,
@@ -464,6 +473,10 @@ pub enum Action {
         ns: String,
         deploy: Option<String>,
         rs: Option<String>,
+    },
+    /// Run an interactive command with the terminal handed over.
+    External {
+        cmd: Vec<String>,
     },
     HelmUninstall {
         ns: String,
@@ -1098,6 +1111,16 @@ impl App {
             }
             Msg::Connected(Err(e)) => self.flash(Level::Error, e),
             Msg::Flash(level, text) => self.flash(level, text),
+            Msg::RunExternal(cmd) => {
+                if matches!(self.mode, Mode::Normal) {
+                    self.external = Some(cmd);
+                }
+            }
+            Msg::ConfirmExternal { message, cmd } => {
+                if matches!(self.mode, Mode::Normal) {
+                    self.confirm(message, Action::External { cmd });
+                }
+            }
             Msg::Metrics(r) => {
                 self.metrics.ingest(r);
                 // Refill CPU/MEM columns now rather than at the next table refresh.
@@ -1345,6 +1368,8 @@ impl App {
                                 a.push(k('p', "p", "Previous logs"));
                                 a.push(k('a', "a", "Logs of every container"));
                                 a.push(k('s', "s", "Shell into the pod"));
+                                a.push(k('T', "T", "Attach to the main process"));
+                                a.push(k('D', "D", "Debug: add an ephemeral debug container"));
                                 a.push(k('F', "F", "Port-forward"));
                                 a.push(k('m', "m", "CPU/MEM charts"));
                             } else if k8s::has_pod_selector(kind) {
@@ -1411,6 +1436,8 @@ impl App {
                         a.push(k('p', "p", "Previous logs"));
                         a.push(k('a', "a", "Logs of every container"));
                         a.push(k('s', "s", &format!("Shell into {sel}")));
+                        a.push(k('T', "T", &format!("Attach to {sel}")));
+                        a.push(k('D', "D", &format!("Debug {sel} with an ephemeral container")));
                         a.push(k('F', "F", "Port-forward"));
                         a.push(k('d', "d", "Describe the pod"));
                         a.push(k('y', "y", "YAML of the pod"));
@@ -1990,6 +2017,8 @@ impl App {
                         since: None,
                     }),
                     KeyCode::Char('s') => self.shell(ns, pod, Some(row.name)),
+                    KeyCode::Char('T') => self.attach(ns, pod, Some(row.name)),
+                    KeyCode::Char('D') => self.debug(ns, pod, Some(row.name)),
                     KeyCode::Char('F') => self.begin_forward("Pod".into(), ns, pod, Some(row.name)),
                     KeyCode::Char('y') => self.open_yaml(pods, Some(ns), pod),
                     KeyCode::Char('d') => self.open_describe(pods, Some(ns), pod),
@@ -2123,6 +2152,8 @@ impl App {
                         since: None,
                     }),
                     KeyCode::Char('s') if is_pod => self.shell(ns.unwrap_or_default(), name, None),
+                    KeyCode::Char('T') if is_pod => self.attach(ns.unwrap_or_default(), name, None),
+                    KeyCode::Char('D') if is_pod => self.debug(ns.unwrap_or_default(), name, None),
                     KeyCode::Char('s') if scalable(&res.kind) => self.begin_scale(res, ns, name),
                     KeyCode::Char('F') if is_pod || res.kind == "Service" => {
                         self.begin_forward(res.kind.clone(), ns.unwrap_or_default(), name, None)
@@ -2206,6 +2237,53 @@ impl App {
             match errors.is_empty() {
                 true => Msg::Flash(Level::Info, format!("{verb} {what}: done")),
                 false => Msg::Flash(Level::Error, format!("{verb} failed: {}", errors.join("; "))),
+            }
+        });
+    }
+
+    /// `kubectl attach -it` to a container's main process. The container is
+    /// resolved here, since kubectl may otherwise pick an ephemeral debug container.
+    fn attach(&mut self, ns: String, pod: String, container: Option<String>) {
+        let base = self.kube.kubectl_base();
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let c = match container {
+                Some(c) => c,
+                None => match k.default_container(&ns, &pod).await {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Msg::Flash(Level::Error, format!("{pod} has no containers")),
+                    Err(e) => return Msg::Flash(Level::Error, e.to_string()),
+                },
+            };
+            let mut cmd = base;
+            cmd.extend(["attach", "-it", "-n", &ns, &pod, "-c", &c].map(String::from));
+            Msg::RunExternal(cmd)
+        });
+    }
+
+    /// Add an ephemeral debug container sharing the target container's
+    /// process namespace, after a confirmation (it stays in the pod spec).
+    fn debug(&mut self, ns: String, pod: String, container: Option<String>) {
+        let image = std::env::var("PODLIGHT_DEBUG_IMAGE").unwrap_or_else(|_| DEBUG_IMAGE.into());
+        let base = self.kube.kubectl_base();
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let target = match container {
+                Some(c) => c,
+                None => match k.default_container(&ns, &pod).await {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Msg::Flash(Level::Error, format!("{pod} has no containers")),
+                    Err(e) => return Msg::Flash(Level::Error, e.to_string()),
+                },
+            };
+            let mut cmd = base;
+            cmd.extend(["debug", "-it", "-n", &ns, &pod, "--image", &image, "--target", &target, "--profile", "general"].map(String::from));
+            cmd.extend(["--", "sh"].map(String::from));
+            Msg::ConfirmExternal {
+                message: format!(
+                    "Add a debug container ({image}) to {pod}, sharing {target}'s processes? It stays until the pod is replaced."
+                ),
+                cmd,
             }
         });
     }
@@ -2514,6 +2592,7 @@ impl App {
                     }
                 });
             }
+            Action::External { cmd } => self.external = Some(cmd),
             Action::HelmUninstall { ns, name } => {
                 let k = self.kube.clone();
                 self.flash(Level::Info, format!("Uninstalling {name}..."));

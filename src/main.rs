@@ -136,6 +136,12 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // While a child (shell, attach, debug) owns the terminal, ctrl-c sends SIGINT
+    // to the whole foreground process group, podlight included. Handling the
+    // signal keeps podlight alive; in the TUI, ctrl-c arrives as a key instead.
+    #[cfg(unix)]
+    let _sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(kube, tx, namespace, &args.command);
     app.prices = args.prices;
