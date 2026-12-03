@@ -701,9 +701,18 @@ pub struct App {
     metrics_task: Option<AbortHandle>,
     /// Tells the metrics poller which pods are on screen.
     metrics_scope: watch::Sender<PodScope>,
+    /// Commands that opened views, oldest first, for `[` `]` `-` and up/down at `:`.
+    pub history: Vec<String>,
+    /// The entry the current view came from.
+    hist_pos: usize,
+    /// While browsing history at the `:` prompt: the entry shown.
+    cmd_hist: Option<usize>,
     tx: UnboundedSender<Msg>,
     next_id: u64,
 }
+
+/// Most commands kept in history.
+const MAX_HISTORY: usize = 50;
 
 impl App {
     pub fn new(kube: Kube, tx: UnboundedSender<Msg>, namespace: Option<String>, start: &str) -> Self {
@@ -727,14 +736,19 @@ impl App {
             metrics: Metrics::default(),
             metrics_task: None,
             metrics_scope: watch::Sender::new(PodScope::None),
+            history: Vec::new(),
+            hist_pos: 0,
+            cmd_hist: None,
             tx,
             next_id: 0,
         };
         app.connect_tasks();
         if matches!(start, "overview" | "home") {
             app.open_overview(None);
+            app.history.push("overview".into());
         } else {
             let res = app.find_resource(start).unwrap_or_else(|| app.pods());
+            app.history.push(res.plural.clone());
             app.set_root_list(res);
         }
         app.sync_metrics_scope();
@@ -1663,8 +1677,22 @@ impl App {
 
     fn on_command_key(&mut self, key: KeyEvent, mut input: String) {
         match key.code {
-            KeyCode::Esc => return,
-            KeyCode::Enter => return self.exec_command(input.trim()),
+            KeyCode::Esc => return self.cmd_hist = None,
+            KeyCode::Enter => {
+                self.cmd_hist = None;
+                return self.exec_command(input.trim());
+            }
+            KeyCode::Up | KeyCode::Down if !self.history.is_empty() => {
+                let last = self.history.len() - 1;
+                let next = match (self.cmd_hist, key.code == KeyCode::Up) {
+                    (None, true) => Some(last),
+                    (None, false) => None,
+                    (Some(i), true) => Some(i.saturating_sub(1)),
+                    (Some(i), false) => (i < last).then_some(i + 1),
+                };
+                self.cmd_hist = next;
+                input = next.map(|i| self.history[i].clone()).unwrap_or_default();
+            }
             KeyCode::Tab | KeyCode::Right => {
                 if let Some(s) = self.command_suggestion(&input) {
                     input = s;
@@ -1681,12 +1709,56 @@ impl App {
         self.mode = Mode::Command(input);
     }
 
+    /// Run a `:` command and remember it, so `[` `]` `-` can go back to it.
     fn exec_command(&mut self, input: &str) {
+        let input = input.split_whitespace().collect::<Vec<_>>().join(" ");
+        if self.run_command(&input) {
+            self.record(input);
+        }
+    }
+
+    fn record(&mut self, cmd: String) {
+        if self.history.get(self.hist_pos) == Some(&cmd) {
+            return;
+        }
+        self.history.truncate(self.hist_pos + 1);
+        self.history.push(cmd);
+        if self.history.len() > MAX_HISTORY {
+            self.history.remove(0);
+        }
+        self.hist_pos = self.history.len() - 1;
+    }
+
+    /// `[` / `]`: step through history without changing it.
+    fn history_step(&mut self, back: bool) {
+        let pos = if back { self.hist_pos.checked_sub(1) } else { Some(self.hist_pos + 1) };
+        match pos.and_then(|p| self.history.get(p).cloned().map(|c| (p, c))) {
+            Some((p, cmd)) => {
+                self.hist_pos = p;
+                self.run_command(&cmd);
+            }
+            None => self.flash(Level::Info, if back { "No earlier command" } else { "No later command" }),
+        }
+    }
+
+    /// `-`: back to the previous command, recorded, so pressing it again flips back.
+    fn history_toggle(&mut self) {
+        match self.hist_pos.checked_sub(1).and_then(|p| self.history.get(p)).cloned() {
+            Some(cmd) => self.exec_command(&cmd),
+            None => self.flash(Level::Info, "No previous command"),
+        }
+    }
+
+    /// Run a command; true when it opened a view worth remembering.
+    fn run_command(&mut self, input: &str) -> bool {
         let mut parts = input.split_whitespace();
-        let Some(cmd) = parts.next() else { return };
+        let Some(cmd) = parts.next() else { return false };
         let arg = parts.next();
         match cmd {
-            "q" | "q!" | "quit" | "exit" => self.should_quit = true,
+            "q" | "q!" | "quit" | "exit" => {
+                self.should_quit = true;
+                return false;
+            }
             "ctx" | "context" | "contexts" => match arg {
                 Some(name) => self.switch_context(name.to_string()),
                 None => {
@@ -1737,7 +1809,10 @@ impl App {
                 self.views.truncate(1);
                 self.push_table(Source::PortForwards);
             }
-            "help" | "h" | "?" => self.views.push(View::Help),
+            "help" | "h" | "?" => {
+                self.views.push(View::Help);
+                return false;
+            }
             _ => match self.find_resource(cmd) {
                 Some(res) => {
                     if let Some(ns) = arg {
@@ -1748,9 +1823,13 @@ impl App {
                     }
                     self.set_root_list(res);
                 }
-                None => self.flash(Level::Error, format!("Unknown command or resource: {cmd}")),
+                None => {
+                    self.flash(Level::Error, format!("Unknown command or resource: {cmd}"));
+                    return false;
+                }
             },
         }
+        true
     }
 
     fn on_filter_key(&mut self, key: KeyEvent) {
@@ -1808,7 +1887,13 @@ impl App {
 
     fn on_normal_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char(':') => return self.mode = Mode::Command(String::new()),
+            KeyCode::Char(':') => {
+                self.cmd_hist = None;
+                return self.mode = Mode::Command(String::new());
+            }
+            KeyCode::Char('[') => return self.history_step(true),
+            KeyCode::Char(']') => return self.history_step(false),
+            KeyCode::Char('-') => return self.history_toggle(),
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return self.mode = Mode::Palette { query: String::new(), selected: 0 };
             }

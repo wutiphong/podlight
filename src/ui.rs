@@ -545,6 +545,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 ("m", "CPU/MEM charts for the pod or node"),
                 ("i", "show or hide the details pane (wide terminals)"),
                 ("ctrl-r", "refresh now"),
+                ("[ / ] / -", "back / forward through commands, previous command"),
+                ("up / down", "at the : prompt, recall earlier commands"),
             ],
         ),
         (

@@ -113,6 +113,9 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | `:cost [ns\|all]` | monthly cost estimate. `b` switches between per-namespace and per-workload; Enter opens a namespace or describes a workload; `C`/`M` sort by cost or idle cost |
 | `/` | filter the table or search text (`/!x` inverse, `/-f x` fuzzy, `/-l sel` label selector) |
 | `ctrl-z` | toggle faults only |
+| `[` / `]` | back / forward through the views opened with `:` commands |
+| `-` | flip between the last two views |
+| `up` / `down` at `:` | recall earlier commands |
 | `Y` / `ctrl-y` | copy the name / namespace/name (in text views `Y` copies everything) |
 | `esc` | clear the filter, then the marks, or go back |
 | `?` | help |
