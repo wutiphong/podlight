@@ -67,10 +67,10 @@ Every item so far is done: P1 items 1–8, P2 items 9–14 and P3 items 15–21 
 
 ## Known limitations
 
-- [x] Doctor: the overall score averages by resource kind, so it can run high (e.g. namespace `default` gets a B while a pod is crashing). It should offer weighting by object count. Fixed: the score can also be weighted by object (`--weight objects`, config `doctor.weight`, `W`), and reports show both ("feat(doctor): add score weighting by object count")
-- [x] Doctor: too many info findings in `kube-system`. Fixed: all-namespace scans keep system namespaces to real failures and say how many findings they hid; `-n kube-system` shows all ("feat(doctor): quiet configuration findings in system namespaces")
-- [x] Cost: usage is measured once when the report runs, not averaged over time. Fixed: the TUI averages the metrics history it keeps (up to 15 minutes), the CLI averages over `--sample DURATION`, and reports state the basis ("feat(cost): average usage over time")
-- [x] Multi-pod logs are ordered by arrival, not by timestamp. Fixed: batches are merged into the view by their API-server timestamps ("fix(logs): order multi-pod logs by timestamp")
-- [x] `r` means two things: restart on workloads, drain on nodes. Fixed: drain moved to `n`; `r` on a node only points there ("fix(keys)!: move node drain from r to n")
-- [x] Describe still calls `kubectl`, so kubectl must be installed. Fixed: a built-in describe is used when kubectl is not installed (`PODLIGHT_DESCRIBE` picks either) ("feat(describe): add built-in describe when kubectl is missing")
+- [x] Doctor: the overall score averages by resource kind, so it can run high (e.g. namespace `default` gets a B while a pod is crashing). It should offer weighting by object count. Fixed: the score can also be weighted by object (`--weight objects`, config `doctor.weight`, `W`), and reports show both (`0c33429`)
+- [x] Doctor: too many info findings in `kube-system`. Fixed: all-namespace scans keep system namespaces to real failures and say how many findings they hid; `-n kube-system` shows all (`8066615`)
+- [x] Cost: usage is measured once when the report runs, not averaged over time. Fixed: the TUI averages the metrics history it keeps (up to 15 minutes), the CLI averages over `--sample DURATION`, and reports state the basis (`f1e4112`)
+- [x] Multi-pod logs are ordered by arrival, not by timestamp. Fixed: batches are merged into the view by their API-server timestamps (`a167079`)
+- [x] `r` means two things: restart on workloads, drain on nodes. Fixed: drain moved to `n`; `r` on a node only points there (`f83a9bc`)
+- [x] Describe still calls `kubectl`, so kubectl must be installed. Fixed: a built-in describe is used when kubectl is not installed (`PODLIGHT_DESCRIBE` picks either) (`149ff15`)
 - [ ] Helm rollback / uninstall call the `helm` CLI and have only been tested against a stub, not real helm.
