@@ -28,6 +28,14 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 - Resources are found through API discovery, so short names work: `:po`, `:deploy`, `:svc`, `:ns`, `:no`, `:cm`.
 - Refreshes every 2 seconds and keeps your selection.
 - Drill down with Enter: namespace → pods, deployment/sts/ds/rs/job/service → its pods (by selector), node → pods on it, pod → containers.
+- A details pane beside every list (on terminals 120+ columns wide; `i` toggles it). For the selected row it shows:
+  - key facts: owner, node, IP, images, replicas, ports, schedule
+  - a 15-minute CPU/MEM sparkline for pods and nodes
+  - container states and restarts
+  - conditions, with unhealthy ones in red
+  - recent events
+  - the latest doctor errors and warnings for that object
+  The pane refreshes every 5 seconds.
 - Filter rows, sort by name, age, CPU or memory, wide columns, and switch between contexts.
 - Rows are colored by status: red for errors, yellow for pending, gray for completed.
 
@@ -94,6 +102,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | `0` | all namespaces |
 | `N` `A` `C` `M` `w` | sort by name, age, CPU, memory; wide columns |
 | `m` | CPU/MEM charts for a pod or node |
+| `i` | show or hide the details pane |
 | `ctrl-r` | refresh now |
 
 **By resource**

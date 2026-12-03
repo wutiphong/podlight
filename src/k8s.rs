@@ -571,6 +571,24 @@ impl Kube {
         Ok(out)
     }
 
+    /// What the details pane shows for one object: key facts, conditions,
+    /// containers (pods) and the latest events.
+    pub async fn details(&self, res: &Resource, ns: Option<&str>, name: &str) -> Result<Details> {
+        let ns = if res.namespaced { ns } else { None };
+        let fields = format!("involvedObject.name={name},involvedObject.kind={}", res.kind);
+        let events_path = match ns {
+            Some(ns) => format!("/api/v1/namespaces/{ns}/events"),
+            None => "/api/v1/events".to_string(),
+        };
+        let events_req =
+            http::Request::get(format!("{events_path}?fieldSelector={}", url_escape(&fields))).body(Vec::new())?;
+        let (obj, events) = tokio::join!(self.get_json(res, ns, name), self.client.request_text(events_req));
+        let obj = obj?;
+        // Events are a bonus: a missing permission must not hide the rest.
+        let events: Value = events.ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        Ok(Details::from_json(&res.kind, &obj, &events))
+    }
+
     /// kubectl prefix args for this context, used for interactive commands.
     pub fn kubectl_base(&self) -> Vec<String> {
         vec!["kubectl".into(), "--context".into(), self.context.clone()]
@@ -708,6 +726,177 @@ fn encode(s: &str) -> String {
 }
 
 /// Label selector string (`a=b,c=d`) from a workload's spec.
+/// Percent-encode a query value (selectors only need a few characters escaped).
+fn url_escape(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => c.to_string(),
+            c => c.to_string().bytes().map(|b| format!("%{b:02X}")).collect(),
+        })
+        .collect()
+}
+
+/// Facts about one object for the details pane.
+#[derive(Clone, Debug, Default)]
+pub struct Details {
+    pub facts: Vec<(String, String)>,
+    /// (type, status, reason and message)
+    pub conditions: Vec<(String, String, String)>,
+    /// (name, ready, restarts, state)
+    pub containers: Vec<(String, bool, i64, String)>,
+    /// (age, type, reason, message), newest first
+    pub events: Vec<(String, String, String, String)>,
+}
+
+impl Details {
+    pub fn from_json(kind: &str, obj: &Value, events: &Value) -> Self {
+        let mut d = Details::default();
+        let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let mut fact = |k: &str, v: String| {
+            if !v.is_empty() {
+                d.facts.push((k.to_string(), v));
+            }
+        };
+        let meta = &obj["metadata"];
+        if let Some(t) = meta["creationTimestamp"].as_str().and_then(parse_time) {
+            fact("Age", age_string(t));
+        }
+        if let Some(o) = meta["ownerReferences"].as_array().and_then(|o| o.first()) {
+            fact("Owner", format!("{}/{}", s(&o["kind"]), s(&o["name"])));
+        }
+        let (spec, status) = (&obj["spec"], &obj["status"]);
+        match kind {
+            "Pod" => {
+                fact("Node", s(&spec["nodeName"]));
+                fact("IP", s(&status["podIP"]));
+                fact("QoS", s(&status["qosClass"]));
+                let images: Vec<String> =
+                    spec["containers"].as_array().into_iter().flatten().map(|c| s(&c["image"])).collect();
+                fact("Images", images.join(", "));
+            }
+            "Node" => {
+                let info = &status["nodeInfo"];
+                fact("Kubelet", s(&info["kubeletVersion"]));
+                fact("OS", s(&info["osImage"]));
+                fact("Runtime", s(&info["containerRuntimeVersion"]));
+                let ip = status["addresses"].as_array().into_iter().flatten().find(|a| a["type"] == "InternalIP");
+                fact("IP", ip.map(|a| s(&a["address"])).unwrap_or_default());
+                if spec["unschedulable"].as_bool() == Some(true) {
+                    fact("Scheduling", "disabled (cordoned)".into());
+                }
+            }
+            "Deployment" | "StatefulSet" | "ReplicaSet" => {
+                let want = spec["replicas"].as_i64().unwrap_or(1);
+                let ready = status["readyReplicas"].as_i64().unwrap_or(0);
+                fact(
+                    "Replicas",
+                    format!("{ready}/{want} ready, {} updated", status["updatedReplicas"].as_i64().unwrap_or(0)),
+                );
+                fact("Strategy", s(&spec["strategy"]["type"]));
+                let images: Vec<String> = spec["template"]["spec"]["containers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| s(&c["image"]))
+                    .collect();
+                fact("Images", images.join(", "));
+            }
+            "DaemonSet" => {
+                fact(
+                    "Pods",
+                    format!(
+                        "{}/{} ready",
+                        status["numberReady"].as_i64().unwrap_or(0),
+                        status["desiredNumberScheduled"].as_i64().unwrap_or(0)
+                    ),
+                );
+            }
+            "Service" => {
+                fact("Type", s(&spec["type"]));
+                fact("ClusterIP", s(&spec["clusterIP"]));
+                let ports: Vec<String> = spec["ports"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|p| format!("{}→{}", p["port"], p["targetPort"].to_string().trim_matches('"')))
+                    .collect();
+                fact("Ports", ports.join(", "));
+                if let Some(sel) = selector_of(kind, obj) {
+                    fact("Selector", sel);
+                }
+            }
+            "CronJob" => {
+                fact("Schedule", s(&spec["schedule"]));
+                fact("Suspended", spec["suspend"].as_bool().unwrap_or(false).to_string());
+                fact("Last run", s(&status["lastScheduleTime"]));
+            }
+            "PersistentVolumeClaim" => {
+                fact("Phase", s(&status["phase"]));
+                fact("Volume", s(&spec["volumeName"]));
+                fact("Size", s(&status["capacity"]["storage"]));
+                fact("Class", s(&spec["storageClassName"]));
+            }
+            _ => {}
+        }
+        if let Some(labels) = meta["labels"].as_object() {
+            let l: Vec<String> =
+                labels.iter().take(4).map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default())).collect();
+            fact("Labels", l.join(" "));
+        }
+
+        for c in status["conditions"].as_array().into_iter().flatten() {
+            let why = [s(&c["reason"]), s(&c["message"])].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>();
+            d.conditions.push((s(&c["type"]), s(&c["status"]), why.join(": ")));
+        }
+        for c in status["containerStatuses"].as_array().into_iter().flatten() {
+            let st = &c["state"];
+            let state = if st["running"].is_object() {
+                "running".to_string()
+            } else if st["waiting"].is_object() {
+                format!("waiting: {}", s(&st["waiting"]["reason"]))
+            } else if st["terminated"].is_object() {
+                format!("terminated: {}", s(&st["terminated"]["reason"]))
+            } else {
+                "unknown".into()
+            };
+            d.containers.push((
+                s(&c["name"]),
+                c["ready"].as_bool().unwrap_or(false),
+                c["restartCount"].as_i64().unwrap_or(0),
+                state,
+            ));
+        }
+
+        let mut evs: Vec<(DateTime<Utc>, &Value)> = events["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                let t = ["lastTimestamp", "eventTime", "firstTimestamp"]
+                    .iter()
+                    .find_map(|k| e[*k].as_str().and_then(parse_time))
+                    .or_else(|| e["metadata"]["creationTimestamp"].as_str().and_then(parse_time))?;
+                Some((t, e))
+            })
+            .collect();
+        evs.sort_by_key(|e| std::cmp::Reverse(e.0));
+        for (t, e) in evs.into_iter().take(8) {
+            let count = e["count"].as_i64().filter(|c| *c > 1).map(|c| format!(" (x{c})")).unwrap_or_default();
+            d.events.push((
+                age_string(t),
+                s(&e["type"]),
+                s(&e["reason"]),
+                format!("{}{count}", s(&e["message"]).trim()),
+            ));
+        }
+        d
+    }
+}
+
+fn parse_time(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s).ok().map(|t| t.with_timezone(&Utc))
+}
+
 /// Lines fetched when a log view opens without a time window.
 pub const TAIL_LINES: i64 = 500;
 /// Pods streamed at most for one workload's logs.
@@ -877,6 +1066,40 @@ mod tests {
         assert_eq!(decoded_entry("user", b"admin"), "user: admin\n");
         assert_eq!(decoded_entry("cert", b"line1\nline2\n"), "cert: |\n  line1\n  line2\n");
         assert_eq!(decoded_entry("key", &[0xff, 0xfe, 0x00]), "key: <binary, 3 bytes>\n");
+    }
+
+    #[test]
+    fn pod_details() {
+        let pod = serde_json::json!({
+            "metadata": {"name": "web-1", "ownerReferences": [{"kind": "ReplicaSet", "name": "web-6c7"}]},
+            "spec": {"nodeName": "n1", "containers": [{"name": "app", "image": "nginx:1.27"}]},
+            "status": {
+                "podIP": "10.0.0.5",
+                "conditions": [{"type": "Ready", "status": "False", "reason": "ContainersNotReady"}],
+                "containerStatuses": [{"name": "app", "ready": false, "restartCount": 4,
+                    "state": {"waiting": {"reason": "CrashLoopBackOff"}}}]
+            }
+        });
+        let events = serde_json::json!({"items": [
+            {"type": "Normal", "reason": "Pulled", "message": "pulled", "lastTimestamp": "2026-01-01T00:00:00Z"},
+            {"type": "Warning", "reason": "BackOff", "message": "back-off", "count": 7, "lastTimestamp": "2026-01-02T00:00:00Z"}
+        ]});
+        let d = Details::from_json("Pod", &pod, &events);
+        assert!(d.facts.contains(&("Owner".into(), "ReplicaSet/web-6c7".into())));
+        assert!(d.facts.contains(&("Images".into(), "nginx:1.27".into())));
+        assert_eq!(d.conditions[0], ("Ready".into(), "False".into(), "ContainersNotReady".into()));
+        assert_eq!(d.containers[0], ("app".into(), false, 4, "waiting: CrashLoopBackOff".into()));
+        // Newest first, repeat count shown.
+        assert_eq!(d.events[0].2, "BackOff");
+        assert_eq!(d.events[0].3, "back-off (x7)");
+    }
+
+    #[test]
+    fn escapes_selectors() {
+        assert_eq!(
+            url_escape("involvedObject.name=a,involvedObject.kind=Pod"),
+            "involvedObject.name%3Da%2CinvolvedObject.kind%3DPod"
+        );
     }
 
     #[test]

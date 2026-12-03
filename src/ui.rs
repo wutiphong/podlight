@@ -12,7 +12,8 @@ use ratatui::{
 
 use crate::{
     app::{
-        App, Level, MetricsView, Mode, OverviewView, Source, TableView, TextKind, TextView, View, restartable, scalable,
+        App, DetailsPane, Level, MetricsView, Mode, OverviewView, Source, TableView, TextKind, TextView, View,
+        restartable, scalable,
     },
     cost::CostReport,
     doctor::{self, Report, Severity},
@@ -37,7 +38,11 @@ const LOGO_LETTERS: [[&str; 6]; 8] = [
     [" _   ", "| |_ ", "| __|", "| |_ ", " \\__|", "     "],
 ];
 
+/// Narrower than this, the details pane is not shown.
+const DETAILS_MIN_WIDTH: u16 = 120;
+
 pub fn draw(f: &mut Frame, app: &mut App) {
+    app.details_visible = false;
     let prompt = matches!(app.mode, Mode::Command(_) | Mode::Filter | Mode::Input { .. });
     let [header, prompt_area, main, footer] = Layout::vertical([
         Constraint::Length(8),
@@ -68,6 +73,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     let [top, rest] = Layout::vertical([Constraint::Length(h), Constraint::Fill(1)]).areas(main);
                     draw_doctor_summary(f, r, t.min_level, top);
                     draw_table(f, t, rest);
+                }
+                _ if app.show_details && main.width >= DETAILS_MIN_WIDTH && matches!(t.source, Source::List(_)) => {
+                    app.details_visible = true;
+                    let w = (main.width * 2 / 5).clamp(44, 72);
+                    let [left, right] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(w)]).areas(main);
+                    draw_table(f, t, left);
+                    draw_details(f, app.details.as_ref(), &app.metrics, app.last_report.as_ref(), right);
                 }
                 _ => draw_table(f, t, main),
             },
@@ -161,7 +173,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                     "Secret" => h.push(("x", "decode")),
                     _ => {}
                 }
-                h.push(("space", "mark"));
+                h.extend([("space", "mark"), ("i", "details")]);
                 if kind == "Pod" || kind == "Service" {
                     h.push(("F", "port-fwd"));
                 }
@@ -499,6 +511,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 ("N / A / w", "sort by name / age, toggle wide columns"),
                 ("C / M", "sort by CPU / memory (pods, nodes)"),
                 ("m", "CPU/MEM charts for the pod or node"),
+                ("i", "show or hide the details pane (wide terminals)"),
                 ("ctrl-r", "refresh now"),
             ],
         ),
@@ -1080,4 +1093,133 @@ fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView
         .block(block)
         .row_highlight_style(Style::new().bg(ACCENT).fg(Color::Black).add_modifier(Modifier::BOLD));
     f.render_stateful_widget(table, problems_area, &mut o.state);
+}
+
+/// The pane beside a list: facts, usage, conditions, containers, findings and events
+/// for the selected object.
+fn draw_details(f: &mut Frame, d: Option<&DetailsPane>, m: &Metrics, report: Option<&Report>, area: Rect) {
+    let hint = || Line::from(" i hide ").fg(Color::DarkGray);
+    let Some(d) = d else {
+        return f.render_widget(card("Details").title_bottom(hint()), area);
+    };
+    let (kind, ns, name) = &d.key;
+    let block = card(&format!("{kind} {name}")).title_bottom(hint());
+    let data = match &d.data {
+        None => return f.render_widget(Paragraph::new(" Loading...").fg(Color::DarkGray).block(block), area),
+        Some(Err(e)) => {
+            let p = Paragraph::new(format!(" {e}")).fg(Color::Red).wrap(Wrap { trim: true }).block(block);
+            return f.render_widget(p, area);
+        }
+        Some(Ok(data)) => data,
+    };
+    let width = area.width.saturating_sub(2) as usize;
+    let head = |t: &str| Line::styled(format!(" {t}"), Style::new().fg(ACCENT).bold());
+    let mut lines: Vec<Line> = Vec::new();
+    for (k, v) in &data.facts {
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {k:<10} "), Style::new().fg(LABEL).bold()),
+            Span::raw(v.clone()),
+        ]));
+    }
+
+    // Live usage, for pods and nodes with metrics history.
+    let key = match kind.as_str() {
+        "Pod" => ns.clone().map(|ns| MetricKey::Pod(ns, name.clone())),
+        "Node" => Some(MetricKey::Node(name.clone())),
+        _ => None,
+    };
+    if let Some(samples) = key.as_ref().and_then(|k| m.samples(k)).filter(|s| !s.is_empty()) {
+        lines.push(Line::raw(""));
+        lines.push(head("Usage (last 15m)"));
+        let spark_w = width.saturating_sub(16).max(8);
+        let cpu: Vec<f64> = samples.iter().map(|s| s.usage.cpu).collect();
+        let mem: Vec<f64> = samples.iter().map(|s| s.usage.mem).collect();
+        for (label, vals, now) in [
+            ("CPU", &cpu, fmt_cpu(cpu.last().copied().unwrap_or(0.0))),
+            ("MEM", &mem, fmt_mem(mem.last().copied().unwrap_or(0.0))),
+        ] {
+            let max = vals.iter().copied().fold(0.0, f64::max);
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {label:<4}"), Style::new().fg(LABEL).bold()),
+                Span::styled(format!("{now:>8} "), Style::new().bold()),
+                Span::styled(sparkline(vals, max, spark_w), Style::new().fg(ACCENT)),
+            ]));
+        }
+    }
+
+    if !data.containers.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(head("Containers"));
+        for (c, ready, restarts, state) in &data.containers {
+            let color = if *ready { Color::Green } else { Color::Red };
+            let restarts = if *restarts > 0 { format!("  {restarts} restarts") } else { String::new() };
+            lines.push(Line::from(vec![
+                Span::styled(if *ready { " ● " } else { " ○ " }, Style::new().fg(color)),
+                Span::raw(c.clone()),
+                Span::styled(format!("  {state}{restarts}"), Style::new().fg(Color::Gray)),
+            ]));
+        }
+    }
+
+    if !data.conditions.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(head("Conditions"));
+        let tw = data.conditions.iter().map(|c| c.0.len()).max().unwrap_or(0);
+        for (t, status, why) in &data.conditions {
+            // "True" is healthy for most conditions, but not for the node pressure ones.
+            let bad_when_true = t.ends_with("Pressure") || t == "NetworkUnavailable";
+            let ok = (status == "True") != bad_when_true;
+            let color = if ok { Color::Green } else { Color::Red };
+            let mut spans = vec![Span::styled(format!(" {t:<tw$} {status:<6}"), Style::new().fg(color))];
+            // The reason only: messages are long and the describe view has them.
+            let reason = why.split(':').next().unwrap_or_default();
+            if !ok && !reason.is_empty() {
+                spans.push(Span::styled(reason.to_string(), Style::new().fg(Color::Gray)));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(head("Events"));
+    if data.events.is_empty() {
+        lines.push(Line::styled(" none recently", Style::new().fg(Color::DarkGray)));
+    }
+    for (age, ty, reason, msg) in &data.events {
+        let color = if ty == "Warning" { Color::Yellow } else { Color::Gray };
+        // About two lines per event; describe has the full text.
+        let limit = (width * 2).saturating_sub(age.len() + reason.len() + 4);
+        let msg = if msg.chars().count() > limit {
+            format!("{}…", msg.chars().take(limit.saturating_sub(1)).collect::<String>())
+        } else {
+            msg.clone()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {age:>4} "), Style::new().fg(Color::DarkGray)),
+            Span::styled(format!("{reason} "), Style::new().fg(color).bold()),
+            Span::raw(msg),
+        ]));
+    }
+
+    let findings: Vec<_> = report
+        .into_iter()
+        .flat_map(|r| &r.findings)
+        .filter(|x| x.severity >= Severity::Warn)
+        .filter(|x| x.kind == kind && x.name == *name && (x.namespace == *ns || kind == "Node"))
+        .collect();
+    if !findings.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(head("Doctor"));
+        for x in findings {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {:<5} ", x.severity.label()),
+                    Style::new().fg(severity_color(x.severity)).bold(),
+                ),
+                Span::raw(x.message.clone()),
+            ]));
+        }
+    }
+
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
 }

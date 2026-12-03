@@ -171,6 +171,7 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, rx: &mut mpsc::Unbou
                 return Ok(());
             }
             app.sync_metrics_scope();
+            app.sync_details();
         }
         drop(events);
 

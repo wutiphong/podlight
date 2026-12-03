@@ -38,6 +38,10 @@ pub enum Msg {
         doctor: Box<Report>,
         cost: Box<CostReport>,
     },
+    Details {
+        key: DetailsKey,
+        result: Result<Box<k8s::Details>, String>,
+    },
     Discovered(Result<Vec<Resource>, String>),
     Version(String),
     Table {
@@ -340,6 +344,20 @@ pub enum View {
     Help,
 }
 
+/// The object the details pane is about: (kind, namespace, name).
+pub type DetailsKey = (String, Option<String>, String);
+
+/// How often the details pane refetches the object it shows.
+const DETAILS_REFRESH: Duration = Duration::from_secs(5);
+
+/// The details pane's content for the selected row.
+pub struct DetailsPane {
+    pub key: DetailsKey,
+    pub data: Option<Result<Box<k8s::Details>, String>>,
+    fetched: Instant,
+    task: Option<AbortHandle>,
+}
+
 /// How often the overview rescans on its own.
 const OVERVIEW_REFRESH: Duration = Duration::from_secs(60);
 
@@ -510,6 +528,13 @@ pub struct App {
     pub external: Option<Vec<String>>,
     pub should_quit: bool,
     pub port_forwards: Vec<PortForward>,
+    /// Details pane beside list tables: toggled with `i`; shown only when the
+    /// terminal is wide enough, which the renderer reports in `details_visible`.
+    pub show_details: bool,
+    pub details_visible: bool,
+    pub details: Option<DetailsPane>,
+    /// The latest doctor scan, used to show findings in the details pane.
+    pub last_report: Option<Report>,
     /// Rates used by the cost view.
     pub prices: Prices,
     pub metrics: Metrics,
@@ -533,6 +558,10 @@ impl App {
             external: None,
             should_quit: false,
             port_forwards: Vec::new(),
+            show_details: true,
+            details_visible: false,
+            details: None,
+            last_report: None,
             prices: Prices::from_env(),
             metrics: Metrics::default(),
             metrics_task: None,
@@ -968,12 +997,20 @@ impl App {
                 {
                     o.inflight = false;
                     o.loaded_at = Some(Instant::now());
+                    self.last_report = Some((*doctor).clone());
                     o.doctor = Some(*doctor);
                     o.cost = Some(*cost);
                     let n = o.problems().len();
                     if o.state.selected().is_none_or(|s| s >= n) {
                         o.state.select(Some(0));
                     }
+                }
+            }
+            Msg::Details { key, result } => {
+                if let Some(d) = self.details.as_mut().filter(|d| d.key == key) {
+                    d.data = Some(result);
+                    d.fetched = Instant::now();
+                    d.task = None;
                 }
             }
             Msg::Cost { id, report } => {
@@ -989,6 +1026,7 @@ impl App {
                 }
             }
             Msg::Doctor { id, report } => {
+                self.last_report = Some((*report).clone());
                 if let Some(t) = self.find_table(id) {
                     let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
                     t.inflight = false;
@@ -1219,6 +1257,7 @@ impl App {
                                 a.push((KeyCode::Char('d'), ctrl, "ctrl-d", format!("Delete {what}")));
                             }
                         }
+                        a.push(k('i', "i", "Show or hide the details pane"));
                         a.push(k('0', "0", "Show all namespaces"));
                         a.push(k('w', "w", "Toggle wide columns"));
                         a.push(k('N', "N", "Sort by name"));
@@ -1632,6 +1671,12 @@ impl App {
                 }
             }
             KeyCode::Char('0') => self.set_namespace(None),
+            KeyCode::Char('i') if matches!(t.source, Source::List(_)) => {
+                self.show_details = !self.show_details;
+                if !self.details_visible && self.show_details {
+                    self.flash(Level::Info, "Details pane needs a wider terminal (120+ columns)");
+                }
+            }
             _ => self.on_row_key(key),
         }
     }
@@ -1985,6 +2030,48 @@ impl App {
                 _ => PodScope::None,
             },
             _ => PodScope::None,
+        }
+    }
+
+    /// Fetch details for the selected row when it changed or went stale; call after each update.
+    pub fn sync_details(&mut self) {
+        let want = match self.views.last() {
+            Some(View::Table(t)) if self.show_details && self.details_visible => match &t.source {
+                Source::List(q) => t.selected().map(|r| {
+                    let ns = r.namespace.clone().or_else(|| q.namespace.clone()).filter(|_| q.resource.namespaced);
+                    ((q.resource.kind.clone(), ns, r.name.clone()), q.resource.clone())
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((key, res)) = want else { return };
+        let stale = match &self.details {
+            Some(d) if d.key == key => d.task.is_none() && d.fetched.elapsed() > DETAILS_REFRESH,
+            _ => true,
+        };
+        if !stale {
+            return;
+        }
+        let k = self.kube.clone();
+        let k2 = key.clone();
+        let task = self.spawn(async move {
+            let (_, ns, name) = &k2;
+            let result = k.details(&res, ns.as_deref(), name).await.map(Box::new).map_err(|e| e.to_string());
+            Msg::Details { key: k2, result }
+        });
+        match &mut self.details {
+            Some(d) if d.key == key => {
+                if let Some(old) = d.task.replace(task) {
+                    old.abort();
+                }
+            }
+            _ => {
+                if let Some(old) = self.details.take().and_then(|d| d.task) {
+                    old.abort();
+                }
+                self.details = Some(DetailsPane { key, data: None, fetched: Instant::now(), task: Some(task) });
+            }
         }
     }
 
