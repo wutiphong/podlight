@@ -416,8 +416,55 @@ pub enum Mode {
     Normal,
     Command(String),
     Filter,
-    Confirm { message: String, action: Action },
-    Input { prompt: String, buf: String, action: Action },
+    Confirm {
+        message: String,
+        action: Action,
+    },
+    Input {
+        prompt: String,
+        buf: String,
+        action: Action,
+    },
+    /// The action menu / command palette (ctrl-p).
+    Palette {
+        query: String,
+        selected: usize,
+    },
+}
+
+/// One entry of the command palette.
+pub struct PaletteItem {
+    pub label: String,
+    /// The shortcut (or command) that does the same thing, shown so it can be learned.
+    pub keys: String,
+    pub run: PaletteRun,
+}
+
+pub enum PaletteRun {
+    /// Replay a key in the current view, so the palette behaves exactly like the shortcut.
+    Key(KeyCode, KeyModifiers),
+    /// Run a `:` command.
+    Command(String),
+}
+
+/// Rank `label` against a palette query: substring matches first (earlier is
+/// better), then in-order character matches (tighter is better).
+fn fuzzy_score(label: &str, query: &str) -> Option<i64> {
+    let (l, q) = (label.to_lowercase(), query.to_lowercase());
+    if q.is_empty() {
+        return Some(0);
+    }
+    if let Some(pos) = l.find(&q) {
+        return Some(10_000 - pos as i64);
+    }
+    let mut chars = l.char_indices();
+    let (mut first, mut last) = (None, 0);
+    for qc in q.chars() {
+        let (i, _) = chars.find(|&(_, c)| c == qc)?;
+        first.get_or_insert(i);
+        last = i;
+    }
+    Some(1_000 - (last - first.unwrap_or(0)) as i64)
 }
 
 pub struct App {
@@ -939,8 +986,231 @@ impl App {
                     self.mode = Mode::Input { prompt, buf, action };
                 }
             },
+            Mode::Palette { mut query, mut selected } => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let n = self.palette_items(&query).len();
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Enter => {
+                        if let Some(item) = self.palette_items(&query).into_iter().nth(selected) {
+                            self.run_palette(item.run);
+                        }
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1).min(n.saturating_sub(1)),
+                    KeyCode::Char('n' | 'j') if ctrl => selected = (selected + 1).min(n.saturating_sub(1)),
+                    KeyCode::Up | KeyCode::BackTab => selected = selected.saturating_sub(1),
+                    KeyCode::Char('p' | 'k') if ctrl => selected = selected.saturating_sub(1),
+                    KeyCode::Backspace => {
+                        query.pop();
+                        selected = 0;
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        query.push(c);
+                        selected = 0;
+                    }
+                    _ => {}
+                }
+                self.mode = Mode::Palette { query, selected };
+            }
             Mode::Normal => self.on_normal_key(key),
         }
+    }
+
+    /// Palette entries matching `query`: actions for the current view first, then commands.
+    pub fn palette_items(&self, query: &str) -> Vec<PaletteItem> {
+        let mut items: Vec<PaletteItem> = self
+            .context_actions()
+            .into_iter()
+            .map(|(code, mods, keys, label)| PaletteItem { label, keys: keys.into(), run: PaletteRun::Key(code, mods) })
+            .collect();
+        let cmd = |label: &str, cmd: &str| PaletteItem {
+            label: label.into(),
+            keys: format!(":{cmd}"),
+            run: PaletteRun::Command(cmd.into()),
+        };
+        items.extend([
+            cmd("Doctor: scan this namespace for problems", "doctor"),
+            cmd("Doctor: scan all namespaces", "doctor all"),
+            cmd("Cost: monthly estimate for this namespace", "cost"),
+            cmd("Cost: monthly estimate by namespace", "cost all"),
+            cmd("Cluster CPU/MEM charts", "top"),
+            cmd("Contexts: list and switch", "ctx"),
+            cmd("Port-forwards: list and stop", "pf"),
+            cmd("Help", "help"),
+            cmd("Quit", "quit"),
+        ]);
+        let mut res: Vec<&Resource> = self.resources.iter().collect();
+        // One entry per kind (the first discovered group wins), listed by plural name.
+        res.sort_by(|a, b| a.kind.cmp(&b.kind));
+        res.dedup_by(|a, b| a.kind == b.kind);
+        res.sort_by(|a, b| a.plural.cmp(&b.plural));
+        for r in res {
+            let short = r.short_names.first().cloned().unwrap_or_else(|| r.plural.clone());
+            items.push(cmd(&format!("Open {}", r.plural), &short));
+        }
+        if query.is_empty() {
+            return items;
+        }
+        let mut scored: Vec<(i64, usize, PaletteItem)> = items
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, it)| fuzzy_score(&it.label, query).map(|s| (s, i, it)))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, it)| it).collect()
+    }
+
+    fn run_palette(&mut self, run: PaletteRun) {
+        match run {
+            PaletteRun::Key(code, mods) => self.on_normal_key(KeyEvent::new(code, mods)),
+            PaletteRun::Command(c) => self.exec_command(&c),
+        }
+    }
+
+    /// What can be done in the current view, as (key, modifiers, key label, description).
+    /// Mirrors the key handlers, so the palette never offers something a key would refuse.
+    fn context_actions(&self) -> Vec<(KeyCode, KeyModifiers, &'static str, String)> {
+        let none = KeyModifiers::NONE;
+        let ctrl = KeyModifiers::CONTROL;
+        let k = |c: char, keys: &'static str, d: &str| (KeyCode::Char(c), none, keys, d.to_string());
+        let mut a = Vec::new();
+        match self.views.last() {
+            Some(View::Table(t)) => {
+                let sel = t.selected().map(|r| r.name.clone()).unwrap_or_default();
+                match &t.source {
+                    Source::List(q) => {
+                        let kind = q.resource.kind.as_str();
+                        if t.selected().is_some() {
+                            let enter = match kind {
+                                "Namespace" | "Node" => "Show pods of",
+                                "Pod" => "Show containers of",
+                                k if k8s::has_pod_selector(k) => "Show pods of",
+                                _ => "Show YAML of",
+                            };
+                            a.push((KeyCode::Enter, none, "enter", format!("{enter} {kind} {sel}")));
+                            a.push(k('d', "d", &format!("Describe {kind} {sel}")));
+                            a.push(k('y', "y", &format!("YAML of {kind} {sel}")));
+                            a.push(k('e', "e", &format!("Edit {kind} {sel}")));
+                            if kind == "Pod" {
+                                a.push(k('l', "l", "Logs"));
+                                a.push(k('p', "p", "Previous logs"));
+                                a.push(k('a', "a", "Logs of every container"));
+                                a.push(k('s', "s", "Shell into the pod"));
+                                a.push(k('F', "F", "Port-forward"));
+                                a.push(k('m', "m", "CPU/MEM charts"));
+                            } else if k8s::has_pod_selector(kind) {
+                                a.push(k('l', "l", &format!("Logs of every pod of {sel}")));
+                                a.push(k('p', "p", "Previous logs of every pod"));
+                            }
+                            if kind == "Service" {
+                                a.push(k('F', "F", "Port-forward"));
+                            }
+                            if scalable(kind) {
+                                a.push(k('s', "s", &format!("Scale {sel}")));
+                            }
+                            if restartable(kind) {
+                                a.push(k('r', "r", &format!("Restart {sel} (rollout)")));
+                            }
+                            match kind {
+                                "Node" => {
+                                    a.push(k('m', "m", "CPU/MEM charts"));
+                                    a.push(k('c', "c", "Cordon (stop scheduling)"));
+                                    a.push(k('u', "u", "Uncordon"));
+                                    a.push(k('r', "r", "Drain (cordon and evict pods)"));
+                                }
+                                "CronJob" => {
+                                    a.push(k('t', "t", "Run the CronJob now"));
+                                    a.push(k('s', "s", "Suspend or resume the schedule"));
+                                }
+                                "Secret" => a.push(k('x', "x", "Show decoded values")),
+                                _ => {}
+                            }
+                            a.push(k(' ', "space", "Mark or unmark the row"));
+                            if q.resource.can("delete") {
+                                let what = if t.marked.is_empty() {
+                                    format!("{kind} {sel}")
+                                } else {
+                                    format!("{} marked rows", t.marked.len())
+                                };
+                                a.push((KeyCode::Char('d'), ctrl, "ctrl-d", format!("Delete {what}")));
+                            }
+                        }
+                        a.push(k('0', "0", "Show all namespaces"));
+                        a.push(k('w', "w", "Toggle wide columns"));
+                        a.push(k('N', "N", "Sort by name"));
+                        a.push(k('A', "A", "Sort by age"));
+                        if matches!(kind, "Pod" | "Node") {
+                            a.push(k('C', "C", "Sort by CPU"));
+                            a.push(k('M', "M", "Sort by memory"));
+                        }
+                    }
+                    Source::Containers { .. } if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", format!("Logs of {sel}")));
+                        a.push(k('p', "p", "Previous logs"));
+                        a.push(k('a', "a", "Logs of every container"));
+                        a.push(k('s', "s", &format!("Shell into {sel}")));
+                        a.push(k('F', "F", "Port-forward"));
+                        a.push(k('d', "d", "Describe the pod"));
+                        a.push(k('y', "y", "YAML of the pod"));
+                    }
+                    Source::Contexts if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", format!("Switch to {sel}")));
+                    }
+                    Source::PortForwards if t.selected().is_some() => {
+                        a.push((KeyCode::Char('d'), ctrl, "ctrl-d", "Stop this port-forward".into()));
+                    }
+                    Source::Doctor { .. } => {
+                        if t.selected().is_some() {
+                            a.push((KeyCode::Enter, none, "enter", format!("Describe {sel}")));
+                            a.push(k('y', "y", &format!("YAML of {sel}")));
+                        }
+                        a.push(k('v', "v", "Change the lowest level shown"));
+                    }
+                    Source::Cost { by_namespace, .. } => {
+                        if t.selected().is_some() {
+                            let open = if *by_namespace { "Break down" } else { "Describe" };
+                            a.push((KeyCode::Enter, none, "enter", format!("{open} {sel}")));
+                        }
+                        a.push(k('b', "b", "Group by namespace or workload"));
+                        a.push(k('C', "C", "Sort by cost"));
+                        a.push(k('M', "M", "Sort by idle cost"));
+                    }
+                    _ => {}
+                }
+                a.push((KeyCode::Char('/'), none, "/", "Filter rows".into()));
+                a.push((KeyCode::Char('r'), ctrl, "ctrl-r", "Refresh now".into()));
+            }
+            Some(View::Text(t)) => {
+                a.push((KeyCode::Char('/'), none, "/", "Search".into()));
+                a.push(k('w', "w", "Wrap lines"));
+                if t.kind == TextKind::Logs {
+                    a.push(k('f', "f", "Follow new lines"));
+                    a.push(k('t', "t", "Show or hide timestamps"));
+                    a.push(k('0', "0", "Last 500 lines"));
+                    for (c, d) in [
+                        ('1', "1 minute"),
+                        ('2', "5 minutes"),
+                        ('3', "15 minutes"),
+                        ('4', "30 minutes"),
+                        ('5', "1 hour"),
+                    ] {
+                        a.push((
+                            KeyCode::Char(c),
+                            none,
+                            ["1", "2", "3", "4", "5"][(c as u8 - b'1') as usize],
+                            format!("Logs from the last {d}"),
+                        ));
+                    }
+                }
+                a.push((KeyCode::Char('s'), ctrl, "ctrl-s", "Save to a file".into()));
+            }
+            _ => {}
+        }
+        if self.views.len() > 1 {
+            a.push((KeyCode::Esc, none, "esc", "Go back".into()));
+        }
+        a
     }
 
     pub fn command_suggestion(&self, input: &str) -> Option<String> {
@@ -1074,6 +1344,9 @@ impl App {
     fn on_normal_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char(':') => return self.mode = Mode::Command(String::new()),
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return self.mode = Mode::Palette { query: String::new(), selected: 0 };
+            }
             KeyCode::Char('?') => {
                 if matches!(self.views.last(), Some(View::Help)) {
                     self.views.pop();
@@ -1787,5 +2060,18 @@ mod tests {
         assert_eq!(describe_targets("Deployment", &two), "2 Deployments");
         assert_eq!(fmt_window(300), "5m");
         assert_eq!(fmt_window(3600), "1h");
+    }
+
+    #[test]
+    fn palette_ranking() {
+        // Substring beats scattered letters; earlier substring beats later.
+        let sub = fuzzy_score("Restart web", "rest").unwrap();
+        let scattered = fuzzy_score("Reset all", "rsal").unwrap();
+        assert!(sub > scattered);
+        assert!(fuzzy_score("Logs", "lo").unwrap() > fuzzy_score("Show logs", "lo").unwrap());
+        assert_eq!(fuzzy_score("Delete pod", "xyz"), None);
+        // Order matters for scattered matches.
+        assert!(fuzzy_score("Open deployments", "odp").is_some());
+        assert_eq!(fuzzy_score("Open deployments", "spo"), None);
     }
 }

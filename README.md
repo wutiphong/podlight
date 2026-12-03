@@ -11,6 +11,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 ## Features
 
 **Browsing**
+- `ctrl-p` opens the action menu: everything you can do with the selected row, then every command and resource. Type to search; each entry shows its shortcut so you can learn it.
 - Lists any resource the cluster serves, CRDs included. It uses the API server's Table format, so columns match `kubectl get`.
 - Resources are found through API discovery, so short names work: `:po`, `:deploy`, `:svc`, `:ns`, `:no`, `:cm`.
 - Refreshes every 2 seconds and keeps your selection.
@@ -56,6 +57,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 
 | Key | Action |
 | --- | --- |
+| `ctrl-p` | action menu and command palette (type to search, enter runs) |
 | `:pods`, `:deploy kube-system`, `:svc all` | open a resource (with an optional namespace) |
 | `:ctx` / `:ctx NAME` | list or switch contexts |
 | `:pf` | list active port-forwards (`ctrl-d` stops one) |

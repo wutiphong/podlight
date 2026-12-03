@@ -82,6 +82,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if let Mode::Confirm { message, .. } = &app.mode {
         draw_confirm(f, message);
     }
+    if let Mode::Palette { query, selected } = &app.mode {
+        draw_palette(f, app, query, *selected, main);
+    }
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
@@ -132,7 +135,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
-    let mut h = vec![(":", "command"), ("/", "filter"), ("?", "help")];
+    let mut h = vec![("ctrl-p", "actions"), (":", "command"), ("/", "filter"), ("?", "help")];
     match app.views.last() {
         Some(View::Table(t)) => match &t.source {
             Source::List(q) => {
@@ -469,6 +472,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 (":top", "cluster CPU/MEM charts (metrics-server)"),
                 (":doctor [ns|all]", "scan for problems and grade the cluster"),
                 (":cost [ns|all]", "monthly cost estimate (b: by namespace/workload)"),
+                ("ctrl-p", "action menu: what you can do here, and every command (type to search)"),
                 (":q, ctrl-c", "quit"),
                 ("/", "filter rows / search text"),
                 ("esc", "clear filter, go back"),
@@ -842,4 +846,57 @@ fn draw_cost_summary(f: &mut Frame, r: &CostReport, by_ns: bool, area: Rect) {
         Style::new().fg(Color::DarkGray),
     );
     f.render_widget(Paragraph::new(vec![Line::from(first), second]).block(block), area);
+}
+
+/// The action menu: a search box over the current view's actions and all commands.
+fn draw_palette(f: &mut Frame, app: &App, query: &str, selected: usize, area: Rect) {
+    let items = app.palette_items(query);
+    let w = area.width.saturating_sub(4).min(76);
+    let list_h = (items.len() as u16).clamp(1, area.height.saturating_sub(5).max(3));
+    let r = centered(area, w, list_h + 4);
+    f.render_widget(Clear, r);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Line::from(" Actions ").alignment(Alignment::Center).bold())
+        .title_bottom(Line::from(" ↑↓ move · enter run · esc close ").alignment(Alignment::Center).fg(Color::DarkGray));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let [input, sep, list] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
+    let input_line = Line::from(vec![
+        Span::styled(" > ", Style::new().fg(ACCENT).bold()),
+        Span::raw(query.to_string()),
+        Span::styled("█", Style::new().fg(Color::Gray)),
+        if query.is_empty() {
+            Span::styled(" type to search actions and commands", Style::new().fg(Color::DarkGray))
+        } else {
+            Span::raw("")
+        },
+    ]);
+    f.render_widget(Paragraph::new(input_line), input);
+    f.render_widget(Paragraph::new("─".repeat(sep.width as usize)).fg(Color::DarkGray), sep);
+    if items.is_empty() {
+        return f.render_widget(Paragraph::new(" No matching action").fg(Color::DarkGray), list);
+    }
+    let height = list.height as usize;
+    let first = selected.saturating_sub(height.saturating_sub(1));
+    let width = list.width as usize;
+    let lines: Vec<Line> = items
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(height)
+        .map(|(i, it)| {
+            let keys = format!("{} ", it.keys);
+            let label: String = it.label.chars().take(width.saturating_sub(keys.len() + 2)).collect();
+            let pad = width.saturating_sub(label.chars().count() + keys.chars().count() + 1);
+            let line = Line::from(vec![
+                Span::raw(format!(" {label}{}", " ".repeat(pad))),
+                Span::styled(keys, Style::new().fg(KEY).bold()),
+            ]);
+            if i == selected { line.style(Style::new().bg(ACCENT).fg(Color::Black).bold()) } else { line }
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), list);
 }
