@@ -4,6 +4,7 @@ mod doctor;
 mod helm;
 mod k8s;
 mod metrics;
+mod relations;
 mod ui;
 
 use std::{io::stdout, time::Duration};

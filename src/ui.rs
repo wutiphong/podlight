@@ -176,7 +176,13 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                     "Secret" => h.push(("x", "decode")),
                     _ => {}
                 }
-                h.extend([("space", "mark"), ("i", "details")]);
+                if crate::relations::xrayable(kind) {
+                    h.push(("X", "xray"));
+                }
+                if crate::relations::has_users(kind) {
+                    h.push(("U", "used by"));
+                }
+                h.extend([("o", "owner"), ("space", "mark"), ("i", "details")]);
                 if kind == "Pod" || kind == "Service" {
                     h.push(("F", "port-fwd"));
                 }
@@ -196,6 +202,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             Source::Helm { .. } => {
                 h.extend([("enter", "history"), ("v", "values"), ("m", "manifest"), ("r", "rollback")]);
                 h.extend([("ctrl-d", "uninstall"), ("ctrl-r", "refresh"), ("esc", "back")]);
+            }
+            Source::UsedBy { .. } => {
+                h.extend([("enter", "containers"), ("l", "logs"), ("d", "describe"), ("esc", "back")])
             }
             Source::HelmHistory { .. } => {
                 h.extend([("enter/v", "values"), ("m", "manifest"), ("r", "rollback to"), ("esc", "back")]);
@@ -539,6 +548,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 ("t / s", "cronjob: run now / suspend or resume"),
                 ("c / u / r", "node: cordon / uncordon / drain"),
                 ("x", "secret: show decoded values"),
+                ("o / X / U", "jump to owner / xray tree / pods using a cm, secret, pvc, sa"),
             ],
         ),
         (

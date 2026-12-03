@@ -19,6 +19,7 @@ use crate::{
     helm,
     k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot, fmt_cpu, fmt_mem, pct},
+    relations,
 };
 
 const MAX_LOG_LINES: usize = 10_000;
@@ -62,6 +63,12 @@ pub enum Msg {
         error: Option<String>,
     },
     PushList(ListQuery),
+    /// Open a list showing just this object (e.g. the owner of another).
+    JumpTo {
+        kind: String,
+        ns: Option<String>,
+        name: String,
+    },
     /// Ask the user for a value, then run `action` with it.
     Prompt {
         prompt: String,
@@ -114,6 +121,12 @@ pub enum Source {
     /// The stored revisions of one Helm release.
     HelmHistory {
         ns: String,
+        name: String,
+    },
+    /// Pods that use a ConfigMap, Secret, PVC or ServiceAccount.
+    UsedBy {
+        ns: String,
+        kind: String,
         name: String,
     },
 }
@@ -192,6 +205,7 @@ impl TableView {
             }
             Source::Helm { namespace } => format!("Helm({})", namespace.as_deref().unwrap_or("all")),
             Source::HelmHistory { ns, name } => format!("History({ns}/{name})"),
+            Source::UsedBy { ns, kind, name } => format!("UsedBy({kind} {ns}/{name})"),
         }
     }
 
@@ -205,6 +219,7 @@ impl TableView {
             Source::Cost { .. } => "cost".into(),
             Source::Helm { .. } => "helm".into(),
             Source::HelmHistory { .. } => "history".into(),
+            Source::UsedBy { .. } => "used-by".into(),
         }
     }
 
@@ -843,6 +858,14 @@ impl App {
                     Msg::Table { id, result: result.map_err(|e| e.to_string()) }
                 });
             }
+            Source::UsedBy { ns, kind, name } => {
+                t.inflight = true;
+                let (ns, kind, name) = (ns.clone(), kind.clone(), name.clone());
+                self.spawn(async move {
+                    let result = relations::used_by(&kube, &ns, &kind, &name).await.map_err(|e| e.to_string());
+                    Msg::Table { id, result }
+                });
+            }
             Source::HelmHistory { ns, name } => {
                 t.inflight = true;
                 let (ns, name) = (ns.clone(), name.clone());
@@ -1044,6 +1067,19 @@ impl App {
                 }
             }
             Msg::PushList(q) => self.push_table(Source::List(q)),
+            Msg::JumpTo { kind, ns, name } => match self.find_resource(&kind) {
+                Some(resource) => {
+                    let namespace = if resource.namespaced { ns } else { None };
+                    let q = ListQuery {
+                        resource,
+                        namespace,
+                        label_selector: None,
+                        field_selector: Some(format!("metadata.name={name}")),
+                    };
+                    self.push_table(Source::List(q));
+                }
+                None => self.flash(Level::Warn, format!("Owner is a {kind} {name}, which this cluster does not list")),
+            },
             Msg::Prompt { prompt, initial, action } => {
                 // Don't clobber something the user is typing or confirming.
                 if matches!(self.mode, Mode::Normal) {
@@ -1343,6 +1379,13 @@ impl App {
                                 "Secret" => a.push(k('x', "x", "Show decoded values")),
                                 _ => {}
                             }
+                            a.push(k('o', "o", "Jump to the owner"));
+                            if relations::xrayable(kind) {
+                                a.push(k('X', "X", "Xray: tree of pods, containers, configs, services"));
+                            }
+                            if relations::has_users(kind) {
+                                a.push(k('U', "U", "Pods that use it"));
+                            }
                             a.push(k(' ', "space", "Mark or unmark the row"));
                             if q.resource.can("delete") {
                                 let what = if t.marked.is_empty() {
@@ -1384,6 +1427,12 @@ impl App {
                         a.push(k('m', "m", "Rendered manifest"));
                         a.push(k('r', "r", "Roll back to the previous revision (helm)"));
                         a.push((KeyCode::Char('d'), ctrl, "ctrl-d", format!("Uninstall {sel} (helm)")));
+                    }
+                    Source::UsedBy { .. } if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", format!("Containers of {sel}")));
+                        a.push(k('l', "l", "Logs"));
+                        a.push(k('d', "d", "Describe the pod"));
+                        a.push(k('y', "y", "YAML of the pod"));
                     }
                     Source::HelmHistory { .. } if t.selected().is_some() => {
                         a.push((KeyCode::Enter, none, "enter", format!("Values of revision {sel}")));
@@ -1884,6 +1933,23 @@ impl App {
                     _ => {}
                 }
             }
+            Source::UsedBy { ns, .. } => {
+                let (ns, pod) = (ns.clone(), row.name.clone());
+                let pods = self.pods();
+                match key.code {
+                    KeyCode::Enter => self.push_table(Source::Containers { ns, pod }),
+                    KeyCode::Char('d') => self.open_describe(pods, Some(ns), pod),
+                    KeyCode::Char('y') => self.open_yaml(pods, Some(ns), pod),
+                    KeyCode::Char('l') => self.open_logs(LogSpec {
+                        ns,
+                        target: LogTarget::Pod { pod, container: None },
+                        all_containers: false,
+                        previous: false,
+                        since: None,
+                    }),
+                    _ => {}
+                }
+            }
             Source::HelmHistory { ns, name } => {
                 let (ns, name) = (ns.clone(), name.clone());
                 let Ok(revision) = row.name.parse::<i64>() else { return };
@@ -1992,6 +2058,37 @@ impl App {
                             message: format!("{verb} CronJob {name}?"),
                             action: Action::SuspendCronJob { ns: ns.unwrap_or_default(), name, suspend: !suspended },
                         };
+                    }
+                    KeyCode::Char('o') => {
+                        let k = self.kube.clone();
+                        self.spawn(async move {
+                            let obj = match k.get_json(&res, ns.as_deref(), &name).await {
+                                Ok(o) => o,
+                                Err(e) => return Msg::Flash(Level::Error, e.to_string()),
+                            };
+                            let refs = obj["metadata"]["ownerReferences"].as_array().cloned().unwrap_or_default();
+                            let owner = refs.iter().find(|r| r["controller"] == true).or(refs.first());
+                            match owner {
+                                Some(o) => Msg::JumpTo {
+                                    kind: o["kind"].as_str().unwrap_or_default().to_string(),
+                                    ns,
+                                    name: o["name"].as_str().unwrap_or_default().to_string(),
+                                },
+                                None => Msg::Flash(Level::Info, format!("{} {name} has no owner", res.kind)),
+                            }
+                        });
+                    }
+                    KeyCode::Char('U') if relations::has_users(&res.kind) => {
+                        self.push_table(Source::UsedBy { ns: ns.unwrap_or_default(), kind: res.kind.clone(), name })
+                    }
+                    KeyCode::Char('X') if relations::xrayable(&res.kind) => {
+                        let ns = ns.unwrap_or_default();
+                        let id = self.open_text(format!("Xray {} {ns}/{name}", res.kind), TextKind::Describe);
+                        let k = self.kube.clone();
+                        self.spawn(async move {
+                            let result = relations::xray(&k, &ns, &res.kind, &name).await.map_err(|e| e.to_string());
+                            Msg::Text { id, result }
+                        });
                     }
                     KeyCode::Char('x') if res.kind == "Secret" => {
                         let ns = ns.unwrap_or_default();

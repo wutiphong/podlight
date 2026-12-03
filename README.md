@@ -36,6 +36,10 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
   - recent events
   - the latest doctor errors and warnings for that object
   The pane refreshes every 5 seconds.
+- Relations:
+  - `o` jumps to the object's owner (pod → ReplicaSet → Deployment, Job → CronJob).
+  - `U` lists the pods that use a ConfigMap, Secret, PVC or ServiceAccount, and how (volume, env, envFrom, imagePullSecret).
+  - `X` (xray) draws a tree from a deployment, statefulset, daemonset, replicaset, job, cronjob, service or pod down to its pods and containers. The tree includes the ConfigMaps, Secrets and PVCs they use, and the Services and Ingresses that reach them.
 - Filter rows, sort by name, age, CPU or memory, wide columns, and switch between contexts.
 - Rows are colored by status: red for errors, yellow for pending, gray for completed.
 
@@ -129,6 +133,9 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | Node | `c` `u` `r` | cordon, uncordon, drain |
 | CronJob | `t` `s` | run now, suspend or resume |
 | Secret | `x` | show decoded values |
+| any | `o` | jump to the owner |
+| Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob, Service, Pod | `X` | xray tree |
+| ConfigMap, Secret, PersistentVolumeClaim, ServiceAccount | `U` | pods that use it |
 
 **Logs and text views**
 
@@ -187,6 +194,7 @@ PODLIGHT_CURRENCY=฿ podlight cost -n prod --cpu-price 1.1 --mem-price 0.15 -o 
 - `src/app.rs`: state, view stack, key handling, background tasks
 - `src/ui.rs`: rendering (header, tables, text views, popups)
 - `src/cost.rs`: cost model and the text report
+- `src/relations.rs`: owner, used-by and xray lookups
 - `src/helm.rs`: reads Helm releases from their storage Secrets, runs `helm` for rollback and uninstall
 - `src/doctor.rs`: health checks, scoring, and the text report
 - `src/main.rs`: arguments, event loop, and suspending the terminal for shell and edit
