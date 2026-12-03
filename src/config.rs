@@ -22,6 +22,14 @@ pub struct Config {
     pub skin: SkinConfig,
     /// `resource: [COLUMN, ...]`: the columns to show, in order.
     pub columns: HashMap<String, Vec<String>>,
+    pub doctor: DoctorConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DoctorConfig {
+    /// `kinds` (default) or `objects`: how the overall score combines kinds.
+    pub weight: crate::doctor::Weighting,
 }
 
 /// A command run against the selected row.

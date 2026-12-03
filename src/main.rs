@@ -51,6 +51,8 @@ OPTIONS:
     -c, --command <res>    view to show first: overview (default), or a resource such as pods
     -o, --output <fmt>     doctor/cost output: text (default) or json
     --by-namespace         cost: group by namespace instead of workload
+    --weight <w>           doctor score: kinds (every kind counts the same, default)
+                           or objects (every object counts the same)
     --cpu-price <n>        cost per vCPU-hour (default 0.031611, or PODLIGHT_CPU_PRICE)
     --mem-price <n>        cost per GiB-hour (default 0.004237, or PODLIGHT_MEM_PRICE)
     --currency <s>         currency symbol (default $, or PODLIGHT_CURRENCY)
@@ -67,6 +69,7 @@ struct Args {
     doctor: bool,
     cost: bool,
     by_namespace: bool,
+    weight: Option<doctor::Weighting>,
     readonly: bool,
     config: Option<std::path::PathBuf>,
     json: bool,
@@ -75,6 +78,7 @@ struct Args {
 
 fn parse_args() -> Result<Args> {
     let mut a = Args {
+        weight: None,
         context: None,
         namespace: None,
         all: false,
@@ -110,6 +114,12 @@ fn parse_args() -> Result<Args> {
             "-A" | "--all-namespaces" => a.all = true,
             "-c" | "--command" => a.command = val("--command")?,
             "--by-namespace" => a.by_namespace = true,
+            "--weight" => {
+                let w = val("--weight")?;
+                a.weight = Some(
+                    doctor::Weighting::parse(&w).ok_or_else(|| anyhow::anyhow!("--weight must be kinds or objects"))?,
+                )
+            }
             "--readonly" | "--read-only" => a.readonly = true,
             "--config" => a.config = Some(val("--config")?.into()),
             "--cpu-price" => a.prices.cpu_hour = price("--cpu-price", val("--cpu-price")?)?,
@@ -137,7 +147,9 @@ async fn main() -> Result<()> {
     let namespace = if args.all { None } else { Some(args.namespace.unwrap_or_else(|| kube.default_ns.clone())) };
 
     if args.doctor {
-        let report = doctor::run(&kube, namespace.as_deref()).await;
+        let mut report = doctor::run(&kube, namespace.as_deref()).await;
+        let config = config::Config::load(args.config.clone().or_else(config::path)).unwrap_or_default();
+        report.weigh(args.weight.unwrap_or(config.doctor.weight));
         if args.json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
@@ -173,6 +185,7 @@ async fn main() -> Result<()> {
         Ok(c) => app.config = c,
         Err(e) => app.flash(Level::Error, format!("Config ignored: {e:#}")),
     }
+    app.doctor_weight = args.weight.unwrap_or(app.config.doctor.weight);
     app.prices = args.prices;
     app.readonly = args.readonly;
 

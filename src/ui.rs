@@ -242,6 +242,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("enter/d", "describe"),
                 ("y", "yaml"),
                 ("v", "level"),
+                ("W", "weighting"),
                 ("ctrl-r", "rescan"),
                 ("esc", "back"),
             ]),
@@ -856,7 +857,8 @@ fn draw_doctor_summary(f: &mut Frame, r: &Report, min: Severity, area: Rect) {
     };
     let mut lines = vec![Line::from(vec![
         Span::styled(format!(" Grade {} ", r.grade), Style::new().fg(Color::Black).bg(grade_color(r.grade)).bold()),
-        Span::styled(format!(" {:.0}%   ", r.score), Style::new().fg(grade_color(r.grade)).bold()),
+        Span::styled(format!(" {:.0}% ", r.score), Style::new().fg(grade_color(r.grade)).bold()),
+        Span::styled(format!("{} (W)   ", r.weighting.label()), Style::new().fg(Color::Gray)),
         Span::styled(format!("{} errors  ", r.count(Severity::Error)), Style::new().fg(Color::Red)),
         Span::styled(format!("{} warnings  ", r.count(Severity::Warn)), Style::new().fg(Color::Yellow)),
         Span::styled(format!("{} info", r.count(Severity::Info)), Style::new().fg(Color::DarkGray)),

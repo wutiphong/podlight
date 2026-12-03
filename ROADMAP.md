@@ -67,7 +67,7 @@ Every item so far is done: P1 items 1–8, P2 items 9–14 and P3 items 15–21 
 
 ## Known limitations
 
-- [ ] Doctor: the overall score averages by resource kind, so it can run high (e.g. namespace `default` gets a B while a pod is crashing). It should offer weighting by object count.
+- [x] Doctor: the overall score averages by resource kind, so it can run high (e.g. namespace `default` gets a B while a pod is crashing). It should offer weighting by object count. Fixed: the score can also be weighted by object (`--weight objects`, config `doctor.weight`, `W`), and reports show both ("feat(doctor): add score weighting by object count")
 - [ ] Doctor: too many info findings in `kube-system`.
 - [ ] Cost: usage is measured once when the report runs, not averaged over time.
 - [ ] Multi-pod logs are ordered by arrival, not by timestamp.

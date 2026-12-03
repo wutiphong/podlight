@@ -3,8 +3,10 @@
 //!
 //! Every object gets the worst severity among its findings. An object with
 //! no findings, or only `info`, counts 100; `warn` counts 50; `error` counts 0.
-//! A kind's score is the mean over its objects, and the overall score is the
-//! mean over the kinds that had objects.
+//! A kind's score is the mean over its objects. The overall score is, by
+//! default, the mean over the kinds that had objects (every kind counts the
+//! same); weighted by objects, it is the mean over all objects instead, so a
+//! kind with many objects counts for more.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -64,6 +66,41 @@ pub struct Finding {
     pub message: String,
 }
 
+/// How the overall score combines the kinds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Weighting {
+    /// The mean of the kind scores.
+    #[default]
+    Kinds,
+    /// The mean over every object.
+    Objects,
+}
+
+impl Weighting {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "kinds" | "kind" => Some(Weighting::Kinds),
+            "objects" | "object" => Some(Weighting::Objects),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Weighting::Kinds => "by kind",
+            Weighting::Objects => "by object",
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Weighting::Kinds => Weighting::Objects,
+            Weighting::Objects => Weighting::Kinds,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct KindScore {
     pub kind: &'static str,
@@ -81,8 +118,14 @@ pub struct Report {
     /// `None` means all namespaces.
     pub namespace: Option<String>,
     pub generated: DateTime<Utc>,
+    /// The score under `weighting`, and its grade.
     pub score: f64,
     pub grade: char,
+    pub weighting: Weighting,
+    /// Every kind counts the same.
+    pub kind_score: f64,
+    /// Every object counts the same.
+    pub object_score: f64,
     pub kinds: Vec<KindScore>,
     pub findings: Vec<Finding>,
     /// Kinds that could not be listed (e.g. forbidden by RBAC), with the reason.
@@ -90,6 +133,16 @@ pub struct Report {
 }
 
 impl Report {
+    /// Pick the overall score's weighting.
+    pub fn weigh(&mut self, w: Weighting) {
+        self.weighting = w;
+        self.score = match w {
+            Weighting::Kinds => self.kind_score,
+            Weighting::Objects => self.object_score,
+        };
+        self.grade = grade(self.score);
+    }
+
     pub fn count(&self, s: Severity) -> usize {
         self.findings.iter().filter(|f| f.severity == s).count()
     }
@@ -171,8 +224,14 @@ impl Scan {
         for k in &mut kinds {
             k.score = (k.ok + k.info) as f64 * 100.0 / k.objects as f64 + k.warn as f64 * 50.0 / k.objects as f64;
         }
-        let score =
+        let kind_score =
             if kinds.is_empty() { 100.0 } else { kinds.iter().map(|k| k.score).sum::<f64>() / kinds.len() as f64 };
+        let objects: usize = kinds.iter().map(|k| k.objects).sum();
+        let object_score = if objects == 0 {
+            100.0
+        } else {
+            kinds.iter().map(|k| (k.ok + k.info) as f64 * 100.0 + k.warn as f64 * 50.0).sum::<f64>() / objects as f64
+        };
         self.findings.sort_by(|a, b| {
             b.severity
                 .cmp(&a.severity)
@@ -184,8 +243,11 @@ impl Scan {
             context,
             namespace,
             generated: Utc::now(),
-            score,
-            grade: grade(score),
+            score: kind_score,
+            grade: grade(kind_score),
+            weighting: Weighting::Kinds,
+            kind_score,
+            object_score,
             kinds,
             findings: self.findings,
             skipped: self.skipped,
@@ -753,11 +815,18 @@ pub fn render_text(r: &Report, color: bool) -> String {
         'C' | 'D' => "33;1",
         _ => "31;1",
     };
+    let (other, other_score) = match r.weighting {
+        Weighting::Kinds => (Weighting::Objects, r.object_score),
+        Weighting::Objects => (Weighting::Kinds, r.kind_score),
+    };
     let _ = writeln!(
         out,
-        "\nGrade {} ({:.0}%): {} errors, {} warnings, {} info\n",
+        "\nGrade {} ({:.0}% {}; {:.0}% {}): {} errors, {} warnings, {} info\n",
         paint(grade_code, &r.grade.to_string()),
         r.score,
+        r.weighting.label(),
+        other_score,
+        other.label(),
         r.count(Severity::Error),
         r.count(Severity::Warn),
         r.count(Severity::Info)
@@ -828,6 +897,40 @@ mod tests {
         // (100 + 100 + 50 + 0) / 4
         assert_eq!(r.kinds[0].score, 62.5);
         assert_eq!(r.grade, 'D');
+        assert_eq!(r.findings[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn weighting() {
+        // A namespace with one crashing pod among four, and nine healthy kinds of one object each.
+        let mut s = Scan::default();
+        for (i, kind) in ["Service", "ConfigMap", "Secret", "Deployment", "ReplicaSet", "Ingress", "PVC", "Job", "Sa"]
+            .into_iter()
+            .enumerate()
+        {
+            s.record(kind, None, format!("o{i}"), vec![]);
+        }
+        for i in 0..3 {
+            s.record("Pod", None, format!("ok{i}"), vec![]);
+        }
+        s.record("Pod", None, "crash".into(), vec![(Severity::Error, "x", String::new())]);
+        let mut r = s.finish("ctx".into(), None);
+        // By kind: (9 × 100 + 75) / 10; by object: 12 of 13 healthy.
+        assert_eq!((r.score, r.grade), (97.5, 'A'));
+        r.weigh(Weighting::Objects);
+        assert!((r.score - 1200.0 / 13.0).abs() < 1e-9);
+        assert_eq!(r.weighting, Weighting::Objects);
+        r.weigh(Weighting::Kinds);
+        assert_eq!(r.score, 97.5);
+        assert!(render_text(&r, false).contains("by kind; 92% by object"));
+    }
+
+    #[test]
+    fn errors_first() {
+        let mut s = Scan::default();
+        s.record("Pod", None, "a".into(), vec![(Severity::Warn, "x", String::new())]);
+        s.record("Pod", None, "b".into(), vec![(Severity::Error, "x", String::new())]);
+        let r = s.finish("ctx".into(), None);
         assert_eq!(r.findings[0].severity, Severity::Error);
     }
 

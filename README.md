@@ -240,7 +240,7 @@ podlight doctor -A -o json > report.json
 | Job, CronJob | | job failed | cronjob suspended |
 | Node | not Ready; memory, disk or PID pressure | cordoned; CPU or memory at 90% or more of allocatable | |
 
-Scoring: each object counts 100 if it has no findings or only info, 50 if its worst finding is a warning, and 0 if it has an error. A kind's score is the average over its objects. The overall score is the average of the kind scores, and the grade comes from it: A ≥ 90, B ≥ 80, C ≥ 70, D ≥ 60, E ≥ 50, F below that. Kinds that RBAC does not let you list are skipped and shown as skipped.
+Scoring: each object counts 100 if it has no findings or only info, 50 if its worst finding is a warning, and 0 if it has an error. A kind's score is the average over its objects. The overall score is the average of the kind scores, so every kind counts the same. With `--weight objects` (or `doctor: {weight: objects}` in the config, or `W` in a doctor view) it is the average over all objects instead, so a namespace with many objects is not lifted by kinds that hold one object each. The report shows both scores. The grade comes from the chosen score: A ≥ 90, B ≥ 80, C ≥ 70, D ≥ 60, E ≥ 50, F below that. Kinds that RBAC does not let you list are skipped and shown as skipped.
 
 ## Cost
 
@@ -291,6 +291,8 @@ skin:                    # color names or #rrggbb
   mark: lightmagenta
 columns:                 # which columns a resource shows, in order
   pods: [NAME, STATUS, NODE, AGE]
+doctor:
+  weight: objects        # overall score: kinds (default) or objects
 ```
 
 In plugin arguments, podlight replaces these variables:

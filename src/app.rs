@@ -805,6 +805,8 @@ pub struct App {
     metrics_scope: watch::Sender<PodScope>,
     /// The user's config file and where it is.
     pub config: Config,
+    /// How doctor scores combine kinds (`W` in a doctor view switches it).
+    pub doctor_weight: doctor::Weighting,
     pub config_path: Option<std::path::PathBuf>,
     /// What to ask once an interactive command (an editor) exits successfully.
     after_external: Option<(String, Action)>,
@@ -850,6 +852,7 @@ impl App {
             metrics_task: None,
             metrics_scope: watch::Sender::new(PodScope::None),
             config: Config::default(),
+            doctor_weight: doctor::Weighting::Kinds,
             after_external: None,
             config_path: None,
             history: Vec::new(),
@@ -1479,6 +1482,8 @@ impl App {
                 {
                     o.inflight = false;
                     o.loaded_at = Some(Instant::now());
+                    let mut doctor = doctor;
+                    doctor.weigh(self.doctor_weight);
                     self.last_report = Some((*doctor).clone());
                     o.doctor = Some(*doctor);
                     o.cost = Some(*cost);
@@ -1507,7 +1512,8 @@ impl App {
                     t.select_by_key(key);
                 }
             }
-            Msg::Doctor { id, report } => {
+            Msg::Doctor { id, mut report } => {
+                report.weigh(self.doctor_weight);
                 self.last_report = Some((*report).clone());
                 if let Some(t) = self.find_table(id) {
                     let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
@@ -1874,6 +1880,7 @@ impl App {
                             a.push(k('y', "y", &format!("YAML of {sel}")));
                         }
                         a.push(k('v', "v", "Change the lowest level shown"));
+                        a.push(k('W', "W", "Score by kind or by object"));
                     }
                     Source::Cost { by_namespace, .. } => {
                         if t.selected().is_some() {
@@ -2004,6 +2011,27 @@ impl App {
         let input = input.split_whitespace().collect::<Vec<_>>().join(" ");
         if self.run_command(&input) {
             self.record(input);
+        }
+    }
+
+    /// Re-weigh every doctor report on screen.
+    pub fn set_doctor_weight(&mut self, w: doctor::Weighting) {
+        self.doctor_weight = w;
+        for v in &mut self.views {
+            match v {
+                View::Table(t) => t.report.iter_mut().for_each(|r| r.weigh(w)),
+                View::Overview(o) => o.doctor.iter_mut().for_each(|r| r.weigh(w)),
+                _ => {}
+            }
+        }
+        if let Some(r) = &mut self.last_report {
+            r.weigh(w);
+        }
+        if let Some(View::Table(t)) = self.views.last()
+            && let Some(r) = &t.report
+        {
+            let msg = format!("Score {}: grade {} ({:.0}%)", w.label(), r.grade, r.score);
+            self.flash(Level::Info, msg);
         }
     }
 
@@ -2478,6 +2506,10 @@ impl App {
                     }
                     t.state.select(Some(0));
                 }
+            }
+            KeyCode::Char('W') if matches!(t.source, Source::Doctor { .. }) => {
+                let w = self.doctor_weight.other();
+                self.set_doctor_weight(w);
             }
             KeyCode::Char('v') if matches!(t.source, Source::Doctor { .. }) => {
                 t.min_level = match t.min_level {
