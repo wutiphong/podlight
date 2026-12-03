@@ -21,11 +21,20 @@ use crate::{
     metrics::{MetricKey, Metrics, fmt_cpu, fmt_mem, pct},
 };
 
-const ACCENT: Color = Color::Cyan;
-const KEY: Color = Color::Magenta;
-const LABEL: Color = Color::Yellow;
+// Colors come from the skin in the config file.
+fn accent() -> Color {
+    crate::config::skin().accent
+}
+fn key_color() -> Color {
+    crate::config::skin().key
+}
+fn label_color() -> Color {
+    crate::config::skin().label
+}
 /// Rows marked for a bulk action.
-const MARK: Color = Color::LightMagenta;
+fn mark() -> Color {
+    crate::config::skin().mark
+}
 
 const LOGO_LETTERS: [[&str; 6]; 8] = [
     [" ____  ", "|  _ \\ ", "| |_) |", "|  __/ ", "|_|    ", "       "],
@@ -109,7 +118,10 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 
     let ns = app.namespace.as_deref().unwrap_or("all");
     let kv = |k: &str, v: &str| {
-        Line::from(vec![Span::styled(format!(" {k:<12}"), Style::new().fg(LABEL).bold()), Span::raw(v.to_string())])
+        Line::from(vec![
+            Span::styled(format!(" {k:<12}"), Style::new().fg(label_color()).bold()),
+            Span::raw(v.to_string()),
+        ])
     };
     let lines = vec![
         kv("Context:", &app.kube.context),
@@ -132,7 +144,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             .iter()
             .map(|(k, d)| {
                 Line::from(vec![
-                    Span::styled(format!("<{k}>"), Style::new().fg(KEY).bold()),
+                    Span::styled(format!("<{k}>"), Style::new().fg(key_color()).bold()),
                     Span::raw(format!(" {d}")),
                 ])
             })
@@ -261,11 +273,11 @@ fn draw_prompt(f: &mut Frame, app: &App, area: Rect) {
     };
     let prefix = format!(" {icon} ");
     let line = Line::from(vec![
-        Span::styled(prefix.clone(), Style::new().fg(ACCENT).bold()),
+        Span::styled(prefix.clone(), Style::new().fg(accent()).bold()),
         Span::raw(text.clone()),
         Span::styled(hint.unwrap_or_default(), Style::new().fg(Color::DarkGray)),
     ]);
-    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT));
+    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(accent()));
     f.render_widget(Paragraph::new(line).block(block), area);
     let col = 1 + prefix.chars().count() + text.chars().count();
     f.set_cursor_position((area.x + col as u16, area.y + 1));
@@ -301,24 +313,24 @@ fn status_color(cols: &[usize], t: &TableView, row: &crate::k8s::Row) -> Color {
     if col("READY").is_some_and(|r| r == "false") {
         return Color::Yellow;
     }
-    ACCENT
+    accent()
 }
 
 fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
     let vis = t.visible();
     let cols = t.visible_columns();
     let mut title = vec![
-        Span::styled(format!(" {}", t.title()), Style::new().fg(ACCENT).bold()),
+        Span::styled(format!(" {}", t.title()), Style::new().fg(accent()).bold()),
         Span::styled(format!("[{}] ", vis.len()), Style::new().fg(Color::White).bold()),
     ];
     if !t.filter.is_empty() {
-        title.push(Span::styled(format!("</{}> ", t.filter), Style::new().fg(LABEL)));
+        title.push(Span::styled(format!("</{}> ", t.filter), Style::new().fg(label_color())));
     }
     if t.faults {
         title.push(Span::styled("<faults> ", Style::new().fg(Color::Red).bold()));
     }
     if !t.marked.is_empty() {
-        title.push(Span::styled(format!("({} marked) ", t.marked.len()), Style::new().fg(MARK).bold()));
+        title.push(Span::styled(format!("({} marked) ", t.marked.len()), Style::new().fg(mark()).bold()));
     }
     if let Some((k, desc)) = t.sort {
         use crate::app::SortKey;
@@ -332,7 +344,7 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
     }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACCENT))
+        .border_style(Style::new().fg(accent()))
         .title(Line::from(title).alignment(Alignment::Center));
 
     if let Some(err) = &t.error {
@@ -359,7 +371,7 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
         let row = &t.data.rows[r];
         let marked = t.marked.contains(&(row.namespace.clone(), row.name.clone()));
         let style = if marked {
-            Style::new().fg(MARK).add_modifier(Modifier::BOLD)
+            Style::new().fg(mark()).add_modifier(Modifier::BOLD)
         } else {
             Style::new().fg(status_color(&cols, t, row))
         };
@@ -369,7 +381,7 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
         .header(header)
         .column_spacing(2)
         .block(block)
-        .row_highlight_style(Style::new().bg(ACCENT).fg(Color::Black).add_modifier(Modifier::BOLD));
+        .row_highlight_style(Style::new().bg(accent()).fg(Color::Black).add_modifier(Modifier::BOLD));
     f.render_stateful_widget(table, area, &mut t.state);
 }
 
@@ -384,7 +396,7 @@ fn colorize(line: &str) -> Vec<Span<'static>> {
         if !key.is_empty() && key.len() < 50 && !key.contains('"') && (after.is_empty() || after.starts_with(' ')) {
             return vec![
                 Span::raw(line[..indent].to_string()),
-                Span::styled(format!("{key}:"), Style::new().fg(ACCENT)),
+                Span::styled(format!("{key}:"), Style::new().fg(accent())),
                 Span::styled(after.to_string(), Style::new().fg(Color::White)),
             ];
         }
@@ -436,16 +448,16 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
     if t.wrap {
         flags.push("wrap");
     }
-    let mut title = vec![Span::styled(format!(" {} ", t.title), Style::new().fg(ACCENT).bold())];
+    let mut title = vec![Span::styled(format!(" {} ", t.title), Style::new().fg(accent()).bold())];
     if !flags.is_empty() {
         title.push(Span::styled(format!("[{}] ", flags.join(" ")), Style::new().fg(Color::Gray)));
     }
     if !t.search.is_empty() {
-        title.push(Span::styled(format!("</{}> ", t.search), Style::new().fg(LABEL)));
+        title.push(Span::styled(format!("</{}> ", t.search), Style::new().fg(label_color())));
     }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACCENT))
+        .border_style(Style::new().fg(accent()))
         .title(Line::from(title).alignment(Alignment::Center));
     let inner = block.inner(area);
     t.height = inner.height as usize;
@@ -590,17 +602,19 @@ fn draw_help(f: &mut Frame, area: Rect) {
     ];
     let mut lines = Vec::new();
     for (title, keys) in sections {
-        lines.push(Line::styled(title, Style::new().fg(LABEL).bold()));
+        lines.push(Line::styled(title, Style::new().fg(label_color()).bold()));
         for (k, d) in keys {
-            lines
-                .push(Line::from(vec![Span::styled(format!("  {k:<18}"), Style::new().fg(KEY).bold()), Span::raw(*d)]));
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {k:<18}"), Style::new().fg(key_color()).bold()),
+                Span::raw(*d),
+            ]));
         }
     }
     let r = centered(area, 84, lines.len() as u16 + 2);
     f.render_widget(Clear, r);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACCENT))
+        .border_style(Style::new().fg(accent()))
         .title(Line::from(" Help ").alignment(Alignment::Center).bold());
     f.render_widget(Paragraph::new(lines).block(block), r);
 }
@@ -617,9 +631,9 @@ fn draw_confirm(f: &mut Frame, message: &str) {
         Line::from(message.to_string()).alignment(Alignment::Center),
         Line::raw(""),
         Line::from(vec![
-            Span::styled("<y>", Style::new().fg(KEY).bold()),
+            Span::styled("<y>", Style::new().fg(key_color()).bold()),
             Span::raw(" yes    "),
-            Span::styled("<n>", Style::new().fg(KEY).bold()),
+            Span::styled("<n>", Style::new().fg(key_color()).bold()),
             Span::raw(" no"),
         ])
         .alignment(Alignment::Center),
@@ -650,7 +664,7 @@ fn sparkline(values: &[f64], max: f64, width: usize) -> String {
 
 /// Header line: cluster utilisation as a percentage of allocatable, with a trend.
 fn gauge_line(label: &str, m: &Metrics, pick: fn(&crate::metrics::Usage) -> f64) -> Line<'static> {
-    let head = Span::styled(format!(" {label:<12}"), Style::new().fg(LABEL).bold());
+    let head = Span::styled(format!(" {label:<12}"), Style::new().fg(label_color()).bold());
     if !m.ready() {
         let text = if m.available.is_none() { "..." } else { "n/a (no metrics-server)" };
         return Line::from(vec![head, Span::styled(text, Style::new().fg(Color::DarkGray))]);
@@ -672,8 +686,8 @@ fn gauge_line(label: &str, m: &Metrics, pick: fn(&crate::metrics::Usage) -> f64)
 fn draw_metrics(f: &mut Frame, m: &Metrics, v: &MetricsView, area: Rect) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACCENT))
-        .title(Line::from(format!(" Metrics {} ", v.title)).alignment(Alignment::Center).fg(ACCENT).bold());
+        .border_style(Style::new().fg(accent()))
+        .title(Line::from(format!(" Metrics {} ", v.title)).alignment(Alignment::Center).fg(accent()).bold());
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -811,7 +825,7 @@ fn doctor_summary_height(r: &Report) -> u16 {
 fn draw_doctor_summary(f: &mut Frame, r: &Report, min: Severity, area: Rect) {
     let scope = r.namespace.as_deref().unwrap_or("all namespaces");
     let title = Line::from(vec![
-        Span::styled(" Doctor ", Style::new().fg(ACCENT).bold()),
+        Span::styled(" Doctor ", Style::new().fg(accent()).bold()),
         Span::styled(
             format!("{scope} · scanned {} ", r.generated.with_timezone(&chrono::Local).format("%H:%M:%S")),
             Style::new().fg(Color::Gray),
@@ -819,7 +833,7 @@ fn draw_doctor_summary(f: &mut Frame, r: &Report, min: Severity, area: Rect) {
     ]);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACCENT))
+        .border_style(Style::new().fg(accent()))
         .title(title.alignment(Alignment::Center));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -872,7 +886,7 @@ fn draw_cost_summary(f: &mut Frame, r: &CostReport, by_ns: bool, area: Rect) {
     let p = &r.prices;
     let scope = r.namespace.as_deref().unwrap_or("all namespaces");
     let title = Line::from(vec![
-        Span::styled(" Cost ", Style::new().fg(ACCENT).bold()),
+        Span::styled(" Cost ", Style::new().fg(accent()).bold()),
         Span::styled(
             format!("{scope} · {} ", r.generated.with_timezone(&chrono::Local).format("%H:%M:%S")),
             Style::new().fg(Color::Gray),
@@ -880,9 +894,9 @@ fn draw_cost_summary(f: &mut Frame, r: &CostReport, by_ns: bool, area: Rect) {
     ]);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACCENT))
+        .border_style(Style::new().fg(accent()))
         .title(title.alignment(Alignment::Center));
-    let label = |s: &str| Span::styled(s.to_string(), Style::new().fg(LABEL).bold());
+    let label = |s: &str| Span::styled(s.to_string(), Style::new().fg(label_color()).bold());
     let money = |v: f64, c: Color| Span::styled(p.fmt(v), Style::new().fg(c).bold());
     let mut first = vec![label(" Monthly estimate  "), money(r.total.monthly, Color::White), Span::raw("   ")];
     match r.total.idle_monthly {
@@ -926,7 +940,7 @@ fn draw_palette(f: &mut Frame, app: &App, query: &str, selected: usize, area: Re
     f.render_widget(Clear, r);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACCENT))
+        .border_style(Style::new().fg(accent()))
         .title(Line::from(" Actions ").alignment(Alignment::Center).bold())
         .title_bottom(Line::from(" ↑↓ move · enter run · esc close ").alignment(Alignment::Center).fg(Color::DarkGray));
     let inner = block.inner(r);
@@ -934,7 +948,7 @@ fn draw_palette(f: &mut Frame, app: &App, query: &str, selected: usize, area: Re
     let [input, sep, list] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
     let input_line = Line::from(vec![
-        Span::styled(" > ", Style::new().fg(ACCENT).bold()),
+        Span::styled(" > ", Style::new().fg(accent()).bold()),
         Span::raw(query.to_string()),
         Span::styled("█", Style::new().fg(Color::Gray)),
         if query.is_empty() {
@@ -962,9 +976,9 @@ fn draw_palette(f: &mut Frame, app: &App, query: &str, selected: usize, area: Re
             let pad = width.saturating_sub(label.chars().count() + keys.chars().count() + 1);
             let line = Line::from(vec![
                 Span::raw(format!(" {label}{}", " ".repeat(pad))),
-                Span::styled(keys, Style::new().fg(KEY).bold()),
+                Span::styled(keys, Style::new().fg(key_color()).bold()),
             ]);
-            if i == selected { line.style(Style::new().bg(ACCENT).fg(Color::Black).bold()) } else { line }
+            if i == selected { line.style(Style::new().bg(accent()).fg(Color::Black).bold()) } else { line }
         })
         .collect();
     f.render_widget(Paragraph::new(lines), list);
@@ -973,8 +987,8 @@ fn draw_palette(f: &mut Frame, app: &App, query: &str, selected: usize, area: Re
 fn card(title: &str) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACCENT))
-        .title(Line::from(format!(" {title} ")).bold().fg(ACCENT))
+        .border_style(Style::new().fg(accent()))
+        .title(Line::from(format!(" {title} ")).bold().fg(accent()))
 }
 
 /// The home screen: three summary cards, the nodes, then the problems to look at.
@@ -992,7 +1006,7 @@ fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView
     let [cards, nodes_area, problems_area] =
         Layout::vertical([Constraint::Length(7), Constraint::Length(nodes_h), Constraint::Fill(1)]).areas(area);
     let [health, cluster, cost] = Layout::horizontal([Constraint::Ratio(1, 3); 3]).areas(cards);
-    let label = |s: &str| Span::styled(format!(" {s:<10}"), Style::new().fg(LABEL).bold());
+    let label = |s: &str| Span::styled(format!(" {s:<10}"), Style::new().fg(label_color()).bold());
     let gray = |s: String| Span::styled(s, Style::new().fg(Color::Gray));
 
     // Health: grade, counts, weakest kinds.
@@ -1011,7 +1025,7 @@ fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView
     ];
     for k in weakest.iter().take(3) {
         lines.push(Line::from(vec![
-            Span::styled(format!(" {:<22}", k.kind), Style::new().fg(LABEL).bold()),
+            Span::styled(format!(" {:<22}", k.kind), Style::new().fg(label_color()).bold()),
             gray(format!("{:>4.0}%  {}E {}W", k.score, k.error, k.warn)),
         ]));
     }
@@ -1074,7 +1088,7 @@ fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView
     for l in top.iter().take(3) {
         let name: String = l.name.chars().take(22).collect();
         lines.push(Line::from(vec![
-            Span::styled(format!(" {name:<23}"), Style::new().fg(LABEL).bold()),
+            Span::styled(format!(" {name:<23}"), Style::new().fg(label_color()).bold()),
             gray(format!("{:>9}", p.fmt(l.monthly))),
         ]));
     }
@@ -1139,7 +1153,7 @@ fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView
         .header(header)
         .column_spacing(2)
         .block(block)
-        .row_highlight_style(Style::new().bg(ACCENT).fg(Color::Black).add_modifier(Modifier::BOLD));
+        .row_highlight_style(Style::new().bg(accent()).fg(Color::Black).add_modifier(Modifier::BOLD));
     f.render_stateful_widget(table, problems_area, &mut o.state);
 }
 
@@ -1161,11 +1175,11 @@ fn draw_details(f: &mut Frame, d: Option<&DetailsPane>, m: &Metrics, report: Opt
         Some(Ok(data)) => data,
     };
     let width = area.width.saturating_sub(2) as usize;
-    let head = |t: &str| Line::styled(format!(" {t}"), Style::new().fg(ACCENT).bold());
+    let head = |t: &str| Line::styled(format!(" {t}"), Style::new().fg(accent()).bold());
     let mut lines: Vec<Line> = Vec::new();
     for (k, v) in &data.facts {
         lines.push(Line::from(vec![
-            Span::styled(format!(" {k:<10} "), Style::new().fg(LABEL).bold()),
+            Span::styled(format!(" {k:<10} "), Style::new().fg(label_color()).bold()),
             Span::raw(v.clone()),
         ]));
     }
@@ -1188,9 +1202,9 @@ fn draw_details(f: &mut Frame, d: Option<&DetailsPane>, m: &Metrics, report: Opt
         ] {
             let max = vals.iter().copied().fold(0.0, f64::max);
             lines.push(Line::from(vec![
-                Span::styled(format!(" {label:<4}"), Style::new().fg(LABEL).bold()),
+                Span::styled(format!(" {label:<4}"), Style::new().fg(label_color()).bold()),
                 Span::styled(format!("{now:>8} "), Style::new().bold()),
-                Span::styled(sparkline(vals, max, spark_w), Style::new().fg(ACCENT)),
+                Span::styled(sparkline(vals, max, spark_w), Style::new().fg(accent())),
             ]));
         }
     }

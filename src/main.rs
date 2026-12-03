@@ -1,5 +1,6 @@
 mod app;
 mod clipboard;
+mod config;
 mod containers;
 mod cost;
 mod doctor;
@@ -38,6 +39,8 @@ OPTIONS:
     --context <name>       kubeconfig context to use
     -n, --namespace <ns>   namespace to start in (doctor: namespace to scan)
     -A, --all-namespaces   use all namespaces
+    --config <path>        config file (default ~/.config/podlight/config.yaml,
+                           or PODLIGHT_CONFIG)
     --readonly             browse only: no edits, deletes, scaling, restarts, shells
                            (also PODLIGHT_READONLY=1)
     -c, --command <res>    view to show first: overview (default), or a resource such as pods
@@ -60,6 +63,7 @@ struct Args {
     cost: bool,
     by_namespace: bool,
     readonly: bool,
+    config: Option<std::path::PathBuf>,
     json: bool,
     prices: cost::Prices,
 }
@@ -74,6 +78,7 @@ fn parse_args() -> Result<Args> {
         cost: false,
         by_namespace: false,
         readonly: std::env::var("PODLIGHT_READONLY").is_ok_and(|v| !v.is_empty() && v != "0" && v != "false"),
+        config: None,
         json: false,
         prices: cost::Prices::from_env(),
     };
@@ -101,6 +106,7 @@ fn parse_args() -> Result<Args> {
             "-c" | "--command" => a.command = val("--command")?,
             "--by-namespace" => a.by_namespace = true,
             "--readonly" | "--read-only" => a.readonly = true,
+            "--config" => a.config = Some(val("--config")?.into()),
             "--cpu-price" => a.prices.cpu_hour = price("--cpu-price", val("--cpu-price")?)?,
             "--mem-price" => a.prices.mem_gib_hour = price("--mem-price", val("--mem-price")?)?,
             "--currency" => a.prices.currency = val("--currency")?,
@@ -151,8 +157,17 @@ async fn main() -> Result<()> {
     #[cfg(unix)]
     let _sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
+    // Load the config (and its skin) before the first frame is drawn.
+    let config_path = args.config.or_else(config::path);
+    let config = config::Config::load(config_path.clone());
+
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(kube, tx, namespace, &args.command);
+    app.config_path = config_path;
+    match config {
+        Ok(c) => app.config = c,
+        Err(e) => app.flash(Level::Error, format!("Config ignored: {e:#}")),
+    }
     app.prices = args.prices;
     app.readonly = args.readonly;
 

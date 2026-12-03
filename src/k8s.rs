@@ -41,7 +41,7 @@ pub struct Resource {
 }
 
 impl Resource {
-    fn new(plural: &str, kind: &str, group: &str, version: &str, namespaced: bool, short: &[&str]) -> Self {
+    pub(crate) fn new(plural: &str, kind: &str, group: &str, version: &str, namespaced: bool, short: &[&str]) -> Self {
         Self {
             plural: plural.into(),
             singular: kind.to_lowercase(),

@@ -229,6 +229,46 @@ podlight cost -A --by-namespace
 PODLIGHT_CURRENCY=฿ podlight cost -n prod --cpu-price 1.1 --mem-price 0.15 -o json
 ```
 
+## Config
+
+podlight reads an optional YAML file:
+1. `--config PATH` or `$PODLIGHT_CONFIG`, if given.
+2. Otherwise `$XDG_CONFIG_HOME/podlight/config.yaml`.
+3. Otherwise `~/.config/podlight/config.yaml`.
+
+If the file is invalid, podlight starts without it and says why in the footer.
+
+```yaml
+aliases:                 # :dp opens deployments; extra words are kept (:dp all)
+  dp: deployments
+  sys: pods kube-system
+hotkeys:                 # a key runs a : command
+  ctrl-n: nodes
+  "1": pods
+plugins:                 # a key runs a command against the selected row
+  - name: dive
+    key: ctrl-i          # one character, ctrl-x, alt-x or f1-f12
+    scopes: [containers] # resources (pods, Deployment), containers, or all
+    command: dive
+    args: [$IMAGE]
+    confirm: false       # ask first
+    background: false    # true: run without the terminal, show its first line
+    dangerous: false     # true: refused in --readonly
+skin:                    # color names or #rrggbb
+  accent: cyan
+  key: magenta
+  label: yellow
+  mark: lightmagenta
+columns:                 # which columns a resource shows, in order
+  pods: [NAME, STATUS, NODE, AGE]
+```
+
+In plugin arguments, podlight replaces these variables:
+- `$NAME`, `$NAMESPACE`, `$CONTEXT`, `$KIND`, `$RESOURCE`, `$POD` and `$CONTAINER`.
+- Every column of the row, named in upper case with `_` for spaces (`$IMAGE`, `$NODE`, `$STATUS`).
+
+Hotkeys and plugin keys take precedence over the built-in keys, and plugins are listed in the `ctrl-p` palette.
+
 ## Roadmap
 
 What is done, what is planned and known limitations: [ROADMAP.md](ROADMAP.md).
@@ -239,6 +279,7 @@ What is done, what is planned and known limitations: [ROADMAP.md](ROADMAP.md).
 - `src/app.rs`: state, view stack, key handling, background tasks
 - `src/ui.rs`: rendering (header, tables, text views, popups)
 - `src/cost.rs`: cost model and the text report
+- `src/config.rs`: config file: aliases, hotkeys, plugins, skin, columns
 - `src/clipboard.rs`: copy through OSC 52, plus pbcopy/wl-copy/xclip when local
 - `src/rbac.rs`: role rules, binding subjects, policies, who-can
 - `src/relations.rs`: owner, used-by and xray lookups

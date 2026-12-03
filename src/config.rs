@@ -1,0 +1,294 @@
+//! The user's config file: command aliases, hotkeys, plugins, a skin and
+//! custom columns. Read from `$PODLIGHT_CONFIG`, else
+//! `$XDG_CONFIG_HOME/podlight/config.yaml`, else `~/.config/podlight/config.yaml`.
+
+use std::{collections::HashMap, path::PathBuf, str::FromStr, sync::OnceLock};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::Color;
+use serde::Deserialize;
+
+use crate::k8s::{Resource, TableData};
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// `name: command`, e.g. `dp: deployments` or `sys: pods kube-system`.
+    pub aliases: HashMap<String, String>,
+    /// `key: command`, e.g. `ctrl-n: nodes` or `"1": pods`.
+    pub hotkeys: HashMap<String, String>,
+    pub plugins: Vec<Plugin>,
+    pub skin: SkinConfig,
+    /// `resource: [COLUMN, ...]`: the columns to show, in order.
+    pub columns: HashMap<String, Vec<String>>,
+}
+
+/// A command run against the selected row.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Plugin {
+    pub name: String,
+    pub key: String,
+    /// Kinds or resource names it applies to (`pods`, `Deployment`, `containers`), or `all`.
+    pub scopes: Vec<String>,
+    pub command: String,
+    /// `$NAME` `$NAMESPACE` `$KIND` `$RESOURCE` `$CONTEXT` `$POD` `$CONTAINER` are replaced.
+    pub args: Vec<String>,
+    /// Ask before running.
+    pub confirm: bool,
+    /// Run without the terminal and show its first line of output.
+    pub background: bool,
+    /// Changes the cluster: refused in --readonly.
+    pub dangerous: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkinConfig {
+    pub accent: Option<String>,
+    pub key: Option<String>,
+    pub label: Option<String>,
+    pub mark: Option<String>,
+}
+
+/// The colors the UI uses.
+#[derive(Clone, Copy, Debug)]
+pub struct Skin {
+    pub accent: Color,
+    pub key: Color,
+    pub label: Color,
+    pub mark: Color,
+}
+
+impl Default for Skin {
+    fn default() -> Self {
+        Skin { accent: Color::Cyan, key: Color::Magenta, label: Color::Yellow, mark: Color::LightMagenta }
+    }
+}
+
+static SKIN: OnceLock<Skin> = OnceLock::new();
+
+/// The active skin (the default until a config sets one).
+pub fn skin() -> Skin {
+    SKIN.get().copied().unwrap_or_default()
+}
+
+pub fn path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("PODLIGHT_CONFIG") {
+        return Some(p.into());
+    }
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("podlight").join("config.yaml"))
+}
+
+impl Config {
+    /// Load the config file; a missing file is an empty config. Sets the skin.
+    pub fn load(path: Option<PathBuf>) -> Result<Self> {
+        let Some(path) = path else { return Ok(Self::default()) };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let cfg = Self::parse(&text).with_context(|| format!("in {}", path.display()))?;
+        let _ = SKIN.set(cfg.skin()?);
+        Ok(cfg)
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let cfg: Config = if text.trim().is_empty() { Config::default() } else { serde_yaml::from_str(text)? };
+        for k in cfg.hotkeys.keys() {
+            parse_key(k).with_context(|| format!("hotkey {k:?}"))?;
+        }
+        for p in &cfg.plugins {
+            if p.name.is_empty() || p.command.is_empty() {
+                bail!("every plugin needs a name and a command");
+            }
+            parse_key(&p.key).with_context(|| format!("key of plugin {:?}", p.name))?;
+        }
+        cfg.skin()?;
+        Ok(cfg)
+    }
+
+    fn skin(&self) -> Result<Skin> {
+        let d = Skin::default();
+        let color = |v: &Option<String>, def: Color| -> Result<Color> {
+            match v {
+                Some(c) => Color::from_str(c).map_err(|_| anyhow!("unknown color {c:?}")),
+                None => Ok(def),
+            }
+        };
+        Ok(Skin {
+            accent: color(&self.skin.accent, d.accent)?,
+            key: color(&self.skin.key, d.key)?,
+            label: color(&self.skin.label, d.label)?,
+            mark: color(&self.skin.mark, d.mark)?,
+        })
+    }
+
+    /// Expand an alias at the start of a command line, keeping any further words.
+    pub fn expand_alias(&self, input: &str) -> Option<String> {
+        let (cmd, rest) = input.split_once(' ').unwrap_or((input, ""));
+        let target = self.aliases.get(cmd)?;
+        Some(if rest.is_empty() { target.clone() } else { format!("{target} {rest}") })
+    }
+
+    /// The command bound to this key, if any.
+    pub fn hotkey(&self, key: &KeyEvent) -> Option<&str> {
+        self.hotkeys
+            .iter()
+            .find(|(k, _)| parse_key(k).is_ok_and(|want| key_matches(want, key)))
+            .map(|(_, c)| c.as_str())
+    }
+
+    /// The plugin bound to this key for rows of `scope` (a kind, a resource name, or `containers`).
+    pub fn plugin(&self, key: &KeyEvent, res: Option<&Resource>, scope: &str) -> Option<&Plugin> {
+        self.plugins
+            .iter()
+            .find(|p| parse_key(&p.key).is_ok_and(|want| key_matches(want, key)) && p.applies(res, scope))
+    }
+
+    /// Plugins that apply to rows of this scope, for the palette.
+    pub fn plugins_for<'a>(&'a self, res: Option<&'a Resource>, scope: &'a str) -> impl Iterator<Item = &'a Plugin> {
+        self.plugins.iter().filter(move |p| p.applies(res, scope))
+    }
+
+    /// Reorder and pick columns of a list as the config says for this resource.
+    pub fn apply_columns(&self, res: &Resource, data: &mut TableData) {
+        let Some(want) =
+            self.columns.iter().find(|(k, _)| res.matches(k) || k.eq_ignore_ascii_case(&res.kind)).map(|(_, v)| v)
+        else {
+            return;
+        };
+        let idx: Vec<usize> =
+            want.iter().filter_map(|w| data.columns.iter().position(|c| c.name.eq_ignore_ascii_case(w))).collect();
+        if idx.is_empty() {
+            return;
+        }
+        data.columns = idx.iter().map(|&i| crate::k8s::Column { priority: 0, ..data.columns[i].clone() }).collect();
+        for r in &mut data.rows {
+            r.cells = idx.iter().map(|&i| r.cells.get(i).cloned().unwrap_or_default()).collect();
+        }
+    }
+}
+
+impl Plugin {
+    fn applies(&self, res: Option<&Resource>, scope: &str) -> bool {
+        self.scopes.iter().any(|s| {
+            s == "all"
+                || s.eq_ignore_ascii_case(scope)
+                || res.is_some_and(|r| r.matches(s) || s.eq_ignore_ascii_case(&r.kind))
+        })
+    }
+
+    /// The command line with variables filled in.
+    pub fn command_line(&self, vars: &[(&str, &str)]) -> Vec<String> {
+        let fill = |s: &str| {
+            // Longest names first, so $NAMESPACE is not read as $NAME + "SPACE".
+            let mut vars = vars.to_vec();
+            vars.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+            vars.iter().fold(s.to_string(), |acc, (k, v)| acc.replace(&format!("${k}"), v))
+        };
+        std::iter::once(self.command.clone()).chain(self.args.iter().map(|a| fill(a))).collect()
+    }
+}
+
+/// `ctrl-x`, `alt-x`, `f5`, or a single character (`1`, `D`).
+pub fn parse_key(spec: &str) -> Result<(KeyCode, KeyModifiers)> {
+    let lower = spec.to_lowercase();
+    let (mods, rest) = if let Some(r) = lower.strip_prefix("ctrl-") {
+        (KeyModifiers::CONTROL, &spec[5..][..r.len()])
+    } else if let Some(r) = lower.strip_prefix("alt-") {
+        (KeyModifiers::ALT, &spec[4..][..r.len()])
+    } else {
+        (KeyModifiers::NONE, spec)
+    };
+    if let Some(n) = rest.to_lowercase().strip_prefix('f').and_then(|n| n.parse::<u8>().ok())
+        && (1..=12).contains(&n)
+    {
+        return Ok((KeyCode::F(n), mods));
+    }
+    let mut chars = rest.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => {
+            let c = if mods.is_empty() { c } else { c.to_ascii_lowercase() };
+            Ok((KeyCode::Char(c), mods))
+        }
+        _ => Err(anyhow!("use a single character, ctrl-x, alt-x or f1-f12")),
+    }
+}
+
+fn key_matches((code, mods): (KeyCode, KeyModifiers), key: &KeyEvent) -> bool {
+    let relevant = key.modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT);
+    let pressed = match key.code {
+        KeyCode::Char(c) if !relevant.is_empty() => KeyCode::Char(c.to_ascii_lowercase()),
+        other => other,
+    };
+    pressed == code && relevant == mods
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::k8s::{Column, Row};
+
+    const SAMPLE: &str = r##"
+aliases:
+  dp: deployments
+  sys: pods kube-system
+hotkeys:
+  ctrl-n: nodes
+  "1": pods
+plugins:
+  - name: dive
+    key: ctrl-i
+    scopes: [containers]
+    command: dive
+    args: [$IMAGE, $NAMESPACE/$NAME]
+skin:
+  accent: "#ff8800"
+  label: green
+columns:
+  pods: [NAME, STATUS, NODE]
+"##;
+
+    #[test]
+    fn parses_config() {
+        let c = Config::parse(SAMPLE).unwrap();
+        assert_eq!(c.expand_alias("dp"), Some("deployments".into()));
+        assert_eq!(c.expand_alias("dp all"), Some("deployments all".into()));
+        assert_eq!(c.expand_alias("pods"), None);
+        let ctrl_n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
+        assert_eq!(c.hotkey(&ctrl_n), Some("nodes"));
+        assert_eq!(c.hotkey(&KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE)), Some("pods"));
+        assert_eq!(c.hotkey(&KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)), None);
+        let p = c.plugin(&KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL), None, "containers").unwrap();
+        let line = p.command_line(&[("NAME", "web"), ("NAMESPACE", "apps"), ("IMAGE", "nginx")]);
+        assert_eq!(line, ["dive", "nginx", "apps/web"]);
+        assert_eq!(c.skin().unwrap().accent, Color::Rgb(0xff, 0x88, 0x00));
+        assert!(Config::parse("skin: {accent: notacolor}").is_err());
+        assert!(Config::parse("hotkeys: {ctrl-xyz: pods}").is_err());
+        assert!(Config::parse("typo: 1").is_err());
+    }
+
+    #[test]
+    fn picks_columns() {
+        let c = Config::parse(SAMPLE).unwrap();
+        let pods = Resource::new("pods", "Pod", "", "v1", true, &["po"]);
+        let mut data = TableData {
+            columns: ["NAME", "READY", "STATUS", "NODE"]
+                .map(|n| Column { name: n.into(), priority: if n == "NODE" { 1 } else { 0 } })
+                .to_vec(),
+            rows: vec![Row { cells: ["a", "1/1", "Running", "n1"].map(String::from).to_vec(), ..Default::default() }],
+        };
+        c.apply_columns(&pods, &mut data);
+        assert_eq!(
+            data.columns.iter().map(|c| (c.name.as_str(), c.priority)).collect::<Vec<_>>(),
+            [("NAME", 0), ("STATUS", 0), ("NODE", 0)]
+        );
+        assert_eq!(data.rows[0].cells, ["a", "Running", "n1"]);
+    }
+}

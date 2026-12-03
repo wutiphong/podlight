@@ -14,7 +14,9 @@ use tokio::{
 };
 
 use crate::{
-    clipboard, containers,
+    clipboard,
+    config::{self, Config},
+    containers,
     cost::{self, CostReport, Prices},
     doctor::{self, Report, Severity},
     events::{self, EventQuery},
@@ -249,7 +251,11 @@ impl TableView {
     }
 
     pub fn crumb(&self) -> String {
-        match &self.source {
+        Self::crumb_of(&self.source)
+    }
+
+    fn crumb_of(source: &Source) -> String {
+        match source {
             Source::List(q) => q.resource.plural.clone(),
             Source::Containers { .. } => "containers".into(),
             Source::Contexts => "contexts".into(),
@@ -523,6 +529,12 @@ pub enum Action {
     External {
         cmd: Vec<String>,
     },
+    /// A config plugin: like External, or in the background.
+    Plugin {
+        cmd: Vec<String>,
+        background: bool,
+        name: String,
+    },
     HelmUninstall {
         ns: String,
         name: String,
@@ -737,6 +749,9 @@ pub struct App {
     metrics_task: Option<AbortHandle>,
     /// Tells the metrics poller which pods are on screen.
     metrics_scope: watch::Sender<PodScope>,
+    /// The user's config file and where it is.
+    pub config: Config,
+    pub config_path: Option<std::path::PathBuf>,
     /// Commands that opened views, oldest first, for `[` `]` `-` and up/down at `:`.
     pub history: Vec<String>,
     /// The entry the current view came from.
@@ -772,6 +787,8 @@ impl App {
             metrics: Metrics::default(),
             metrics_task: None,
             metrics_scope: watch::Sender::new(PodScope::None),
+            config: Config::default(),
+            config_path: None,
             history: Vec::new(),
             hist_pos: 0,
             cmd_hist: None,
@@ -893,6 +910,51 @@ impl App {
         self.views.truncate(keep);
         let q = self.list_query(res);
         self.push_table(Source::List(q));
+    }
+
+    /// The plugin bound to `key` for the selected row, if any.
+    fn plugin_target(&self, key: &KeyEvent) -> Option<&config::Plugin> {
+        let Some(View::Table(t)) = self.views.last() else { return None };
+        t.selected()?;
+        let (res, scope) = plugin_scope(t);
+        self.config.plugin(key, res, &scope)
+    }
+
+    fn run_plugin(&mut self, key: &KeyEvent) {
+        let Some(plugin) = self.plugin_target(key).cloned() else { return };
+        let Some(View::Table(t)) = self.views.last() else { return };
+        let Some(row) = t.selected() else { return };
+        let (res, _) = plugin_scope(t);
+        let mut vars: Vec<(String, String)> =
+            t.data.columns.iter().zip(&row.cells).map(|(c, v)| (c.name.replace([' ', '-'], "_"), v.clone())).collect();
+        let ns = row.namespace.clone().or_else(|| match &t.source {
+            Source::Containers { ns, .. } => Some(ns.clone()),
+            _ => self.namespace.clone(),
+        });
+        let (pod, container) = match &t.source {
+            Source::Containers { pod, .. } => (pod.clone(), row.name.clone()),
+            _ => (row.name.clone(), String::new()),
+        };
+        vars.extend([
+            ("NAME".into(), row.name.clone()),
+            ("NAMESPACE".into(), ns.unwrap_or_default()),
+            ("CONTEXT".into(), self.kube.context.clone()),
+            ("KIND".into(), res.map(|r| r.kind.clone()).unwrap_or_default()),
+            ("RESOURCE".into(), res.map(|r| r.plural.clone()).unwrap_or_default()),
+            ("POD".into(), pod),
+            ("CONTAINER".into(), container),
+        ]);
+        let refs: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let cmd = plugin.command_line(&refs);
+        if plugin.dangerous && self.denied() {
+            return;
+        }
+        let action = Action::Plugin { cmd, background: plugin.background, name: plugin.name.clone() };
+        if plugin.confirm {
+            self.mode = Mode::Confirm { message: format!("Run {}?", plugin.name), action };
+        } else {
+            self.run_action(action);
+        }
     }
 
     /// Open a list showing just `kind/name`.
@@ -1220,14 +1282,15 @@ impl App {
             Msg::Discovered(Err(e)) => self.flash(Level::Error, format!("Discovery failed: {e}")),
             Msg::Version(v) => self.server_version = v,
             Msg::Table { id, mut result } => {
-                let kind = self.views.iter().find_map(|v| match v {
+                let res = self.views.iter().find_map(|v| match v {
                     View::Table(TableView { id: vid, source: Source::List(q), .. }) if *vid == id => {
-                        Some(q.resource.kind.clone())
+                        Some(q.resource.clone())
                     }
                     _ => None,
                 });
-                if let (Some(kind), Ok(data)) = (kind, result.as_mut()) {
-                    add_metric_columns(&self.metrics, &kind, data);
+                if let (Some(res), Ok(data)) = (res, result.as_mut()) {
+                    add_metric_columns(&self.metrics, &res.kind, data);
+                    self.config.apply_columns(&res, data);
                 }
                 if let Some(t) = self.find_table(id) {
                     t.inflight = false;
@@ -1476,6 +1539,20 @@ impl App {
             .into_iter()
             .map(|(code, mods, keys, label)| PaletteItem { label, keys: keys.into(), run: PaletteRun::Key(code, mods) })
             .collect();
+        if let Some(View::Table(t)) = self.views.last()
+            && t.selected().is_some()
+        {
+            let (res, scope) = plugin_scope(t);
+            for p in self.config.plugins_for(res, &scope) {
+                if let Ok((code, mods)) = config::parse_key(&p.key) {
+                    items.push(PaletteItem {
+                        label: format!("Plugin: {}", p.name),
+                        keys: p.key.clone(),
+                        run: PaletteRun::Key(code, mods),
+                    });
+                }
+            }
+        }
         let cmd = |label: &str, cmd: &str| PaletteItem {
             label: label.into(),
             keys: format!(":{cmd}"),
@@ -1761,6 +1838,7 @@ impl App {
         builtins
             .iter()
             .map(|s| s.to_string())
+            .chain(self.config.aliases.keys().cloned())
             .chain(
                 self.resources
                     .iter()
@@ -1845,6 +1923,9 @@ impl App {
 
     /// Run a command; true when it opened a view worth remembering.
     fn run_command(&mut self, input: &str) -> bool {
+        // An alias expands once, so an alias naming itself cannot loop.
+        let expanded = self.config.expand_alias(input);
+        let input = expanded.as_deref().unwrap_or(input);
         let mut parts = input.split_whitespace();
         let Some(cmd) = parts.next() else { return false };
         let arg = parts.next();
@@ -2010,6 +2091,11 @@ impl App {
                 self.cmd_hist = None;
                 return self.mode = Mode::Command(String::new());
             }
+            _ if self.config.hotkey(&key).is_some() => {
+                let cmd = self.config.hotkey(&key).unwrap_or_default().to_string();
+                return self.exec_command(&cmd);
+            }
+            _ if self.plugin_target(&key).is_some() => return self.run_plugin(&key),
             KeyCode::Char('[') => return self.history_step(true),
             KeyCode::Char(']') => return self.history_step(false),
             KeyCode::Char('-') => return self.history_toggle(),
@@ -3058,8 +3144,8 @@ impl App {
     }
 
     fn run_action(&mut self, action: Action) {
-        // Every action changes something; confirm() already refused, this is a backstop.
-        if self.readonly {
+        // Every action but a safe plugin changes something; confirm() already refused, this is a backstop.
+        if self.readonly && !matches!(action, Action::Plugin { .. }) {
             return;
         }
         match action {
@@ -3141,6 +3227,26 @@ impl App {
                 });
             }
             Action::External { cmd } => self.external = Some(cmd),
+            Action::Plugin { cmd, background: false, .. } => self.external = Some(cmd),
+            Action::Plugin { cmd, background: true, name } => {
+                self.flash(Level::Info, format!("Running {name}..."));
+                self.spawn(async move {
+                    let out = tokio::process::Command::new(&cmd[0]).args(&cmd[1..]).output().await;
+                    match out {
+                        Ok(o) if o.status.success() => {
+                            let text = String::from_utf8_lossy(&o.stdout);
+                            let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("done");
+                            Msg::Flash(Level::Info, format!("{name}: {first}"))
+                        }
+                        Ok(o) => {
+                            let err = String::from_utf8_lossy(&o.stderr);
+                            let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed");
+                            Msg::Flash(Level::Error, format!("{name} ({}): {first}", o.status))
+                        }
+                        Err(e) => Msg::Flash(Level::Error, format!("{name}: {}: {e}", cmd[0])),
+                    }
+                });
+            }
             Action::HelmUninstall { ns, name } => {
                 let k = self.kube.clone();
                 self.flash(Level::Info, format!("Uninstalling {name}..."));
@@ -3170,6 +3276,14 @@ impl App {
             return;
         }
         self.mode = Mode::Confirm { message, action };
+    }
+}
+
+/// What plugins match on for a table's rows: its resource, and a scope name.
+fn plugin_scope(t: &TableView) -> (Option<&Resource>, String) {
+    match &t.source {
+        Source::List(q) => (Some(&q.resource), q.resource.plural.clone()),
+        other => (None, TableView::crumb_of(other)),
     }
 }
 
