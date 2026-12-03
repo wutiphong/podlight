@@ -14,7 +14,7 @@ use tokio::{
 };
 
 use crate::{
-    clipboard,
+    clipboard, containers,
     cost::{self, CostReport, Prices},
     doctor::{self, Report, Severity},
     events::{self, EventQuery},
@@ -525,6 +525,14 @@ pub enum Action {
         res: Resource,
         ns: Option<String>,
         name: String,
+    },
+    /// Edit container images (`image`) or resources, from a prompt.
+    EditContainers {
+        res: Resource,
+        ns: Option<String>,
+        name: String,
+        names: Vec<String>,
+        image: bool,
     },
     PortForward {
         ns: String,
@@ -1247,7 +1255,7 @@ impl App {
             Msg::JumpTo { kind, ns, name } => self.jump_to(kind, ns, name),
             Msg::Prompt { prompt, initial, action } => {
                 // Don't clobber something the user is typing or confirming.
-                if matches!(action, Action::Scale { .. }) && self.denied() {
+                if matches!(action, Action::Scale { .. } | Action::EditContainers { .. }) && self.denied() {
                     return;
                 }
                 if matches!(self.mode, Mode::Normal) {
@@ -1536,6 +1544,10 @@ impl App {
                             }
                             if scalable(kind) {
                                 a.push(k('s', "s", &format!("Scale {sel}")));
+                            }
+                            if containers::editable(kind) {
+                                a.push(k('I', "I", "Set container image"));
+                                a.push(k('R', "R", "Resize container CPU / memory"));
                             }
                             if restartable(kind) {
                                 a.push(k('r', "r", &format!("Restart {sel} (rollout)")));
@@ -2470,6 +2482,9 @@ impl App {
                     KeyCode::Char('T') if is_pod => self.attach(ns.unwrap_or_default(), name, None),
                     KeyCode::Char('D') if is_pod => self.debug(ns.unwrap_or_default(), name, None),
                     KeyCode::Char('s') if scalable(&res.kind) => self.begin_scale(res, ns, name),
+                    KeyCode::Char(c @ ('I' | 'R')) if containers::editable(&res.kind) => {
+                        self.begin_edit_containers(res, ns, name, c == 'I')
+                    }
                     KeyCode::Char('F') if is_pod || res.kind == "Service" => {
                         self.begin_forward(res.kind.clone(), ns.unwrap_or_default(), name, None)
                     }
@@ -2810,6 +2825,34 @@ impl App {
         });
     }
 
+    /// Prompt with the current images (`image`) or resources, prefilled for editing.
+    fn begin_edit_containers(&mut self, res: Resource, ns: Option<String>, name: String, image: bool) {
+        if self.denied() {
+            return;
+        }
+        let k = self.kube.clone();
+        self.spawn(async move {
+            match k.get_json(&res, ns.as_deref(), &name).await {
+                Ok(obj) => {
+                    let names = containers::container_names(&obj, &res.kind);
+                    let (prompt, initial) = if image {
+                        (
+                            format!("Image for {} {name} (container=image, ...)", res.kind),
+                            containers::images_text(&obj, &res.kind),
+                        )
+                    } else {
+                        (
+                            format!("Resources for {} {name} (request/limit, - = unset)", res.kind),
+                            containers::resources_text(&obj, &res.kind),
+                        )
+                    };
+                    Msg::Prompt { prompt, initial, action: Action::EditContainers { res, ns, name, names, image } }
+                }
+                Err(e) => Msg::Flash(Level::Error, e.to_string()),
+            }
+        });
+    }
+
     /// Resolve the target pod and a default port, then prompt for `local:remote`.
     fn begin_forward(&mut self, kind: String, ns: String, name: String, container: Option<String>) {
         let k = self.kube.clone();
@@ -2841,6 +2884,25 @@ impl App {
                     match k.scale(&res, ns.as_deref(), &name, n).await {
                         Ok(()) => Msg::Flash(Level::Info, format!("Scaled {} {name} to {n}", res.kind)),
                         Err(e) => Msg::Flash(Level::Error, format!("Scale failed: {e}")),
+                    }
+                });
+            }
+            Action::EditContainers { res, ns, name, names, image } => {
+                let parsed = if image {
+                    containers::parse_images(input, &names)
+                } else {
+                    containers::parse_resources(input, &names)
+                };
+                let patches = match parsed {
+                    Ok(p) => p,
+                    Err(e) => return self.flash(Level::Error, e.to_string()),
+                };
+                let what = if image { "image" } else { "resources" };
+                let k = self.kube.clone();
+                self.spawn(async move {
+                    match containers::patch(&k, &res, ns.as_deref(), &name, patches, !image).await {
+                        Ok(()) => Msg::Flash(Level::Info, format!("Updated the {what} of {} {name}", res.kind)),
+                        Err(e) => Msg::Flash(Level::Error, format!("Changing {what} failed: {e}")),
                     }
                 });
             }
@@ -2973,7 +3035,7 @@ impl App {
                     }
                 });
             }
-            Action::Scale { .. } | Action::PortForward { .. } => {}
+            Action::Scale { .. } | Action::PortForward { .. } | Action::EditContainers { .. } => {}
         }
     }
 

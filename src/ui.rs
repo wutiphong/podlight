@@ -165,6 +165,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 if scalable(kind) {
                     h.push(("s", "scale"));
                 }
+                if crate::containers::editable(kind) {
+                    h.extend([("I", "image"), ("R", "resources")]);
+                }
                 if restartable(kind) {
                     h.push(("r", "restart"));
                 }
@@ -564,6 +567,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 ("s", "scale (deploy, sts, rs)"),
                 ("r", "rollout restart (deploy, sts, ds)"),
                 ("u", "roll back a deploy (or its owner, to a replicaset)"),
+                ("I / R", "set container image / resize cpu and memory"),
                 ("t / s", "cronjob: run now / suspend or resume"),
                 ("c / u / r", "node: cordon / uncordon / drain"),
                 ("s", "node: root shell through a temporary privileged pod"),

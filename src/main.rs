@@ -1,5 +1,6 @@
 mod app;
 mod clipboard;
+mod containers;
 mod cost;
 mod doctor;
 mod events;

@@ -60,6 +60,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 - Mark rows with `space`. Delete, restart, cordon and uncordon then act on every marked row at once.
 - Rollout restart deployments, statefulsets and daemonsets. Like `kubectl rollout restart`, it bumps an annotation on the pod template.
 - Roll back a deployment to its previous revision, or roll its owner back to a chosen ReplicaSet (`u`). Like `kubectl rollout undo`, it copies the older ReplicaSet's pod template into the deployment.
+- Set container images (`I`) and resize CPU/memory requests and limits (`R`) on pods, deployments, statefulsets, daemonsets, replicasets and cronjobs. The prompt starts with the current values, e.g. `app=nginx:1.27` or `app cpu=100m/500m mem=64Mi/-` (request/limit, `-` = unset). Workloads roll out the change. A pod is resized in place, without a restart, through the `resize` subresource (Kubernetes 1.35+).
 - Scale deployments, statefulsets and replicasets through the `/scale` subresource. The prompt shows the current replica count.
 - Nodes: cordon, uncordon and drain. Drain cordons the node and evicts every pod except DaemonSet and static pods through the Eviction API, so PodDisruptionBudgets are respected and refused evictions are reported.
 - CronJobs: run one now (creates a Job from its template, like `kubectl create job --from=cronjob/NAME`), and suspend or resume its schedule.
@@ -155,6 +156,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | Deployment, StatefulSet, DaemonSet | `r` | rollout restart |
 | Deployment | `u` | roll back to the previous revision |
 | ReplicaSet | `u` | roll the owning Deployment back to this ReplicaSet |
+| Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, CronJob | `I` / `R` | set image / resize CPU and memory |
 | Node | `c` `u` `r` | cordon, uncordon, drain |
 | Node | `s` | root shell (temporary privileged pod) |
 | CronJob | `t` `s` | run now, suspend or resume |
