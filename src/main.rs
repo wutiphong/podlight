@@ -2,6 +2,7 @@ mod app;
 mod clipboard;
 mod cost;
 mod doctor;
+mod events;
 mod helm;
 mod k8s;
 mod metrics;

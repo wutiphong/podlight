@@ -38,6 +38,10 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
   - recent events
   - the latest doctor errors and warnings for that object
   The pane refreshes every 5 seconds.
+- Events:
+  - `:events [ns|all]` lists events newest first, with warnings in yellow. `:warnings` shows warnings only, and `W` toggles that.
+  - `enter` on an event jumps to its object, and `E` on any row lists that object's events.
+  - Pod lists get a `WARN` column: the number of warning events for that pod in the last hour.
 - Relations:
   - `o` jumps to the object's owner (pod → ReplicaSet → Deployment, Job → CronJob).
   - `U` lists the pods that use a ConfigMap, Secret, PVC or ServiceAccount, and how (volume, env, envFrom, imagePullSecret).
@@ -156,6 +160,8 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | CronJob | `t` `s` | run now, suspend or resume |
 | Secret | `x` | show decoded values |
 | any | `o` | jump to the owner |
+| any | `E` | events of the object |
+| Event | `enter` / `W` | go to the object / warnings only |
 | Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob, Service, Pod | `X` | xray tree |
 | ConfigMap, Secret, PersistentVolumeClaim, ServiceAccount | `U` | pods that use it |
 

@@ -17,6 +17,7 @@ use crate::{
     clipboard,
     cost::{self, CostReport, Prices},
     doctor::{self, Report, Severity},
+    events::{self, EventQuery},
     helm,
     k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot, fmt_cpu, fmt_mem, pct},
@@ -133,6 +134,8 @@ pub enum Source {
         ns: String,
         name: String,
     },
+    /// Events, newest first.
+    Events(EventQuery),
     /// Pods that use a ConfigMap, Secret, PVC or ServiceAccount.
     UsedBy {
         ns: String,
@@ -222,6 +225,16 @@ impl TableView {
             Source::Helm { namespace } => format!("Helm({})", namespace.as_deref().unwrap_or("all")),
             Source::HelmHistory { ns, name } => format!("History({ns}/{name})"),
             Source::UsedBy { ns, kind, name } => format!("UsedBy({kind} {ns}/{name})"),
+            Source::Events(q) => {
+                let mut t = format!("Events({})", q.namespace.as_deref().unwrap_or("all"));
+                if let Some((kind, name)) = &q.object {
+                    t.push_str(&format!(" <{kind}/{name}>"));
+                }
+                if q.warnings_only {
+                    t.push_str(" warnings");
+                }
+                t
+            }
         }
     }
 
@@ -236,6 +249,7 @@ impl TableView {
             Source::Helm { .. } => "helm".into(),
             Source::HelmHistory { .. } => "history".into(),
             Source::UsedBy { .. } => "used-by".into(),
+            Source::Events(_) => "events".into(),
         }
     }
 
@@ -642,6 +656,9 @@ pub fn is_fault(columns: &[Column], row: &Row) -> bool {
     if let Some(level) = col("LEVEL") {
         return level != "INFO";
     }
+    if col("TYPE").is_some_and(|t| t == "Warning") || col("WARN").is_some_and(|w| !w.is_empty()) {
+        return true;
+    }
     let status = col("STATUS").or_else(|| col("STATE")).map(String::as_str).unwrap_or("");
     if BAD_STATUS.iter().chain(&PENDING_STATUS).any(|b| status.contains(b)) || status.contains("SchedulingDisabled") {
         return true;
@@ -859,6 +876,23 @@ impl App {
         self.push_table(Source::List(q));
     }
 
+    /// Open a list showing just `kind/name`.
+    fn jump_to(&mut self, kind: String, ns: Option<String>, name: String) {
+        match self.find_resource(&kind) {
+            Some(resource) => {
+                let namespace = if resource.namespaced { ns } else { None };
+                let q = ListQuery {
+                    resource,
+                    namespace,
+                    label_selector: None,
+                    field_selector: Some(format!("metadata.name={name}")),
+                };
+                self.push_table(Source::List(q));
+            }
+            None => self.flash(Level::Warn, format!("{kind} {name} is of a kind this cluster does not list")),
+        }
+    }
+
     fn pop(&mut self) {
         if self.views.len() > 1 {
             self.views.pop();
@@ -918,8 +952,20 @@ impl App {
                 let q = q.clone();
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
-                    let result = kube.list_table(&q).await.map_err(|e| e.to_string());
-                    let _ = tx.send(Msg::Table { id, result });
+                    let result = if q.resource.kind == "Pod" && q.resource.group.is_empty() {
+                        // Mark pods with recent warning events; a failed event list just skips it.
+                        let ns = q.namespace.as_deref();
+                        let (table, warnings) = tokio::join!(kube.list_table(&q), events::pod_warnings(&kube, ns));
+                        table.map(|mut t| {
+                            if let Ok(w) = warnings {
+                                events::add_warn_column(&mut t, &w);
+                            }
+                            t
+                        })
+                    } else {
+                        kube.list_table(&q).await
+                    };
+                    let _ = tx.send(Msg::Table { id, result: result.map_err(|e| e.to_string()) });
                 });
             }
             Source::Containers { ns, pod } => {
@@ -979,6 +1025,14 @@ impl App {
                 self.spawn(async move {
                     let result = helm::revisions(&kube, ns.as_deref(), None).await.map(helm::list_table);
                     Msg::Table { id, result: result.map_err(|e| e.to_string()) }
+                });
+            }
+            Source::Events(q) => {
+                t.inflight = true;
+                let q = q.clone();
+                self.spawn(async move {
+                    let result = events::list(&kube, &q).await.map_err(|e| e.to_string());
+                    Msg::Table { id, result }
                 });
             }
             Source::UsedBy { ns, kind, name } => {
@@ -1190,19 +1244,7 @@ impl App {
                 }
             }
             Msg::PushList(q) => self.push_table(Source::List(q)),
-            Msg::JumpTo { kind, ns, name } => match self.find_resource(&kind) {
-                Some(resource) => {
-                    let namespace = if resource.namespaced { ns } else { None };
-                    let q = ListQuery {
-                        resource,
-                        namespace,
-                        label_selector: None,
-                        field_selector: Some(format!("metadata.name={name}")),
-                    };
-                    self.push_table(Source::List(q));
-                }
-                None => self.flash(Level::Warn, format!("Owner is a {kind} {name}, which this cluster does not list")),
-            },
+            Msg::JumpTo { kind, ns, name } => self.jump_to(kind, ns, name),
             Msg::Prompt { prompt, initial, action } => {
                 // Don't clobber something the user is typing or confirming.
                 if matches!(action, Action::Scale { .. }) && self.denied() {
@@ -1519,6 +1561,7 @@ impl App {
                                 _ => {}
                             }
                             a.push(k('o', "o", "Jump to the owner"));
+                            a.push(k('E', "E", &format!("Events of {sel}")));
                             a.push(k('Y', "Y", &format!("Copy the name {sel}")));
                             if q.resource.namespaced {
                                 a.push((KeyCode::Char('y'), ctrl, "ctrl-y", "Copy namespace/name".into()));
@@ -1572,6 +1615,10 @@ impl App {
                         a.push(k('m', "m", "Rendered manifest"));
                         a.push(k('r', "r", "Roll back to the previous revision (helm)"));
                         a.push((KeyCode::Char('d'), ctrl, "ctrl-d", format!("Uninstall {sel} (helm)")));
+                    }
+                    Source::Events(_) if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", "Go to the object".into()));
+                        a.push(k('W', "W", "Toggle warnings only"));
                     }
                     Source::UsedBy { .. } if t.selected().is_some() => {
                         a.push((KeyCode::Enter, none, "enter", format!("Containers of {sel}")));
@@ -1655,12 +1702,14 @@ impl App {
             "contexts",
             "cost",
             "doctor",
+            "events",
             "helm",
             "overview",
             "pf",
             "portforwards",
             "top",
             "pulse",
+            "warnings",
             "help",
             "quit",
         ];
@@ -1772,6 +1821,16 @@ impl App {
                     Some(ns) => Some(ns.to_string()),
                 };
                 self.open_overview(namespace);
+            }
+            "events" | "event" | "ev" | "warnings" | "warn" => {
+                let namespace = match arg {
+                    Some("all" | "-A" | "*") => None,
+                    Some(ns) => Some(ns.to_string()),
+                    None => self.namespace.clone(),
+                };
+                let warnings_only = cmd.starts_with("warn");
+                self.views.truncate(1);
+                self.push_table(Source::Events(EventQuery { namespace, warnings_only, object: None }));
             }
             "helm" | "releases" | "hr" => {
                 let namespace = match arg {
@@ -2189,6 +2248,27 @@ impl App {
                     _ => {}
                 }
             }
+            Source::Events(_) => {
+                let object = events::object_of(&t.data.columns, &row);
+                match key.code {
+                    KeyCode::Enter => match object {
+                        Some((kind, name)) => self.jump_to(kind, row.namespace.clone(), name),
+                        None => self.flash(Level::Warn, "This event names no object"),
+                    },
+                    KeyCode::Char('W') => {
+                        if let Some(View::Table(t)) = self.views.last_mut()
+                            && let Source::Events(q) = &mut t.source
+                        {
+                            q.warnings_only = !q.warnings_only;
+                            t.data = TableData::default();
+                            t.loaded = false;
+                            let i = self.views.len() - 1;
+                            self.load(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Source::UsedBy { ns, .. } => {
                 let (ns, pod) = (ns.clone(), row.name.clone());
                 let pods = self.pods();
@@ -2314,6 +2394,11 @@ impl App {
                             format!("{verb} CronJob {name}?"),
                             Action::SuspendCronJob { ns: ns.unwrap_or_default(), name, suspend: !suspended },
                         );
+                    }
+                    KeyCode::Char('E') => {
+                        let object = Some((res.kind.clone(), name));
+                        let namespace = if res.namespaced { ns } else { None };
+                        self.push_table(Source::Events(EventQuery { namespace, warnings_only: false, object }));
                     }
                     KeyCode::Char('o') => {
                         let k = self.kube.clone();

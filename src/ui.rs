@@ -183,7 +183,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 if crate::relations::has_users(kind) {
                     h.push(("U", "used by"));
                 }
-                h.extend([("o", "owner"), ("Y", "copy"), ("space", "mark"), ("i", "details")]);
+                h.extend([("o", "owner"), ("E", "events"), ("Y", "copy"), ("space", "mark"), ("i", "details")]);
                 if kind == "Pod" || kind == "Service" {
                     h.push(("F", "port-fwd"));
                 }
@@ -208,6 +208,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             Source::UsedBy { .. } => {
                 h.extend([("enter", "containers"), ("l", "logs"), ("d", "describe"), ("esc", "back")])
             }
+            Source::Events(_) => h.extend([("enter", "go to object"), ("W", "warnings only"), ("esc", "back")]),
             Source::HelmHistory { .. } => {
                 h.extend([("enter/v", "values"), ("m", "manifest"), ("r", "rollback to"), ("esc", "back")]);
             }
@@ -271,6 +272,9 @@ fn status_color(cols: &[usize], t: &TableView, row: &crate::k8s::Row) -> Color {
         |name: &str| cols.iter().copied().find(|&i| t.data.columns[i].name == name).and_then(|i| row.cells.get(i));
     if let Some(level) = col("LEVEL").and_then(|l| Severity::from_label(l)) {
         return severity_color(level);
+    }
+    if col("TYPE").is_some_and(|t| t == "Warning") {
+        return Color::Yellow;
     }
     let status = col("STATUS").or_else(|| col("STATE")).map(String::as_str).unwrap_or("");
     let (bad, pending) = (crate::app::BAD_STATUS, crate::app::PENDING_STATUS);
@@ -564,6 +568,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 ("c / u / r", "node: cordon / uncordon / drain"),
                 ("s", "node: root shell through a temporary privileged pod"),
                 ("x", "secret: show decoded values"),
+                ("E", "events of the selected object"),
                 ("o / X / U", "jump to owner / xray tree / pods using a cm, secret, pvc, sa"),
             ],
         ),

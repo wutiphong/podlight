@@ -45,6 +45,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | UX | Details pane beside the table: facts, containers, conditions, events, doctor | `i` | `354dbd9` |
 | UX | `--readonly` mode: refuses every change to the cluster, READ-ONLY badge | `--readonly` | `28413a7` |
 | UX | Command history: back / forward, previous command, recall at `:` | `[` `]` `-` | "Add command history" |
+| Browsing | Events view (newest first, warnings only), events of any object, WARN column on pods | `:events` `:warnings` `E` `W` | "Add events view and pod warning marker" |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `20bc73c` |
 
 ## Roadmap
@@ -55,7 +56,6 @@ Items come from comparing podlight with other Kubernetes tools, most worthwhile 
 |---|---|---|---|
 | 9 | Config file: aliases, hotkeys, plugins, skins, custom columns | P2 | todo |
 | 10 | Set image and resize pod resources | P2 | todo |
-| 11 | Events view and a warning marker on pods | P2 | todo |
 | 13 | Port-forward: auto-forward from annotations, open in a browser | P2 | todo |
 | 14 | RBAC views and who-can | P2 | todo |
 | 15 | Pulses: cluster activity dashboard | P3 | todo |
