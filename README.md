@@ -10,6 +10,18 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 
 ## Features
 
+**Overview (home screen)**
+- podlight opens on an overview of the whole cluster:
+  - the doctor grade and the weakest kinds
+  - node and pod counts, and cluster CPU and memory use
+  - the monthly cost estimate, idle cost, and the most expensive namespaces
+  - every node with its CPU%, MEM% and doctor findings
+  - every error and warning to look at
+- Enter describes the object behind a problem. `D` and `$` open the full doctor and cost reports.
+- It rescans every 60 seconds, and `ctrl-r` rescans now.
+- Other views open on top of the overview, so `esc` returns to it. `:overview [ns]` reopens it, scoped to a namespace if you give one.
+- Start somewhere else with `-c`, for example `podlight -c pods`.
+
 **Browsing**
 - `ctrl-p` opens the action menu: everything you can do with the selected row, then every command and resource. Type to search; each entry shows its shortcut so you can learn it.
 - Lists any resource the cluster serves, CRDs included. It uses the API server's Table format, so columns match `kubectl get`.
@@ -59,6 +71,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | --- | --- |
 | `ctrl-p` | action menu and command palette (type to search, enter runs) |
 | `:pods`, `:deploy kube-system`, `:svc all` | open a resource (with an optional namespace) |
+| `:overview [ns]` | home screen (`D` full doctor report, `$` full cost report, Enter describes a problem) |
 | `:ctx` / `:ctx NAME` | list or switch contexts |
 | `:pf` | list active port-forwards (`ctrl-d` stops one) |
 | `:top` | cluster CPU/MEM charts |

@@ -33,6 +33,11 @@ pub enum Msg {
         id: u64,
         report: Box<CostReport>,
     },
+    Overview {
+        id: u64,
+        doctor: Box<Report>,
+        cost: Box<CostReport>,
+    },
     Discovered(Result<Vec<Resource>, String>),
     Version(String),
     Table {
@@ -331,7 +336,31 @@ pub enum View {
     Table(TableView),
     Text(TextView),
     Metrics(MetricsView),
+    Overview(OverviewView),
     Help,
+}
+
+/// How often the overview rescans on its own.
+const OVERVIEW_REFRESH: Duration = Duration::from_secs(60);
+
+/// The home screen: health grade, cost, nodes, and the problems to look at.
+pub struct OverviewView {
+    pub id: u64,
+    /// Scope of the scan; `None` = all namespaces.
+    pub namespace: Option<String>,
+    pub doctor: Option<Report>,
+    pub cost: Option<CostReport>,
+    /// Selection in the problem list.
+    pub state: TableState,
+    pub loaded_at: Option<Instant>,
+    inflight: bool,
+}
+
+impl OverviewView {
+    /// Errors and warnings, worst first.
+    pub fn problems(&self) -> Vec<&doctor::Finding> {
+        self.doctor.iter().flat_map(|r| &r.findings).filter(|f| f.severity >= Severity::Warn).collect()
+    }
 }
 
 /// CPU/memory charts for the cluster, a node, or a pod.
@@ -353,6 +382,7 @@ impl View {
                 TextKind::Logs => "logs".into(),
             },
             View::Metrics(_) => "metrics".into(),
+            View::Overview(_) => "overview".into(),
             View::Help => "help".into(),
         }
     }
@@ -511,8 +541,12 @@ impl App {
             next_id: 0,
         };
         app.connect_tasks();
-        let res = app.find_resource(start).unwrap_or_else(|| app.pods());
-        app.set_root_list(res);
+        if matches!(start, "overview" | "home") {
+            app.open_overview(None);
+        } else {
+            let res = app.find_resource(start).unwrap_or_else(|| app.pods());
+            app.set_root_list(res);
+        }
         app.sync_metrics_scope();
         app
     }
@@ -599,7 +633,9 @@ impl App {
     }
 
     fn set_root_list(&mut self, res: Resource) {
-        self.views.clear();
+        // The overview stays underneath as home, so esc returns to it.
+        let keep = usize::from(matches!(self.views.first(), Some(View::Overview(_))));
+        self.views.truncate(keep);
         let q = self.list_query(res);
         self.push_table(Source::List(q));
     }
@@ -613,7 +649,34 @@ impl App {
     }
 
     /// Start (or restart) loading data for the view at index `i`.
+    fn open_overview(&mut self, namespace: Option<String>) {
+        self.views.clear();
+        let id = self.id();
+        self.push(View::Overview(OverviewView {
+            id,
+            namespace,
+            doctor: None,
+            cost: None,
+            state: TableState::default().with_selected(Some(0)),
+            loaded_at: None,
+            inflight: false,
+        }));
+    }
+
     fn load(&mut self, i: usize) {
+        if let Some(View::Overview(o)) = self.views.get_mut(i) {
+            if o.inflight {
+                return;
+            }
+            o.inflight = true;
+            let (id, ns, kube, prices) = (o.id, o.namespace.clone(), self.kube.clone(), self.prices.clone());
+            self.spawn(async move {
+                let (doctor, cost) =
+                    tokio::join!(doctor::run(&kube, ns.as_deref()), cost::run(&kube, ns.as_deref(), prices));
+                Msg::Overview { id, doctor: Box::new(doctor), cost: Box::new(cost) }
+            });
+            return;
+        }
         if let Some(View::Table(t)) = self.views.get(i)
             && matches!(t.source, Source::PortForwards)
         {
@@ -899,6 +962,20 @@ impl App {
                     self.load(i);
                 }
             }
+            Msg::Overview { id, doctor, cost } => {
+                if let Some(View::Overview(o)) =
+                    self.views.iter_mut().find(|v| matches!(v, View::Overview(o) if o.id == id))
+                {
+                    o.inflight = false;
+                    o.loaded_at = Some(Instant::now());
+                    o.doctor = Some(*doctor);
+                    o.cost = Some(*cost);
+                    let n = o.problems().len();
+                    if o.state.selected().is_none_or(|s| s >= n) {
+                        o.state.select(Some(0));
+                    }
+                }
+            }
             Msg::Cost { id, report } => {
                 if let Some(t) = self.find_table(id) {
                     let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
@@ -949,6 +1026,11 @@ impl App {
             self.flash = None;
         }
         let i = self.views.len() - 1;
+        if let Some(View::Overview(o)) = self.views.get(i)
+            && o.loaded_at.is_some_and(|t| t.elapsed() > OVERVIEW_REFRESH)
+        {
+            self.load(i);
+        }
         if let Some(View::Table(t)) = self.views.get(i)
             && !t.inflight
             && !matches!(t.source, Source::Contexts | Source::Doctor { .. } | Source::Cost { .. })
@@ -1030,6 +1112,7 @@ impl App {
             run: PaletteRun::Command(cmd.into()),
         };
         items.extend([
+            cmd("Overview: cluster health at a glance", "overview"),
             cmd("Doctor: scan this namespace for problems", "doctor"),
             cmd("Doctor: scan all namespaces", "doctor all"),
             cmd("Cost: monthly estimate for this namespace", "cost"),
@@ -1181,6 +1264,15 @@ impl App {
                 a.push((KeyCode::Char('/'), none, "/", "Filter rows".into()));
                 a.push((KeyCode::Char('r'), ctrl, "ctrl-r", "Refresh now".into()));
             }
+            Some(View::Overview(o)) => {
+                if let Some(f) = o.problems().get(o.state.selected().unwrap_or(0)) {
+                    a.push((KeyCode::Enter, none, "enter", format!("Describe {} {}", f.kind, f.name)));
+                    a.push(k('y', "y", &format!("YAML of {} {}", f.kind, f.name)));
+                }
+                a.push(k('D', "D", "Full doctor report"));
+                a.push(k('$', "$", "Full cost report"));
+                a.push((KeyCode::Char('r'), ctrl, "ctrl-r", "Rescan now".into()));
+            }
             Some(View::Text(t)) => {
                 a.push((KeyCode::Char('/'), none, "/", "Search".into()));
                 a.push(k('w', "w", "Wrap lines"));
@@ -1217,7 +1309,8 @@ impl App {
         if input.is_empty() || input.contains(' ') {
             return None;
         }
-        let builtins = ["ctx", "contexts", "cost", "doctor", "pf", "portforwards", "top", "pulse", "help", "quit"];
+        let builtins =
+            ["ctx", "contexts", "cost", "doctor", "overview", "pf", "portforwards", "top", "pulse", "help", "quit"];
         builtins
             .iter()
             .map(|s| s.to_string())
@@ -1262,6 +1355,13 @@ impl App {
                     self.push_table(Source::Contexts);
                 }
             },
+            "overview" | "home" | "o" => {
+                let namespace = match arg {
+                    None | Some("all" | "-A" | "*") => None,
+                    Some(ns) => Some(ns.to_string()),
+                };
+                self.open_overview(namespace);
+            }
             "doctor" | "dr" => {
                 let namespace = match arg {
                     Some("all" | "-A" | "*") => None,
@@ -1310,7 +1410,7 @@ impl App {
         let buf = match view {
             View::Table(t) => &mut t.filter,
             View::Text(t) => &mut t.search,
-            View::Help | View::Metrics(_) => return,
+            View::Help | View::Metrics(_) | View::Overview(_) => return,
         };
         let mut keep = true;
         match key.code {
@@ -1360,11 +1460,56 @@ impl App {
         match self.views.last() {
             Some(View::Table(_)) => self.on_table_key(key),
             Some(View::Text(_)) => self.on_text_key(key),
+            Some(View::Overview(_)) => self.on_overview_key(key),
             _ => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                     self.views.pop();
                 }
             }
+        }
+    }
+
+    fn on_overview_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let i = self.views.len() - 1;
+        let root = i == 0;
+        let Some(View::Overview(o)) = self.views.last_mut() else { return };
+        let n = o.problems().len();
+        let sel = o.state.selected().unwrap_or(0);
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => o.state.select(Some((sel + 1).min(n.saturating_sub(1)))),
+            KeyCode::Up | KeyCode::Char('k') => o.state.select(Some(sel.saturating_sub(1))),
+            KeyCode::Home | KeyCode::Char('g') => o.state.select(Some(0)),
+            KeyCode::End | KeyCode::Char('G') => o.state.select(Some(n.saturating_sub(1))),
+            KeyCode::Char('r') if ctrl => {
+                self.load(i);
+                self.flash(Level::Info, "Rescanning...");
+            }
+            KeyCode::Char('D') => {
+                let ns = o.namespace.clone().unwrap_or_else(|| "all".into());
+                self.exec_command(&format!("doctor {ns}"));
+            }
+            KeyCode::Char('$') => {
+                let ns = o.namespace.clone().unwrap_or_else(|| "all".into());
+                self.exec_command(&format!("cost {ns}"));
+            }
+            KeyCode::Char('q') if root => self.should_quit = true,
+            KeyCode::Esc | KeyCode::Char('q') => self.pop(),
+            KeyCode::Enter | KeyCode::Char('d' | 'y') => {
+                let Some(f) = o.problems().get(sel).map(|f| (f.kind, f.namespace.clone(), f.name.clone())) else {
+                    return;
+                };
+                let (kind, ns, name) = f;
+                let Some(res) = self.find_resource(kind) else {
+                    return self.flash(Level::Warn, format!("Unknown kind {kind}"));
+                };
+                if key.code == KeyCode::Char('y') {
+                    self.open_yaml(res, ns, name);
+                } else {
+                    self.open_describe(res, ns, name);
+                }
+            }
+            _ => {}
         }
     }
 

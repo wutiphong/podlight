@@ -32,7 +32,7 @@ OPTIONS:
     --context <name>       kubeconfig context to use
     -n, --namespace <ns>   namespace to start in (doctor: namespace to scan)
     -A, --all-namespaces   use all namespaces
-    -c, --command <res>    resource to show first (default: pods)
+    -c, --command <res>    view to show first: overview (default), or a resource such as pods
     -o, --output <fmt>     doctor/cost output: text (default) or json
     --by-namespace         cost: group by namespace instead of workload
     --cpu-price <n>        cost per vCPU-hour (default 0.031611, or PODLIGHT_CPU_PRICE)
@@ -60,7 +60,7 @@ fn parse_args() -> Result<Args> {
         context: None,
         namespace: None,
         all: false,
-        command: "pods".into(),
+        command: "overview".into(),
         doctor: false,
         cost: false,
         by_namespace: false,

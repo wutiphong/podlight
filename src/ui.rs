@@ -11,9 +11,11 @@ use ratatui::{
 };
 
 use crate::{
-    app::{App, Level, MetricsView, Mode, Source, TableView, TextKind, TextView, View, restartable, scalable},
+    app::{
+        App, Level, MetricsView, Mode, OverviewView, Source, TableView, TextKind, TextView, View, restartable, scalable,
+    },
     cost::CostReport,
-    doctor::{Report, Severity},
+    doctor::{self, Report, Severity},
     k8s::has_pod_selector,
     metrics::{MetricKey, Metrics, fmt_cpu, fmt_mem, pct},
 };
@@ -71,6 +73,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             },
             View::Text(t) => draw_text(f, t, main),
             View::Metrics(m) => draw_metrics(f, &app.metrics, m, main),
+            View::Overview(o) => draw_overview(f, &app.metrics, &app.kube.context, o, main),
             View::Help => {}
         }
     }
@@ -195,6 +198,10 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             }
         }
         Some(View::Metrics(_)) => h.push(("esc", "back")),
+        Some(View::Overview(_)) => {
+            h.extend([("enter/d", "describe"), ("y", "yaml"), ("D", "doctor report"), ("$", "cost report")]);
+            h.extend([(":pods", "pods"), ("ctrl-r", "rescan")]);
+        }
         _ => h.push(("esc", "close")),
     }
     h.push(("ctrl-c", "quit"));
@@ -469,6 +476,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 (":<resource> [ns]", "open resource (e.g. :deploy, :po kube-system, :svc all)"),
                 (":ctx [name]", "list / switch contexts"),
                 (":pf", "active port-forwards (ctrl-d to stop)"),
+                (":overview [ns]", "home: health grade, cost, nodes, problems (D/$ for full reports)"),
                 (":top", "cluster CPU/MEM charts (metrics-server)"),
                 (":doctor [ns|all]", "scan for problems and grade the cluster"),
                 (":cost [ns|all]", "monthly cost estimate (b: by namespace/workload)"),
@@ -899,4 +907,177 @@ fn draw_palette(f: &mut Frame, app: &App, query: &str, selected: usize, area: Re
         })
         .collect();
     f.render_widget(Paragraph::new(lines), list);
+}
+
+fn card(title: &str) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Line::from(format!(" {title} ")).bold().fg(ACCENT))
+}
+
+/// The home screen: three summary cards, the nodes, then the problems to look at.
+fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView, area: Rect) {
+    let (Some(r), Some(c)) = (o.doctor.as_ref(), o.cost.as_ref()) else {
+        let p = Paragraph::new(" Scanning the cluster (health, cost)...").fg(Color::DarkGray).block(card("Overview"));
+        return f.render_widget(p, area);
+    };
+    let node_names: Vec<&String> = {
+        let mut v: Vec<&String> = m.latest.node_alloc.keys().collect();
+        v.sort();
+        v
+    };
+    let nodes_h = (node_names.len().max(1) as u16 + 3).min(8);
+    let [cards, nodes_area, problems_area] =
+        Layout::vertical([Constraint::Length(7), Constraint::Length(nodes_h), Constraint::Fill(1)]).areas(area);
+    let [health, cluster, cost] = Layout::horizontal([Constraint::Ratio(1, 3); 3]).areas(cards);
+    let label = |s: &str| Span::styled(format!(" {s:<10}"), Style::new().fg(LABEL).bold());
+    let gray = |s: String| Span::styled(s, Style::new().fg(Color::Gray));
+
+    // Health: grade, counts, weakest kinds.
+    let count = |sev| r.findings.iter().filter(|x| x.severity == sev).count();
+    let mut weakest: Vec<_> = r.kinds.iter().filter(|k| k.objects > 0 && k.score < 100.0).collect();
+    weakest.sort_by(|a, b| a.score.total_cmp(&b.score));
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(format!(" {} ", r.grade), Style::new().bg(grade_color(r.grade)).fg(Color::Black).bold()),
+            Span::styled(format!(" {:.0}%  ", r.score), Style::new().bold()),
+            Span::styled(format!("{} errors", count(Severity::Error)), Style::new().fg(Color::Red)),
+            Span::raw(" · "),
+            Span::styled(format!("{} warnings", count(Severity::Warn)), Style::new().fg(Color::Yellow)),
+        ]),
+        Line::raw(""),
+    ];
+    for k in weakest.iter().take(3) {
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {:<22}", k.kind), Style::new().fg(LABEL).bold()),
+            gray(format!("{:>4.0}%  {}E {}W", k.score, k.error, k.warn)),
+        ]));
+    }
+    if weakest.is_empty() {
+        lines.push(Line::styled(" every kind scores 100%", Style::new().fg(Color::Green)));
+    }
+    let scope = o.namespace.as_deref().unwrap_or("all namespaces");
+    f.render_widget(Paragraph::new(lines).block(card(&format!("Health · {scope}"))), health);
+
+    // Cluster: nodes, pods, usage.
+    let kind = |k: &str| r.kinds.iter().find(|x| x.kind == k);
+    let not_ready = r.findings.iter().filter(|x| x.kind == "Node" && x.check == "not-ready").count();
+    let nodes = kind("Node").map_or(0, |k| k.objects);
+    let (pods, bad_pods) = kind("Pod").map_or((0, 0), |k| (k.objects, k.error));
+    let lines = vec![
+        Line::from(vec![label("Context"), Span::raw(context.to_string())]),
+        Line::from(vec![
+            label("Nodes"),
+            Span::raw(nodes.to_string()),
+            if not_ready > 0 {
+                Span::styled(format!("  {not_ready} not ready"), Style::new().fg(Color::Red))
+            } else {
+                gray("  all ready".into())
+            },
+        ]),
+        Line::from(vec![
+            label("Pods"),
+            Span::raw(pods.to_string()),
+            if bad_pods > 0 {
+                Span::styled(format!("  {bad_pods} failing"), Style::new().fg(Color::Red))
+            } else {
+                gray("  none failing".into())
+            },
+        ]),
+        gauge_line("CPU:", m, |u| u.cpu),
+        gauge_line("MEM:", m, |u| u.mem),
+    ];
+    f.render_widget(Paragraph::new(lines).block(card("Cluster")), cluster);
+
+    // Cost: total, idle, most expensive namespaces.
+    let p = &c.prices;
+    let mut lines = vec![Line::from(vec![
+        label("Monthly"),
+        Span::styled(p.fmt(c.total.monthly), Style::new().bold()),
+        gray(format!("  of {} capacity", p.fmt(c.cluster.capacity_monthly))),
+    ])];
+    lines.push(match c.total.idle_monthly {
+        Some(idle) => {
+            let share = if c.total.monthly > 0.0 { idle / c.total.monthly * 100.0 } else { 0.0 };
+            let color = if share >= 50.0 { Color::Red } else { Color::Yellow };
+            Line::from(vec![
+                label("Idle"),
+                Span::styled(p.fmt(idle), Style::new().fg(color).bold()),
+                gray(format!("  {share:.0}% requested but unused")),
+            ])
+        }
+        None => Line::from(vec![label("Idle"), gray("n/a (no metrics-server)".into())]),
+    });
+    let top: Vec<_> = if o.namespace.is_some() { c.workloads.clone() } else { c.by_namespace() };
+    for l in top.iter().take(3) {
+        let name: String = l.name.chars().take(22).collect();
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {name:<23}"), Style::new().fg(LABEL).bold()),
+            gray(format!("{:>9}", p.fmt(l.monthly))),
+        ]));
+    }
+    f.render_widget(Paragraph::new(lines).block(card("Cost")), cost);
+
+    // Nodes.
+    let header = Row::new(["NODE", "CPU%", "MEM%", "ISSUES"]).style(Style::new().fg(Color::White).bold());
+    let rows = node_names.iter().map(|n| {
+        let (u, a) = (m.latest.nodes.get(*n), m.latest.node_alloc.get(*n));
+        let p = |pick: fn(&crate::metrics::Usage) -> f64| {
+            u.zip(a).and_then(|(u, a)| pct(pick(u), pick(a))).map_or("n/a".into(), |v| format!("{v:.0}%"))
+        };
+        let issues: Vec<&str> =
+            r.findings.iter().filter(|x| x.kind == "Node" && x.name == **n).map(|x| x.check).collect();
+        let color = if issues.is_empty() { Color::White } else { Color::Yellow };
+        let issues = if issues.is_empty() { "ok".to_string() } else { issues.join(", ") };
+        Row::new([n.to_string(), p(|u| u.cpu), p(|u| u.mem), issues]).style(Style::new().fg(color))
+    });
+    let widths = [Constraint::Length(36), Constraint::Length(6), Constraint::Length(6), Constraint::Fill(1)];
+    let title = if node_names.is_empty() {
+        "Nodes (no metrics-server)".to_string()
+    } else {
+        format!("Nodes [{}]", node_names.len())
+    };
+    f.render_widget(Table::new(rows, widths).header(header).column_spacing(2).block(card(&title)), nodes_area);
+
+    // Problems.
+    let problems = o.problems();
+    let block = card(&format!("Problems [{}]", problems.len()));
+    if problems.is_empty() {
+        let p = Paragraph::new(" No errors or warnings. Nice.").fg(Color::Green).block(block);
+        return f.render_widget(p, problems_area);
+    }
+    let header = Row::new(["LEVEL", "KIND", "NAMESPACE", "NAME", "CHECK", "MESSAGE"])
+        .style(Style::new().fg(Color::White).bold());
+    let rows: Vec<Row> = problems
+        .iter()
+        .map(|x| {
+            Row::new([
+                x.severity.label().to_string(),
+                x.kind.to_string(),
+                x.namespace.clone().unwrap_or_default(),
+                x.name.clone(),
+                x.check.to_string(),
+                x.message.clone(),
+            ])
+            .style(Style::new().fg(severity_color(x.severity)))
+        })
+        .collect();
+    let w = |get: &dyn Fn(&doctor::Finding) -> usize, head: usize| {
+        Constraint::Length(problems.iter().map(|x| get(x)).max().unwrap_or(0).clamp(head, 40) as u16)
+    };
+    let widths = [
+        Constraint::Length(5),
+        w(&|x| x.kind.len(), 4),
+        w(&|x| x.namespace.as_deref().map_or(0, str::len), 9),
+        w(&|x| x.name.len(), 4),
+        w(&|x| x.check.len(), 5),
+        Constraint::Fill(1),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(2)
+        .block(block)
+        .row_highlight_style(Style::new().bg(ACCENT).fg(Color::Black).add_modifier(Modifier::BOLD));
+    f.render_stateful_widget(table, problems_area, &mut o.state);
 }
