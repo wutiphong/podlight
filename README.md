@@ -64,6 +64,10 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 - Follow, previous logs, search, wrap, timestamps on/off, and a time window: the last 500 lines, or the last 1m, 5m, 15m, 30m or 1h.
 - Save any log, YAML or describe view to a file with `ctrl-s`. Files go to `$PODLIGHT_DUMP_DIR`, or to a `podlight` folder in the system temp directory; the full path is shown after saving.
 - Shell into a container (`kubectl exec`, bash if available, else sh).
+- Root shell on a node (`s` on a node), after a confirmation:
+  - A temporary privileged pod is pinned to the node with host PID and network, and enters the node's namespaces with `nsenter`.
+  - `kubectl run --rm` deletes the pod when you exit.
+  - The pod runs in `default`, or in `$PODLIGHT_NODE_SHELL_NAMESPACE`. Its image is the debug image.
 - Attach to a container's main process (`T`, `kubectl attach`).
 - Debug a pod (`D`): add an ephemeral container that shares the target container's processes (`kubectl debug --target`). The image defaults to busybox and is set with `PODLIGHT_DEBUG_IMAGE`. podlight asks first, because the container stays in the pod spec until the pod is replaced.
 
@@ -135,6 +139,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | Deployment | `u` | roll back to the previous revision |
 | ReplicaSet | `u` | roll the owning Deployment back to this ReplicaSet |
 | Node | `c` `u` `r` | cordon, uncordon, drain |
+| Node | `s` | root shell (temporary privileged pod) |
 | CronJob | `t` `s` | run now, suspend or resume |
 | Secret | `x` | show decoded values |
 | any | `o` | jump to the owner |

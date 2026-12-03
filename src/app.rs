@@ -1393,6 +1393,7 @@ impl App {
                             match kind {
                                 "Node" => {
                                     a.push(k('m', "m", "CPU/MEM charts"));
+                                    a.push(k('s', "s", "Root shell on the node (privileged pod)"));
                                     a.push(k('c', "c", "Cordon (stop scheduling)"));
                                     a.push(k('u', "u", "Uncordon"));
                                     a.push(k('r', "r", "Drain (cordon and evict pods)"));
@@ -2060,6 +2061,7 @@ impl App {
                         format!("Roll back the Deployment that owns {name} to this ReplicaSet's pod template?"),
                         Action::RolloutUndo { ns: ns.unwrap_or_default(), deploy: None, rs: Some(name) },
                     ),
+                    KeyCode::Char('s') if res.kind == "Node" => self.node_shell(name),
                     KeyCode::Char('r') if res.kind == "Node" => {
                         self.mode = Mode::Confirm {
                             message: format!(
@@ -2286,6 +2288,39 @@ impl App {
                 cmd,
             }
         });
+    }
+
+    /// A root shell on a node: a privileged pod pinned to the node enters the
+    /// host's namespaces with nsenter, and `kubectl run --rm` deletes it on exit.
+    fn node_shell(&mut self, node: String) {
+        let image = std::env::var("PODLIGHT_DEBUG_IMAGE").unwrap_or_else(|_| DEBUG_IMAGE.into());
+        let ns = std::env::var("PODLIGHT_NODE_SHELL_NAMESPACE").unwrap_or_else(|_| "default".into());
+        let name = node_shell_pod_name(&node, chrono::Utc::now().timestamp());
+        let overrides = serde_json::json!({
+            "apiVersion": "v1",
+            "spec": {
+                "nodeName": node,
+                "hostPID": true,
+                "hostNetwork": true,
+                "tolerations": [{ "operator": "Exists" }],
+                "containers": [{
+                    "name": name,
+                    "image": image,
+                    "stdin": true,
+                    "tty": true,
+                    "securityContext": { "privileged": true },
+                    "command": ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--",
+                                "sh", "-c", "clear; command -v bash >/dev/null 2>&1 && exec bash || exec sh"],
+                }],
+            },
+        });
+        let mut cmd = self.kube.kubectl_base();
+        cmd.extend(["run", &name, "--rm", "-it", "--restart=Never", "-n", &ns, "--image", &image].map(String::from));
+        cmd.push(format!("--overrides={overrides}"));
+        self.confirm(
+            format!("Open a root shell on node {node}? A privileged pod ({name}) runs in {ns} until you exit."),
+            Action::External { cmd },
+        );
     }
 
     fn shell(&mut self, ns: String, pod: String, container: Option<String>) {
@@ -2613,6 +2648,15 @@ impl App {
     }
 }
 
+/// `podlight-shell-<node>-<n>`, cut to the 63 characters a pod name allows.
+fn node_shell_pod_name(node: &str, unique: i64) -> String {
+    let suffix = format!("-{}", unique % 1_000_000);
+    let prefix = "podlight-shell-";
+    let room = 63 - prefix.len() - suffix.len();
+    let node: String = node.to_lowercase().chars().take(room).collect();
+    format!("{prefix}{}{suffix}", node.trim_end_matches(['-', '.']))
+}
+
 /// "5m", "1h".
 fn fmt_window(secs: i64) -> String {
     if secs % 3600 == 0 { format!("{}h", secs / 3600) } else { format!("{}m", secs / 60) }
@@ -2675,6 +2719,9 @@ mod tests {
         assert_eq!(describe_targets("Deployment", &two), "2 Deployments");
         assert_eq!(fmt_window(300), "5m");
         assert_eq!(fmt_window(3600), "1h");
+        assert_eq!(node_shell_pod_name("Worker-1", 1_234_567), "podlight-shell-worker-1-234567");
+        let long = node_shell_pod_name(&"n".repeat(100), 42);
+        assert!(long.len() <= 63 && long.ends_with("-42"));
     }
 
     #[test]
