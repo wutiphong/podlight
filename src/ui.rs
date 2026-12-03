@@ -227,6 +227,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 h.extend([("enter", "containers"), ("l", "logs"), ("d", "describe"), ("esc", "back")])
             }
             Source::Rbac(_) => h.extend([("enter", "follow"), ("esc", "back")]),
+            Source::Dir(_) => {
+                h.extend([("enter", "open"), ("a", "apply"), ("d", "diff"), ("e", "edit"), ("esc", "back")])
+            }
             Source::Events(_) => h.extend([("enter", "go to object"), ("W", "warnings only"), ("esc", "back")]),
             Source::HelmHistory { .. } => {
                 h.extend([("enter/v", "values"), ("m", "manifest"), ("r", "rollback to"), ("esc", "back")]);

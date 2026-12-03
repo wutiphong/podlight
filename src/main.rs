@@ -8,6 +8,7 @@ mod doctor;
 mod events;
 mod helm;
 mod k8s;
+mod manifests;
 mod metrics;
 mod pulses;
 mod rbac;
@@ -218,11 +219,13 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, rx: &mut mpsc::Unbou
         enable_raw_mode()?;
         execute!(stdout(), EnterAlternateScreen, Clear(ClearType::All), Hide)?;
         *terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+        let ok = matches!(&status, Ok(s) if s.success());
         match status {
             Err(e) => app.flash(Level::Error, format!("{}: {e}", cmd[0])),
             Ok(s) if !s.success() => app.flash(Level::Warn, format!("command exited with {s}")),
             Ok(_) => {}
         }
+        app.external_done(ok);
         app.tick();
     }
 }

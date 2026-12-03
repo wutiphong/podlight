@@ -22,6 +22,7 @@ use crate::{
     events::{self, EventQuery},
     helm,
     k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
+    manifests,
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot, fmt_cpu, fmt_mem, pct},
     pulses, rbac, relations,
 };
@@ -152,6 +153,8 @@ pub enum Source {
     Events(EventQuery),
     /// Role rules, binding subjects, a subject's policies, or who-can.
     Rbac(rbac::Query),
+    /// Manifest files in a local directory.
+    Dir(std::path::PathBuf),
     /// Pods that use a ConfigMap, Secret, PVC or ServiceAccount.
     UsedBy {
         ns: String,
@@ -242,6 +245,7 @@ impl TableView {
             Source::HelmHistory { ns, name } => format!("History({ns}/{name})"),
             Source::UsedBy { ns, kind, name } => format!("UsedBy({kind} {ns}/{name})"),
             Source::Rbac(q) => q.title(),
+            Source::Dir(p) => format!("Dir({})", p.display()),
             Source::Events(q) => {
                 let mut t = format!("Events({})", q.namespace.as_deref().unwrap_or("all"));
                 if let Some((kind, name)) = &q.object {
@@ -272,6 +276,7 @@ impl TableView {
             Source::UsedBy { .. } => "used-by".into(),
             Source::Events(_) => "events".into(),
             Source::Rbac(_) => "rbac".into(),
+            Source::Dir(_) => "dir".into(),
         }
     }
 
@@ -553,6 +558,10 @@ pub enum Action {
         background: bool,
         name: String,
     },
+    /// `kubectl apply -f` a local file.
+    Apply {
+        path: std::path::PathBuf,
+    },
     /// Drop the finalizers of an object stuck in deletion.
     ForceFinalize {
         res: Resource,
@@ -791,6 +800,8 @@ pub struct App {
     /// The user's config file and where it is.
     pub config: Config,
     pub config_path: Option<std::path::PathBuf>,
+    /// What to ask once an interactive command (an editor) exits successfully.
+    after_external: Option<(String, Action)>,
     /// Commands that opened views, oldest first, for `[` `]` `-` and up/down at `:`.
     pub history: Vec<String>,
     /// The entry the current view came from.
@@ -833,6 +844,7 @@ impl App {
             metrics_task: None,
             metrics_scope: watch::Sender::new(PodScope::None),
             config: Config::default(),
+            after_external: None,
             config_path: None,
             history: Vec::new(),
             hist_pos: 0,
@@ -1160,6 +1172,16 @@ impl App {
                 self.spawn(async move {
                     let result = helm::revisions(&kube, ns.as_deref(), None).await.map(helm::list_table);
                     Msg::Table { id, result: result.map_err(|e| e.to_string()) }
+                });
+            }
+            Source::Dir(path) => {
+                t.inflight = true;
+                let path = path.clone();
+                self.spawn(async move {
+                    Msg::Table {
+                        id,
+                        result: manifests::list_dir(&path).map_err(|e| format!("{}: {e}", path.display())),
+                    }
                 });
             }
             Source::Rbac(q) => {
@@ -1804,6 +1826,12 @@ impl App {
                         a.push(k('r', "r", "Roll back to the previous revision (helm)"));
                         a.push((KeyCode::Char('d'), ctrl, "ctrl-d", format!("Uninstall {sel} (helm)")));
                     }
+                    Source::Dir(_) if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", "Open the directory or show the file".into()));
+                        a.push(k('a', "a", "Apply the file to the cluster"));
+                        a.push(k('d', "d", "Diff the file against the cluster"));
+                        a.push(k('e', "e", "Edit the file, then offer to apply it"));
+                    }
                     Source::Rbac(q) if t.selected().is_some() => {
                         let what = match q {
                             rbac::Query::Binding { .. } => "Open the role's rules or the subject's policies",
@@ -1902,6 +1930,8 @@ impl App {
             "cost",
             "doctor",
             "events",
+            "dir",
+            "new",
             "helm",
             "who-can",
             "overview",
@@ -1965,6 +1995,29 @@ impl App {
         if self.run_command(&input) {
             self.record(input);
         }
+    }
+
+    /// Called when an interactive command has exited.
+    pub fn external_done(&mut self, ok: bool) {
+        if let Some((message, action)) = self.after_external.take()
+            && ok
+        {
+            self.confirm(message, action);
+        }
+    }
+
+    /// The editor for local files: $VISUAL, $EDITOR, else vi.
+    fn editor() -> String {
+        std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into())
+    }
+
+    /// Edit `path` in the editor; when it exits cleanly, offer to apply it.
+    fn edit_then_apply(&mut self, path: std::path::PathBuf) {
+        // The editor may be "code -w": split its words.
+        let mut cmd: Vec<String> = Self::editor().split_whitespace().map(String::from).collect();
+        cmd.push(path.display().to_string());
+        self.after_external = Some((format!("Apply {}?", path.display()), Action::Apply { path }));
+        self.external = Some(cmd);
     }
 
     fn record(&mut self, cmd: String) {
@@ -2082,6 +2135,32 @@ impl App {
             "top" => {
                 self.views.truncate(1);
                 self.open_metrics(MetricKey::Cluster, "Cluster".into());
+            }
+            "dir" => {
+                let path = match arg {
+                    Some(p) => std::path::PathBuf::from(p),
+                    None => std::env::current_dir().unwrap_or_else(|_| ".".into()),
+                };
+                let path = std::fs::canonicalize(&path).unwrap_or(path);
+                self.views.truncate(1);
+                self.push_table(Source::Dir(path));
+            }
+            "new" => {
+                let Some(kind) = arg else {
+                    self.flash(Level::Error, format!("Usage: :new KIND ({})", manifests::TEMPLATE_KINDS.join(", ")));
+                    return false;
+                };
+                let ns = self.namespace.clone().unwrap_or_else(|| self.kube.default_ns.clone());
+                let Some(text) = manifests::template(kind, &ns) else {
+                    let kinds = manifests::TEMPLATE_KINDS.join(", ");
+                    self.flash(Level::Error, format!("No template for {kind:?} (try {kinds})"));
+                    return false;
+                };
+                match dump_file(&format!("new-{kind}"), "yaml", &text, false) {
+                    Ok(path) => self.edit_then_apply(path),
+                    Err(e) => self.flash(Level::Error, format!("Writing the template: {e}")),
+                }
+                return false;
             }
             "pulses" | "pulse" | "pu" => {
                 let namespace = match arg {
@@ -2525,6 +2604,37 @@ impl App {
                         format!("Uninstall release {name} from {ns}? This deletes everything it installed."),
                         Action::HelmUninstall { ns, name },
                     ),
+                    _ => {}
+                }
+            }
+            Source::Dir(_) => {
+                let path = std::path::PathBuf::from(&row.name);
+                let is_dir = row.cells.get(1).is_some_and(|c| c == "dir");
+                match key.code {
+                    KeyCode::Enter if is_dir => self.push_table(Source::Dir(path)),
+                    KeyCode::Enter | KeyCode::Char('y') if !is_dir => {
+                        let id = self.open_text(path.display().to_string(), TextKind::Yaml);
+                        let result = std::fs::read_to_string(&path).map_err(|e| e.to_string());
+                        self.on_msg(Msg::Text { id, result });
+                    }
+                    KeyCode::Char('a') if !is_dir => self
+                        .confirm(format!("Apply {} to {}?", path.display(), self.kube.context), Action::Apply { path }),
+                    KeyCode::Char('d') if !is_dir => {
+                        let id = self.open_text(format!("Diff {}", path.display()), TextKind::Describe);
+                        let mut cmd = self.kube.kubectl_base();
+                        cmd.extend(["diff".into(), "-f".into(), path.display().to_string()]);
+                        self.spawn(async move {
+                            let result = match tokio::process::Command::new(&cmd[0]).args(&cmd[1..]).output().await {
+                                // kubectl diff exits 1 when there are differences.
+                                Ok(o) if o.status.code() == Some(0) => Ok("No differences with the cluster.".into()),
+                                Ok(o) if o.status.code() == Some(1) => Ok(String::from_utf8_lossy(&o.stdout).into()),
+                                Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                                Err(e) => Err(format!("kubectl: {e}")),
+                            };
+                            Msg::Text { id, result }
+                        });
+                    }
+                    KeyCode::Char('e') if !is_dir => self.edit_then_apply(path),
                     _ => {}
                 }
             }
@@ -3514,6 +3624,25 @@ impl App {
             | Action::SaKubeconfig { .. }
             | Action::CopyFiles { .. }
             | Action::Bench { .. } => {}
+            Action::Apply { path } => {
+                let mut cmd = self.kube.kubectl_base();
+                cmd.extend(["apply".into(), "-f".into(), path.display().to_string()]);
+                self.flash(Level::Info, format!("Applying {}...", path.display()));
+                self.spawn(async move {
+                    match tokio::process::Command::new(&cmd[0]).args(&cmd[1..]).output().await {
+                        Ok(o) if o.status.success() => {
+                            let out = String::from_utf8_lossy(&o.stdout);
+                            Msg::Flash(Level::Info, out.lines().collect::<Vec<_>>().join("; "))
+                        }
+                        Ok(o) => {
+                            let err = String::from_utf8_lossy(&o.stderr);
+                            let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed").to_string();
+                            Msg::Flash(Level::Error, format!("Apply failed: {first}"))
+                        }
+                        Err(e) => Msg::Flash(Level::Error, format!("kubectl: {e}")),
+                    }
+                });
+            }
             Action::ForceFinalize { res, ns, name } => {
                 let k = self.kube.clone();
                 self.spawn(async move {

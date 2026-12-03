@@ -109,6 +109,15 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 - Pod metrics are fetched only for what is on screen: the namespace of the pod list, containers view or pod chart. Other views fetch node metrics only, and switching views fetches again right away.
 - Without metrics-server, the header shows `n/a` and everything else works as before.
 
+**Local manifests**
+- `:dir [path]` browses a local directory (default: the current one). It lists subdirectories and the YAML/JSON files, along with the objects each file holds.
+  - `enter` opens a directory or shows a file.
+  - `d` diffs a file against the cluster (`kubectl diff`).
+  - `a` applies it after a confirm (`kubectl apply -f`).
+  - `e` edits it in `$VISUAL`/`$EDITOR`, then offers to apply it.
+- `:new KIND` writes a starter manifest (deployment, service, configmap, secret, job, cronjob, ingress, pvc, namespace, serviceaccount) in the current namespace. It opens the manifest in your editor and offers to apply it when you save and quit.
+- Apply is refused in `--readonly`.
+
 **Pulses**
 - `:pulses [ns]` is a live dashboard. It resamples every 5 seconds and keeps a 10-minute trend.
   - The top shows cluster CPU and memory.
