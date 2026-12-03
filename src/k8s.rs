@@ -367,8 +367,21 @@ impl Kube {
         }))
     }
 
-    /// `kubectl describe` has no API equivalent, so shell out to it.
+    /// `kubectl describe` when kubectl is installed, else the built-in one.
+    /// `PODLIGHT_DESCRIBE=builtin` or `=kubectl` picks one.
     pub async fn describe(&self, res: &Resource, ns: Option<&str>, name: &str) -> Result<String> {
+        let ns = ns.filter(|_| res.namespaced);
+        let use_kubectl = match std::env::var("PODLIGHT_DESCRIBE").as_deref() {
+            Ok("builtin") => false,
+            Ok("kubectl") => true,
+            _ => on_path("kubectl"),
+        };
+        if !use_kubectl {
+            let (obj, events) =
+                tokio::join!(self.get_json(res, ns, name), crate::events::for_object(self, ns, &res.kind, name));
+            // Events are a bonus: describe the object even if they can't be listed.
+            return Ok(crate::describe::render(&obj?, &events.unwrap_or_default()));
+        }
         let mut cmd = tokio::process::Command::new("kubectl");
         cmd.args(["--context", &self.context, "describe", &res.kubectl_name(), name]);
         if let (Some(ns), true) = (ns, res.namespaced) {
@@ -1114,6 +1127,11 @@ pub fn strip_timestamp(line: &str) -> &str {
         Some((ts, rest)) if ts.len() >= 20 && ts.ends_with('Z') && ts.as_bytes()[0].is_ascii_digit() => rest,
         _ => line,
     }
+}
+
+/// Whether `name` is an executable on PATH.
+pub fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 }
 
 /// The time a log line was written, from the timestamp `timestamps=true` adds.

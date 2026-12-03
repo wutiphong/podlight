@@ -8,7 +8,7 @@ cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c RESOURCE] [--rea
 
 `--readonly` (or `PODLIGHT_READONLY=1`) is for browsing a cluster you must not touch. It refuses deletes, edits, scaling, restarts, rollbacks, node cordon, drain and shell, CronJob trigger and suspend, Helm rollback and uninstall, and shell, attach and debug. Port-forwarding and reading (logs, YAML, decoded secrets) still work. The footer shows a red READ-ONLY badge.
 
-It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be on `PATH` for describe, edit, and shell.
+It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most actions talk to the API server directly. `kubectl` on `PATH` is needed only for edit, shell, attach, debug, copy, and apply/diff of local manifests.
 
 ## Features
 
@@ -63,6 +63,9 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 
 **Actions**
 - Describe, YAML (without managedFields), edit (`kubectl edit`), and delete with a confirmation.
+  - Describe uses `kubectl describe` when kubectl is installed.
+  - Otherwise it uses a built-in describe: metadata, sections for pods, workloads, services, nodes, configmaps and secrets, spec and status for other kinds, and events.
+  - Set `PODLIGHT_DESCRIBE=builtin` or `kubectl` to choose.
 - Mark rows with `space`. Delete, restart, cordon and uncordon then act on every marked row at once.
 - Rollout restart deployments, statefulsets and daemonsets. Like `kubectl rollout restart`, it bumps an annotation on the pod template.
 - Roll back a deployment to its previous revision, or roll its owner back to a chosen ReplicaSet (`u`). Like `kubectl rollout undo`, it copies the older ReplicaSet's pod template into the deployment.

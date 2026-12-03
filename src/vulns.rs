@@ -30,7 +30,7 @@ impl Scanner {
         if let Ok(name) = std::env::var("PODLIGHT_SCANNER") {
             return pick(name.trim());
         }
-        [Scanner::Trivy, Scanner::Grype].into_iter().find(|s| on_path(s.name()))
+        [Scanner::Trivy, Scanner::Grype].into_iter().find(|s| crate::k8s::on_path(s.name()))
     }
 
     fn args(self, image: &str) -> Vec<String> {
@@ -40,10 +40,6 @@ impl Scanner {
         };
         a.iter().map(|s| s.to_string()).chain([image.to_string()]).collect()
     }
-}
-
-fn on_path(name: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 }
 
 #[derive(Clone, Debug, PartialEq)]

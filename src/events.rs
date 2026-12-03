@@ -22,7 +22,7 @@ pub struct EventQuery {
 }
 
 /// When an event last happened.
-fn event_time(e: &Value) -> Option<DateTime<Utc>> {
+pub(crate) fn event_time(e: &Value) -> Option<DateTime<Utc>> {
     ["lastTimestamp", "eventTime", "firstTimestamp"]
         .iter()
         .find_map(|k| e[*k].as_str().and_then(parse_time))
@@ -44,6 +44,12 @@ async fn fetch(kube: &Kube, ns: Option<&str>, fields: &[String]) -> Result<Vec<V
     let req = http::Request::get(path).body(Vec::new())?;
     let v: Value = serde_json::from_str(&kube.client.request_text(req).await?)?;
     Ok(v["items"].as_array().cloned().unwrap_or_default())
+}
+
+/// Events about one object.
+pub async fn for_object(kube: &Kube, ns: Option<&str>, kind: &str, name: &str) -> Result<Vec<Value>> {
+    let fields = [format!("involvedObject.kind={kind}"), format!("involvedObject.name={name}")];
+    fetch(kube, ns, &fields).await
 }
 
 pub async fn list(kube: &Kube, q: &EventQuery) -> Result<TableData> {
