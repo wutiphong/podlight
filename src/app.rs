@@ -807,6 +807,8 @@ pub struct App {
     pub config: Config,
     /// How doctor scores combine kinds (`W` in a doctor view switches it).
     pub doctor_weight: doctor::Weighting,
+    /// How far the help is scrolled (clamped when drawn).
+    pub help_scroll: u16,
     pub config_path: Option<std::path::PathBuf>,
     /// What to ask once an interactive command (an editor) exits successfully.
     after_external: Option<(String, Action)>,
@@ -853,6 +855,7 @@ impl App {
             metrics_scope: watch::Sender::new(PodScope::None),
             config: Config::default(),
             doctor_weight: doctor::Weighting::Kinds,
+            help_scroll: 0,
             after_external: None,
             config_path: None,
             history: Vec::new(),
@@ -2319,6 +2322,7 @@ impl App {
                 if matches!(self.views.last(), Some(View::Help)) {
                     self.views.pop();
                 } else {
+                    self.help_scroll = 0;
                     self.views.push(View::Help);
                 }
                 return;
@@ -2330,6 +2334,18 @@ impl App {
             Some(View::Text(_)) => self.on_text_key(key),
             Some(View::Overview(_)) => self.on_overview_key(key),
             Some(View::Pulses(_)) => self.on_pulses_key(key),
+            Some(View::Help) => match key.code {
+                KeyCode::Down | KeyCode::Char('j') => self.help_scroll = self.help_scroll.saturating_add(1),
+                KeyCode::Up | KeyCode::Char('k') => self.help_scroll = self.help_scroll.saturating_sub(1),
+                KeyCode::PageDown | KeyCode::Char(' ') => self.help_scroll = self.help_scroll.saturating_add(10),
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
+                KeyCode::Char('g') => self.help_scroll = 0,
+                KeyCode::Char('G') => self.help_scroll = u16::MAX,
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.views.pop();
+                }
+                _ => {}
+            },
             _ => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                     self.views.pop();

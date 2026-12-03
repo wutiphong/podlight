@@ -102,7 +102,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_footer(f, app, footer);
 
     if matches!(app.views.last(), Some(View::Help)) {
-        draw_help(f, main);
+        draw_help(f, main, &mut app.help_scroll);
     }
     if let Mode::Confirm { message, .. } = &app.mode {
         draw_confirm(f, message);
@@ -535,19 +535,26 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
 }
 
-fn draw_help(f: &mut Frame, area: Rect) {
-    let sections: [(&str, &[(&str, &str)]); 4] = [
+/// Help: every section, in two columns when the terminal is wide enough, and
+/// scrolled (j/k) when it is still taller than the screen.
+fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
+    let sections: [(&str, &[(&str, &str)]); 5] = [
         (
             "GENERAL",
             &[
                 (":<resource> [ns]", "open resource (e.g. :deploy, :po kube-system, :svc all)"),
                 (":ctx [name]", "list / switch contexts"),
-                (":pf", "active port-forwards (ctrl-d to stop)"),
                 (":overview [ns]", "home: health grade, cost, nodes, problems (D/$ for full reports)"),
+                (":pulses [ns]", "live dashboard: health per kind, fault trends, cluster CPU/MEM"),
                 (":top", "cluster CPU/MEM charts (metrics-server)"),
                 (":doctor [ns|all]", "scan for problems and grade the cluster"),
-                (":cost [ns|all]", "monthly cost estimate (b: by namespace/workload)"),
+                (":cost [ns|all]", "monthly cost estimate, usage averaged over time"),
                 (":helm [ns|all]", "helm releases: history, values, manifest, rollback, uninstall"),
+                (":events [ns|all]", "events, newest first (:warnings for warnings only)"),
+                (":who-can V R [ns]", "who may do verb V on resource R, through which binding"),
+                (":pf", "active port-forwards"),
+                (":dir [path]", "local manifests: view, diff, apply, edit"),
+                (":new KIND", "starter manifest in $EDITOR, then offer to apply it"),
                 ("ctrl-p", "action menu: what you can do here, and every command (type to search)"),
                 (":q, ctrl-c", "quit"),
                 ("/", "filter rows / search text"),
@@ -556,7 +563,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 ("ctrl-z", "toggle faults only"),
                 ("Y / ctrl-y", "copy the name / namespace/name (text views: Y copies it all)"),
                 ("esc", "clear filter, go back"),
-                ("?", "toggle help"),
+                ("?", "toggle help (j/k scrolls it)"),
             ],
         ),
         (
@@ -572,6 +579,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 ("C / M", "sort by CPU / memory (pods, nodes)"),
                 ("m", "CPU/MEM charts for the pod or node"),
                 ("i", "show or hide the details pane (wide terminals)"),
+                ("ctrl-s", "save the table as CSV"),
                 ("ctrl-r", "refresh now"),
                 ("[ / ] / -", "back / forward through commands, previous command"),
                 ("up / down", "at the : prompt, recall earlier commands"),
@@ -585,20 +593,33 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 ("s", "shell into container"),
                 ("T / D", "attach to the container / add an ephemeral debug container"),
                 ("F", "port-forward (pods, containers, services)"),
+                ("ctrl-t", "pod, container: copy files in or out (kubectl cp)"),
                 ("s", "scale (deploy, sts, rs)"),
                 ("r", "rollout restart (deploy, sts, ds)"),
                 ("u", "roll back a deploy (or its owner, to a replicaset)"),
                 ("I / R", "set container image / resize cpu and memory"),
+                ("V", "scan the images for vulnerabilities (trivy or grype)"),
+                ("H", "Prometheus history charts (also namespaces and nodes)"),
                 ("t / s", "cronjob: run now / suspend or resume"),
                 ("c / u / n", "node: cordon / uncordon / drain"),
                 ("s", "node: root shell through a temporary privileged pod"),
                 ("x", "secret: show decoded values"),
-                ("E", "events of the selected object"),
-                ("ctrl-s", "save the table as CSV (text views: save the text)"),
-                ("ctrl-t", "pod, container: copy files in or out (kubectl cp)"),
-                ("ctrl-x", "force finalize: remove the finalizers of an object stuck deleting"),
                 ("K", "serviceaccount: write a kubeconfig with a fresh token"),
+                ("E", "events of the selected object"),
                 ("o / X / U", "jump to owner / xray tree / pods using a cm, secret, pvc, sa"),
+                ("ctrl-x", "force finalize: remove the finalizers of an object stuck deleting"),
+            ],
+        ),
+        (
+            "IN A VIEW",
+            &[
+                (":pf", "enter opens in the browser, b benchmarks, ctrl-d stops"),
+                (":doctor", "v lowest level shown, W score by kind or by object"),
+                (":cost", "b group by namespace or workload, C / M sort by cost / idle"),
+                (":events", "enter jumps to the object, W warnings only on/off"),
+                (":helm", "enter history; v values, m manifest, r roll back to a revision"),
+                (":dir", "enter opens, d diff, a apply, e edit then apply"),
+                (":pulses", "arrows pick a card, enter opens that kind's faults"),
             ],
         ),
         (
@@ -612,23 +633,56 @@ fn draw_help(f: &mut Frame, area: Rect) {
             ],
         ),
     ];
-    let mut lines = Vec::new();
-    for (title, keys) in sections {
-        lines.push(Line::styled(title, Style::new().fg(label_color()).bold()));
-        for (k, d) in keys {
+    const COL_W: u16 = 88;
+    let section_lines = |(title, keys): &(&str, &[(&str, &str)])| -> Vec<Line<'static>> {
+        let mut lines = vec![Line::styled(title.to_string(), Style::new().fg(label_color()).bold())];
+        for (k, d) in keys.iter() {
             lines.push(Line::from(vec![
                 Span::styled(format!("  {k:<18}"), Style::new().fg(key_color()).bold()),
-                Span::raw(*d),
+                Span::raw(d.to_string()),
             ]));
         }
+        lines
+    };
+    let total: usize = sections.iter().map(|s| s.1.len() + 1).sum();
+    // Two columns when they fit side by side: whole sections, split near the middle.
+    let mut columns: Vec<Vec<Line>> = vec![Vec::new()];
+    if area.width >= COL_W * 2 + 3 {
+        for s in &sections {
+            let col = columns.last_mut().unwrap();
+            if !col.is_empty() && col.len() + s.1.len().div_ceil(2) > total / 2 && columns.len() == 1 {
+                columns.push(Vec::new());
+            }
+            columns.last_mut().unwrap().extend(section_lines(s));
+        }
+    } else {
+        for s in &sections {
+            columns[0].extend(section_lines(s));
+        }
     }
-    let r = centered(area, 84, lines.len() as u16 + 2);
+    let content_h = columns.iter().map(Vec::len).max().unwrap_or(0) as u16;
+    let width = (COL_W * columns.len() as u16 + 2 + (columns.len() as u16 - 1) * 2).min(area.width);
+    let height = (content_h + 2).min(area.height);
+    let visible = height.saturating_sub(2);
+    *scroll = (*scroll).min(content_h.saturating_sub(visible));
+    let r = centered(area, width, height);
     f.render_widget(Clear, r);
+    let title = if content_h > visible {
+        format!(" Help · j/k scroll ({}/{}) ", *scroll + visible, content_h)
+    } else {
+        " Help ".to_string()
+    };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(accent()))
-        .title(Line::from(" Help ").alignment(Alignment::Center).bold());
-    f.render_widget(Paragraph::new(lines).block(block), r);
+        .title(Line::from(title).alignment(Alignment::Center).bold());
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let n = columns.len() as u32;
+    let areas = Layout::horizontal(vec![Constraint::Ratio(1, n); n as usize]).spacing(2).split(inner);
+    for (col, a) in columns.into_iter().zip(areas.iter()) {
+        f.render_widget(Paragraph::new(col).scroll((*scroll, 0)), *a);
+    }
 }
 
 fn draw_confirm(f: &mut Frame, message: &str) {
