@@ -109,6 +109,12 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 - Pod metrics are fetched only for what is on screen: the namespace of the pod list, containers view or pod chart. Other views fetch node metrics only, and switching views fetches again right away.
 - Without metrics-server, the header shows `n/a` and everything else works as before.
 
+**Pulses**
+- `:pulses [ns]` is a live dashboard. It resamples every 5 seconds and keeps a 10-minute trend.
+  - The top shows cluster CPU and memory.
+  - Below are cards for pods, deployments, statefulsets, daemonsets, jobs, PVCs, nodes and recent warning events. Each card shows how many objects are healthy, with a sparkline of the faults.
+- The arrows select a card, and `enter` opens that kind with only its faults shown.
+
 **Reports** (also available as CLI subcommands)
 - **Doctor** scans for problems and risky configuration and grades the cluster from A to F: `:doctor [ns|all]`, or `podlight doctor`. See [Doctor](#doctor).
 - **Cost** estimates what each workload or namespace costs per month and how much of it is requested but idle: `:cost [ns|all]`, or `podlight cost`. See [Cost](#cost).

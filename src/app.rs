@@ -23,7 +23,7 @@ use crate::{
     helm,
     k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot, fmt_cpu, fmt_mem, pct},
-    rbac, relations,
+    pulses, rbac, relations,
 };
 
 const MAX_LOG_LINES: usize = 10_000;
@@ -83,6 +83,11 @@ pub enum Msg {
     },
     Connected(Result<Kube, String>),
     Flash(Level, String),
+    /// A new pulses sample for the view `id`.
+    Pulse {
+        id: u64,
+        sample: pulses::Sample,
+    },
     /// Run an interactive command resolved in the background.
     RunExternal(Vec<String>),
     /// Start the port-forwards an object's annotation lists, without a prompt.
@@ -430,7 +435,19 @@ pub enum View {
     Text(TextView),
     Metrics(MetricsView),
     Overview(OverviewView),
+    Pulses(PulsesView),
     Help,
+}
+
+/// Pulses: health counts per kind, sampled every few seconds, with trends.
+pub struct PulsesView {
+    pub id: u64,
+    pub namespace: Option<String>,
+    pub history: std::collections::VecDeque<pulses::Sample>,
+    /// The selected card (an index into `pulses::KINDS`).
+    pub selected: usize,
+    inflight: bool,
+    sampled_at: Option<Instant>,
 }
 
 /// The object the details pane is about: (kind, namespace, name).
@@ -490,6 +507,7 @@ impl View {
             },
             View::Metrics(_) => "metrics".into(),
             View::Overview(_) => "overview".into(),
+            View::Pulses(_) => "pulses".into(),
             View::Help => "help".into(),
         }
     }
@@ -783,8 +801,14 @@ pub struct App {
     next_id: u64,
 }
 
+/// How often pulses resample.
+const PULSE_EVERY: Duration = Duration::from_secs(5);
+
 /// Most commands kept in history.
 const MAX_HISTORY: usize = 50;
+
+/// Cards per row on the pulses dashboard.
+pub const PULSE_COLUMNS: usize = 4;
 
 impl App {
     pub fn new(kube: Kube, tx: UnboundedSender<Msg>, namespace: Option<String>, start: &str) -> Self {
@@ -1019,6 +1043,15 @@ impl App {
     }
 
     fn load(&mut self, i: usize) {
+        if let Some(View::Pulses(p)) = self.views.get_mut(i) {
+            if p.inflight {
+                return;
+            }
+            p.inflight = true;
+            let (id, ns, kube) = (p.id, p.namespace.clone(), self.kube.clone());
+            self.spawn(async move { Msg::Pulse { id, sample: pulses::sample(&kube, ns.as_deref()).await } });
+            return;
+        }
         if let Some(View::Overview(o)) = self.views.get_mut(i) {
             if o.inflight {
                 return;
@@ -1400,6 +1433,18 @@ impl App {
                     self.load(i);
                 }
             }
+            Msg::Pulse { id, sample } => {
+                if let Some(View::Pulses(p)) =
+                    self.views.iter_mut().find(|v| matches!(v, View::Pulses(p) if p.id == id))
+                {
+                    p.inflight = false;
+                    p.sampled_at = Some(Instant::now());
+                    p.history.push_back(sample);
+                    while p.history.len() > pulses::HISTORY {
+                        p.history.pop_front();
+                    }
+                }
+            }
             Msg::Overview { id, doctor, cost } => {
                 if let Some(View::Overview(o)) =
                     self.views.iter_mut().find(|v| matches!(v, View::Overview(o) if o.id == id))
@@ -1475,6 +1520,11 @@ impl App {
         let i = self.views.len() - 1;
         if let Some(View::Overview(o)) = self.views.get(i)
             && o.loaded_at.is_some_and(|t| t.elapsed() > OVERVIEW_REFRESH)
+        {
+            self.load(i);
+        }
+        if let Some(View::Pulses(p)) = self.views.get(i)
+            && p.sampled_at.is_some_and(|t| t.elapsed() >= PULSE_EVERY)
         {
             self.load(i);
         }
@@ -1858,7 +1908,7 @@ impl App {
             "pf",
             "portforwards",
             "top",
-            "pulse",
+            "pulses",
             "warnings",
             "help",
             "quit",
@@ -2029,9 +2079,25 @@ impl App {
                 self.views.truncate(1);
                 self.push_table(Source::Cost { by_namespace: namespace.is_none(), namespace });
             }
-            "top" | "pulse" => {
+            "top" => {
                 self.views.truncate(1);
                 self.open_metrics(MetricKey::Cluster, "Cluster".into());
+            }
+            "pulses" | "pulse" | "pu" => {
+                let namespace = match arg {
+                    Some("all" | "-A" | "*") | None => None,
+                    Some(ns) => Some(ns.to_string()),
+                };
+                self.views.truncate(1);
+                let id = self.id();
+                self.push(View::Pulses(PulsesView {
+                    id,
+                    namespace,
+                    history: Default::default(),
+                    selected: 0,
+                    inflight: false,
+                    sampled_at: None,
+                }));
             }
             "pf" | "portforward" | "portforwards" => {
                 self.views.truncate(1);
@@ -2065,7 +2131,7 @@ impl App {
         let buf = match view {
             View::Table(t) => &mut t.filter,
             View::Text(t) => &mut t.search,
-            View::Help | View::Metrics(_) | View::Overview(_) => return,
+            View::Help | View::Metrics(_) | View::Overview(_) | View::Pulses(_) => return,
         };
         let mut keep = true;
         match key.code {
@@ -2144,11 +2210,44 @@ impl App {
             Some(View::Table(_)) => self.on_table_key(key),
             Some(View::Text(_)) => self.on_text_key(key),
             Some(View::Overview(_)) => self.on_overview_key(key),
+            Some(View::Pulses(_)) => self.on_pulses_key(key),
             _ => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                     self.views.pop();
                 }
             }
+        }
+    }
+
+    fn on_pulses_key(&mut self, key: KeyEvent) {
+        let Some(View::Pulses(p)) = self.views.last_mut() else { return };
+        let n = pulses::KINDS.len();
+        let cols = PULSE_COLUMNS;
+        match key.code {
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => p.selected = (p.selected + 1) % n,
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => p.selected = (p.selected + n - 1) % n,
+            KeyCode::Down | KeyCode::Char('j') => p.selected = (p.selected + cols).min(n - 1),
+            KeyCode::Up | KeyCode::Char('k') => p.selected = p.selected.saturating_sub(cols),
+            KeyCode::Enter => {
+                // Open that kind with only its faults shown.
+                let (_, resource, _) = pulses::KINDS[p.selected];
+                let ns = p.namespace.clone();
+                let Some(res) = self.find_resource(resource) else { return };
+                if resource == "events" {
+                    let q = EventQuery { namespace: ns, warnings_only: true, object: None };
+                    return self.push_table(Source::Events(q));
+                }
+                let mut q = self.list_query(res);
+                if q.resource.namespaced {
+                    q.namespace = ns;
+                }
+                self.push_table(Source::List(q));
+                if let Some(View::Table(t)) = self.views.last_mut() {
+                    t.faults = true;
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.pop(),
+            _ => {}
         }
     }
 

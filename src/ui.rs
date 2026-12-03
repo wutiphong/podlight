@@ -95,6 +95,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             View::Text(t) => draw_text(f, t, main),
             View::Metrics(m) => draw_metrics(f, &app.metrics, m, main),
             View::Overview(o) => draw_overview(f, &app.metrics, &app.kube.context, o, main),
+            View::Pulses(p) => draw_pulses(f, &app.metrics, p, main),
             View::Help => {}
         }
     }
@@ -250,6 +251,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             }
         }
         Some(View::Metrics(_)) => h.push(("esc", "back")),
+        Some(View::Pulses(_)) => h.extend([("arrows", "select"), ("enter", "open faults"), ("esc", "back")]),
         Some(View::Overview(_)) => {
             h.extend([("enter/d", "describe"), ("y", "yaml"), ("D", "doctor report"), ("$", "cost report")]);
             h.extend([(":pods", "pods"), ("ctrl-r", "rescan")]);
@@ -998,6 +1000,67 @@ fn card(title: &str) -> Block<'static> {
 }
 
 /// The home screen: three summary cards, the nodes, then the problems to look at.
+fn draw_pulses(f: &mut Frame, m: &Metrics, p: &crate::app::PulsesView, area: Rect) {
+    use crate::pulses::{KINDS, fault_trend};
+    let scope = p.namespace.as_deref().unwrap_or("all namespaces");
+    let Some(last) = p.history.back() else {
+        let msg = Paragraph::new(format!(" Sampling {scope}...")).fg(Color::DarkGray).block(card("Pulses"));
+        return f.render_widget(msg, area);
+    };
+    let cols = crate::app::PULSE_COLUMNS;
+    let rows = KINDS.len().div_ceil(cols);
+    let [usage_area, grid] = Layout::vertical([Constraint::Length(4), Constraint::Fill(1)]).areas(area);
+
+    // Cluster CPU and memory, from metrics-server.
+    let usage = vec![gauge_line("CPU", m, |u| u.cpu), gauge_line("MEM", m, |u| u.mem)];
+    let title = format!("Pulses ({scope}) · every 5s · {} samples", p.history.len());
+    f.render_widget(Paragraph::new(usage).block(card(&title)), usage_area);
+
+    let row_areas = Layout::vertical(vec![Constraint::Ratio(1, rows as u32); rows]).split(grid);
+    for (r, row_area) in row_areas.iter().enumerate() {
+        let cells = Layout::horizontal(vec![Constraint::Ratio(1, cols as u32); cols]).split(*row_area);
+        for (c, cell) in cells.iter().enumerate() {
+            let i = r * cols + c;
+            let Some((name, _, _)) = KINDS.get(i) else { continue };
+            let count = last.counts.get(i).cloned().flatten();
+            let trend = fault_trend(&p.history, i);
+            let max = trend.iter().cloned().fold(1.0, f64::max);
+            let (faults, color) = match &count {
+                Some(c) if c.faults() > 0 => (c.faults(), Color::Red),
+                Some(_) => (0, Color::Green),
+                None => (0, Color::DarkGray),
+            };
+            let label = match (*name == "Events", faults == 1) {
+                (true, true) => "warning (5m)",
+                (true, false) => "warnings (5m)",
+                (false, true) => "fault",
+                (false, false) => "faults",
+            };
+            let mut lines = vec![match &count {
+                Some(c) if *name == "Events" => Line::from(vec![
+                    Span::styled(format!(" {faults}"), Style::new().fg(color).bold()),
+                    Span::raw(format!(" {label} · {} events", c.total)),
+                ]),
+                Some(c) => Line::from(vec![
+                    Span::styled(format!(" {}/{}", c.ok, c.total), Style::new().fg(color).bold()),
+                    Span::raw(" ok · "),
+                    Span::styled(format!("{faults} {label}"), Style::new().fg(color)),
+                ]),
+                None => Line::styled(" not readable", Style::new().fg(Color::DarkGray)),
+            }];
+            lines.push(Line::raw(""));
+            let w = cell.width.saturating_sub(4) as usize;
+            lines.push(Line::styled(format!(" {}", sparkline(&trend, max, w)), Style::new().fg(color)));
+            let selected = i == p.selected;
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(if selected { key_color() } else { color }))
+                .title(Span::styled(format!(" {name} "), Style::new().fg(label_color()).bold()));
+            f.render_widget(Paragraph::new(lines).block(block), *cell);
+        }
+    }
+}
+
 fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView, area: Rect) {
     let (Some(r), Some(c)) = (o.doctor.as_ref(), o.cost.as_ref()) else {
         let p = Paragraph::new(" Scanning the cluster (health, cost)...").fg(Color::DarkGray).block(card("Overview"));
