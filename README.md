@@ -1,4 +1,4 @@
-# kubern
+# podlight
 
 A terminal UI for Kubernetes, written in Rust (ratatui + kube-rs).
 
@@ -17,7 +17,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 - Logs: streaming with follow, previous logs, search, and wrap.
 - Describe, YAML (without managedFields), edit, shell (`kubectl exec`), and delete with a confirmation.
 - Scale deployments, statefulsets and replicasets through the `/scale` subresource. The prompt shows the current replica count.
-- Port-forward pods, containers or services. It runs inside kubern, with no kubectl process. For a service it picks a running pod behind it and resolves named target ports. `:pf` lists active forwards, and `ctrl-d` stops one.
+- Port-forward pods, containers or services. It runs inside podlight, with no kubectl process. For a service it picks a running pod behind it and resolves named target ports. `:pf` lists active forwards, and `ctrl-d` stops one.
 - CPU/MEM from metrics-server:
   - The header shows cluster usage as a percentage of allocatable, with a sparkline.
   - Pod tables get `CPU`/`MEM` columns, and node tables get `CPU`/`%CPU`/`MEM`/`%MEM`.

@@ -21,13 +21,15 @@ const ACCENT: Color = Color::Cyan;
 const KEY: Color = Color::Magenta;
 const LABEL: Color = Color::Yellow;
 
-const LOGO_LETTERS: [[&str; 5]; 6] = [
-    [" _  __", "| |/ /", "| ' / ", "| . \\ ", "|_|\\_\\"],
-    ["       ", " _   _ ", "| | | |", "| |_| |", " \\__,_|"],
-    [" _     ", "| |__  ", "| '_ \\ ", "| |_) |", "|_.__/ "],
-    ["      ", "  ___ ", " / _ \\", "|  __/", " \\___|"],
-    ["      ", " _ __ ", "| '__|", "| |   ", "|_|   "],
-    ["       ", " _ __  ", "| '_ \\ ", "| | | |", "|_| |_|"],
+const LOGO_LETTERS: [[&str; 6]; 8] = [
+    [" ____  ", "|  _ \\ ", "| |_) |", "|  __/ ", "|_|    ", "       "],
+    ["       ", "  ___  ", " / _ \\ ", "| (_) |", " \\___/ ", "       "],
+    ["     _ ", "  __| |", " / _` |", "| (_| |", " \\__,_|", "       "],
+    [" _ ", "| |", "| |", "| |", "|_|", "   "],
+    [" _ ", "(_)", "| |", "| |", "|_|", "   "],
+    ["       ", "  __ _ ", " / _` |", "| (_| |", " \\__, |", " |___/ "],
+    [" _     ", "| |__  ", "| '_ \\ ", "| | | |", "|_| |_|", "       "],
+    [" _   ", "| |_ ", "| __|", "| |_ ", " \\__|", "     "],
 ];
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -84,7 +86,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         kv("User:", &app.kube.user),
         kv("Namespace:", ns),
         kv("K8s Rev:", &app.server_version),
-        kv("Kubern:", concat!("v", env!("CARGO_PKG_VERSION"))),
+        kv("Podlight:", concat!("v", env!("CARGO_PKG_VERSION"))),
         gauge_line("CPU:", &app.metrics, |u| u.cpu),
         gauge_line("MEM:", &app.metrics, |u| u.mem),
     ];
@@ -107,7 +109,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         f.render_widget(Paragraph::new(lines), *a);
     }
 
-    let logo_lines = (0..5)
+    let logo_lines = (0..6)
         .map(|row| {
             let s: String = LOGO_LETTERS.iter().map(|l| l[row]).collect();
             Line::styled(s, Style::new().fg(Color::LightYellow).bold())
