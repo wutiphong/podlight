@@ -132,6 +132,8 @@ pub struct CostReport {
     pub generated: DateTime<Utc>,
     pub prices: Prices,
     pub has_usage: bool,
+    /// How usage was measured: one sample, or an average over time.
+    pub usage_basis: String,
     pub cluster: ClusterCost,
     /// Per workload, most expensive first.
     pub workloads: Vec<Line>,
@@ -238,7 +240,14 @@ fn or_skip<T>(kind: &str, r: Result<Vec<T>, String>, skipped: &mut Vec<(String, 
     })
 }
 
-pub async fn run(kube: &Kube, namespace: Option<&str>, prices: Prices) -> CostReport {
+/// `averaged`: pod usage averaged over time, when the caller has it; pods it
+/// lacks (or every pod, without it) use one metrics-server sample.
+pub async fn run(
+    kube: &Kube,
+    namespace: Option<&str>,
+    prices: Prices,
+    averaged: Option<metrics::Averaged>,
+) -> CostReport {
     let c = &kube.client;
     let scope = match namespace {
         Some(ns) => PodScope::Namespace(ns.to_string()),
@@ -256,7 +265,16 @@ pub async fn run(kube: &Kube, namespace: Option<&str>, prices: Prices) -> CostRe
     let rss: Vec<ReplicaSet> = or_skip("ReplicaSet", rss, &mut skipped);
     let jobs: Vec<Job> = or_skip("Job", jobs, &mut skipped);
     let nodes: Vec<Node> = or_skip("Node", nodes, &mut skipped);
-    let usage = usage.ok();
+    let mut usage = usage.ok();
+    let mut usage_basis = "one metrics-server sample".to_string();
+    if let (Some(u), Some(avg)) = (&mut usage, averaged.filter(|a| a.samples >= 2)) {
+        for (key, a) in &avg.pods {
+            if let Some(p) = u.pods.get_mut(key) {
+                *p = *a;
+            }
+        }
+        usage_basis = avg.describe();
+    }
 
     // ReplicaSet → Deployment and Job → CronJob, keyed by (ns, "Kind/name").
     let mut parents: HashMap<(String, String), (String, String)> = HashMap::new();
@@ -340,6 +358,7 @@ pub async fn run(kube: &Kube, namespace: Option<&str>, prices: Prices) -> CostRe
         generated: Utc::now(),
         prices,
         has_usage: usage.is_some(),
+        usage_basis,
         cluster,
         workloads,
         total,
@@ -366,6 +385,7 @@ pub fn render_text(r: &CostReport, by_namespace: bool) -> String {
     let _ = writeln!(out, "  workloads in scope  {:>10}", p.fmt(r.total.monthly));
     if let Some(idle) = r.total.idle_monthly {
         let _ = writeln!(out, "  requested but idle  {:>10}   (could be saved by lowering requests)", p.fmt(idle));
+        let _ = writeln!(out, "  usage measured as   {}", r.usage_basis);
     } else {
         let _ = writeln!(out, "  requested but idle  {:>10}   (needs metrics-server)", "n/a");
     }

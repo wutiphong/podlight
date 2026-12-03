@@ -51,6 +51,8 @@ OPTIONS:
     -c, --command <res>    view to show first: overview (default), or a resource such as pods
     -o, --output <fmt>     doctor/cost output: text (default) or json
     --by-namespace         cost: group by namespace instead of workload
+    --sample <duration>    cost: average usage over this long (e.g. 30s, 5m),
+                           polling metrics-server every 5s (default: one sample)
     --weight <w>           doctor score: kinds (every kind counts the same, default)
                            or objects (every object counts the same)
     --cpu-price <n>        cost per vCPU-hour (default 0.031611, or PODLIGHT_CPU_PRICE)
@@ -70,6 +72,7 @@ struct Args {
     cost: bool,
     by_namespace: bool,
     weight: Option<doctor::Weighting>,
+    sample: Option<Duration>,
     readonly: bool,
     config: Option<std::path::PathBuf>,
     json: bool,
@@ -79,6 +82,7 @@ struct Args {
 fn parse_args() -> Result<Args> {
     let mut a = Args {
         weight: None,
+        sample: None,
         context: None,
         namespace: None,
         all: false,
@@ -114,6 +118,18 @@ fn parse_args() -> Result<Args> {
             "-A" | "--all-namespaces" => a.all = true,
             "-c" | "--command" => a.command = val("--command")?,
             "--by-namespace" => a.by_namespace = true,
+            "--sample" => {
+                let v = val("--sample")?;
+                let (n, unit) = v.split_at(v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len()));
+                let n: u64 = n.parse().map_err(|_| anyhow::anyhow!("--sample takes a duration like 30s or 5m"))?;
+                let secs = match unit {
+                    "s" | "" => n,
+                    "m" => n * 60,
+                    "h" => n * 3600,
+                    _ => bail!("--sample takes a duration like 30s or 5m"),
+                };
+                a.sample = Some(Duration::from_secs(secs));
+            }
             "--weight" => {
                 let w = val("--weight")?;
                 a.weight = Some(
@@ -159,7 +175,24 @@ async fn main() -> Result<()> {
         std::process::exit(if report.count(doctor::Severity::Error) > 0 { 1 } else { 0 });
     }
     if args.cost {
-        let report = cost::run(&kube, namespace.as_deref(), args.prices).await;
+        let averaged = match args.sample {
+            Some(window) => {
+                let scope = match &namespace {
+                    Some(ns) => metrics::PodScope::Namespace(ns.clone()),
+                    None => metrics::PodScope::All,
+                };
+                eprintln!("Sampling usage for {}s...", window.as_secs());
+                match metrics::Averaged::sample(&kube, &scope, window).await {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        eprintln!("Sampling failed ({e}); using one sample");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let report = cost::run(&kube, namespace.as_deref(), args.prices, averaged).await;
         if args.json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {

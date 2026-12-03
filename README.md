@@ -252,12 +252,15 @@ Scoring: each object counts 100 if it has no findings or only info, 50 if its wo
 - Usage comes from metrics-server.
 - Prices are flat rates per vCPU-hour and per GiB-hour, over 730 hours a month.
 
-The **idle** column is what pods request but do not use, which is what you could save by lowering requests. Efficiency is the share of the charged cost that is actually used. Usage is a single sample taken when the report runs, so treat idle and efficiency as a hint, not a measurement.
+Usage is averaged over time rather than taken from a single reading. In the TUI, cost uses the metrics history podlight already keeps (up to 15 minutes since it started). On the command line, `--sample 5m` polls metrics-server every 5 seconds for that long and averages each pod. Without `--sample`, the CLI uses one sample. Reports state which basis they used.
+
+The **idle** column is what pods request but do not use, which is what you could save by lowering requests. Efficiency is the share of the charged cost that is actually used. Over a short window they are still a hint, not a measurement: sample longer (`--sample 15m`) before cutting requests.
 
 The default rates are OpenCost's: $0.031611 per vCPU-hour and $0.004237 per GiB-hour. Set your own with `--cpu-price`, `--mem-price` and `--currency`, or with the environment variables `PODLIGHT_CPU_PRICE`, `PODLIGHT_MEM_PRICE` and `PODLIGHT_CURRENCY`. The environment variables also apply to the UI.
 
 ```
 podlight cost -A --by-namespace
+podlight cost -n shop --sample 5m
 PODLIGHT_CURRENCY=฿ podlight cost -n prod --cpu-price 1.1 --mem-price 0.15 -o json
 ```
 

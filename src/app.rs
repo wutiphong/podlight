@@ -1079,9 +1079,10 @@ impl App {
             }
             o.inflight = true;
             let (id, ns, kube, prices) = (o.id, o.namespace.clone(), self.kube.clone(), self.prices.clone());
+            let averaged = Some(self.metrics.pod_averages());
             self.spawn(async move {
                 let (doctor, cost) =
-                    tokio::join!(doctor::run(&kube, ns.as_deref()), cost::run(&kube, ns.as_deref(), prices));
+                    tokio::join!(doctor::run(&kube, ns.as_deref()), cost::run(&kube, ns.as_deref(), prices, averaged));
                 Msg::Overview { id, doctor: Box::new(doctor), cost: Box::new(cost) }
             });
             return;
@@ -1163,10 +1164,11 @@ impl App {
             Source::PortForwards => {}
             Source::Cost { namespace, .. } => {
                 t.inflight = true;
-                let (ns, prices) = (namespace.clone(), self.prices.clone());
-                self.spawn(
-                    async move { Msg::Cost { id, report: Box::new(cost::run(&kube, ns.as_deref(), prices).await) } },
-                );
+                let (ns, prices, averaged) =
+                    (namespace.clone(), self.prices.clone(), Some(self.metrics.pod_averages()));
+                self.spawn(async move {
+                    Msg::Cost { id, report: Box::new(cost::run(&kube, ns.as_deref(), prices, averaged).await) }
+                });
             }
             Source::Doctor { namespace } => {
                 t.inflight = true;

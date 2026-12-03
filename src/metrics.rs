@@ -121,6 +121,24 @@ impl Metrics {
         self.latest = snap;
     }
 
+    /// Every pod's usage averaged over the history kept (up to 15 minutes).
+    pub fn pod_averages(&self) -> Averaged {
+        let mut avg = Averaged::default();
+        let (mut first, mut last): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = (None, None);
+        for (key, h) in &self.history {
+            let MetricKey::Pod(ns, name) = key else { continue };
+            let n = h.len() as f64;
+            let sum =
+                h.iter().fold(Usage::default(), |a, s| Usage { cpu: a.cpu + s.usage.cpu, mem: a.mem + s.usage.mem });
+            avg.pods.insert((ns.clone(), name.clone()), Usage { cpu: sum.cpu / n, mem: sum.mem / n });
+            avg.samples = avg.samples.max(h.len());
+            first = first.into_iter().chain(h.front().map(|s| s.at)).min();
+            last = last.into_iter().chain(h.back().map(|s| s.at)).max();
+        }
+        avg.span = first.zip(last).map(|(a, b)| b - a).unwrap_or_default();
+        avg
+    }
+
     pub fn samples(&self, key: &MetricKey) -> Option<&VecDeque<Sample>> {
         self.history.get(key)
     }
@@ -131,6 +149,45 @@ impl Metrics {
 
     pub fn ready(&self) -> bool {
         self.available == Some(true)
+    }
+}
+
+/// Pod usage averaged over several metrics-server samples.
+#[derive(Clone, Debug, Default)]
+pub struct Averaged {
+    pub pods: HashMap<(String, String), Usage>,
+    /// Samples behind the best-covered pod.
+    pub samples: usize,
+    /// Time from the first sample to the last.
+    pub span: Duration,
+}
+
+impl Averaged {
+    /// Poll metrics-server every POLL_INTERVAL for `window` and average each pod.
+    pub async fn sample(kube: &Kube, scope: &PodScope, window: std::time::Duration) -> Result<Self> {
+        let start = std::time::Instant::now();
+        let mut m = Metrics::default();
+        loop {
+            m.ingest(fetch(kube, scope).await.map_err(|e| e.to_string()));
+            if let Some(e) = &m.error {
+                anyhow::bail!("{e}");
+            }
+            if start.elapsed() + POLL_INTERVAL > window {
+                break;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        Ok(m.pod_averages())
+    }
+
+    /// How the usage was measured, for reports.
+    pub fn describe(&self) -> String {
+        if self.samples < 2 {
+            return "one metrics-server sample".into();
+        }
+        let secs = self.span.num_seconds();
+        let span = if secs >= 120 { format!("{}m", secs / 60) } else { format!("{secs}s") };
+        format!("average of {} metrics-server samples over {span}", self.samples)
     }
 }
 
@@ -259,6 +316,23 @@ pub fn pct(used: f64, total: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn averages_pod_history() {
+        let mut m = Metrics::default();
+        let snap = |cpu: f64| Snapshot {
+            pods: [(("ns".to_string(), "p".to_string()), Usage { cpu, mem: cpu * 10.0 })].into(),
+            ..Default::default()
+        };
+        assert_eq!(m.pod_averages().describe(), "one metrics-server sample");
+        for cpu in [100.0, 200.0, 600.0] {
+            m.ingest(Ok(snap(cpu)));
+        }
+        let a = m.pod_averages();
+        let u = a.pods[&("ns".to_string(), "p".to_string())];
+        assert_eq!((u.cpu, u.mem, a.samples), (300.0, 3000.0, 3));
+        assert!(a.describe().starts_with("average of 3 metrics-server samples over"));
+    }
 
     #[test]
     fn quantities() {

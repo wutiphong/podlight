@@ -941,10 +941,11 @@ fn draw_cost_summary(f: &mut Frame, r: &CostReport, by_ns: bool, area: Rect) {
     let group = if by_ns { "namespace" } else { "workload" };
     let second = Line::styled(
         format!(
-            " {}/vCPU-h · {}/GiB-h · {} h/month · grouped by {group} (b) · charged max(request, usage)",
+            " {}/vCPU-h · {}/GiB-h · {} h/month · grouped by {group} (b) · charged max(request, usage) · usage: {}",
             p.fmt_rate(p.cpu_hour),
             p.fmt_rate(p.mem_gib_hour),
-            crate::cost::HOURS_PER_MONTH
+            crate::cost::HOURS_PER_MONTH,
+            r.usage_basis
         ),
         Style::new().fg(Color::DarkGray),
     );
