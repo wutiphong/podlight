@@ -21,14 +21,13 @@ const ACCENT: Color = Color::Cyan;
 const KEY: Color = Color::Magenta;
 const LABEL: Color = Color::Yellow;
 
-const LOGO_LETTERS: [[&str; 5]; 7] = [
+const LOGO_LETTERS: [[&str; 5]; 6] = [
     [" _  __", "| |/ /", "| ' / ", "| . \\ ", "|_|\\_\\"],
     ["       ", " _   _ ", "| | | |", "| |_| |", " \\__,_|"],
     [" _     ", "| |__  ", "| '_ \\ ", "| |_) |", "|_.__/ "],
     ["      ", "  ___ ", " / _ \\", "|  __/", " \\___|"],
-    [" _     ", "| |__  ", "| '_ \\ ", "| |_) |", "|_.__/ "],
-    ["       ", "  ___  ", " / _ \\ ", "| (_) |", " \\___/ "],
-    ["       ", "__  __ ", "\\ \\/ / ", " >  <  ", "/_/\\_\\ "],
+    ["      ", " _ __ ", "| '__|", "| |   ", "|_|   "],
+    ["       ", " _ __  ", "| '_ \\ ", "| | | |", "|_| |_|"],
 ];
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -85,7 +84,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         kv("User:", &app.kube.user),
         kv("Namespace:", ns),
         kv("K8s Rev:", &app.server_version),
-        kv("Kubebox:", concat!("v", env!("CARGO_PKG_VERSION"))),
+        kv("Kubern:", concat!("v", env!("CARGO_PKG_VERSION"))),
         gauge_line("CPU:", &app.metrics, |u| u.cpu),
         gauge_line("MEM:", &app.metrics, |u| u.mem),
     ];

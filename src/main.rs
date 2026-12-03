@@ -19,10 +19,10 @@ use tokio::sync::mpsc;
 use app::{App, Level, Msg};
 
 const USAGE: &str = "\
-kubebox - a terminal UI for Kubernetes
+kubern - a terminal UI for Kubernetes
 
 USAGE:
-    kubebox [OPTIONS]
+    kubern [OPTIONS]
 
 OPTIONS:
     --context <name>       kubeconfig context to use
