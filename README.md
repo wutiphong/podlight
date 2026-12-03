@@ -81,7 +81,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 - `r` rolls back (to the previous revision from the list, or to the selected one from the history). `ctrl-d` uninstalls. Both ask first and run the `helm` CLI, which must be on `PATH`.
 
 **Logs and shell**
-- Logs of a pod, of one container, of every container in a pod, or of every pod in a workload (deployment, sts, ds, rs, job, service; up to 20 pods). Lines from several sources are tagged with `[pod/container]`.
+- Logs of a pod, of one container, of every container in a pod, or of every pod in a workload (deployment, sts, ds, rs, job, service; up to 20 pods). Lines from several sources are tagged with `[pod/container]` and merged in timestamp order, not arrival order.
 - Follow, previous logs, search, wrap, timestamps on/off, and a time window: the last 500 lines, or the last 1m, 5m, 15m, 30m or 1h.
 - Save any log, YAML or describe view to a file with `ctrl-s`. Files go to `$PODLIGHT_DUMP_DIR`, or to a `podlight` folder in the system temp directory; the full path is shown after saving.
 - Shell into a container (`kubectl exec`, bash if available, else sh).

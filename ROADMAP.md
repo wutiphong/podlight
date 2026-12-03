@@ -70,7 +70,7 @@ Every item so far is done: P1 items 1–8, P2 items 9–14 and P3 items 15–21 
 - [x] Doctor: the overall score averages by resource kind, so it can run high (e.g. namespace `default` gets a B while a pod is crashing). It should offer weighting by object count. Fixed: the score can also be weighted by object (`--weight objects`, config `doctor.weight`, `W`), and reports show both ("feat(doctor): add score weighting by object count")
 - [x] Doctor: too many info findings in `kube-system`. Fixed: all-namespace scans keep system namespaces to real failures and say how many findings they hid; `-n kube-system` shows all ("feat(doctor): quiet configuration findings in system namespaces")
 - [x] Cost: usage is measured once when the report runs, not averaged over time. Fixed: the TUI averages the metrics history it keeps (up to 15 minutes), the CLI averages over `--sample DURATION`, and reports state the basis ("feat(cost): average usage over time")
-- [ ] Multi-pod logs are ordered by arrival, not by timestamp.
+- [x] Multi-pod logs are ordered by arrival, not by timestamp. Fixed: batches are merged into the view by their API-server timestamps ("fix(logs): order multi-pod logs by timestamp")
 - [ ] `r` means two things: restart on workloads, drain on nodes.
 - [ ] Describe still calls `kubectl`, so kubectl must be installed.
 - [ ] Helm rollback / uninstall call the `helm` CLI and have only been tested against a stub, not real helm.

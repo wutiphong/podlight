@@ -1116,6 +1116,43 @@ pub fn strip_timestamp(line: &str) -> &str {
     }
 }
 
+/// The time a log line was written, from the timestamp `timestamps=true` adds.
+/// Fractions vary in length (RFC 3339 nano trims zeros), so compare parsed
+/// times, not strings.
+pub fn log_time(line: &str) -> Option<DateTime<Utc>> {
+    let (ts, _) = line.split_once(' ')?;
+    DateTime::parse_from_rfc3339(ts).ok().map(|t| t.with_timezone(&Utc))
+}
+
+/// Add `batch` to `lines` in time order. Each source's lines already arrive in
+/// order, but several sources interleave by arrival, so merge the batch into
+/// the tail it overlaps. Lines without a timestamp (stream errors) sort last.
+pub fn merge_log_lines(lines: &mut Vec<String>, mut batch: Vec<String>) {
+    let key = |l: &str| log_time(l).unwrap_or(DateTime::<Utc>::MAX_UTC);
+    batch.sort_by_cached_key(|l| key(l));
+    let Some(first) = batch.first().map(|l| key(l)) else { return };
+    // Fast path: the batch comes after everything shown.
+    if lines.last().is_none_or(|l| key(l) <= first) {
+        lines.extend(batch);
+        return;
+    }
+    let mut start = lines.len();
+    while start > 0 && key(&lines[start - 1]) > first {
+        start -= 1;
+    }
+    let tail: Vec<String> = lines.drain(start..).collect();
+    let (mut a, mut b) = (tail.into_iter().peekable(), batch.into_iter().peekable());
+    loop {
+        let take_a = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) => key(x) <= key(y),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        lines.push(if take_a { a.next() } else { b.next() }.unwrap_or_default());
+    }
+}
+
 #[derive(Default)]
 pub struct DrainResult {
     pub evicted: usize,
@@ -1223,6 +1260,25 @@ mod tests {
         assert_eq!(parse_port_pairs(" 3000:3000 ").unwrap(), [(3000, 3000)]);
         assert!(parse_port_pairs("http").is_err());
         assert!(parse_port_pairs("0:80").is_err());
+    }
+
+    #[test]
+    fn merges_logs_by_time() {
+        let mut lines =
+            vec!["2026-01-01T00:00:01.5Z [a] one".to_string(), "2026-01-01T00:00:03Z [a] three".to_string()];
+        // A second source's backlog arrives after the first's.
+        merge_log_lines(
+            &mut lines,
+            vec![
+                "2026-01-01T00:00:00.25Z [b] zero".into(),
+                "2026-01-01T00:00:01.123456789Z [b] one-ish".into(),
+                "2026-01-01T00:00:02Z [b] two".into(),
+            ],
+        );
+        merge_log_lines(&mut lines, vec!["[b] -- stream closed --".into()]);
+        merge_log_lines(&mut lines, vec!["2026-01-01T00:00:04Z [a] four".into()]);
+        let msgs: Vec<&str> = lines.iter().map(|l| l.rsplit("] ").next().unwrap()).collect();
+        assert_eq!(msgs, ["zero", "one-ish", "one", "two", "three", "four", "-- stream closed --"]);
     }
 
     #[test]

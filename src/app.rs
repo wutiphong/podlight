@@ -1400,7 +1400,7 @@ impl App {
             Msg::LogLines { id, lines } => {
                 if let Some(t) = self.find_text(id) {
                     t.loading = false;
-                    t.lines.extend(lines);
+                    k8s::merge_log_lines(&mut t.lines, lines);
                     if t.lines.len() > MAX_LOG_LINES {
                         let drop = t.lines.len() - MAX_LOG_LINES;
                         t.lines.drain(..drop);
