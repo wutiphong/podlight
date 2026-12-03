@@ -1,4 +1,5 @@
 mod app;
+mod cost;
 mod doctor;
 mod k8s;
 mod metrics;
@@ -25,13 +26,18 @@ podlight - a terminal UI for Kubernetes
 USAGE:
     podlight [OPTIONS]          open the terminal UI
     podlight doctor [OPTIONS]   scan for problems, print a report, and exit
+    podlight cost [OPTIONS]     print a monthly cost estimate, and exit
 
 OPTIONS:
     --context <name>       kubeconfig context to use
     -n, --namespace <ns>   namespace to start in (doctor: namespace to scan)
     -A, --all-namespaces   use all namespaces
     -c, --command <res>    resource to show first (default: pods)
-    -o, --output <fmt>     doctor output: text (default) or json
+    -o, --output <fmt>     doctor/cost output: text (default) or json
+    --by-namespace         cost: group by namespace instead of workload
+    --cpu-price <n>        cost per vCPU-hour (default 0.031611, or PODLIGHT_CPU_PRICE)
+    --mem-price <n>        cost per GiB-hour (default 0.004237, or PODLIGHT_MEM_PRICE)
+    --currency <s>         currency symbol (default $, or PODLIGHT_CURRENCY)
     -h, --help             show this help
 
 doctor exits with status 1 when it finds errors, so it can gate CI.
@@ -43,16 +49,39 @@ struct Args {
     all: bool,
     command: String,
     doctor: bool,
+    cost: bool,
+    by_namespace: bool,
     json: bool,
+    prices: cost::Prices,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut a = Args { context: None, namespace: None, all: false, command: "pods".into(), doctor: false, json: false };
+    let mut a = Args {
+        context: None,
+        namespace: None,
+        all: false,
+        command: "pods".into(),
+        doctor: false,
+        cost: false,
+        by_namespace: false,
+        json: false,
+        prices: cost::Prices::from_env(),
+    };
     let mut it = std::env::args().skip(1).peekable();
-    if it.peek().map(String::as_str) == Some("doctor") {
-        it.next();
-        a.doctor = true;
+    match it.peek().map(String::as_str) {
+        Some("doctor") => a.doctor = true,
+        Some("cost") => a.cost = true,
+        _ => {}
     }
+    if a.doctor || a.cost {
+        it.next();
+    }
+    let price = |name: &str, v: String| -> Result<f64> {
+        v.parse::<f64>()
+            .ok()
+            .filter(|p| *p >= 0.0)
+            .ok_or_else(|| anyhow::anyhow!("{name} must be a non-negative number"))
+    };
     while let Some(arg) = it.next() {
         let mut val = |name: &str| it.next().ok_or_else(|| anyhow::anyhow!("{name} needs a value"));
         match arg.as_str() {
@@ -60,6 +89,10 @@ fn parse_args() -> Result<Args> {
             "-n" | "--namespace" => a.namespace = Some(val("--namespace")?),
             "-A" | "--all-namespaces" => a.all = true,
             "-c" | "--command" => a.command = val("--command")?,
+            "--by-namespace" => a.by_namespace = true,
+            "--cpu-price" => a.prices.cpu_hour = price("--cpu-price", val("--cpu-price")?)?,
+            "--mem-price" => a.prices.mem_gib_hour = price("--mem-price", val("--mem-price")?)?,
+            "--currency" => a.prices.currency = val("--currency")?,
             "-o" | "--output" => match val("--output")?.as_str() {
                 "json" => a.json = true,
                 "text" => a.json = false,
@@ -91,9 +124,19 @@ async fn main() -> Result<()> {
         }
         std::process::exit(if report.count(doctor::Severity::Error) > 0 { 1 } else { 0 });
     }
+    if args.cost {
+        let report = cost::run(&kube, namespace.as_deref(), args.prices).await;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", cost::render_text(&report, args.by_namespace));
+        }
+        return Ok(());
+    }
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(kube, tx, namespace, &args.command);
+    app.prices = args.prices;
 
     let mut terminal = ratatui::init();
     let res = run(&mut terminal, &mut app, &mut rx).await;

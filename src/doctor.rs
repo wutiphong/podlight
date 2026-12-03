@@ -193,7 +193,7 @@ impl Scan {
     }
 }
 
-async fn list_ns<K>(client: &Client, ns: Option<&str>) -> Result<Vec<K>, String>
+pub(crate) async fn list_ns<K>(client: &Client, ns: Option<&str>) -> Result<Vec<K>, String>
 where
     K: kube::Resource<Scope = NamespaceResourceScope> + Clone + DeserializeOwned + std::fmt::Debug,
     K::DynamicType: Default,
@@ -205,7 +205,7 @@ where
     api.list(&ListParams::default()).await.map(|l| l.items).map_err(short_error)
 }
 
-fn short_error(e: kube::Error) -> String {
+pub(crate) fn short_error(e: kube::Error) -> String {
     match e {
         kube::Error::Api(s) => s.message.to_string(),
         other => other.to_string(),

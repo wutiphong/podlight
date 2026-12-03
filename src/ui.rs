@@ -12,6 +12,7 @@ use ratatui::{
 
 use crate::{
     app::{App, Level, MetricsView, Mode, Source, TableView, TextKind, TextView, View, scalable},
+    cost::CostReport,
     doctor::{Report, Severity},
     metrics::{MetricKey, Metrics, fmt_cpu, fmt_mem, pct},
 };
@@ -50,6 +51,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let base = app.views.iter().rposition(|v| !matches!(v, View::Help));
     if let Some(i) = base {
         match &mut app.views[i] {
+            View::Table(t) if t.cost.is_some() && matches!(t.source, Source::Cost { .. }) => {
+                let [top, rest] = Layout::vertical([Constraint::Length(4), Constraint::Fill(1)]).areas(main);
+                let by_ns = matches!(t.source, Source::Cost { by_namespace: true, .. });
+                draw_cost_summary(f, t.cost.as_ref().unwrap(), by_ns, top);
+                draw_table(f, t, rest);
+            }
             View::Table(t) => match &t.report {
                 Some(r) if matches!(t.source, Source::Doctor { .. }) => {
                     let h = doctor_summary_height(r).min(main.height / 2);
@@ -149,6 +156,10 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             }
             Source::Contexts => h.extend([("enter", "switch"), ("esc", "back")]),
             Source::PortForwards => h.extend([("ctrl-d", "stop"), ("esc", "back")]),
+            Source::Cost { .. } => {
+                h.extend([("enter", "open"), ("b", "group by"), ("C", "sort cost"), ("M", "sort idle")]);
+                h.extend([("ctrl-r", "refresh"), ("esc", "back")]);
+            }
             Source::Doctor { .. } => h.extend([
                 ("enter/d", "describe"),
                 ("y", "yaml"),
@@ -424,6 +435,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 (":pf", "active port-forwards (ctrl-d to stop)"),
                 (":top", "cluster CPU/MEM charts (metrics-server)"),
                 (":doctor [ns|all]", "scan for problems and grade the cluster"),
+                (":cost [ns|all]", "monthly cost estimate (b: by namespace/workload)"),
                 (":q, ctrl-c", "quit"),
                 ("/", "filter rows / search text"),
                 ("esc", "clear filter, go back"),
@@ -736,4 +748,53 @@ fn draw_doctor_summary(f: &mut Frame, r: &Report, min: Severity, area: Rect) {
         lines.push(Line::styled(format!(" skipped: {s}"), Style::new().fg(Color::Red)));
     }
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_cost_summary(f: &mut Frame, r: &CostReport, by_ns: bool, area: Rect) {
+    let p = &r.prices;
+    let scope = r.namespace.as_deref().unwrap_or("all namespaces");
+    let title = Line::from(vec![
+        Span::styled(" Cost ", Style::new().fg(ACCENT).bold()),
+        Span::styled(
+            format!("{scope} · {} ", r.generated.with_timezone(&chrono::Local).format("%H:%M:%S")),
+            Style::new().fg(Color::Gray),
+        ),
+    ]);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(title.alignment(Alignment::Center));
+    let label = |s: &str| Span::styled(s.to_string(), Style::new().fg(LABEL).bold());
+    let money = |v: f64, c: Color| Span::styled(p.fmt(v), Style::new().fg(c).bold());
+    let mut first = vec![label(" Monthly estimate  "), money(r.total.monthly, Color::White), Span::raw("   ")];
+    match r.total.idle_monthly {
+        Some(idle) => {
+            let share = if r.total.monthly > 0.0 { idle / r.total.monthly * 100.0 } else { 0.0 };
+            first.extend([
+                label("idle "),
+                money(idle, if share >= 50.0 { Color::Red } else { Color::Yellow }),
+                Span::styled(format!(" ({share:.0}% requested but unused)   "), Style::new().fg(Color::Gray)),
+            ]);
+        }
+        None => first.push(Span::styled("idle n/a (no metrics-server)   ", Style::new().fg(Color::DarkGray))),
+    }
+    first.extend([
+        label("cluster capacity "),
+        money(r.cluster.capacity_monthly, Color::White),
+        Span::styled(
+            format!(" ({} node{})", r.cluster.nodes, if r.cluster.nodes == 1 { "" } else { "s" }),
+            Style::new().fg(Color::Gray),
+        ),
+    ]);
+    let group = if by_ns { "namespace" } else { "workload" };
+    let second = Line::styled(
+        format!(
+            " {}/vCPU-h · {}/GiB-h · {} h/month · grouped by {group} (b) · charged max(request, usage)",
+            p.fmt_rate(p.cpu_hour),
+            p.fmt_rate(p.mem_gib_hour),
+            crate::cost::HOURS_PER_MONTH
+        ),
+        Style::new().fg(Color::DarkGray),
+    );
+    f.render_widget(Paragraph::new(vec![Line::from(first), second]).block(block), area);
 }

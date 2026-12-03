@@ -26,6 +26,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
   - Pod metrics are fetched only for what is on screen: the namespace of the pod list, containers view or pod chart. Other views fetch node metrics only, and switching views fetches again right away.
   - Without metrics-server, the header shows `n/a` and everything else works as before.
 - **Doctor** scans the cluster for problems and risky configuration and grades it from A to F. Open it with `:doctor [ns|all]` in the UI, or run `podlight doctor` from the shell (details below).
+- **Cost** estimates what each workload or namespace costs per month and how much of it is requested but idle. Open it with `:cost [ns|all]` in the UI, or run `podlight cost` from the shell (details below).
 - Filter rows, sort by name or age, wide columns, and switch between contexts.
 - Rows are colored by status: red for errors, yellow for pending, gray for completed.
 
@@ -45,6 +46,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | `m` | CPU/MEM charts for a pod or node |
 | `:top` | cluster CPU/MEM charts |
 | `C` `M` | sort pods or nodes by CPU or memory |
+| `:cost [ns\|all]` | monthly cost estimate. `b` switches between per-namespace and per-workload; Enter opens a namespace or describes a workload; `C`/`M` sort by cost or idle cost |
 | `:doctor [ns\|all]` | health scan. `v` cycles the levels shown; Enter or `d` describes the object, `y` shows its YAML; `ctrl-r` rescans |
 | `ctrl-d` | delete |
 | `0` | all namespaces |
@@ -77,10 +79,28 @@ podlight doctor -A -o json > report.json
 
 Scoring: each object counts 100 if it has no findings or only info, 50 if its worst finding is a warning, and 0 if it has an error. A kind's score is the average over its objects. The overall score is the average of the kind scores, and the grade comes from it: A ≥ 90, B ≥ 80, C ≥ 70, D ≥ 60, E ≥ 50, F below that. Kinds that RBAC does not let you list are skipped and shown as skipped.
 
+## Cost
+
+`podlight cost` estimates a monthly bill for the pods in scope (`-n NS`, or `-A` for all namespaces; `--by-namespace` groups the rows by namespace). It uses the same rule as OpenCost:
+
+- Each pod is charged for the larger of its request and its actual usage. CPU and memory are counted separately.
+- Usage comes from metrics-server.
+- Prices are flat rates per vCPU-hour and per GiB-hour, over 730 hours a month.
+
+The **idle** column is what pods request but do not use, which is what you could save by lowering requests. Efficiency is the share of the charged cost that is actually used. Usage is a single sample taken when the report runs, so treat idle and efficiency as a hint, not a measurement.
+
+The default rates are OpenCost's: $0.031611 per vCPU-hour and $0.004237 per GiB-hour. Set your own with `--cpu-price`, `--mem-price` and `--currency`, or with the environment variables `PODLIGHT_CPU_PRICE`, `PODLIGHT_MEM_PRICE` and `PODLIGHT_CURRENCY`. The environment variables also apply to the UI.
+
+```
+podlight cost -A --by-namespace
+PODLIGHT_CURRENCY=฿ podlight cost -n prod --cpu-price 1.1 --mem-price 0.15 -o json
+```
+
 ## Layout
 
 - `src/k8s.rs`: connection, discovery, Table listing, YAML, delete, describe, log streaming
 - `src/app.rs`: state, view stack, key handling, background tasks
 - `src/ui.rs`: rendering (header, tables, text views, popups)
+- `src/cost.rs`: cost model and the text report
 - `src/doctor.rs`: health checks, scoring, and the text report
 - `src/main.rs`: arguments, event loop, and suspending the terminal for shell and edit

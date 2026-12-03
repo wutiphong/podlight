@@ -13,6 +13,7 @@ use tokio::{
 };
 
 use crate::{
+    cost::{self, CostReport, Prices},
     doctor::{self, Report, Severity},
     k8s::{self, Column, Kube, ListQuery, Resource, Row, TableData},
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot, fmt_cpu, fmt_mem, pct},
@@ -26,6 +27,10 @@ pub enum Msg {
     Doctor {
         id: u64,
         report: Box<Report>,
+    },
+    Cost {
+        id: u64,
+        report: Box<CostReport>,
     },
     Discovered(Result<Vec<Resource>, String>),
     Version(String),
@@ -86,6 +91,11 @@ pub enum Source {
     Doctor {
         namespace: Option<String>,
     },
+    /// Monthly cost estimate, per workload or per namespace.
+    Cost {
+        namespace: Option<String>,
+        by_namespace: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -109,6 +119,8 @@ pub struct TableView {
     /// Doctor views: the latest scan, and the lowest severity shown.
     pub report: Option<Report>,
     pub min_level: Severity,
+    /// Cost views: the latest estimate.
+    pub cost: Option<CostReport>,
     inflight: bool,
 }
 
@@ -126,6 +138,7 @@ impl TableView {
             wide: false,
             report: None,
             min_level: Severity::Info,
+            cost: None,
             inflight: false,
         }
     }
@@ -150,6 +163,10 @@ impl TableView {
             Source::Contexts => "Contexts".into(),
             Source::PortForwards => "PortForwards".into(),
             Source::Doctor { namespace } => format!("Doctor({})", namespace.as_deref().unwrap_or("all")),
+            Source::Cost { namespace, by_namespace } => {
+                let by = if *by_namespace { "by namespace" } else { "by workload" };
+                format!("Cost({}) {by}", namespace.as_deref().unwrap_or("all"))
+            }
         }
     }
 
@@ -160,6 +177,7 @@ impl TableView {
             Source::Contexts => "contexts".into(),
             Source::PortForwards => "port-forwards".into(),
             Source::Doctor { .. } => "doctor".into(),
+            Source::Cost { .. } => "cost".into(),
         }
     }
 
@@ -381,6 +399,8 @@ pub struct App {
     pub external: Option<Vec<String>>,
     pub should_quit: bool,
     pub port_forwards: Vec<PortForward>,
+    /// Rates used by the cost view.
+    pub prices: Prices,
     pub metrics: Metrics,
     metrics_task: Option<AbortHandle>,
     /// Tells the metrics poller which pods are on screen.
@@ -402,6 +422,7 @@ impl App {
             external: None,
             should_quit: false,
             port_forwards: Vec::new(),
+            prices: Prices::from_env(),
             metrics: Metrics::default(),
             metrics_task: None,
             metrics_scope: watch::Sender::new(PodScope::None),
@@ -575,6 +596,13 @@ impl App {
                 t.select_by_key(Some((None, current_ctx)));
             }
             Source::PortForwards => {}
+            Source::Cost { namespace, .. } => {
+                t.inflight = true;
+                let (ns, prices) = (namespace.clone(), self.prices.clone());
+                self.spawn(
+                    async move { Msg::Cost { id, report: Box::new(cost::run(&kube, ns.as_deref(), prices).await) } },
+                );
+            }
             Source::Doctor { namespace } => {
                 t.inflight = true;
                 let ns = namespace.clone();
@@ -763,6 +791,18 @@ impl App {
                     self.load(i);
                 }
             }
+            Msg::Cost { id, report } => {
+                if let Some(t) = self.find_table(id) {
+                    let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+                    t.inflight = false;
+                    t.loaded = true;
+                    let by_ns = matches!(t.source, Source::Cost { by_namespace: true, .. });
+                    t.data = report.to_table(by_ns);
+                    t.error = None;
+                    t.cost = Some(*report);
+                    t.select_by_key(key);
+                }
+            }
             Msg::Doctor { id, report } => {
                 if let Some(t) = self.find_table(id) {
                     let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
@@ -803,7 +843,7 @@ impl App {
         let i = self.views.len() - 1;
         if let Some(View::Table(t)) = self.views.get(i)
             && !t.inflight
-            && !matches!(t.source, Source::Contexts | Source::Doctor { .. })
+            && !matches!(t.source, Source::Contexts | Source::Doctor { .. } | Source::Cost { .. })
         {
             self.load(i);
         }
@@ -846,7 +886,7 @@ impl App {
         if input.is_empty() || input.contains(' ') {
             return None;
         }
-        let builtins = ["ctx", "contexts", "doctor", "pf", "portforwards", "top", "pulse", "help", "quit"];
+        let builtins = ["ctx", "contexts", "cost", "doctor", "pf", "portforwards", "top", "pulse", "help", "quit"];
         builtins
             .iter()
             .map(|s| s.to_string())
@@ -900,6 +940,15 @@ impl App {
                 self.views.truncate(1);
                 self.push_table(Source::Doctor { namespace });
                 self.flash(Level::Info, "Scanning...");
+            }
+            "cost" | "costs" => {
+                let namespace = match arg {
+                    Some("all" | "-A" | "*") => None,
+                    Some(ns) => Some(ns.to_string()),
+                    None => self.namespace.clone(),
+                };
+                self.views.truncate(1);
+                self.push_table(Source::Cost { by_namespace: namespace.is_none(), namespace });
             }
             "top" | "pulse" => {
                 self.views.truncate(1);
@@ -1045,6 +1094,15 @@ impl App {
             KeyCode::Char('A') => toggle_sort(t, SortKey::Age),
             KeyCode::Char('C') => toggle_sort(t, SortKey::Cpu),
             KeyCode::Char('M') => toggle_sort(t, SortKey::Mem),
+            KeyCode::Char('b') if matches!(t.source, Source::Cost { .. }) => {
+                if let Source::Cost { by_namespace, .. } = &mut t.source {
+                    *by_namespace = !*by_namespace;
+                    if let Some(r) = &t.cost {
+                        t.data = r.to_table(*by_namespace);
+                    }
+                    t.state.select(Some(0));
+                }
+            }
             KeyCode::Char('v') if matches!(t.source, Source::Doctor { .. }) => {
                 t.min_level = match t.min_level {
                     Severity::Info => Severity::Warn,
@@ -1095,6 +1153,23 @@ impl App {
             Source::Contexts => {
                 if key.code == KeyCode::Enter {
                     self.switch_context(row.name);
+                }
+            }
+            Source::Cost { by_namespace: true, .. } => {
+                // A namespace row: break it down by workload.
+                if key.code == KeyCode::Enter {
+                    self.push_table(Source::Cost { namespace: Some(row.name), by_namespace: false });
+                }
+            }
+            Source::Cost { .. } => {
+                // Rows are NAMESPACE, KIND, WORKLOAD, ...
+                let kind = row.cells.get(1).cloned().unwrap_or_default();
+                let Some(res) = self.find_resource(&kind) else { return };
+                let ns = row.namespace.clone();
+                match key.code {
+                    KeyCode::Enter | KeyCode::Char('d') => self.open_describe(res, ns, row.name),
+                    KeyCode::Char('y') => self.open_yaml(res, ns, row.name),
+                    _ => {}
                 }
             }
             Source::Doctor { .. } => {
