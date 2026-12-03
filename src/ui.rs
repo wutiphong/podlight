@@ -190,6 +190,13 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             }
             Source::Contexts => h.extend([("enter", "switch"), ("esc", "back")]),
             Source::PortForwards => h.extend([("ctrl-d", "stop"), ("esc", "back")]),
+            Source::Helm { .. } => {
+                h.extend([("enter", "history"), ("v", "values"), ("m", "manifest"), ("r", "rollback")]);
+                h.extend([("ctrl-d", "uninstall"), ("ctrl-r", "refresh"), ("esc", "back")]);
+            }
+            Source::HelmHistory { .. } => {
+                h.extend([("enter/v", "values"), ("m", "manifest"), ("r", "rollback to"), ("esc", "back")]);
+            }
             Source::Cost { .. } => {
                 h.extend([("enter", "open"), ("b", "group by"), ("C", "sort cost"), ("M", "sort idle")]);
                 h.extend([("ctrl-r", "refresh"), ("esc", "back")]);
@@ -492,6 +499,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 (":top", "cluster CPU/MEM charts (metrics-server)"),
                 (":doctor [ns|all]", "scan for problems and grade the cluster"),
                 (":cost [ns|all]", "monthly cost estimate (b: by namespace/workload)"),
+                (":helm [ns|all]", "helm releases: history, values, manifest, rollback, uninstall"),
                 ("ctrl-p", "action menu: what you can do here, and every command (type to search)"),
                 (":q, ctrl-c", "quit"),
                 ("/", "filter rows / search text"),

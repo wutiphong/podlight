@@ -48,6 +48,12 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 - CronJobs: run one now (creates a Job from its template, like `kubectl create job --from=cronjob/NAME`), and suspend or resume its schedule.
 - Secrets: show the decoded values. Multi-line values are shown as blocks, binary values as their size.
 
+**Helm**
+- `:helm [ns|all]` lists Helm 3 releases with their revision, status, chart and app version.
+- Enter shows a release's history. `v` shows the user-supplied values of a revision, and `m` its rendered manifest.
+- Browsing reads the Secrets Helm stores releases in, so it needs no `helm` binary.
+- `r` rolls back (to the previous revision from the list, or to the selected one from the history). `ctrl-d` uninstalls. Both ask first and run the `helm` CLI, which must be on `PATH`.
+
 **Logs and shell**
 - Logs of a pod, of one container, of every container in a pod, or of every pod in a workload (deployment, sts, ds, rs, job, service; up to 20 pods). Lines from several sources are tagged with `[pod/container]`.
 - Follow, previous logs, search, wrap, timestamps on/off, and a time window: the last 500 lines, or the last 1m, 5m, 15m, 30m or 1h.
@@ -82,6 +88,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | `:overview [ns]` | home screen (`D` full doctor report, `$` full cost report, Enter describes a problem) |
 | `:ctx` / `:ctx NAME` | list or switch contexts |
 | `:pf` | list active port-forwards (`ctrl-d` stops one) |
+| `:helm [ns\|all]` | Helm releases (Enter history, `v` values, `m` manifest, `r` rollback, `ctrl-d` uninstall) |
 | `:top` | cluster CPU/MEM charts |
 | `:doctor [ns\|all]` | health scan. `v` cycles the levels shown; Enter or `d` describes the object, `y` shows its YAML; `ctrl-r` rescans |
 | `:cost [ns\|all]` | monthly cost estimate. `b` switches between per-namespace and per-workload; Enter opens a namespace or describes a workload; `C`/`M` sort by cost or idle cost |
@@ -177,5 +184,6 @@ PODLIGHT_CURRENCY=฿ podlight cost -n prod --cpu-price 1.1 --mem-price 0.15 -o 
 - `src/app.rs`: state, view stack, key handling, background tasks
 - `src/ui.rs`: rendering (header, tables, text views, popups)
 - `src/cost.rs`: cost model and the text report
+- `src/helm.rs`: reads Helm releases from their storage Secrets, runs `helm` for rollback and uninstall
 - `src/doctor.rs`: health checks, scoring, and the text report
 - `src/main.rs`: arguments, event loop, and suspending the terminal for shell and edit

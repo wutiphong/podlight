@@ -1,6 +1,7 @@
 mod app;
 mod cost;
 mod doctor;
+mod helm;
 mod k8s;
 mod metrics;
 mod ui;

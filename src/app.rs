@@ -16,6 +16,7 @@ use tokio::{
 use crate::{
     cost::{self, CostReport, Prices},
     doctor::{self, Report, Severity},
+    helm,
     k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot, fmt_cpu, fmt_mem, pct},
 };
@@ -106,6 +107,15 @@ pub enum Source {
         namespace: Option<String>,
         by_namespace: bool,
     },
+    /// Helm releases (`None` = all namespaces).
+    Helm {
+        namespace: Option<String>,
+    },
+    /// The stored revisions of one Helm release.
+    HelmHistory {
+        ns: String,
+        name: String,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -180,6 +190,8 @@ impl TableView {
                 let by = if *by_namespace { "by namespace" } else { "by workload" };
                 format!("Cost({}) {by}", namespace.as_deref().unwrap_or("all"))
             }
+            Source::Helm { namespace } => format!("Helm({})", namespace.as_deref().unwrap_or("all")),
+            Source::HelmHistory { ns, name } => format!("History({ns}/{name})"),
         }
     }
 
@@ -191,6 +203,8 @@ impl TableView {
             Source::PortForwards => "port-forwards".into(),
             Source::Doctor { .. } => "doctor".into(),
             Source::Cost { .. } => "cost".into(),
+            Source::Helm { .. } => "helm".into(),
+            Source::HelmHistory { .. } => "history".into(),
         }
     }
 
@@ -414,6 +428,8 @@ pub enum Action {
     Restart { res: Resource, targets: Vec<Target> },
     Drain { node: String },
     TriggerCronJob { ns: String, name: String },
+    HelmRollback { ns: String, name: String, revision: i64 },
+    HelmUninstall { ns: String, name: String },
     SuspendCronJob { ns: String, name: String, suspend: bool },
     Scale { res: Resource, ns: Option<String>, name: String },
     PortForward { ns: String, pod: String, target: String },
@@ -783,7 +799,37 @@ impl App {
                     async move { Msg::Doctor { id, report: Box::new(doctor::run(&kube, ns.as_deref()).await) } },
                 );
             }
+            Source::Helm { namespace } => {
+                t.inflight = true;
+                let ns = namespace.clone();
+                self.spawn(async move {
+                    let result = helm::revisions(&kube, ns.as_deref(), None).await.map(helm::list_table);
+                    Msg::Table { id, result: result.map_err(|e| e.to_string()) }
+                });
+            }
+            Source::HelmHistory { ns, name } => {
+                t.inflight = true;
+                let (ns, name) = (ns.clone(), name.clone());
+                self.spawn(async move {
+                    let result = helm::revisions(&kube, Some(&ns), Some(&name)).await.map(helm::history_table);
+                    Msg::Table { id, result: result.map_err(|e| e.to_string()) }
+                });
+            }
         }
+    }
+
+    /// Show a Helm revision's user-supplied values or its rendered manifest.
+    fn open_helm_text(&mut self, ns: String, name: String, revision: i64, manifest: bool) {
+        let what = if manifest { "Manifest" } else { "Values" };
+        let id = self.open_text(format!("{what} {ns}/{name} (revision {revision})"), TextKind::Yaml);
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let result = helm::revision(&k, &ns, &name, revision)
+                .await
+                .map(|r| if manifest { r.manifest } else { r.values_yaml() })
+                .map_err(|e| e.to_string());
+            Msg::Text { id, result }
+        });
     }
 
     fn port_forward_rows(&self) -> TableData {
@@ -1071,7 +1117,14 @@ impl App {
         }
         if let Some(View::Table(t)) = self.views.get(i)
             && !t.inflight
-            && !matches!(t.source, Source::Contexts | Source::Doctor { .. } | Source::Cost { .. })
+            && !matches!(
+                t.source,
+                Source::Contexts
+                    | Source::Doctor { .. }
+                    | Source::Cost { .. }
+                    | Source::Helm { .. }
+                    | Source::HelmHistory { .. }
+            )
         {
             self.load(i);
         }
@@ -1155,6 +1208,8 @@ impl App {
             cmd("Doctor: scan all namespaces", "doctor all"),
             cmd("Cost: monthly estimate for this namespace", "cost"),
             cmd("Cost: monthly estimate by namespace", "cost all"),
+            cmd("Helm releases in this namespace", "helm"),
+            cmd("Helm releases in all namespaces", "helm all"),
             cmd("Cluster CPU/MEM charts", "top"),
             cmd("Contexts: list and switch", "ctx"),
             cmd("Port-forwards: list and stop", "pf"),
@@ -1282,6 +1337,18 @@ impl App {
                     Source::PortForwards if t.selected().is_some() => {
                         a.push((KeyCode::Char('d'), ctrl, "ctrl-d", "Stop this port-forward".into()));
                     }
+                    Source::Helm { .. } if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", format!("History of {sel}")));
+                        a.push(k('v', "v", "User-supplied values"));
+                        a.push(k('m', "m", "Rendered manifest"));
+                        a.push(k('r', "r", "Roll back to the previous revision (helm)"));
+                        a.push((KeyCode::Char('d'), ctrl, "ctrl-d", format!("Uninstall {sel} (helm)")));
+                    }
+                    Source::HelmHistory { .. } if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", format!("Values of revision {sel}")));
+                        a.push(k('m', "m", "Rendered manifest"));
+                        a.push(k('r', "r", &format!("Roll back to revision {sel} (helm)")));
+                    }
                     Source::Doctor { .. } => {
                         if t.selected().is_some() {
                             a.push((KeyCode::Enter, none, "enter", format!("Describe {sel}")));
@@ -1348,8 +1415,20 @@ impl App {
         if input.is_empty() || input.contains(' ') {
             return None;
         }
-        let builtins =
-            ["ctx", "contexts", "cost", "doctor", "overview", "pf", "portforwards", "top", "pulse", "help", "quit"];
+        let builtins = [
+            "ctx",
+            "contexts",
+            "cost",
+            "doctor",
+            "helm",
+            "overview",
+            "pf",
+            "portforwards",
+            "top",
+            "pulse",
+            "help",
+            "quit",
+        ];
         builtins
             .iter()
             .map(|s| s.to_string())
@@ -1400,6 +1479,15 @@ impl App {
                     Some(ns) => Some(ns.to_string()),
                 };
                 self.open_overview(namespace);
+            }
+            "helm" | "releases" | "hr" => {
+                let namespace = match arg {
+                    Some("all" | "-A" | "*") => None,
+                    Some(ns) => Some(ns.to_string()),
+                    None => self.namespace.clone(),
+                };
+                self.views.truncate(1);
+                self.push_table(Source::Helm { namespace });
             }
             "doctor" | "dr" => {
                 let namespace = match arg {
@@ -1732,6 +1820,39 @@ impl App {
                 match key.code {
                     KeyCode::Enter | KeyCode::Char('d') => self.open_describe(res, ns, row.name),
                     KeyCode::Char('y') => self.open_yaml(res, ns, row.name),
+                    _ => {}
+                }
+            }
+            Source::Helm { .. } => {
+                let ns = row.namespace.clone().unwrap_or_default();
+                let name = row.name.clone();
+                let revision: i64 = row.cells.get(2).and_then(|r| r.parse().ok()).unwrap_or(1);
+                match key.code {
+                    KeyCode::Enter => self.push_table(Source::HelmHistory { ns, name }),
+                    KeyCode::Char('v') => self.open_helm_text(ns, name, revision, false),
+                    KeyCode::Char('m') => self.open_helm_text(ns, name, revision, true),
+                    KeyCode::Char('r') if revision > 1 => self.confirm(
+                        format!("Roll back release {name} to revision {}?", revision - 1),
+                        Action::HelmRollback { ns, name, revision: revision - 1 },
+                    ),
+                    KeyCode::Char('r') => self.flash(Level::Warn, format!("{name} has no earlier revision")),
+                    KeyCode::Char('d') if ctrl => self.confirm(
+                        format!("Uninstall release {name} from {ns}? This deletes everything it installed."),
+                        Action::HelmUninstall { ns, name },
+                    ),
+                    _ => {}
+                }
+            }
+            Source::HelmHistory { ns, name } => {
+                let (ns, name) = (ns.clone(), name.clone());
+                let Ok(revision) = row.name.parse::<i64>() else { return };
+                match key.code {
+                    KeyCode::Enter | KeyCode::Char('v') => self.open_helm_text(ns, name, revision, false),
+                    KeyCode::Char('m') => self.open_helm_text(ns, name, revision, true),
+                    KeyCode::Char('r') => self.confirm(
+                        format!("Roll back release {name} to revision {revision}?"),
+                        Action::HelmRollback { ns, name, revision },
+                    ),
                     _ => {}
                 }
             }
@@ -2225,8 +2346,34 @@ impl App {
                     }
                 });
             }
+            Action::HelmRollback { ns, name, revision } => {
+                let k = self.kube.clone();
+                self.flash(Level::Info, format!("Rolling back {name} to revision {revision}..."));
+                self.spawn(async move {
+                    let args = ["rollback", &name, &revision.to_string(), "-n", &ns].map(String::from);
+                    match helm::cli(&k, &args).await {
+                        Ok(_) => Msg::Flash(Level::Info, format!("Rolled back {name} to revision {revision}")),
+                        Err(e) => Msg::Flash(Level::Error, format!("helm rollback: {e}")),
+                    }
+                });
+            }
+            Action::HelmUninstall { ns, name } => {
+                let k = self.kube.clone();
+                self.flash(Level::Info, format!("Uninstalling {name}..."));
+                self.spawn(async move {
+                    match helm::cli(&k, &["uninstall", &name, "-n", &ns].map(String::from)).await {
+                        Ok(_) => Msg::Flash(Level::Info, format!("Uninstalled {name}")),
+                        Err(e) => Msg::Flash(Level::Error, format!("helm uninstall: {e}")),
+                    }
+                });
+            }
             Action::Scale { .. } | Action::PortForward { .. } => {}
         }
+    }
+
+    /// Ask before running `action`.
+    fn confirm(&mut self, message: String, action: Action) {
+        self.mode = Mode::Confirm { message, action };
     }
 }
 
