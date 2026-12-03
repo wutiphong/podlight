@@ -1876,6 +1876,8 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "tokio",
+ "tower-layer",
+ "tower-service",
 ]
 
 [[package]]

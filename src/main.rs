@@ -9,6 +9,7 @@ mod doctor;
 mod events;
 mod explain;
 mod helm;
+mod history;
 mod k8s;
 mod manifests;
 mod metrics;
@@ -161,6 +162,7 @@ fn parse_args() -> Result<Args> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = parse_args()?;
+    history::init(history::default_path());
     let kube = k8s::Kube::connect(args.context).await?;
     let namespace = if args.all { None } else { Some(args.namespace.unwrap_or_else(|| kube.default_ns.clone())) };
 
@@ -270,6 +272,12 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, rx: &mut mpsc::Unbou
         execute!(stdout(), EnterAlternateScreen, Clear(ClearType::All), Hide)?;
         *terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
         let ok = matches!(&status, Ok(s) if s.success());
+        let result = match &status {
+            Ok(s) if s.success() => "ok".to_string(),
+            Ok(s) => s.to_string(),
+            Err(e) => e.to_string(),
+        };
+        history::add_command(&app.kube.context, &cmd, &result);
         match status {
             Err(e) => app.flash(Level::Error, format!("{}: {e}", cmd[0])),
             Ok(s) if !s.success() => app.flash(Level::Warn, format!("command exited with {s}")),

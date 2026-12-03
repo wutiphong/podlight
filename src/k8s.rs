@@ -153,7 +153,10 @@ impl Kube {
             .await
             .with_context(|| format!("loading context {ctx}"))?;
         let default_ns = config.default_namespace.clone();
-        let client = Client::try_from(config)?;
+        // Every write request is recorded in the activity history.
+        let client = kube::client::ClientBuilder::try_from(config)?
+            .with_layer(&crate::history::AuditLayer { context: ctx.clone() })
+            .build();
         Ok(Self { client, context: ctx, cluster, user, default_ns, kubeconfig: Arc::new(kc) })
     }
 

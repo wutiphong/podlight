@@ -134,6 +134,13 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - Below are cards for pods, deployments, statefulsets, daemonsets, jobs, PVCs, nodes and recent warning events. Each card shows how many objects are healthy, with a sparkline of the faults.
 - The arrows select a card, and `enter` opens that kind with only its faults shown.
 
+**History**
+- `:history [read|write|command]` lists what podlight did, newest first, across sessions. In the view, `t` switches between all, reads, writes and commands, `/` filters (e.g. `/delete`), and `enter` shows the full request or command line.
+  - **write**: every API request that is not a GET, recorded where it leaves the client, so nothing that changes the cluster is missed. It also records kubectl and helm commands that change things (exec, edit, apply, cp, rollback).
+  - **read**: each view you open (lists, YAML, describe, logs, charts), with the kubectl command that reads the same data. Refreshes are not recorded.
+  - **command**: the `:` commands you typed.
+- The history is appended to `~/.local/state/podlight/history.jsonl` (or under `$XDG_STATE_HOME`), readable only by you. Set `PODLIGHT_HISTORY` to another path, or to `off` to keep it in memory only. Write entries record the request path, not the body sent.
+
 **Reports** (also available as CLI subcommands)
 - **Doctor** scans for problems and risky configuration and grades the cluster from A to F: `:doctor [ns|all]`, or `podlight doctor`. See [Doctor](#doctor).
 - **Cost** estimates what each workload or namespace costs per month and how much of it is requested but idle: `:cost [ns|all]`, or `podlight cost`. See [Cost](#cost).

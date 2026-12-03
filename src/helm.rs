@@ -178,6 +178,10 @@ pub async fn cli(kube: &Kube, args: &[String]) -> Result<String> {
         .output()
         .await
         .context("running helm (is it on PATH?)")?;
+    let line: Vec<String> =
+        ["helm", "--kube-context", &kube.context].iter().map(|s| s.to_string()).chain(args.iter().cloned()).collect();
+    let result = if out.status.success() { "ok".to_string() } else { out.status.to_string() };
+    crate::history::add_command(&kube.context, &line, &result);
     if !out.status.success() {
         return Err(anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim()));
     }

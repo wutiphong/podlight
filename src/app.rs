@@ -21,7 +21,7 @@ use crate::{
     doctor::{self, Report, Severity},
     events::{self, EventQuery},
     explain::{self, Item, note},
-    helm,
+    helm, history,
     k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
     manifests,
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot, fmt_cpu, fmt_mem, pct},
@@ -156,6 +156,8 @@ pub enum Source {
     Rbac(rbac::Query),
     /// Manifest files in a local directory.
     Dir(std::path::PathBuf),
+    /// The activity history, optionally of one kind.
+    History(Option<history::Kind>),
     /// Pods that use a ConfigMap, Secret, PVC or ServiceAccount.
     UsedBy {
         ns: String,
@@ -237,6 +239,7 @@ impl TableView {
             Source::Containers { ns, pod } => format!("Containers({ns}/{pod})"),
             Source::Contexts => "Contexts".into(),
             Source::PortForwards => "PortForwards".into(),
+            Source::History(k) => format!("History({})", k.map(history::Kind::name).unwrap_or("all")),
             Source::Doctor { namespace } => format!("Doctor({})", namespace.as_deref().unwrap_or("all")),
             Source::Cost { namespace, by_namespace } => {
                 let by = if *by_namespace { "by namespace" } else { "by workload" };
@@ -270,6 +273,7 @@ impl TableView {
             Source::Containers { .. } => "containers".into(),
             Source::Contexts => "contexts".into(),
             Source::PortForwards => "port-forwards".into(),
+            Source::History(_) => "history".into(),
             Source::Doctor { .. } => "doctor".into(),
             Source::Cost { .. } => "cost".into(),
             Source::Helm { .. } => "helm".into(),
@@ -1094,6 +1098,15 @@ impl App {
             });
             return;
         }
+        if let Some(View::Table(t)) = self.views.get_mut(i)
+            && let Source::History(kind) = t.source
+        {
+            let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+            t.data = history_rows(kind);
+            t.loaded = true;
+            t.select_by_key(key);
+            return;
+        }
         if let Some(View::Table(t)) = self.views.get(i)
             && matches!(t.source, Source::PortForwards)
         {
@@ -1168,7 +1181,7 @@ impl App {
                 t.loaded = true;
                 t.select_by_key(Some((None, current_ctx)));
             }
-            Source::PortForwards => {}
+            Source::PortForwards | Source::History(_) => {}
             Source::Cost { namespace, .. } => {
                 t.inflight = true;
                 let (ns, prices, averaged) =
@@ -1604,6 +1617,12 @@ impl App {
     // ------------------------------------------------------------------ keys
 
     pub fn on_key(&mut self, key: KeyEvent) {
+        let before = self.read_signature();
+        self.on_key_inner(key);
+        self.note_read(before);
+    }
+
+    fn on_key_inner(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.should_quit = true;
             return;
@@ -1689,6 +1708,8 @@ impl App {
         };
         items.extend([
             cmd("How this view gets its data (kubectl equivalent)", "kubectl"),
+            cmd("History: everything read, written and typed", "history"),
+            cmd("History: writes only", "history write"),
             cmd("Overview: cluster health at a glance", "overview"),
             cmd("Doctor: scan this namespace for problems", "doctor"),
             cmd("Doctor: scan all namespaces", "doctor all"),
@@ -1858,6 +1879,12 @@ impl App {
                     }
                     Source::PortForwards if t.selected().is_some() => {
                         a.push((KeyCode::Char('d'), ctrl, "ctrl-d", "Stop this port-forward".into()));
+                    }
+                    Source::History(_) => {
+                        a.push((KeyCode::Char('t'), none, "t", "Show all / reads / writes / commands".into()));
+                        if t.selected().is_some() {
+                            a.push((KeyCode::Enter, none, "enter", "The full request or command".into()));
+                        }
                     }
                     Source::Helm { .. } if t.selected().is_some() => {
                         a.push((KeyCode::Enter, none, "enter", format!("History of {sel}")));
@@ -2033,6 +2060,17 @@ impl App {
     /// Run a `:` command and remember it, so `[` `]` `-` can go back to it.
     fn exec_command(&mut self, input: &str) {
         let input = input.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !input.is_empty() {
+            let (cmd, rest) = input.split_once(' ').unwrap_or((&input, ""));
+            history::add(
+                &self.kube.context,
+                history::Kind::Command,
+                &format!(":{cmd}"),
+                rest,
+                &format!(":{input}"),
+                "ok",
+            );
+        }
         if self.run_command(&input) {
             self.record(input);
         }
@@ -2072,6 +2110,30 @@ impl App {
 
     /// ctrl-k: how the view on screen got its data, as kubectl commands.
     fn explain(&mut self) {
+        let Some((title, items)) = self.explain_items() else { return };
+        let id = self.open_text(format!("How: {title}"), TextKind::Describe);
+        self.on_msg(Msg::Text { id, result: Ok(explain::render(&title, &items)) });
+    }
+
+    /// The view on top, as (title, the kubectl command that reads it).
+    fn read_signature(&self) -> Option<(usize, String, String)> {
+        let (title, items) = self.explain_items()?;
+        let cmd = items.into_iter().find_map(|i| if let Item::Cmd(c) = i { Some(c) } else { None })?;
+        Some((self.views.len(), title, cmd))
+    }
+
+    /// Record a read when a key or command put a new view on top.
+    fn note_read(&mut self, before: Option<(usize, String, String)>) {
+        let Some((len, title, cmd)) = self.read_signature() else { return };
+        if before.is_some_and(|(l, _, c)| len < l || c == cmd) {
+            return;
+        }
+        let words: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+        let verb = history::classify_command(&words).map(|c| c.1).unwrap_or_else(|| "get".into());
+        history::add(&self.kube.context, history::Kind::Read, &verb, &title, &cmd, "ok");
+    }
+
+    fn explain_items(&self) -> Option<(String, Vec<Item>)> {
         let c = self.cmds();
         let ns_of = |ns: &Option<String>| ns.as_deref().map(str::to_string);
         let (title, items): (String, Vec<Item>) = match self.views.last() {
@@ -2128,6 +2190,10 @@ impl App {
                         }
                         items
                     }
+                    Source::History(_) => vec![note(match history::file() {
+                        Some(p) => format!("Read from podlight's own history file, {}.", p.display()),
+                        None => "Kept in memory only (PODLIGHT_HISTORY=off).".into(),
+                    })],
                     Source::UsedBy { ns, kind, name } => vec![
                         note(format!("podlight reads every pod in {ns} and keeps those whose spec references {kind} {name}:")),
                         c.kubectl(&format!("get pods -n {} -o yaml", explain::q(ns))),
@@ -2168,10 +2234,9 @@ impl App {
                 ("Overview".into(), explain::scans(&c, ns_of(&o.namespace).as_deref(), "The overview"))
             }
             Some(View::Pulses(p)) => ("Pulses".into(), explain::scans(&c, ns_of(&p.namespace).as_deref(), "Pulses")),
-            Some(View::Help) | None => return,
+            Some(View::Help) | None => return None,
         };
-        let id = self.open_text(format!("How: {title}"), TextKind::Describe);
-        self.on_msg(Msg::Text { id, result: Ok(explain::render(&title, &items)) });
+        Some((title, items))
     }
 
     /// Called when an interactive command has exited.
@@ -2338,6 +2403,20 @@ impl App {
                     Err(e) => self.flash(Level::Error, format!("Writing the template: {e}")),
                 }
                 return false;
+            }
+            "history" | "hist" | "audit" => {
+                let kind = match arg {
+                    None | Some("all") => None,
+                    Some(a) => match history::Kind::parse(a) {
+                        Some(k) => Some(k),
+                        None => {
+                            self.flash(Level::Error, "Usage: :history [read|write|command|all]");
+                            return false;
+                        }
+                    },
+                };
+                self.push_table(Source::History(kind));
+                return true;
             }
             "kubectl" | "how" => {
                 self.explain();
@@ -2655,6 +2734,18 @@ impl App {
             KeyCode::Char('A') => toggle_sort(t, SortKey::Age),
             KeyCode::Char('C') => toggle_sort(t, SortKey::Cpu),
             KeyCode::Char('M') => toggle_sort(t, SortKey::Mem),
+            KeyCode::Char('t') if matches!(t.source, Source::History(_)) => {
+                if let Source::History(kind) = &mut t.source {
+                    *kind = match kind {
+                        None => Some(history::Kind::Read),
+                        Some(history::Kind::Read) => Some(history::Kind::Write),
+                        Some(history::Kind::Write) => Some(history::Kind::Command),
+                        Some(history::Kind::Command) => None,
+                    };
+                }
+                t.state.select(Some(0));
+                self.load(i);
+            }
             KeyCode::Char('b') if matches!(t.source, Source::Cost { .. }) => {
                 if let Source::Cost { by_namespace, .. } = &mut t.source {
                     *by_namespace = !*by_namespace;
@@ -2756,6 +2847,18 @@ impl App {
                     self.switch_context(row.name);
                 }
             }
+            Source::History(_) => {
+                if key.code == KeyCode::Enter {
+                    let cols: Vec<String> = t.data.columns.iter().map(|c| c.name.clone()).collect();
+                    let text =
+                        cols.iter().zip(&row.cells).map(|(c, v)| format!("{c:<8} {v}")).collect::<Vec<_>>().join("\n");
+                    let id = self.open_text(
+                        format!("History {}", row.cells.first().cloned().unwrap_or_default()),
+                        TextKind::Describe,
+                    );
+                    self.on_msg(Msg::Text { id, result: Ok(text) });
+                }
+            }
             Source::Cost { by_namespace: true, .. } => {
                 // A namespace row: break it down by workload.
                 if key.code == KeyCode::Enter {
@@ -2822,6 +2925,7 @@ impl App {
                         let id = self.open_text(format!("Diff {}", path.display()), TextKind::Describe);
                         let mut cmd = self.kube.kubectl_base();
                         cmd.extend(["diff".into(), "-f".into(), path.display().to_string()]);
+                        history::add_command(&self.kube.context, &cmd, "ok");
                         self.spawn(async move {
                             let result = match tokio::process::Command::new(&cmd[0]).args(&cmd[1..]).output().await {
                                 // kubectl diff exits 1 when there are differences.
@@ -3713,8 +3817,16 @@ impl App {
                     cmd.extend(["-c".into(), c]);
                 }
                 self.flash(Level::Info, format!("Copying {src} to {dst}..."));
+                let ctx = self.kube.context.clone();
                 self.spawn(async move {
-                    match tokio::process::Command::new(&cmd[0]).args(&cmd[1..]).output().await {
+                    let out = tokio::process::Command::new(&cmd[0]).args(&cmd[1..]).output().await;
+                    let result = match &out {
+                        Ok(o) if o.status.success() => "ok".to_string(),
+                        Ok(o) => o.status.to_string(),
+                        Err(e) => e.to_string(),
+                    };
+                    history::add_command(&ctx, &cmd, &result);
+                    match out {
                         // kubectl cp exits 0 even when tar in the container finds nothing,
                         // so a download counts only if the destination now exists.
                         Ok(o) if o.status.success() && (upload || std::path::Path::new(&local).exists()) => {
@@ -3907,9 +4019,17 @@ impl App {
             Action::Apply { path } => {
                 let mut cmd = self.kube.kubectl_base();
                 cmd.extend(["apply".into(), "-f".into(), path.display().to_string()]);
+                let ctx = self.kube.context.clone();
                 self.flash(Level::Info, format!("Applying {}...", path.display()));
                 self.spawn(async move {
-                    match tokio::process::Command::new(&cmd[0]).args(&cmd[1..]).output().await {
+                    let out = tokio::process::Command::new(&cmd[0]).args(&cmd[1..]).output().await;
+                    let result = match &out {
+                        Ok(o) if o.status.success() => "ok".to_string(),
+                        Ok(o) => o.status.to_string(),
+                        Err(e) => e.to_string(),
+                    };
+                    history::add_command(&ctx, &cmd, &result);
+                    match out {
                         Ok(o) if o.status.success() => {
                             let out = String::from_utf8_lossy(&o.stdout);
                             Msg::Flash(Level::Info, out.lines().collect::<Vec<_>>().join("; "))
@@ -4092,6 +4212,32 @@ fn toggle_sort(t: &mut TableView, key: SortKey) {
         Some((k, desc)) if k == key => Some((key, !desc)),
         _ => Some((key, false)),
     };
+}
+
+/// Rows of the history view, newest first.
+fn history_rows(kind: Option<history::Kind>) -> TableData {
+    let columns = ["TIME", "TYPE", "VERB", "TARGET", "RESULT", "CONTEXT", "DETAIL"]
+        .iter()
+        .map(|n| Column { name: n.to_string(), priority: if *n == "DETAIL" { 1 } else { 0 } })
+        .collect();
+    let rows = history::entries(kind)
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| Row {
+            name: format!("{}#{i}", e.at.timestamp_nanos_opt().unwrap_or_default()),
+            cells: vec![
+                history::local_time(e.at),
+                e.kind.name().into(),
+                e.verb,
+                e.target,
+                e.result,
+                e.context,
+                e.detail,
+            ],
+            ..Default::default()
+        })
+        .collect();
+    TableData { columns, rows }
 }
 
 #[cfg(test)]

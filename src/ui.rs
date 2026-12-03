@@ -216,6 +216,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 h.extend([("d", "describe pod"), ("y", "pod yaml"), ("esc", "back")]);
             }
             Source::Contexts => h.extend([("enter", "switch"), ("esc", "back")]),
+            Source::History(_) => {
+                h.extend([("t", "all/read/write/command"), ("enter", "details"), ("/", "filter"), ("esc", "back")])
+            }
             Source::PortForwards => {
                 h.extend([("enter", "open in browser"), ("b", "benchmark"), ("ctrl-d", "stop"), ("esc", "back")])
             }
@@ -557,6 +560,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":new KIND", "starter manifest in $EDITOR, then offer to apply it"),
                 ("ctrl-p", "action menu: what you can do here, and every command (type to search)"),
                 ("ctrl-k, :kubectl", "how this view gets its data: the API call and kubectl command"),
+                (":history [kind]", "what podlight read, wrote and ran (kind: read, write, command)"),
                 (":q, ctrl-c", "quit"),
                 ("/", "filter rows / search text"),
                 ("/!x  /-f x", "rows without x / fuzzy match on name"),
@@ -621,6 +625,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":helm", "enter history; v values, m manifest, r roll back to a revision"),
                 (":dir", "enter opens, d diff, a apply, e edit then apply"),
                 (":pulses", "arrows pick a card, enter opens that kind's faults"),
+                (":history", "t all / reads / writes / commands, enter the full request"),
             ],
         ),
         (
