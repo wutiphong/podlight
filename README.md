@@ -42,7 +42,12 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
   - `o` jumps to the object's owner (pod → ReplicaSet → Deployment, Job → CronJob).
   - `U` lists the pods that use a ConfigMap, Secret, PVC or ServiceAccount, and how (volume, env, envFrom, imagePullSecret).
   - `X` (xray) draws a tree from a deployment, statefulset, daemonset, replicaset, job, cronjob, service or pod down to its pods and containers. The tree includes the ConfigMaps, Secrets and PVCs they use, and the Services and Ingresses that reach them.
-- Filter rows, sort by name, age, CPU or memory, wide columns, and switch between contexts.
+- Filter rows, sort by name, age, CPU or memory, wide columns, and switch between contexts. Filter forms:
+  - `/text`: rows containing the text.
+  - `/!text`: rows without it.
+  - `/-f text`: fuzzy match on the name, best match first.
+  - `/-l app=web`: list again with that label selector, on the server. `esc` restores the previous selector.
+  - `ctrl-z`: only rows that look unhealthy (a bad or stuck status, unready containers, a doctor warning).
 - Rows are colored by status: red for errors, yellow for pending, gray for completed.
 
 **Actions**
@@ -105,7 +110,8 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | `:top` | cluster CPU/MEM charts |
 | `:doctor [ns\|all]` | health scan. `v` cycles the levels shown; Enter or `d` describes the object, `y` shows its YAML; `ctrl-r` rescans |
 | `:cost [ns\|all]` | monthly cost estimate. `b` switches between per-namespace and per-workload; Enter opens a namespace or describes a workload; `C`/`M` sort by cost or idle cost |
-| `/` | filter the table or search text |
+| `/` | filter the table or search text (`/!x` inverse, `/-f x` fuzzy, `/-l sel` label selector) |
+| `ctrl-z` | toggle faults only |
 | `esc` | clear the filter, then the marks, or go back |
 | `?` | help |
 | `:q`, `ctrl-c` | quit |

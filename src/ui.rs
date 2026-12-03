@@ -273,8 +273,7 @@ fn status_color(cols: &[usize], t: &TableView, row: &crate::k8s::Row) -> Color {
         return severity_color(level);
     }
     let status = col("STATUS").or_else(|| col("STATE")).map(String::as_str).unwrap_or("");
-    let bad = ["Error", "Crash", "Fail", "BackOff", "Evicted", "OOM", "NotReady", "Unknown", "Lost", "Invalid"];
-    let pending = ["Pending", "Creating", "Terminating", "Init", "Waiting", "Released", "Unschedulable"];
+    let (bad, pending) = (crate::app::BAD_STATUS, crate::app::PENDING_STATUS);
     if bad.iter().any(|b| status.contains(b)) {
         return Color::Red;
     }
@@ -306,6 +305,9 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
     ];
     if !t.filter.is_empty() {
         title.push(Span::styled(format!("</{}> ", t.filter), Style::new().fg(LABEL)));
+    }
+    if t.faults {
+        title.push(Span::styled("<faults> ", Style::new().fg(Color::Red).bold()));
     }
     if !t.marked.is_empty() {
         title.push(Span::styled(format!("({} marked) ", t.marked.len()), Style::new().fg(MARK).bold()));
@@ -521,6 +523,9 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 ("ctrl-p", "action menu: what you can do here, and every command (type to search)"),
                 (":q, ctrl-c", "quit"),
                 ("/", "filter rows / search text"),
+                ("/!x  /-f x", "rows without x / fuzzy match on name"),
+                ("/-l sel", "reload with a label selector (esc restores)"),
+                ("ctrl-z", "toggle faults only"),
                 ("esc", "clear filter, go back"),
                 ("?", "toggle help"),
             ],

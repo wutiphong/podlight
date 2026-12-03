@@ -165,6 +165,10 @@ pub struct TableView {
     pub cost: Option<CostReport>,
     /// Rows marked with space for bulk actions, as (namespace, name).
     pub marked: BTreeSet<(Option<String>, String)>,
+    /// ctrl-z: show only rows that look unhealthy.
+    pub faults: bool,
+    /// The label selector before `/-l` replaced it, restored by esc.
+    saved_selector: Option<Option<String>>,
     inflight: bool,
 }
 
@@ -184,6 +188,8 @@ impl TableView {
             min_level: Severity::Info,
             cost: None,
             marked: BTreeSet::new(),
+            faults: false,
+            saved_selector: None,
             inflight: false,
         }
     }
@@ -238,9 +244,20 @@ impl TableView {
 
     /// Indices of rows after filtering and sorting.
     pub fn visible(&self) -> Vec<usize> {
-        let f = self.filter.to_lowercase();
+        let filter = RowFilter::parse(&self.filter);
+        let mut scores = std::collections::HashMap::new();
         let mut idx: Vec<usize> = (0..self.data.rows.len())
-            .filter(|&i| f.is_empty() || self.data.rows[i].cells.iter().any(|c| c.to_lowercase().contains(&f)))
+            .filter(|&i| {
+                let row = &self.data.rows[i];
+                let has = |f: &str| row.cells.iter().any(|c| c.to_lowercase().contains(f));
+                match &filter {
+                    RowFilter::None | RowFilter::Labels(_) => true,
+                    RowFilter::Contains(f) => has(f),
+                    RowFilter::Not(f) => !has(f),
+                    RowFilter::Fuzzy(f) => fuzzy_score(&row.name, f).map(|sc| scores.insert(i, sc)).is_some(),
+                }
+            })
+            .filter(|&i| !self.faults || is_fault(&self.data.columns, &self.data.rows[i]))
             .filter(|&i| {
                 // Doctor rows start with their severity label.
                 !matches!(self.source, Source::Doctor { .. })
@@ -260,6 +277,8 @@ impl TableView {
                 };
                 if desc { o.reverse() } else { o }
             });
+        } else if !scores.is_empty() {
+            idx.sort_by_key(|i| std::cmp::Reverse(scores.get(i).copied().unwrap_or(0)));
         }
         idx
     }
@@ -577,6 +596,64 @@ pub enum PaletteRun {
 
 /// Rank `label` against a palette query: substring matches first (earlier is
 /// better), then in-order character matches (tighter is better).
+/// What the `/` filter text means.
+#[derive(Debug, PartialEq)]
+enum RowFilter {
+    None,
+    /// Rows with a cell containing the text (case-insensitive).
+    Contains(String),
+    /// `!text`: rows with no cell containing it.
+    Not(String),
+    /// `-f text`: rows whose name has the letters in order, best match first.
+    Fuzzy(String),
+    /// `-l selector`: a server-side label selector, applied on enter.
+    Labels(String),
+}
+
+impl RowFilter {
+    fn parse(text: &str) -> Self {
+        let t = text.trim_start();
+        if let Some(sel) = t.strip_prefix("-l ") {
+            return RowFilter::Labels(sel.trim().to_string());
+        }
+        if let Some(f) = t.strip_prefix("-f ") {
+            let f = f.trim().to_lowercase();
+            return if f.is_empty() { RowFilter::None } else { RowFilter::Fuzzy(f) };
+        }
+        if let Some(f) = t.strip_prefix('!') {
+            let f = f.to_lowercase();
+            return if f.is_empty() { RowFilter::None } else { RowFilter::Not(f) };
+        }
+        if t.is_empty() { RowFilter::None } else { RowFilter::Contains(text.to_lowercase()) }
+    }
+}
+
+/// Statuses that mean something is wrong, and ones that mean stuck or in progress.
+pub const BAD_STATUS: [&str; 10] =
+    ["Error", "Crash", "Fail", "BackOff", "Evicted", "OOM", "NotReady", "Unknown", "Lost", "Invalid"];
+pub const PENDING_STATUS: [&str; 7] =
+    ["Pending", "Creating", "Terminating", "Init", "Waiting", "Released", "Unschedulable"];
+
+/// Does a row look unhealthy? A bad or stuck STATUS, unready containers on a
+/// running pod, READY=false, a workload short of replicas, or a doctor finding.
+pub fn is_fault(columns: &[Column], row: &Row) -> bool {
+    let col = |name: &str| columns.iter().position(|c| c.name == name).and_then(|i| row.cells.get(i));
+    if let Some(level) = col("LEVEL") {
+        return level != "INFO";
+    }
+    let status = col("STATUS").or_else(|| col("STATE")).map(String::as_str).unwrap_or("");
+    if BAD_STATUS.iter().chain(&PENDING_STATUS).any(|b| status.contains(b)) || status.contains("SchedulingDisabled") {
+        return true;
+    }
+    if ["Completed", "Succeeded", "Terminated"].contains(&status) {
+        return false;
+    }
+    if let Some((a, b)) = col("READY").and_then(|r| r.split_once('/')) {
+        return a != b;
+    }
+    col("READY").is_some_and(|r| r == "false")
+}
+
 fn fuzzy_score(label: &str, query: &str) -> Option<i64> {
     let (l, q) = (label.to_lowercase(), query.to_lowercase());
     if q.is_empty() {
@@ -1689,7 +1766,24 @@ impl App {
         }
         if keep {
             self.mode = Mode::Filter;
+            return;
         }
+        // `/-l selector` + enter: list again with that label selector.
+        let i = self.views.len() - 1;
+        let Some(View::Table(t)) = self.views.last_mut() else { return };
+        let RowFilter::Labels(sel) = RowFilter::parse(&t.filter) else { return };
+        t.filter.clear();
+        let Source::List(q) = &mut t.source else {
+            return self.flash(Level::Warn, "A label selector only applies to resource lists");
+        };
+        if t.saved_selector.is_none() {
+            t.saved_selector = Some(q.label_selector.clone());
+        }
+        q.label_selector = (!sel.is_empty()).then_some(sel);
+        t.data = TableData::default();
+        t.loaded = false;
+        t.marked.clear();
+        self.load(i);
     }
 
     fn on_normal_key(&mut self, key: KeyEvent) {
@@ -1857,9 +1951,20 @@ impl App {
                 t.state.select(Some(0));
             }
             KeyCode::Char('r') if ctrl => self.load(i),
+            KeyCode::Char('z') if ctrl => {
+                t.faults = !t.faults;
+                t.state.select(Some(0));
+            }
             KeyCode::Esc => {
                 if !t.filter.is_empty() {
                     t.filter.clear();
+                } else if t.faults {
+                    t.faults = false;
+                } else if let (Some(saved), Source::List(q)) = (t.saved_selector.take(), &mut t.source) {
+                    q.label_selector = saved;
+                    t.data = TableData::default();
+                    t.loaded = false;
+                    self.load(i);
                 } else if !t.marked.is_empty() {
                     t.marked.clear();
                 } else {
@@ -2762,6 +2867,25 @@ mod tests {
         assert_eq!(node_shell_pod_name("Worker-1", 1_234_567), "podlight-shell-worker-1-234567");
         let long = node_shell_pod_name(&"n".repeat(100), 42);
         assert!(long.len() <= 63 && long.ends_with("-42"));
+    }
+
+    #[test]
+    fn parses_row_filters() {
+        assert_eq!(RowFilter::parse(""), RowFilter::None);
+        assert_eq!(RowFilter::parse("Web"), RowFilter::Contains("web".into()));
+        assert_eq!(RowFilter::parse("!Running"), RowFilter::Not("running".into()));
+        assert_eq!(RowFilter::parse("-f wb"), RowFilter::Fuzzy("wb".into()));
+        assert_eq!(RowFilter::parse("-l app=web,tier!=db"), RowFilter::Labels("app=web,tier!=db".into()));
+        let cols: Vec<Column> = ["NAME", "READY", "STATUS"].map(|n| Column { name: n.into(), priority: 0 }).to_vec();
+        let row = |ready: &str, status: &str| Row {
+            cells: vec!["x".into(), ready.into(), status.into()],
+            ..Default::default()
+        };
+        assert!(!is_fault(&cols, &row("1/1", "Running")));
+        assert!(is_fault(&cols, &row("0/1", "Running")));
+        assert!(is_fault(&cols, &row("0/1", "CrashLoopBackOff")));
+        assert!(!is_fault(&cols, &row("0/1", "Completed")));
+        assert!(is_fault(&cols, &row("", "Ready,SchedulingDisabled")));
     }
 
     #[test]
