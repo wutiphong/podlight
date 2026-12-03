@@ -188,7 +188,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                     h.push(("u", "rollback"));
                 }
                 match kind {
-                    "Node" => h.extend([("s", "node shell"), ("c", "cordon"), ("u", "uncordon"), ("r", "drain")]),
+                    "Node" => h.extend([("s", "node shell"), ("c", "cordon"), ("u", "uncordon"), ("n", "drain")]),
                     "CronJob" => h.extend([("t", "trigger"), ("s", "suspend/resume")]),
                     "Secret" => h.push(("x", "decode")),
                     _ => {}
@@ -590,7 +590,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 ("u", "roll back a deploy (or its owner, to a replicaset)"),
                 ("I / R", "set container image / resize cpu and memory"),
                 ("t / s", "cronjob: run now / suspend or resume"),
-                ("c / u / r", "node: cordon / uncordon / drain"),
+                ("c / u / n", "node: cordon / uncordon / drain"),
                 ("s", "node: root shell through a temporary privileged pod"),
                 ("x", "secret: show decoded values"),
                 ("E", "events of the selected object"),

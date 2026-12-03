@@ -21,7 +21,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Actions | Scale deploy/sts/rs | `s` | port-forward + scale |
 | Actions | Rollout restart deploy/sts/ds | `r` | `d123007` |
 | Actions | Mark rows, then delete/restart/cordon them together | `space` | `d123007` |
-| Actions | Node cordon / uncordon / drain (Eviction API) | `c` `u` `r` | `d123007` |
+| Actions | Node cordon / uncordon / drain (Eviction API) | `c` `u` `n` | `d123007` |
 | Actions | CronJob trigger now / suspend / resume | `t` `s` | `d123007` |
 | Actions | Show decoded Secret values | `x` | `d123007` |
 | Actions | Roll a deployment back to the previous revision, or to a chosen ReplicaSet | `u` | `f500e4a` |
@@ -71,6 +71,6 @@ Every item so far is done: P1 items 1–8, P2 items 9–14 and P3 items 15–21 
 - [x] Doctor: too many info findings in `kube-system`. Fixed: all-namespace scans keep system namespaces to real failures and say how many findings they hid; `-n kube-system` shows all ("feat(doctor): quiet configuration findings in system namespaces")
 - [x] Cost: usage is measured once when the report runs, not averaged over time. Fixed: the TUI averages the metrics history it keeps (up to 15 minutes), the CLI averages over `--sample DURATION`, and reports state the basis ("feat(cost): average usage over time")
 - [x] Multi-pod logs are ordered by arrival, not by timestamp. Fixed: batches are merged into the view by their API-server timestamps ("fix(logs): order multi-pod logs by timestamp")
-- [ ] `r` means two things: restart on workloads, drain on nodes.
+- [x] `r` means two things: restart on workloads, drain on nodes. Fixed: drain moved to `n`; `r` on a node only points there ("fix(keys)!: move node drain from r to n")
 - [ ] Describe still calls `kubectl`, so kubectl must be installed.
 - [ ] Helm rollback / uninstall call the `helm` CLI and have only been tested against a stub, not real helm.

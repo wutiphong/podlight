@@ -195,7 +195,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | Deployment | `u` | roll back to the previous revision |
 | ReplicaSet | `u` | roll the owning Deployment back to this ReplicaSet |
 | Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, CronJob | `I` / `R` | set image / resize CPU and memory |
-| Node | `c` `u` `r` | cordon, uncordon, drain |
+| Node | `c` `u` `n` | cordon, uncordon, drain (`r` is restart everywhere else, so drain has its own key) |
 | Node | `s` | root shell (temporary privileged pod) |
 | CronJob | `t` `s` | run now, suspend or resume |
 | Secret | `x` | show decoded values |

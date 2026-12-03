@@ -1774,7 +1774,7 @@ impl App {
                                     a.push(k('s', "s", "Root shell on the node (privileged pod)"));
                                     a.push(k('c', "c", "Cordon (stop scheduling)"));
                                     a.push(k('u', "u", "Uncordon"));
-                                    a.push(k('r', "r", "Drain (cordon and evict pods)"));
+                                    a.push(k('n', "n", "Drain (cordon and evict pods)"));
                                 }
                                 "CronJob" => {
                                     a.push(k('t', "t", "Run the CronJob now"));
@@ -2862,7 +2862,12 @@ impl App {
                         Action::RolloutUndo { ns: ns.unwrap_or_default(), deploy: None, rs: Some(name) },
                     ),
                     KeyCode::Char('s') if res.kind == "Node" => self.node_shell(name),
+                    // `r` restarts workloads; on a node it once meant drain, so point
+                    // at the new key instead of doing nothing.
                     KeyCode::Char('r') if res.kind == "Node" => {
+                        self.flash(Level::Info, "r restarts workloads; drain a node with n")
+                    }
+                    KeyCode::Char('n') if res.kind == "Node" => {
                         self.confirm(format!(
                                 "Drain node {name}? It is cordoned, then every pod except DaemonSet and static pods is evicted."
                             ), Action::Drain { node: name });
