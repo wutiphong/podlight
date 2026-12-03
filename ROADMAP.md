@@ -14,43 +14,43 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Browsing | Drill down: ns → pods, workload/svc → pods, node → pods, pod → containers | `enter` | initial |
 | Browsing | Filter, sort (name/age/cpu/mem), wide columns | `/` `N` `A` `C` `M` `w` | initial |
 | Browsing | Switch context / namespace | `:ctx` `0` | initial |
-| Browsing | Relations: jump to owner, pods using a ConfigMap/Secret/PVC/SA, xray tree | `o` `U` `X` | `05bbb8c` |
-| Browsing | Filter forms: faults only, inverse, fuzzy, label selector | `ctrl-z` `/!` `/-f` `/-l` | `ead92a4` |
-| Browsing | Copy name, namespace/name, or a whole text view to the clipboard (OSC 52) | `Y` `ctrl-y` | `e631eee` |
+| Browsing | Relations: jump to owner, pods using a ConfigMap/Secret/PVC/SA, xray tree | `o` `U` `X` | `399bac0` |
+| Browsing | Filter forms: faults only, inverse, fuzzy, label selector | `ctrl-z` `/!` `/-f` `/-l` | `da69868` |
+| Browsing | Copy name, namespace/name, or a whole text view to the clipboard (OSC 52) | `Y` `ctrl-y` | `55a5ae7` |
 | Actions | Describe, YAML, edit, delete | `d` `y` `e` `ctrl-d` | initial |
 | Actions | Scale deploy/sts/rs | `s` | port-forward + scale |
-| Actions | Rollout restart deploy/sts/ds | `r` | `49f8d0a` |
-| Actions | Mark rows, then delete/restart/cordon them together | `space` | `49f8d0a` |
-| Actions | Node cordon / uncordon / drain (Eviction API) | `c` `u` `r` | `49f8d0a` |
-| Actions | CronJob trigger now / suspend / resume | `t` `s` | `49f8d0a` |
-| Actions | Show decoded Secret values | `x` | `49f8d0a` |
-| Actions | Roll a deployment back to the previous revision, or to a chosen ReplicaSet | `u` | `cf6a1b1` |
-| Helm | Releases: list, history, values, manifest, rollback, uninstall (read from Secrets, no helm needed to browse) | `:helm` `v` `m` `r` `ctrl-d` | `83aac8f` |
+| Actions | Rollout restart deploy/sts/ds | `r` | `d123007` |
+| Actions | Mark rows, then delete/restart/cordon them together | `space` | `d123007` |
+| Actions | Node cordon / uncordon / drain (Eviction API) | `c` `u` `r` | `d123007` |
+| Actions | CronJob trigger now / suspend / resume | `t` `s` | `d123007` |
+| Actions | Show decoded Secret values | `x` | `d123007` |
+| Actions | Roll a deployment back to the previous revision, or to a chosen ReplicaSet | `u` | `f500e4a` |
+| Helm | Releases: list, history, values, manifest, rollback, uninstall (read from Secrets, no helm needed to browse) | `:helm` `v` `m` `r` `ctrl-d` | `0191bd7` |
 | Logs | Stream logs, follow, previous, search, wrap | `l` `p` `f` `/` `w` | initial |
-| Logs | Logs of all containers in a pod | `a` | `49f8d0a` |
-| Logs | Logs of every pod of a workload (up to 20 pods) | `l` on deploy/sts/ds/rs/job/svc | `49f8d0a` |
-| Logs | Timestamps and time window (tail 500, 1m–1h) | `t` `0`–`5` | `49f8d0a` |
-| Logs | Save log/YAML/describe to a file | `ctrl-s` | `49f8d0a` |
+| Logs | Logs of all containers in a pod | `a` | `d123007` |
+| Logs | Logs of every pod of a workload (up to 20 pods) | `l` on deploy/sts/ds/rs/job/svc | `d123007` |
+| Logs | Timestamps and time window (tail 500, 1m–1h) | `t` `0`–`5` | `d123007` |
+| Logs | Save log/YAML/describe to a file | `ctrl-s` | `d123007` |
 | Shell | Shell into a container (kubectl exec) | `s` | initial |
-| Shell | Attach and ephemeral debug container | `T` `D` | `7c61309` |
-| Shell | Node shell through a temporary privileged pod | `s` on a node | `b441d9c` |
+| Shell | Attach and ephemeral debug container | `T` `D` | `f17603b` |
+| Shell | Node shell through a temporary privileged pod | `s` on a node | `e4ba596` |
 | Port-forward | Port-forward pod/container/service, built in (no kubectl) | `F` `:pf` | port-forward + scale |
 | Metrics | CPU/MEM columns and header gauge | automatic | CPU/MEM charts |
 | Metrics | Pod/node/cluster charts, last 15 minutes | `m` `:top` | CPU/MEM charts |
 | Metrics | Fetch metrics only for the namespace on screen | automatic | metrics scope |
-| Reports | Doctor: health scan graded A–F | `:doctor` `podlight doctor` | `6164d28` |
-| Reports | Cost: monthly cost and idle share (OpenCost-like) | `:cost` `podlight cost` | `b368f63` |
-| UX | Command palette: search every command and row action, with its key | `ctrl-p` | `6ad3b93` |
-| UX | Overview home: doctor grade, cost, nodes, problem list | `:overview` | `c1805fc` |
-| UX | Details pane beside the table: facts, containers, conditions, events, doctor | `i` | `354dbd9` |
-| UX | `--readonly` mode: refuses every change to the cluster, READ-ONLY badge | `--readonly` | `28413a7` |
-| UX | Command history: back / forward, previous command, recall at `:` | `[` `]` `-` | `2323065` |
-| Browsing | Events view (newest first, warnings only), events of any object, WARN column on pods | `:events` `:warnings` `E` `W` | `7cd433f` |
-| Actions | Set container image, resize CPU/memory (pods in place) | `I` `R` | `b7819d0` |
-| Port-forward | Auto-forward from the `podlight.io/port-forwards` annotation, several pairs per prompt, open in a browser | `F` `:pf` `enter` | `3185401` |
-| Browsing | RBAC: role rules, binding subjects, ServiceAccount policies, who-can | `enter` `:who-can` | `ad798f4` |
-| UX | Config file: aliases, hotkeys, plugins, skin, custom columns | `~/.config/podlight/config.yaml` | `f8fda31` |
-| Infra | CI: fmt, clippy, test | GitHub Actions | `20bc73c` |
+| Reports | Doctor: health scan graded A–F | `:doctor` `podlight doctor` | `862f152` |
+| Reports | Cost: monthly cost and idle share (OpenCost-like) | `:cost` `podlight cost` | `884420b` |
+| UX | Command palette: search every command and row action, with its key | `ctrl-p` | `c51419e` |
+| UX | Overview home: doctor grade, cost, nodes, problem list | `:overview` | `054ac46` |
+| UX | Details pane beside the table: facts, containers, conditions, events, doctor | `i` | `d42bce5` |
+| UX | `--readonly` mode: refuses every change to the cluster, READ-ONLY badge | `--readonly` | `ba18f5c` |
+| UX | Command history: back / forward, previous command, recall at `:` | `[` `]` `-` | `985f6bb` |
+| Browsing | Events view (newest first, warnings only), events of any object, WARN column on pods | `:events` `:warnings` `E` `W` | `b6d2627` |
+| Actions | Set container image, resize CPU/memory (pods in place) | `I` `R` | `9782c57` |
+| Port-forward | Auto-forward from the `podlight.io/port-forwards` annotation, several pairs per prompt, open in a browser | `F` `:pf` `enter` | `ccddea5` |
+| Browsing | RBAC: role rules, binding subjects, ServiceAccount policies, who-can | `enter` `:who-can` | `95bd839` |
+| UX | Config file: aliases, hotkeys, plugins, skin, custom columns | `~/.config/podlight/config.yaml` | `48a6d3d` |
+| Infra | CI: fmt, clippy, test | GitHub Actions | `a754e39` |
 
 ## Roadmap
 
