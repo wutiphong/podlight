@@ -611,6 +611,8 @@ pub struct App {
     /// Details pane beside list tables: toggled with `i`; shown only when the
     /// terminal is wide enough, which the renderer reports in `details_visible`.
     pub show_details: bool,
+    /// `--readonly`: refuse everything that changes the cluster or runs commands in it.
+    pub readonly: bool,
     pub details_visible: bool,
     pub details: Option<DetailsPane>,
     /// The latest doctor scan, used to show findings in the details pane.
@@ -639,6 +641,7 @@ impl App {
             should_quit: false,
             port_forwards: Vec::new(),
             show_details: true,
+            readonly: false,
             details_visible: false,
             details: None,
             last_report: None,
@@ -1095,6 +1098,9 @@ impl App {
             },
             Msg::Prompt { prompt, initial, action } => {
                 // Don't clobber something the user is typing or confirming.
+                if matches!(action, Action::Scale { .. }) && self.denied() {
+                    return;
+                }
                 if matches!(self.mode, Mode::Normal) {
                     self.mode = Mode::Input { prompt, buf: initial, action };
                 }
@@ -2037,20 +2043,20 @@ impl App {
                     KeyCode::Char('d') if ctrl => {
                         if res.can("delete") {
                             let targets = self.targets();
-                            self.mode = Mode::Confirm {
-                                message: format!("Delete {}?", describe_targets(&res.kind, &targets)),
-                                action: Action::Delete { res, targets },
-                            };
+                            self.confirm(
+                                format!("Delete {}?", describe_targets(&res.kind, &targets)),
+                                Action::Delete { res, targets },
+                            );
                         } else {
                             self.flash(Level::Warn, format!("{} cannot be deleted", res.kind));
                         }
                     }
                     KeyCode::Char('r') if restartable(&res.kind) => {
                         let targets = self.targets();
-                        self.mode = Mode::Confirm {
-                            message: format!("Restart {}?", describe_targets(&res.kind, &targets)),
-                            action: Action::Restart { res, targets },
-                        };
+                        self.confirm(
+                            format!("Restart {}?", describe_targets(&res.kind, &targets)),
+                            Action::Restart { res, targets },
+                        );
                     }
                     KeyCode::Char(c @ ('c' | 'u')) if res.kind == "Node" => self.cordon(self.targets(), c == 'c'),
                     KeyCode::Char('u') if res.kind == "Deployment" => self.confirm(
@@ -2063,18 +2069,15 @@ impl App {
                     ),
                     KeyCode::Char('s') if res.kind == "Node" => self.node_shell(name),
                     KeyCode::Char('r') if res.kind == "Node" => {
-                        self.mode = Mode::Confirm {
-                            message: format!(
+                        self.confirm(format!(
                                 "Drain node {name}? It is cordoned, then every pod except DaemonSet and static pods is evicted."
-                            ),
-                            action: Action::Drain { node: name },
-                        };
+                            ), Action::Drain { node: name });
                     }
                     KeyCode::Char('t') if res.kind == "CronJob" => {
-                        self.mode = Mode::Confirm {
-                            message: format!("Run CronJob {name} now (creates a Job)?"),
-                            action: Action::TriggerCronJob { ns: ns.unwrap_or_default(), name },
-                        };
+                        self.confirm(
+                            format!("Run CronJob {name} now (creates a Job)?"),
+                            Action::TriggerCronJob { ns: ns.unwrap_or_default(), name },
+                        );
                     }
                     KeyCode::Char('s') if res.kind == "CronJob" => {
                         let suspended = t
@@ -2085,10 +2088,10 @@ impl App {
                             .and_then(|i| row.cells.get(i))
                             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
                         let verb = if suspended { "Resume" } else { "Suspend" };
-                        self.mode = Mode::Confirm {
-                            message: format!("{verb} CronJob {name}?"),
-                            action: Action::SuspendCronJob { ns: ns.unwrap_or_default(), name, suspend: !suspended },
-                        };
+                        self.confirm(
+                            format!("{verb} CronJob {name}?"),
+                            Action::SuspendCronJob { ns: ns.unwrap_or_default(), name, suspend: !suspended },
+                        );
                     }
                     KeyCode::Char('o') => {
                         let k = self.kube.clone();
@@ -2132,6 +2135,9 @@ impl App {
                     }
                     KeyCode::Char('d') => self.open_describe(res, ns, name),
                     KeyCode::Char('e') => {
+                        if self.denied() {
+                            return;
+                        }
                         let mut cmd = self.kube.kubectl_base();
                         cmd.extend(["edit".into(), res.kubectl_name(), name]);
                         if let (Some(ns), true) = (ns, res.namespaced) {
@@ -2201,6 +2207,9 @@ impl App {
     }
 
     fn cordon(&mut self, nodes: Vec<Target>, on: bool) {
+        if self.denied() {
+            return;
+        }
         let verb = if on { "Cordon" } else { "Uncordon" };
         self.clear_marks();
         let k = self.kube.clone();
@@ -2246,6 +2255,9 @@ impl App {
     /// `kubectl attach -it` to a container's main process. The container is
     /// resolved here, since kubectl may otherwise pick an ephemeral debug container.
     fn attach(&mut self, ns: String, pod: String, container: Option<String>) {
+        if self.denied() {
+            return;
+        }
         let base = self.kube.kubectl_base();
         let k = self.kube.clone();
         self.spawn(async move {
@@ -2266,6 +2278,9 @@ impl App {
     /// Add an ephemeral debug container sharing the target container's
     /// process namespace, after a confirmation (it stays in the pod spec).
     fn debug(&mut self, ns: String, pod: String, container: Option<String>) {
+        if self.denied() {
+            return;
+        }
         let image = std::env::var("PODLIGHT_DEBUG_IMAGE").unwrap_or_else(|_| DEBUG_IMAGE.into());
         let base = self.kube.kubectl_base();
         let k = self.kube.clone();
@@ -2324,6 +2339,9 @@ impl App {
     }
 
     fn shell(&mut self, ns: String, pod: String, container: Option<String>) {
+        if self.denied() {
+            return;
+        }
         let mut cmd = self.kube.kubectl_base();
         cmd.extend(["exec".into(), "-it".into(), "-n".into(), ns, pod]);
         if let Some(c) = container {
@@ -2469,6 +2487,9 @@ impl App {
 
     /// Look up the current replica count, then prompt for a new one.
     fn begin_scale(&mut self, res: Resource, ns: Option<String>, name: String) {
+        if self.denied() {
+            return;
+        }
         let k = self.kube.clone();
         self.spawn(async move {
             match k.get_json(&res, ns.as_deref(), &name).await {
@@ -2498,6 +2519,9 @@ impl App {
     }
 
     fn run_input(&mut self, action: Action, input: &str) {
+        if !matches!(action, Action::PortForward { .. }) && self.denied() {
+            return;
+        }
         match action {
             Action::Scale { res, ns, name } => {
                 let Ok(n) = input.parse::<i64>().map_err(|_| ()).and_then(|n| if n >= 0 { Ok(n) } else { Err(()) })
@@ -2549,6 +2573,10 @@ impl App {
     }
 
     fn run_action(&mut self, action: Action) {
+        // Every action changes something; confirm() already refused, this is a backstop.
+        if self.readonly {
+            return;
+        }
         match action {
             Action::Delete { res, targets } => {
                 let kind = res.kind.clone();
@@ -2642,8 +2670,20 @@ impl App {
         }
     }
 
+    /// In read-only mode, refuse (with a message) anything that changes the cluster
+    /// or runs commands in it. Every such path calls this first.
+    fn denied(&mut self) -> bool {
+        if self.readonly {
+            self.flash(Level::Warn, "Read-only mode: changes and shells are disabled (--readonly)");
+        }
+        self.readonly
+    }
+
     /// Ask before running `action`.
     fn confirm(&mut self, message: String, action: Action) {
+        if self.denied() {
+            return;
+        }
         self.mode = Mode::Confirm { message, action };
     }
 }

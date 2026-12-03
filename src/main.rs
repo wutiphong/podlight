@@ -34,6 +34,8 @@ OPTIONS:
     --context <name>       kubeconfig context to use
     -n, --namespace <ns>   namespace to start in (doctor: namespace to scan)
     -A, --all-namespaces   use all namespaces
+    --readonly             browse only: no edits, deletes, scaling, restarts, shells
+                           (also PODLIGHT_READONLY=1)
     -c, --command <res>    view to show first: overview (default), or a resource such as pods
     -o, --output <fmt>     doctor/cost output: text (default) or json
     --by-namespace         cost: group by namespace instead of workload
@@ -53,6 +55,7 @@ struct Args {
     doctor: bool,
     cost: bool,
     by_namespace: bool,
+    readonly: bool,
     json: bool,
     prices: cost::Prices,
 }
@@ -66,6 +69,7 @@ fn parse_args() -> Result<Args> {
         doctor: false,
         cost: false,
         by_namespace: false,
+        readonly: std::env::var("PODLIGHT_READONLY").is_ok_and(|v| !v.is_empty() && v != "0" && v != "false"),
         json: false,
         prices: cost::Prices::from_env(),
     };
@@ -92,6 +96,7 @@ fn parse_args() -> Result<Args> {
             "-A" | "--all-namespaces" => a.all = true,
             "-c" | "--command" => a.command = val("--command")?,
             "--by-namespace" => a.by_namespace = true,
+            "--readonly" | "--read-only" => a.readonly = true,
             "--cpu-price" => a.prices.cpu_hour = price("--cpu-price", val("--cpu-price")?)?,
             "--mem-price" => a.prices.mem_gib_hour = price("--mem-price", val("--mem-price")?)?,
             "--currency" => a.prices.currency = val("--currency")?,
@@ -145,6 +150,7 @@ async fn main() -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(kube, tx, namespace, &args.command);
     app.prices = args.prices;
+    app.readonly = args.readonly;
 
     let mut terminal = ratatui::init();
     let res = run(&mut terminal, &mut app, &mut rx).await;

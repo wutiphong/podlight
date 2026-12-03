@@ -474,6 +474,10 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let mut spans = Vec::new();
+    if app.readonly {
+        spans.push(Span::styled(" READ-ONLY ", Style::new().bg(Color::Red).fg(Color::White).bold()));
+        spans.push(Span::raw(" "));
+    }
     for (i, v) in app.views.iter().enumerate() {
         let last = i + 1 == app.views.len();
         let style = if last {

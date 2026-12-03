@@ -3,8 +3,10 @@
 A terminal UI for Kubernetes, written in Rust (ratatui + kube-rs).
 
 ```
-cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c RESOURCE]
+cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c RESOURCE] [--readonly]
 ```
+
+`--readonly` (or `PODLIGHT_READONLY=1`) is for browsing a cluster you must not touch. It refuses deletes, edits, scaling, restarts, rollbacks, node cordon, drain and shell, CronJob trigger and suspend, Helm rollback and uninstall, and shell, attach and debug. Port-forwarding and reading (logs, YAML, decoded secrets) still work. The footer shows a red READ-ONLY badge.
 
 It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be on `PATH` for describe, edit, and shell.
 
