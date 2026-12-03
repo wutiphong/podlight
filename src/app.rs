@@ -555,6 +555,12 @@ pub enum Action {
         ns: Option<String>,
         name: String,
     },
+    /// `kubectl cp` between a container and this machine.
+    CopyFiles {
+        ns: String,
+        pod: String,
+        container: Option<String>,
+    },
     /// A kubeconfig for a ServiceAccount, valid for the hours typed in.
     SaKubeconfig {
         ns: String,
@@ -1342,8 +1348,13 @@ impl App {
             Msg::JumpTo { kind, ns, name } => self.jump_to(kind, ns, name),
             Msg::Prompt { prompt, initial, action } => {
                 // Don't clobber something the user is typing or confirming.
-                if matches!(action, Action::Scale { .. } | Action::EditContainers { .. } | Action::SaKubeconfig { .. })
-                    && self.denied()
+                if matches!(
+                    action,
+                    Action::Scale { .. }
+                        | Action::EditContainers { .. }
+                        | Action::SaKubeconfig { .. }
+                        | Action::CopyFiles { .. }
+                ) && self.denied()
                 {
                     return;
                 }
@@ -1637,6 +1648,7 @@ impl App {
                                 a.push(k('a', "a", "Logs of every container"));
                                 a.push(k('s', "s", "Shell into the pod"));
                                 a.push(k('T', "T", "Attach to the main process"));
+                                a.push((KeyCode::Char('t'), ctrl, "ctrl-t", "Copy files to or from the pod".into()));
                                 a.push(k('D', "D", "Debug: add an ephemeral debug container"));
                                 a.push(k('F', "F", "Port-forward"));
                                 a.push(k('m', "m", "CPU/MEM charts"));
@@ -1719,6 +1731,7 @@ impl App {
                         a.push(k('a', "a", "Logs of every container"));
                         a.push(k('s', "s", &format!("Shell into {sel}")));
                         a.push(k('T', "T", &format!("Attach to {sel}")));
+                        a.push((KeyCode::Char('t'), ctrl, "ctrl-t", "Copy files to or from the container".into()));
                         a.push(k('D', "D", &format!("Debug {sel} with an ephemeral container")));
                         a.push(k('F', "F", "Port-forward"));
                         a.push(k('d', "d", "Describe the pod"));
@@ -2244,6 +2257,13 @@ impl App {
         let i = self.views.len() - 1;
         let Some(View::Table(t)) = self.views.last_mut() else { return };
         match key.code {
+            KeyCode::Char('s') if ctrl => {
+                let (title, csv, n) = (t.title(), table_csv(t), t.visible().len());
+                match dump_file(&title, "csv", &csv, false) {
+                    Ok(path) => self.flash(Level::Info, format!("Saved {n} rows to {}", path.display())),
+                    Err(e) => self.flash(Level::Error, format!("Saving: {e}")),
+                }
+            }
             KeyCode::Down | KeyCode::Char('j') => t.move_by(1),
             KeyCode::Up | KeyCode::Char('k') => t.move_by(-1),
             KeyCode::PageDown => t.move_by(20),
@@ -2533,6 +2553,7 @@ impl App {
                     }),
                     KeyCode::Char('s') => self.shell(ns, pod, Some(row.name)),
                     KeyCode::Char('T') => self.attach(ns, pod, Some(row.name)),
+                    KeyCode::Char('t') if ctrl => self.begin_copy(ns, pod, Some(row.name)),
                     KeyCode::Char('D') => self.debug(ns, pod, Some(row.name)),
                     KeyCode::Char('F') => self.begin_forward("Pod".into(), ns, pod, Some(row.name)),
                     KeyCode::Char('y') => self.open_yaml(pods, Some(ns), pod),
@@ -2692,6 +2713,7 @@ impl App {
                     }),
                     KeyCode::Char('s') if is_pod => self.shell(ns.unwrap_or_default(), name, None),
                     KeyCode::Char('T') if is_pod => self.attach(ns.unwrap_or_default(), name, None),
+                    KeyCode::Char('t') if is_pod && ctrl => self.begin_copy(ns.unwrap_or_default(), name, None),
                     KeyCode::Char('D') if is_pod => self.debug(ns.unwrap_or_default(), name, None),
                     KeyCode::Char('s') if scalable(&res.kind) => self.begin_scale(res, ns, name),
                     KeyCode::Char(c @ ('I' | 'R')) if containers::editable(&res.kind) => {
@@ -2783,6 +2805,19 @@ impl App {
                 true => Msg::Flash(Level::Info, format!("{verb} {what}: done")),
                 false => Msg::Flash(Level::Error, format!("{verb} failed: {}", errors.join("; "))),
             }
+        });
+    }
+
+    /// Prompt for a `kubectl cp` between a container and this machine.
+    fn begin_copy(&mut self, ns: String, pod: String, container: Option<String>) {
+        // kubectl cp runs tar through exec, which read-only mode refuses like a shell.
+        if self.denied() {
+            return;
+        }
+        self.on_msg(Msg::Prompt {
+            prompt: format!("Copy {pod}: ':/path ./local' downloads, './local :/path' uploads"),
+            initial: ":/".into(),
+            action: Action::CopyFiles { ns, pod, container },
         });
     }
 
@@ -3148,6 +3183,41 @@ impl App {
                     }
                 });
             }
+            Action::CopyFiles { ns, pod, container } => {
+                let (src, dst, upload) = match parse_copy(input) {
+                    Ok(p) => p,
+                    Err(e) => return self.flash(Level::Error, e),
+                };
+                // The pod side carries a leading `:`; kubectl wants `ns/pod:/path`.
+                let remote = |p: &str| format!("{ns}/{pod}:{}", p.trim_start_matches(':'));
+                let local = if upload { src.clone() } else { dst.clone() };
+                let (src, dst) = if upload { (src, remote(&dst)) } else { (remote(&src), dst) };
+                let mut cmd = self.kube.kubectl_base();
+                cmd.extend(["cp".into(), src.clone(), dst.clone()]);
+                if let Some(c) = container {
+                    cmd.extend(["-c".into(), c]);
+                }
+                self.flash(Level::Info, format!("Copying {src} to {dst}..."));
+                self.spawn(async move {
+                    match tokio::process::Command::new(&cmd[0]).args(&cmd[1..]).output().await {
+                        // kubectl cp exits 0 even when tar in the container finds nothing,
+                        // so a download counts only if the destination now exists.
+                        Ok(o) if o.status.success() && (upload || std::path::Path::new(&local).exists()) => {
+                            Msg::Flash(Level::Info, format!("Copied {src} to {dst}"))
+                        }
+                        Ok(o) if o.status.success() => Msg::Flash(
+                            Level::Error,
+                            format!("Copy failed: nothing arrived at {local} (does {src} exist?)"),
+                        ),
+                        Ok(o) => {
+                            let err = String::from_utf8_lossy(&o.stderr);
+                            let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed").to_string();
+                            Msg::Flash(Level::Error, format!("Copy failed: {first}"))
+                        }
+                        Err(e) => Msg::Flash(Level::Error, format!("kubectl: {e}")),
+                    }
+                });
+            }
             Action::SaKubeconfig { ns, name } => {
                 let Ok(hours) = input
                     .trim()
@@ -3315,7 +3385,8 @@ impl App {
             Action::Scale { .. }
             | Action::PortForward { .. }
             | Action::EditContainers { .. }
-            | Action::SaKubeconfig { .. } => {}
+            | Action::SaKubeconfig { .. }
+            | Action::CopyFiles { .. } => {}
             Action::ForceFinalize { res, ns, name } => {
                 let k = self.kube.clone();
                 self.spawn(async move {
@@ -3354,6 +3425,35 @@ fn plugin_scope(t: &TableView) -> (Option<&Resource>, String) {
     match &t.source {
         Source::List(q) => (Some(&q.resource), q.resource.plural.clone()),
         other => (None, TableView::crumb_of(other)),
+    }
+}
+
+/// The table as shown (filter, sort, visible columns) in CSV.
+fn table_csv(t: &TableView) -> String {
+    let cols = t.visible_columns();
+    let field = |s: &str| {
+        if s.contains([',', '"', '\n']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() }
+    };
+    let line = |cells: Vec<&str>| cells.into_iter().map(field).collect::<Vec<_>>().join(",");
+    let mut out = vec![line(cols.iter().map(|&i| t.data.columns[i].name.as_str()).collect())];
+    for r in t.visible() {
+        let row = &t.data.rows[r];
+        out.push(line(cols.iter().map(|&i| row.cells.get(i).map(String::as_str).unwrap_or("")).collect()));
+    }
+    out.join("\n") + "\n"
+}
+
+/// Parse a copy prompt: `:/remote/path ./local` downloads, `./local :/remote/path`
+/// uploads. Returns (source, destination, upload) with the `:` kept on the pod side.
+fn parse_copy(input: &str) -> Result<(String, String, bool), String> {
+    let parts: Vec<&str> = input.split_whitespace().collect();
+    let [src, dst] = parts[..] else {
+        return Err("expected SOURCE DEST, with a leading : on the pod path".into());
+    };
+    match (src.starts_with(':'), dst.starts_with(':')) {
+        (true, false) => Ok((src.into(), dst.into(), false)),
+        (false, true) => Ok((src.into(), dst.into(), true)),
+        _ => Err("mark exactly one side as the pod path with a leading :".into()),
     }
 }
 
@@ -3472,6 +3572,22 @@ mod tests {
         assert_eq!(node_shell_pod_name("Worker-1", 1_234_567), "podlight-shell-worker-1-234567");
         let long = node_shell_pod_name(&"n".repeat(100), 42);
         assert!(long.len() <= 63 && long.ends_with("-42"));
+    }
+
+    #[test]
+    fn copy_prompt_and_csv() {
+        assert_eq!(parse_copy(":/etc/hosts ./hosts"), Ok((":/etc/hosts".into(), "./hosts".into(), false)));
+        assert_eq!(parse_copy("app.conf :/tmp/app.conf"), Ok(("app.conf".into(), ":/tmp/app.conf".into(), true)));
+        assert!(parse_copy(":/a :/b").is_err());
+        assert!(parse_copy("a b").is_err());
+        assert!(parse_copy(":/a").is_err());
+
+        let mut t = TableView::new(1, Source::Contexts);
+        t.data = TableData {
+            columns: ["NAME", "MSG"].map(|n| Column { name: n.into(), priority: 0 }).to_vec(),
+            rows: vec![Row { cells: vec!["a".into(), "x, \"y\"".into()], ..Default::default() }],
+        };
+        assert_eq!(table_csv(&t), "NAME,MSG\na,\"x, \"\"y\"\"\"\n");
     }
 
     #[test]
