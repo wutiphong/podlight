@@ -87,7 +87,9 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 **Port-forward**
 - Port-forward pods, containers or services. It runs inside podlight, with no kubectl process.
 - For a service it picks a running pod behind it and resolves named target ports.
-- `:pf` lists active forwards, and `ctrl-d` stops one.
+- The prompt takes several pairs at once: `8080:80, 9090`.
+- Auto-forward: a pod or service annotated with `podlight.io/port-forwards: "8080:80, 9090"` starts those forwards on `F` with no prompt. The ports are pod ports.
+- `:pf` lists active forwards. `enter` opens one in the browser (`http://localhost:PORT`), and `ctrl-d` stops one.
 
 **Metrics** (from metrics-server)
 - The header shows cluster usage as a percentage of allocatable, with a sparkline.
@@ -111,7 +113,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | `:pods`, `:deploy kube-system`, `:svc all` | open a resource (with an optional namespace) |
 | `:overview [ns]` | home screen (`D` full doctor report, `$` full cost report, Enter describes a problem) |
 | `:ctx` / `:ctx NAME` | list or switch contexts |
-| `:pf` | list active port-forwards (`ctrl-d` stops one) |
+| `:pf` | list active port-forwards (`enter` opens in the browser, `ctrl-d` stops one) |
 | `:helm [ns\|all]` | Helm releases (Enter history, `v` values, `m` manifest, `r` rollback, `ctrl-d` uninstall) |
 | `:top` | cluster CPU/MEM charts |
 | `:doctor [ns\|all]` | health scan. `v` cycles the levels shown; Enter or `d` describes the object, `y` shows its YAML; `ctrl-r` rescans |

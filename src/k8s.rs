@@ -260,7 +260,8 @@ impl Kube {
         Ok(())
     }
 
-    /// Resolve a port-forward target to a pod and its default remote port.
+    /// Resolve a port-forward target to a pod, its default remote port, and the
+    /// object's `podlight.io/port-forwards` annotation if it has one.
     ///
     /// For a service this picks a running pod behind it and maps the service's
     /// first port to the pod's target port (resolving named ports).
@@ -270,20 +271,23 @@ impl Kube {
         ns: &str,
         name: &str,
         container: Option<&str>,
-    ) -> Result<(String, Option<u16>)> {
+    ) -> Result<(String, Option<u16>, Option<String>)> {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), ns);
+        let auto = |meta: &ObjectMeta| meta.annotations.as_ref().and_then(|a| a.get(AUTO_FORWARD_ANNOTATION).cloned());
         if kind != "Service" {
             let pod = pods.get(name).await?;
+            let annotation = auto(&pod.metadata);
             let containers = pod.spec.map(|s| s.containers).unwrap_or_default();
             let c = match container {
                 Some(n) => containers.iter().find(|c| c.name == n),
                 None => containers.iter().find(|c| c.ports.as_ref().is_some_and(|p| !p.is_empty())),
             };
             let port = c.and_then(|c| c.ports.as_ref()).and_then(|p| p.first()).map(|p| p.container_port as u16);
-            return Ok((name.to_string(), port));
+            return Ok((name.to_string(), port, annotation));
         }
 
         let svc = Api::<Service>::namespaced(self.client.clone(), ns).get(name).await?;
+        let annotation = auto(&svc.metadata);
         let spec = svc.spec.ok_or_else(|| anyhow!("service {name} has no spec"))?;
         let selector =
             spec.selector.filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("service {name} has no selector"))?;
@@ -306,7 +310,7 @@ impl Kube {
                 .map(|cp| cp.container_port as u16),
             None => Some(p.port as u16),
         });
-        Ok((pod_name, port))
+        Ok((pod_name, port, annotation))
     }
 
     /// Listen on 127.0.0.1:`local` and forward each connection to `pod`:`remote`.
@@ -803,6 +807,24 @@ fn revision_of(meta: &ObjectMeta) -> i64 {
         .unwrap_or(0)
 }
 
+/// Annotation listing port-forwards to start without asking: `8080:80, 9090`.
+pub const AUTO_FORWARD_ANNOTATION: &str = "podlight.io/port-forwards";
+
+/// Parse `local:remote` pairs separated by commas or spaces; a lone port forwards to itself.
+pub fn parse_port_pairs(text: &str) -> Result<Vec<(u16, u16)>> {
+    text.split([',', ' '])
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (l, r) = p.split_once(':').unwrap_or((p, p));
+            match (l.trim().parse::<u16>(), r.trim().parse::<u16>()) {
+                (Ok(l), Ok(r)) if l > 0 && r > 0 => Ok((l, r)),
+                _ => Err(anyhow!("expected LOCAL:REMOTE ports, got {p:?}")),
+            }
+        })
+        .collect()
+}
+
 /// Percent-encode a query value (selectors only need a few characters escaped).
 pub(crate) fn url_escape(s: &str) -> String {
     s.chars()
@@ -1128,6 +1150,14 @@ pub fn container_rows(pod: &Value) -> TableData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_port_pairs() {
+        assert_eq!(parse_port_pairs("8080:80, 9090").unwrap(), [(8080, 80), (9090, 9090)]);
+        assert_eq!(parse_port_pairs(" 3000:3000 ").unwrap(), [(3000, 3000)]);
+        assert!(parse_port_pairs("http").is_err());
+        assert!(parse_port_pairs("0:80").is_err());
+    }
 
     #[test]
     fn strips_log_timestamps() {

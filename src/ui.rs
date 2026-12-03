@@ -203,7 +203,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 h.extend([("d", "describe pod"), ("y", "pod yaml"), ("esc", "back")]);
             }
             Source::Contexts => h.extend([("enter", "switch"), ("esc", "back")]),
-            Source::PortForwards => h.extend([("ctrl-d", "stop"), ("esc", "back")]),
+            Source::PortForwards => h.extend([("enter", "open in browser"), ("ctrl-d", "stop"), ("esc", "back")]),
             Source::Helm { .. } => {
                 h.extend([("enter", "history"), ("v", "values"), ("m", "manifest"), ("r", "rollback")]);
                 h.extend([("ctrl-d", "uninstall"), ("ctrl-r", "refresh"), ("esc", "back")]);

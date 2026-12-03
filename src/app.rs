@@ -83,6 +83,13 @@ pub enum Msg {
     Flash(Level, String),
     /// Run an interactive command resolved in the background.
     RunExternal(Vec<String>),
+    /// Start the port-forwards an object's annotation lists, without a prompt.
+    AutoForward {
+        ns: String,
+        pod: String,
+        target: String,
+        pairs: String,
+    },
     /// Ask before running an interactive command (resolved in the background).
     ConfirmExternal {
         message: String,
@@ -1274,6 +1281,7 @@ impl App {
             }
             Msg::Connected(Err(e)) => self.flash(Level::Error, e),
             Msg::Flash(level, text) => self.flash(level, text),
+            Msg::AutoForward { ns, pod, target, pairs } => self.forward_all(ns, pod, target, &pairs),
             Msg::RunExternal(cmd) => {
                 if matches!(self.mode, Mode::Normal) {
                     self.external = Some(cmd);
@@ -2312,7 +2320,13 @@ impl App {
                 }
             }
             Source::PortForwards => {
-                if key.code == KeyCode::Char('d') && ctrl {
+                if matches!(key.code, KeyCode::Enter | KeyCode::Char('o')) {
+                    let url = format!("http://localhost:{}", row.name);
+                    match open_url(&url) {
+                        Ok(()) => self.flash(Level::Info, format!("Opened {url}")),
+                        Err(e) => self.flash(Level::Error, format!("Could not open {url}: {e}")),
+                    }
+                } else if key.code == KeyCode::Char('d') && ctrl {
                     self.port_forwards.retain(|pf| pf.local.to_string() != row.name);
                     let i = self.views.len() - 1;
                     self.load(i);
@@ -2858,7 +2872,10 @@ impl App {
         let k = self.kube.clone();
         self.spawn(async move {
             match k.resolve_forward(&kind, &ns, &name, container.as_deref()).await {
-                Ok((pod, port)) => Msg::Prompt {
+                Ok((pod, _, Some(auto))) => {
+                    Msg::AutoForward { ns, pod, target: format!("{}/{name}", kind.to_lowercase()), pairs: auto }
+                }
+                Ok((pod, port, None)) => Msg::Prompt {
                     prompt: format!("Port-forward {}/{name} as local:remote", kind.to_lowercase()),
                     initial: port.map(|p| format!("{}:{p}", default_local_port(p))).unwrap_or_default(),
                     action: Action::PortForward { ns, pod, target: format!("{}/{name}", kind.to_lowercase()) },
@@ -2866,6 +2883,41 @@ impl App {
                 Err(e) => Msg::Flash(Level::Error, format!("Port-forward: {e}")),
             }
         });
+    }
+
+    /// Start a forward for each `local:remote` pair in `pairs`.
+    fn forward_all(&mut self, ns: String, pod: String, target: String, pairs: &str) {
+        let pairs = match k8s::parse_port_pairs(pairs) {
+            Ok(p) if !p.is_empty() => p,
+            Ok(_) => return self.flash(Level::Error, "No ports given"),
+            Err(e) => return self.flash(Level::Error, e.to_string()),
+        };
+        let mut started = Vec::new();
+        for (local, remote) in pairs {
+            if self.port_forwards.iter().any(|pf| pf.local == local) {
+                return self.flash(Level::Error, format!("Port {local} is already forwarded (see :pf)"));
+            }
+            let tx = self.tx.clone();
+            let on_error = move |e: String| {
+                let _ = tx.send(Msg::Flash(Level::Error, e));
+            };
+            match self.kube.start_forward(&ns, &pod, local, remote, on_error) {
+                Ok(task) => {
+                    started.push(format!("127.0.0.1:{local} -> {remote}"));
+                    self.port_forwards.push(PortForward {
+                        ns: ns.clone(),
+                        target: target.clone(),
+                        pod: pod.clone(),
+                        local,
+                        remote,
+                        started: chrono::Utc::now(),
+                        task: task.abort_handle(),
+                    });
+                }
+                Err(e) => return self.flash(Level::Error, format!("Port-forward: {e:#}")),
+            }
+        }
+        self.flash(Level::Info, format!("Forwarding {} on {ns}/{pod} (:pf to manage)", started.join(", ")));
     }
 
     fn run_input(&mut self, action: Action, input: &str) {
@@ -2906,37 +2958,7 @@ impl App {
                     }
                 });
             }
-            Action::PortForward { ns, pod, target } => {
-                let (l, r) = input.split_once(':').unwrap_or((input, input));
-                let (Ok(local), Ok(remote)) = (l.trim().parse::<u16>(), r.trim().parse::<u16>()) else {
-                    return self.flash(Level::Error, format!("Expected LOCAL:REMOTE ports, got {input:?}"));
-                };
-                if self.port_forwards.iter().any(|pf| pf.local == local) {
-                    return self.flash(Level::Error, format!("Port {local} is already forwarded (see :pf)"));
-                }
-                let tx = self.tx.clone();
-                let on_error = move |e: String| {
-                    let _ = tx.send(Msg::Flash(Level::Error, e));
-                };
-                match self.kube.start_forward(&ns, &pod, local, remote, on_error) {
-                    Ok(task) => {
-                        self.flash(
-                            Level::Info,
-                            format!("Forwarding 127.0.0.1:{local} -> {ns}/{pod}:{remote} (:pf to manage)"),
-                        );
-                        self.port_forwards.push(PortForward {
-                            ns,
-                            target,
-                            pod,
-                            local,
-                            remote,
-                            started: chrono::Utc::now(),
-                            task: task.abort_handle(),
-                        });
-                    }
-                    Err(e) => self.flash(Level::Error, format!("Port-forward: {e:#}")),
-                }
-            }
+            Action::PortForward { ns, pod, target } => self.forward_all(ns, pod, target, input),
             _ => self.run_action(action),
         }
     }
@@ -3055,6 +3077,24 @@ impl App {
         }
         self.mode = Mode::Confirm { message, action };
     }
+}
+
+/// Open a URL in the default browser.
+fn open_url(url: &str) -> std::io::Result<()> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
 }
 
 /// `podlight-shell-<node>-<n>`, cut to the 63 characters a pod name allows.
