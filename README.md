@@ -16,6 +16,8 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 - Drill down with Enter: namespace → pods, deployment/sts/ds/rs/job/service → its pods (by selector), node → pods on it, pod → containers.
 - Logs: streaming with follow, previous logs, search, and wrap.
 - Describe, YAML (without managedFields), edit, shell (`kubectl exec`), and delete with a confirmation.
+- Scale deployments, statefulsets and replicasets through the `/scale` subresource. The prompt shows the current replica count.
+- Port-forward pods, containers or services. It runs inside kubebox, with no kubectl process. For a service it picks a running pod behind it and resolves named target ports. `:pf` lists active forwards, and `ctrl-d` stops one.
 - Filter rows, sort by name or age, wide columns, and switch between contexts.
 - Rows are colored by status: red for errors, yellow for pending, gray for completed.
 
@@ -29,6 +31,9 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | `enter` | drill down |
 | `d` `y` `e` | describe, YAML, edit |
 | `l` `p` `s` | logs, previous logs, shell (pods and containers) |
+| `s` | scale (deploy, sts, rs) |
+| `F` | port-forward (pods, containers, services) and prompt for `LOCAL:REMOTE` |
+| `:pf` | list active port-forwards (`ctrl-d` stops one) |
 | `ctrl-d` | delete |
 | `0` | all namespaces |
 | `N` `A` `w` | sort by name, sort by age, wide columns |

@@ -9,7 +9,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table, Wrap},
 };
 
-use crate::app::{App, Level, Mode, Source, TableView, TextKind, TextView, View};
+use crate::app::{App, Level, Mode, Source, TableView, TextKind, TextView, View, scalable};
 
 const ACCENT: Color = Color::Cyan;
 const KEY: Color = Color::Magenta;
@@ -26,7 +26,7 @@ const LOGO_LETTERS: [[&str; 5]; 7] = [
 ];
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    let prompt = matches!(app.mode, Mode::Command(_) | Mode::Filter);
+    let prompt = matches!(app.mode, Mode::Command(_) | Mode::Filter | Mode::Input { .. });
     let [header, prompt_area, main, footer] = Layout::vertical([
         Constraint::Length(6),
         Constraint::Length(if prompt { 3 } else { 0 }),
@@ -114,17 +114,25 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
         Some(View::Table(t)) => match &t.source {
             Source::List(q) => {
                 h.extend([("enter", "view"), ("d", "describe"), ("y", "yaml"), ("e", "edit")]);
-                if q.resource.kind == "Pod" {
+                let kind = q.resource.kind.as_str();
+                if kind == "Pod" {
                     h.extend([("l", "logs"), ("p", "logs-prev"), ("s", "shell")]);
+                }
+                if scalable(kind) {
+                    h.push(("s", "scale"));
+                }
+                if kind == "Pod" || kind == "Service" {
+                    h.push(("F", "port-fwd"));
                 }
                 h.extend([("ctrl-d", "delete"), ("0", "all ns"), ("w", "wide")]);
                 h.extend([("N", "sort name"), ("A", "sort age"), ("esc", "back")]);
             }
             Source::Containers { .. } => {
-                h.extend([("enter/l", "logs"), ("p", "logs-prev"), ("s", "shell")]);
+                h.extend([("enter/l", "logs"), ("p", "logs-prev"), ("s", "shell"), ("F", "port-fwd")]);
                 h.extend([("d", "describe pod"), ("y", "pod yaml"), ("esc", "back")]);
             }
             Source::Contexts => h.extend([("enter", "switch"), ("esc", "back")]),
+            Source::PortForwards => h.extend([("ctrl-d", "stop"), ("esc", "back")]),
         },
         Some(View::Text(t)) => {
             h.extend([("j/k", "scroll"), ("g/G", "top/bottom"), ("n/N", "next/prev")]);
@@ -141,24 +149,27 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
 
 fn draw_prompt(f: &mut Frame, app: &App, area: Rect) {
     let (icon, text, hint) = match &app.mode {
-        Mode::Command(s) => (":", s.clone(), app.command_suggestion(s).map(|c| c[s.len()..].to_string())),
+        Mode::Command(s) => (":".to_string(), s.clone(), app.command_suggestion(s).map(|c| c[s.len()..].to_string())),
+        Mode::Input { prompt, buf, .. } => (format!("{prompt}:"), buf.clone(), None),
         _ => {
             let s = match app.views.last() {
                 Some(View::Table(t)) => t.filter.clone(),
                 Some(View::Text(t)) => t.search.clone(),
                 _ => String::new(),
             };
-            ("/", s, None)
+            ("/".to_string(), s, None)
         }
     };
+    let prefix = format!(" {icon} ");
     let line = Line::from(vec![
-        Span::styled(format!(" {icon} "), Style::new().fg(ACCENT).bold()),
+        Span::styled(prefix.clone(), Style::new().fg(ACCENT).bold()),
         Span::raw(text.clone()),
         Span::styled(hint.unwrap_or_default(), Style::new().fg(Color::DarkGray)),
     ]);
     let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT));
     f.render_widget(Paragraph::new(line).block(block), area);
-    f.set_cursor_position((area.x + 4 + text.chars().count() as u16, area.y + 1));
+    let col = 1 + prefix.chars().count() + text.chars().count();
+    f.set_cursor_position((area.x + col as u16, area.y + 1));
 }
 
 fn status_color(cols: &[usize], t: &TableView, row: &crate::k8s::Row) -> Color {
@@ -376,6 +387,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("GENERAL", &[
             (":<resource> [ns]", "open resource (e.g. :deploy, :po kube-system, :svc all)"),
             (":ctx [name]", "list / switch contexts"),
+            (":pf", "active port-forwards (ctrl-d to stop)"),
             (":q, ctrl-c", "quit"),
             ("/", "filter rows / search text"),
             ("esc", "clear filter, go back"),
@@ -390,9 +402,11 @@ fn draw_help(f: &mut Frame, area: Rect) {
             ("N / A / w", "sort by name / age, toggle wide columns"),
             ("ctrl-r", "refresh now"),
         ]),
-        ("PODS & CONTAINERS", &[
+        ("PODS & WORKLOADS", &[
             ("l / p", "logs / previous logs"),
             ("s", "shell into container"),
+            ("F", "port-forward (pods, containers, services)"),
+            ("s", "scale (deploy, sts, rs)"),
         ]),
         ("TEXT & LOGS", &[
             ("j/k space g/G", "scroll"),

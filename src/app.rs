@@ -23,6 +23,8 @@ pub enum Msg {
     LogLines { id: u64, lines: Vec<String> },
     LogEnd { id: u64, error: Option<String> },
     PushList(ListQuery),
+    /// Ask the user for a value, then run `action` with it.
+    Prompt { prompt: String, initial: String, action: Action },
     Connected(Result<Kube, String>),
     Flash(Level, String),
 }
@@ -44,6 +46,7 @@ pub enum Source {
     List(ListQuery),
     Containers { ns: String, pod: String },
     Contexts,
+    PortForwards,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -103,6 +106,7 @@ impl TableView {
             }
             Source::Containers { ns, pod } => format!("Containers({ns}/{pod})"),
             Source::Contexts => "Contexts".into(),
+            Source::PortForwards => "PortForwards".into(),
         }
     }
 
@@ -111,6 +115,7 @@ impl TableView {
             Source::List(q) => q.resource.plural.clone(),
             Source::Containers { .. } => "containers".into(),
             Source::Contexts => "contexts".into(),
+            Source::PortForwards => "port-forwards".into(),
         }
     }
 
@@ -267,6 +272,35 @@ impl View {
 
 pub enum Action {
     Delete { res: Resource, ns: Option<String>, name: String },
+    Scale { res: Resource, ns: Option<String>, name: String },
+    PortForward { ns: String, pod: String, target: String },
+}
+
+/// Kinds whose replica count can be changed through the `/scale` subresource.
+pub fn scalable(kind: &str) -> bool {
+    matches!(kind, "Deployment" | "StatefulSet" | "ReplicaSet" | "ReplicationController")
+}
+
+/// Local port to suggest for a remote port: privileged ports are shifted up (80 → 8080).
+fn default_local_port(remote: u16) -> u16 {
+    if remote < 1024 { remote + 8000 } else { remote }
+}
+
+/// An active port-forward; aborting `task` closes its listener and connections.
+pub struct PortForward {
+    pub ns: String,
+    pub target: String,
+    pub pod: String,
+    pub local: u16,
+    pub remote: u16,
+    pub started: chrono::DateTime<chrono::Utc>,
+    task: AbortHandle,
+}
+
+impl Drop for PortForward {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -275,6 +309,7 @@ pub enum Mode {
     Command(String),
     Filter,
     Confirm { message: String, action: Action },
+    Input { prompt: String, buf: String, action: Action },
 }
 
 pub struct App {
@@ -289,6 +324,7 @@ pub struct App {
     /// Interactive command to run with the terminal suspended (shell, edit).
     pub external: Option<Vec<String>>,
     pub should_quit: bool,
+    pub port_forwards: Vec<PortForward>,
     tx: UnboundedSender<Msg>,
     next_id: u64,
 }
@@ -305,6 +341,7 @@ impl App {
             flash: None,
             external: None,
             should_quit: false,
+            port_forwards: Vec::new(),
             tx,
             next_id: 0,
         };
@@ -391,6 +428,18 @@ impl App {
 
     /// Start (or restart) loading data for the view at index `i`.
     fn load(&mut self, i: usize) {
+        if let Some(View::Table(t)) = self.views.get(i)
+            && matches!(t.source, Source::PortForwards)
+        {
+            let data = self.port_forward_rows();
+            if let Some(View::Table(t)) = self.views.get_mut(i) {
+                let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+                t.data = data;
+                t.loaded = true;
+                t.select_by_key(key);
+            }
+            return;
+        }
         let kube = self.kube.clone();
         let current_ctx = self.kube.context.clone();
         let Some(View::Table(t)) = self.views.get_mut(i) else { return };
@@ -441,7 +490,32 @@ impl App {
                 t.loaded = true;
                 t.select_by_key(Some((None, current_ctx)));
             }
+            Source::PortForwards => {}
         }
+    }
+
+    fn port_forward_rows(&self) -> TableData {
+        let columns = ["NAMESPACE", "TARGET", "POD", "LOCAL", "REMOTE", "AGE"]
+            .iter()
+            .map(|n| Column { name: n.to_string(), priority: 0 })
+            .collect();
+        let rows = self
+            .port_forwards
+            .iter()
+            .map(|pf| Row {
+                name: pf.local.to_string(),
+                cells: vec![
+                    pf.ns.clone(),
+                    pf.target.clone(),
+                    pf.pod.clone(),
+                    format!("127.0.0.1:{}", pf.local),
+                    pf.remote.to_string(),
+                    k8s::age_string(pf.started),
+                ],
+                ..Default::default()
+            })
+            .collect();
+        TableData { columns, rows }
     }
 
     fn open_text(&mut self, title: String, kind: TextKind) -> u64 {
@@ -562,6 +636,12 @@ impl App {
                 }
             }
             Msg::PushList(q) => self.push_table(Source::List(q)),
+            Msg::Prompt { prompt, initial, action } => {
+                // Don't clobber something the user is typing or confirming.
+                if matches!(self.mode, Mode::Normal) {
+                    self.mode = Mode::Input { prompt, buf: initial, action };
+                }
+            }
             Msg::Connected(Ok(kube)) => {
                 self.flash(Level::Info, format!("Switched to context {}", kube.context));
                 self.namespace = Some(kube.default_ns.clone());
@@ -605,6 +685,20 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Esc => {}
                 _ => self.mode = Mode::Confirm { message, action },
             },
+            Mode::Input { prompt, mut buf, action } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => self.run_input(action, buf.trim()),
+                code => {
+                    match code {
+                        KeyCode::Backspace => {
+                            buf.pop();
+                        }
+                        KeyCode::Char(c) => buf.push(c),
+                        _ => {}
+                    }
+                    self.mode = Mode::Input { prompt, buf, action };
+                }
+            },
             Mode::Normal => self.on_normal_key(key),
         }
     }
@@ -613,7 +707,7 @@ impl App {
         if input.is_empty() || input.contains(' ') {
             return None;
         }
-        let builtins = ["ctx", "contexts", "help", "quit"];
+        let builtins = ["ctx", "contexts", "pf", "portforwards", "help", "quit"];
         builtins
             .iter()
             .map(|s| s.to_string())
@@ -656,6 +750,10 @@ impl App {
                     self.push_table(Source::Contexts);
                 }
             },
+            "pf" | "portforward" | "portforwards" => {
+                self.views.truncate(1);
+                self.push_table(Source::PortForwards);
+            }
             "help" | "h" | "?" => self.views.push(View::Help),
             _ => match self.find_resource(cmd) {
                 Some(res) => {
@@ -838,6 +936,14 @@ impl App {
                     self.switch_context(row.name);
                 }
             }
+            Source::PortForwards => {
+                if key.code == KeyCode::Char('d') && ctrl {
+                    self.port_forwards.retain(|pf| pf.local.to_string() != row.name);
+                    let i = self.views.len() - 1;
+                    self.load(i);
+                    self.flash(Level::Info, format!("Stopped port-forward on 127.0.0.1:{}", row.name));
+                }
+            }
             Source::Containers { ns, pod } => {
                 let (ns, pod) = (ns.clone(), pod.clone());
                 let pods = self.pods();
@@ -845,6 +951,7 @@ impl App {
                     KeyCode::Enter | KeyCode::Char('l') => self.open_logs(ns, pod, Some(row.name), false),
                     KeyCode::Char('p') => self.open_logs(ns, pod, Some(row.name), true),
                     KeyCode::Char('s') => self.shell(ns, pod, Some(row.name)),
+                    KeyCode::Char('F') => self.begin_forward("Pod".into(), ns, pod, Some(row.name)),
                     KeyCode::Char('y') => self.open_yaml(pods, Some(ns), pod),
                     KeyCode::Char('d') => self.open_describe(pods, Some(ns), pod),
                     _ => {}
@@ -882,6 +989,11 @@ impl App {
                         self.open_logs(ns.unwrap_or_default(), name, None, prev);
                     }
                     KeyCode::Char('s') if is_pod => self.shell(ns.unwrap_or_default(), name, None),
+                    KeyCode::Char('s') if scalable(&res.kind) => self.begin_scale(res, ns, name),
+                    KeyCode::Char('F') if is_pod || res.kind == "Service" => {
+                        self.begin_forward(res.kind.clone(), ns.unwrap_or_default(), name, None)
+                    }
+                    KeyCode::Char('F') => self.flash(Level::Warn, "Port-forward works on pods, containers and services"),
                     KeyCode::Char('l' | 's' | 'p') => {
                         self.flash(Level::Warn, "Logs/shell are available on pods (Enter to drill down)")
                     }
@@ -946,6 +1058,87 @@ impl App {
         }
     }
 
+    /// Look up the current replica count, then prompt for a new one.
+    fn begin_scale(&mut self, res: Resource, ns: Option<String>, name: String) {
+        let k = self.kube.clone();
+        self.spawn(async move {
+            match k.get_json(&res, ns.as_deref(), &name).await {
+                Ok(obj) => Msg::Prompt {
+                    prompt: format!("Scale {} {name} to replicas", res.kind),
+                    initial: obj["spec"]["replicas"].as_i64().unwrap_or(1).to_string(),
+                    action: Action::Scale { res, ns, name },
+                },
+                Err(e) => Msg::Flash(Level::Error, e.to_string()),
+            }
+        });
+    }
+
+    /// Resolve the target pod and a default port, then prompt for `local:remote`.
+    fn begin_forward(&mut self, kind: String, ns: String, name: String, container: Option<String>) {
+        let k = self.kube.clone();
+        self.spawn(async move {
+            match k.resolve_forward(&kind, &ns, &name, container.as_deref()).await {
+                Ok((pod, port)) => Msg::Prompt {
+                    prompt: format!("Port-forward {}/{name} as local:remote", kind.to_lowercase()),
+                    initial: port.map(|p| format!("{}:{p}", default_local_port(p))).unwrap_or_default(),
+                    action: Action::PortForward { ns, pod, target: format!("{}/{name}", kind.to_lowercase()) },
+                },
+                Err(e) => Msg::Flash(Level::Error, format!("Port-forward: {e}")),
+            }
+        });
+    }
+
+    fn run_input(&mut self, action: Action, input: &str) {
+        match action {
+            Action::Scale { res, ns, name } => {
+                let Ok(n) = input.parse::<i64>().map_err(|_| ()).and_then(|n| if n >= 0 { Ok(n) } else { Err(()) })
+                else {
+                    return self.flash(Level::Error, format!("Invalid replica count: {input:?}"));
+                };
+                let k = self.kube.clone();
+                self.flash(Level::Info, format!("Scaling {} {name} to {n}...", res.kind));
+                self.spawn(async move {
+                    match k.scale(&res, ns.as_deref(), &name, n).await {
+                        Ok(()) => Msg::Flash(Level::Info, format!("Scaled {} {name} to {n}", res.kind)),
+                        Err(e) => Msg::Flash(Level::Error, format!("Scale failed: {e}")),
+                    }
+                });
+            }
+            Action::PortForward { ns, pod, target } => {
+                let (l, r) = input.split_once(':').unwrap_or((input, input));
+                let (Ok(local), Ok(remote)) = (l.trim().parse::<u16>(), r.trim().parse::<u16>()) else {
+                    return self.flash(Level::Error, format!("Expected LOCAL:REMOTE ports, got {input:?}"));
+                };
+                if self.port_forwards.iter().any(|pf| pf.local == local) {
+                    return self.flash(Level::Error, format!("Port {local} is already forwarded (see :pf)"));
+                }
+                let tx = self.tx.clone();
+                let on_error = move |e: String| {
+                    let _ = tx.send(Msg::Flash(Level::Error, e));
+                };
+                match self.kube.start_forward(&ns, &pod, local, remote, on_error) {
+                    Ok(task) => {
+                        self.flash(
+                            Level::Info,
+                            format!("Forwarding 127.0.0.1:{local} -> {ns}/{pod}:{remote} (:pf to manage)"),
+                        );
+                        self.port_forwards.push(PortForward {
+                            ns,
+                            target,
+                            pod,
+                            local,
+                            remote,
+                            started: chrono::Utc::now(),
+                            task: task.abort_handle(),
+                        });
+                    }
+                    Err(e) => self.flash(Level::Error, format!("Port-forward: {e:#}")),
+                }
+            }
+            Action::Delete { .. } => self.run_action(action),
+        }
+    }
+
     fn run_action(&mut self, action: Action) {
         match action {
             Action::Delete { res, ns, name } => {
@@ -958,6 +1151,7 @@ impl App {
                     }
                 });
             }
+            Action::Scale { .. } | Action::PortForward { .. } => {}
         }
     }
 }

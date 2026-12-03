@@ -9,10 +9,13 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Utc};
 use futures::{AsyncBufReadExt, StreamExt, future::join_all};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::{
+    api::core::v1::{Pod, Service},
+    apimachinery::pkg::util::intstr::IntOrString,
+};
 use kube::{
     Api, Client, Config,
-    api::LogParams,
+    api::{ListParams, LogParams},
     config::{KubeConfigOptions, Kubeconfig},
 };
 use serde_json::Value;
@@ -247,6 +250,120 @@ impl Kube {
             .body(serde_json::to_vec(&body)?)?;
         self.client.request_text(req).await?;
         Ok(())
+    }
+
+    /// Set replicas through the `/scale` subresource.
+    pub async fn scale(&self, res: &Resource, ns: Option<&str>, name: &str, replicas: i64) -> Result<()> {
+        let body = serde_json::json!({ "spec": { "replicas": replicas } });
+        let req = http::Request::patch(format!("{}/scale", res.object_path(ns, name)))
+            .header(http::header::CONTENT_TYPE, "application/merge-patch+json")
+            .body(serde_json::to_vec(&body)?)?;
+        self.client.request_text(req).await?;
+        Ok(())
+    }
+
+    /// Resolve a port-forward target to a pod and its default remote port.
+    ///
+    /// For a service this picks a running pod behind it and maps the service's
+    /// first port to the pod's target port (resolving named ports).
+    pub async fn resolve_forward(
+        &self,
+        kind: &str,
+        ns: &str,
+        name: &str,
+        container: Option<&str>,
+    ) -> Result<(String, Option<u16>)> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), ns);
+        if kind != "Service" {
+            let pod = pods.get(name).await?;
+            let containers = pod.spec.map(|s| s.containers).unwrap_or_default();
+            let c = match container {
+                Some(n) => containers.iter().find(|c| c.name == n),
+                None => containers.iter().find(|c| c.ports.as_ref().is_some_and(|p| !p.is_empty())),
+            };
+            let port = c
+                .and_then(|c| c.ports.as_ref())
+                .and_then(|p| p.first())
+                .map(|p| p.container_port as u16);
+            return Ok((name.to_string(), port));
+        }
+
+        let svc = Api::<Service>::namespaced(self.client.clone(), ns).get(name).await?;
+        let spec = svc.spec.ok_or_else(|| anyhow!("service {name} has no spec"))?;
+        let selector = spec
+            .selector
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("service {name} has no selector"))?;
+        let labels = selector.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
+        let list = pods.list(&ListParams::default().labels(&labels)).await?;
+        let pod = list
+            .items
+            .into_iter()
+            .find(|p| p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running"))
+            .ok_or_else(|| anyhow!("no running pod behind service {name}"))?;
+        let pod_name = pod.metadata.name.clone().unwrap_or_default();
+        let port = spec.ports.unwrap_or_default().into_iter().next().and_then(|p| match p.target_port {
+            Some(IntOrString::Int(n)) => Some(n as u16),
+            Some(IntOrString::String(named)) => pod
+                .spec
+                .iter()
+                .flat_map(|s| &s.containers)
+                .flat_map(|c| c.ports.iter().flatten())
+                .find(|cp| cp.name.as_deref() == Some(named.as_str()))
+                .map(|cp| cp.container_port as u16),
+            None => Some(p.port as u16),
+        });
+        Ok((pod_name, port))
+    }
+
+    /// Listen on 127.0.0.1:`local` and forward each connection to `pod`:`remote`.
+    ///
+    /// Binding happens immediately so errors surface to the caller; aborting the
+    /// returned task closes the listener and every open connection.
+    pub fn start_forward(
+        &self,
+        ns: &str,
+        pod: &str,
+        local: u16,
+        remote: u16,
+        on_error: impl Fn(String) + Send + Sync + 'static,
+    ) -> Result<tokio::task::JoinHandle<()>> {
+        let std_listener = std::net::TcpListener::bind(("127.0.0.1", local))
+            .with_context(|| format!("binding 127.0.0.1:{local}"))?;
+        std_listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(std_listener)?;
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
+        let pod = pod.to_string();
+        let on_error = Arc::new(on_error);
+        Ok(tokio::spawn(async move {
+            // Dropping the JoinSet (when this task is aborted) aborts all connections.
+            let mut conns = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((mut sock, _)) = accepted else { continue };
+                        let (api, pod, on_error) = (api.clone(), pod.clone(), on_error.clone());
+                        conns.spawn(async move {
+                            let res: Result<()> = async {
+                                let mut pf = api.portforward(&pod, &[remote]).await?;
+                                let mut upstream = pf
+                                    .take_stream(remote)
+                                    .ok_or_else(|| anyhow!("no stream for port {remote}"))?;
+                                tokio::io::copy_bidirectional(&mut sock, &mut upstream).await.ok();
+                                drop(upstream);
+                                pf.join().await?;
+                                Ok(())
+                            }
+                            .await;
+                            if let Err(e) = res {
+                                on_error(format!("port-forward {pod}:{remote}: {e}"));
+                            }
+                        });
+                    }
+                    Some(_) = conns.join_next(), if !conns.is_empty() => {}
+                }
+            }
+        }))
     }
 
     /// `kubectl describe` has no API equivalent, so shell out to it.
