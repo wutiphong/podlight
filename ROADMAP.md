@@ -54,8 +54,8 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Shell | Save a table as CSV, copy files in and out of pods (kubectl cp) | `ctrl-s` `ctrl-t` | `a10a278` |
 | Port-forward | HTTP benchmark through a port-forward: throughput, status codes, latency percentiles | `b` in `:pf` | `5f99b50` |
 | UX | Pulses: live per-kind health cards with fault trends, cluster CPU/MEM | `:pulses` | `30f4512` |
-| UX | Explain a view: the API call and the kubectl/helm commands that fetch the same data | `ctrl-k` `:kubectl` | "feat(ui): show the kubectl equivalent of a view" |
-| UX | Activity history of reads, writes and commands, kept across sessions, filtered by kind | `:history` `t` | "feat(history): record reads, writes and commands" |
+| UX | Explain a view: the API call and the kubectl/helm commands that fetch the same data | `ctrl-k` `:kubectl` | `bd32182` |
+| UX | Activity history of reads, writes and commands, kept across sessions, filtered by kind | `:history` `t` | `6dfe49d` |
 | Manifests | Browse local manifests (view, diff, apply, edit), create from templates | `:dir` `:new` | `6f3844f` |
 | Security | Image vulnerability scan with trivy or grype, per-image severity counts and findings | `V` | `30c5547` |
 | Metrics | Prometheus history charts (CPU, memory, network) over a chosen range, auto-detected or PODLIGHT_PROMETHEUS_URL | `H` | `77aec4c` |
