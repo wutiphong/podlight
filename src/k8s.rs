@@ -109,6 +109,10 @@ pub fn builtin_resources() -> Vec<Resource> {
         Resource::new("jobs", "Job", "batch", "v1", true, &[]),
         Resource::new("cronjobs", "CronJob", "batch", "v1", true, &["cj"]),
         Resource::new("ingresses", "Ingress", "networking.k8s.io", "v1", true, &["ing"]),
+        Resource::new("roles", "Role", "rbac.authorization.k8s.io", "v1", true, &[]),
+        Resource::new("clusterroles", "ClusterRole", "rbac.authorization.k8s.io", "v1", false, &["cr"]),
+        Resource::new("rolebindings", "RoleBinding", "rbac.authorization.k8s.io", "v1", true, &["rb"]),
+        Resource::new("clusterrolebindings", "ClusterRoleBinding", "rbac.authorization.k8s.io", "v1", false, &["crb"]),
     ]
 }
 
@@ -673,6 +677,15 @@ fn push_resources(
         if r.name.contains('/') || !r.verbs.iter().any(|v| v == "list") {
             continue; // subresource or not listable
         }
+        let mut short_names = r.short_names.unwrap_or_default();
+        // The API gives RBAC kinds no short names; add the common ones.
+        let extra = match (group, r.kind.as_str()) {
+            ("rbac.authorization.k8s.io", "ClusterRole") => Some("cr"),
+            ("rbac.authorization.k8s.io", "RoleBinding") => Some("rb"),
+            ("rbac.authorization.k8s.io", "ClusterRoleBinding") => Some("crb"),
+            _ => None,
+        };
+        short_names.extend(extra.map(String::from));
         out.push(Resource {
             singular: if r.singular_name.is_empty() { r.kind.to_lowercase() } else { r.singular_name },
             plural: r.name,
@@ -680,7 +693,7 @@ fn push_resources(
             group: group.into(),
             version: version.into(),
             namespaced: r.namespaced,
-            short_names: r.short_names.unwrap_or_default(),
+            short_names,
             verbs: r.verbs,
         });
     }

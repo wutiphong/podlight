@@ -7,6 +7,7 @@ mod events;
 mod helm;
 mod k8s;
 mod metrics;
+mod rbac;
 mod relations;
 mod ui;
 

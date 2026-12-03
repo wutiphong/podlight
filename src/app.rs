@@ -21,7 +21,7 @@ use crate::{
     helm,
     k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot, fmt_cpu, fmt_mem, pct},
-    relations,
+    rbac, relations,
 };
 
 const MAX_LOG_LINES: usize = 10_000;
@@ -143,6 +143,8 @@ pub enum Source {
     },
     /// Events, newest first.
     Events(EventQuery),
+    /// Role rules, binding subjects, a subject's policies, or who-can.
+    Rbac(rbac::Query),
     /// Pods that use a ConfigMap, Secret, PVC or ServiceAccount.
     UsedBy {
         ns: String,
@@ -232,6 +234,7 @@ impl TableView {
             Source::Helm { namespace } => format!("Helm({})", namespace.as_deref().unwrap_or("all")),
             Source::HelmHistory { ns, name } => format!("History({ns}/{name})"),
             Source::UsedBy { ns, kind, name } => format!("UsedBy({kind} {ns}/{name})"),
+            Source::Rbac(q) => q.title(),
             Source::Events(q) => {
                 let mut t = format!("Events({})", q.namespace.as_deref().unwrap_or("all"));
                 if let Some((kind, name)) = &q.object {
@@ -257,6 +260,7 @@ impl TableView {
             Source::HelmHistory { .. } => "history".into(),
             Source::UsedBy { .. } => "used-by".into(),
             Source::Events(_) => "events".into(),
+            Source::Rbac(_) => "rbac".into(),
         }
     }
 
@@ -1042,6 +1046,14 @@ impl App {
                     Msg::Table { id, result: result.map_err(|e| e.to_string()) }
                 });
             }
+            Source::Rbac(q) => {
+                t.inflight = true;
+                let q = q.clone();
+                self.spawn(async move {
+                    let result = rbac::run(&kube, &q).await.map_err(|e| e.to_string());
+                    Msg::Table { id, result }
+                });
+            }
             Source::Events(q) => {
                 t.inflight = true;
                 let q = q.clone();
@@ -1390,6 +1402,7 @@ impl App {
                     | Source::Cost { .. }
                     | Source::Helm { .. }
                     | Source::HelmHistory { .. }
+                    | Source::Rbac(_)
             )
         {
             self.load(i);
@@ -1636,6 +1649,17 @@ impl App {
                         a.push(k('r', "r", "Roll back to the previous revision (helm)"));
                         a.push((KeyCode::Char('d'), ctrl, "ctrl-d", format!("Uninstall {sel} (helm)")));
                     }
+                    Source::Rbac(q) if t.selected().is_some() => {
+                        let what = match q {
+                            rbac::Query::Binding { .. } => "Open the role's rules or the subject's policies",
+                            rbac::Query::Policies { .. } => "Open the role's rules",
+                            rbac::Query::WhoCan { .. } => "Everything this subject may do",
+                            rbac::Query::Rules { .. } => "",
+                        };
+                        if !what.is_empty() {
+                            a.push((KeyCode::Enter, none, "enter", what.into()));
+                        }
+                    }
                     Source::Events(_) if t.selected().is_some() => {
                         a.push((KeyCode::Enter, none, "enter", "Go to the object".into()));
                         a.push(k('W', "W", "Toggle warnings only"));
@@ -1724,6 +1748,7 @@ impl App {
             "doctor",
             "events",
             "helm",
+            "who-can",
             "overview",
             "pf",
             "portforwards",
@@ -1823,6 +1848,21 @@ impl App {
         let mut parts = input.split_whitespace();
         let Some(cmd) = parts.next() else { return false };
         let arg = parts.next();
+        if matches!(cmd, "who-can" | "whocan" | "can") {
+            let (Some(verb), Some(resource)) = (arg, parts.next()) else {
+                self.flash(Level::Error, "Usage: :who-can VERB RESOURCE [namespace|all], e.g. :who-can delete pods");
+                return false;
+            };
+            let ns = match parts.next() {
+                Some("all" | "-A" | "*") => None,
+                Some(ns) => Some(ns.to_string()),
+                None => self.namespace.clone(),
+            };
+            self.views.truncate(1);
+            let q = rbac::Query::WhoCan { verb: verb.into(), resource: resource.into(), ns };
+            self.push_table(Source::Rbac(q));
+            return true;
+        }
         match cmd {
             "q" | "q!" | "quit" | "exit" => {
                 self.should_quit = true;
@@ -2268,6 +2308,49 @@ impl App {
                     _ => {}
                 }
             }
+            Source::Rbac(q) => {
+                if key.code != KeyCode::Enter {
+                    return;
+                }
+                let cell = |name: &str| {
+                    t.data.columns.iter().position(|c| c.name == name).and_then(|i| row.cells.get(i)).cloned()
+                };
+                let next = match q {
+                    // A binding: its role's rules, or a subject's policies.
+                    rbac::Query::Binding { .. } => {
+                        let kind = cell("KIND").unwrap_or_default();
+                        match row.cells.first().map(String::as_str) {
+                            Some("role") => Some(rbac::Query::Rules {
+                                ns: row.namespace.clone().filter(|_| kind == "Role"),
+                                kind,
+                                name: row.name.clone(),
+                            }),
+                            Some("subject") => {
+                                Some(rbac::Query::Policies { kind, ns: row.namespace.clone(), name: row.name.clone() })
+                            }
+                            _ => None,
+                        }
+                    }
+                    // A policy row: the role it comes from.
+                    rbac::Query::Policies { .. } => {
+                        cell("ROLE").and_then(|r| rbac::split_ref(&r)).map(|(kind, name)| rbac::Query::Rules {
+                            ns: row.namespace.clone().filter(|_| kind == "Role"),
+                            kind,
+                            name,
+                        })
+                    }
+                    // A subject allowed to: everything it may do.
+                    rbac::Query::WhoCan { .. } => Some(rbac::Query::Policies {
+                        kind: cell("KIND").unwrap_or_default(),
+                        ns: row.namespace.clone(),
+                        name: row.name.clone(),
+                    }),
+                    rbac::Query::Rules { .. } => None,
+                };
+                if let Some(q) = next {
+                    self.push_table(Source::Rbac(q));
+                }
+            }
             Source::Events(_) => {
                 let object = events::object_of(&t.data.columns, &row);
                 match key.code {
@@ -2699,6 +2782,17 @@ impl App {
                 self.push_table(Source::List(q));
             }
             "Pod" => self.push_table(Source::Containers { ns: ns.unwrap_or_default(), pod: name }),
+            "Role" | "ClusterRole" => {
+                let ns = ns.filter(|_| res.kind == "Role");
+                self.push_table(Source::Rbac(rbac::Query::Rules { kind: res.kind.clone(), ns, name }))
+            }
+            "RoleBinding" | "ClusterRoleBinding" => {
+                let ns = ns.filter(|_| res.kind == "RoleBinding");
+                self.push_table(Source::Rbac(rbac::Query::Binding { kind: res.kind.clone(), ns, name }))
+            }
+            "ServiceAccount" => {
+                self.push_table(Source::Rbac(rbac::Query::Policies { kind: res.kind.clone(), ns, name }))
+            }
             "Node" => {
                 let q = ListQuery {
                     resource: pods,

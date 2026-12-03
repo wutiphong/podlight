@@ -42,6 +42,12 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
   - `:events [ns|all]` lists events newest first, with warnings in yellow. `:warnings` shows warnings only, and `W` toggles that.
   - `enter` on an event jumps to its object, and `E` on any row lists that object's events.
   - Pod lists get a `WARN` column: the number of warning events for that pod in the last hour.
+- RBAC:
+  - `enter` on a Role or ClusterRole lists its rules.
+  - `enter` on a RoleBinding or ClusterRoleBinding shows its role and subjects. `enter` on the role or a subject goes on from there.
+  - `enter` on a ServiceAccount lists everything it may do, with the binding and role each rule comes from.
+  - `:who-can VERB RESOURCE [ns|all]` (e.g. `:who-can delete pods`, `:who-can patch deployments.apps`) lists the subjects allowed, and through which binding.
+  - Short names `cr`, `rb`, `crb`.
 - Relations:
   - `o` jumps to the object's owner (pod → ReplicaSet → Deployment, Job → CronJob).
   - `U` lists the pods that use a ConfigMap, Secret, PVC or ServiceAccount, and how (volume, env, envFrom, imagePullSecret).
@@ -114,6 +120,8 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | `:overview [ns]` | home screen (`D` full doctor report, `$` full cost report, Enter describes a problem) |
 | `:ctx` / `:ctx NAME` | list or switch contexts |
 | `:pf` | list active port-forwards (`enter` opens in the browser, `ctrl-d` stops one) |
+| `:events` / `:warnings` | events, newest first / warnings only |
+| `:who-can VERB RESOURCE` | subjects allowed to do it |
 | `:helm [ns\|all]` | Helm releases (Enter history, `v` values, `m` manifest, `r` rollback, `ctrl-d` uninstall) |
 | `:top` | cluster CPU/MEM charts |
 | `:doctor [ns\|all]` | health scan. `v` cycles the levels shown; Enter or `d` describes the object, `y` shows its YAML; `ctrl-r` rescans |
@@ -165,6 +173,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | Secret | `x` | show decoded values |
 | any | `o` | jump to the owner |
 | any | `E` | events of the object |
+| Role, ClusterRole, RoleBinding, ClusterRoleBinding, ServiceAccount | `enter` | rules / subjects / policies |
 | Event | `enter` / `W` | go to the object / warnings only |
 | Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob, Service, Pod | `X` | xray tree |
 | ConfigMap, Secret, PersistentVolumeClaim, ServiceAccount | `U` | pods that use it |
@@ -231,6 +240,7 @@ What is done, what is planned and known limitations: [ROADMAP.md](ROADMAP.md).
 - `src/ui.rs`: rendering (header, tables, text views, popups)
 - `src/cost.rs`: cost model and the text report
 - `src/clipboard.rs`: copy through OSC 52, plus pbcopy/wl-copy/xclip when local
+- `src/rbac.rs`: role rules, binding subjects, policies, who-can
 - `src/relations.rs`: owner, used-by and xray lookups
 - `src/helm.rs`: reads Helm releases from their storage Secrets, runs `helm` for rollback and uninstall
 - `src/doctor.rs`: health checks, scoring, and the text report
