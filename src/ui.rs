@@ -183,7 +183,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 if crate::relations::has_users(kind) {
                     h.push(("U", "used by"));
                 }
-                h.extend([("o", "owner"), ("space", "mark"), ("i", "details")]);
+                h.extend([("o", "owner"), ("Y", "copy"), ("space", "mark"), ("i", "details")]);
                 if kind == "Pod" || kind == "Service" {
                     h.push(("F", "port-fwd"));
                 }
@@ -526,6 +526,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 ("/!x  /-f x", "rows without x / fuzzy match on name"),
                 ("/-l sel", "reload with a label selector (esc restores)"),
                 ("ctrl-z", "toggle faults only"),
+                ("Y / ctrl-y", "copy the name / namespace/name (text views: Y copies it all)"),
                 ("esc", "clear filter, go back"),
                 ("?", "toggle help"),
             ],

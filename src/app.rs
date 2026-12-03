@@ -14,6 +14,7 @@ use tokio::{
 };
 
 use crate::{
+    clipboard,
     cost::{self, CostReport, Prices},
     doctor::{self, Report, Severity},
     helm,
@@ -783,6 +784,21 @@ impl App {
         self.spawn(async move { Msg::Version(k.server_version().await.unwrap_or_else(|_| "n/a".into())) });
     }
 
+    /// Copy text to the clipboard and say what was copied.
+    fn copy(&mut self, text: String) {
+        match clipboard::copy(&text) {
+            Ok(()) => {
+                let what = if text.contains('\n') {
+                    format!("{} lines", text.lines().count())
+                } else {
+                    text.chars().take(60).collect()
+                };
+                self.flash(Level::Info, format!("Copied {what}"));
+            }
+            Err(e) => self.flash(Level::Error, format!("Copy failed: {e}")),
+        }
+    }
+
     pub fn flash(&mut self, level: Level, text: impl Into<String>) {
         self.flash = Some(Flash { text: text.into(), level, at: Instant::now() });
     }
@@ -1489,6 +1505,10 @@ impl App {
                                 _ => {}
                             }
                             a.push(k('o', "o", "Jump to the owner"));
+                            a.push(k('Y', "Y", &format!("Copy the name {sel}")));
+                            if q.resource.namespaced {
+                                a.push((KeyCode::Char('y'), ctrl, "ctrl-y", "Copy namespace/name".into()));
+                            }
                             if relations::xrayable(kind) {
                                 a.push(k('X', "X", "Xray: tree of pods, containers, configs, services"));
                             }
@@ -1870,6 +1890,10 @@ impl App {
                     self.pop();
                 }
             }
+            KeyCode::Char('Y') => {
+                let text = t.lines.iter().map(|l| t.display(l)).collect::<Vec<_>>().join("\n");
+                self.copy(text);
+            }
             KeyCode::Down | KeyCode::Char('j') => t.scroll_by(1),
             KeyCode::Up | KeyCode::Char('k') => t.scroll_by(-1),
             KeyCode::PageDown | KeyCode::Char(' ') => t.scroll_by(page),
@@ -1951,6 +1975,14 @@ impl App {
                 t.state.select(Some(0));
             }
             KeyCode::Char('r') if ctrl => self.load(i),
+            KeyCode::Char('Y') | KeyCode::Char('y') if key.code == KeyCode::Char('Y') || ctrl => {
+                let Some(r) = t.selected() else { return };
+                let text = match (&r.namespace, ctrl) {
+                    (Some(ns), true) => format!("{ns}/{}", r.name),
+                    _ => r.name.clone(),
+                };
+                self.copy(text);
+            }
             KeyCode::Char('z') if ctrl => {
                 t.faults = !t.faults;
                 t.state.select(Some(0));

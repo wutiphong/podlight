@@ -48,6 +48,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
   - `/-f text`: fuzzy match on the name, best match first.
   - `/-l app=web`: list again with that label selector, on the server. `esc` restores the previous selector.
   - `ctrl-z`: only rows that look unhealthy (a bad or stuck status, unready containers, a doctor warning).
+- Copy a name (`Y`), a namespace/name (`ctrl-y`), or a whole YAML, describe or log view (`Y`) to the clipboard. This works over SSH through OSC 52.
 - Rows are colored by status: red for errors, yellow for pending, gray for completed.
 
 **Actions**
@@ -112,6 +113,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | `:cost [ns\|all]` | monthly cost estimate. `b` switches between per-namespace and per-workload; Enter opens a namespace or describes a workload; `C`/`M` sort by cost or idle cost |
 | `/` | filter the table or search text (`/!x` inverse, `/-f x` fuzzy, `/-l sel` label selector) |
 | `ctrl-z` | toggle faults only |
+| `Y` / `ctrl-y` | copy the name / namespace/name (in text views `Y` copies everything) |
 | `esc` | clear the filter, then the marks, or go back |
 | `?` | help |
 | `:q`, `ctrl-c` | quit |
@@ -211,6 +213,7 @@ PODLIGHT_CURRENCY=฿ podlight cost -n prod --cpu-price 1.1 --mem-price 0.15 -o 
 - `src/app.rs`: state, view stack, key handling, background tasks
 - `src/ui.rs`: rendering (header, tables, text views, popups)
 - `src/cost.rs`: cost model and the text report
+- `src/clipboard.rs`: copy through OSC 52, plus pbcopy/wl-copy/xclip when local
 - `src/relations.rs`: owner, used-by and xray lookups
 - `src/helm.rs`: reads Helm releases from their storage Secrets, runs `helm` for rollback and uninstall
 - `src/doctor.rs`: health checks, scoring, and the text report
