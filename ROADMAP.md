@@ -50,23 +50,20 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Port-forward | Auto-forward from the `podlight.io/port-forwards` annotation, several pairs per prompt, open in a browser | `F` `:pf` `enter` | `ccddea5` |
 | Browsing | RBAC: role rules, binding subjects, ServiceAccount policies, who-can | `enter` `:who-can` | `95bd839` |
 | UX | Config file: aliases, hotkeys, plugins, skin, custom columns | `~/.config/podlight/config.yaml` | `48a6d3d` |
-| Actions | Kubeconfig from a ServiceAccount (TokenRequest), force finalize | `K` `ctrl-x` | "feat: add serviceaccount kubeconfig and force finalize" |
-| Shell | Save a table as CSV, copy files in and out of pods (kubectl cp) | `ctrl-s` `ctrl-t` | "feat: add table csv dump and pod file copy" |
-| Port-forward | HTTP benchmark through a port-forward: throughput, status codes, latency percentiles | `b` in `:pf` | "feat(port-forward): add http benchmark" |
-| UX | Pulses: live per-kind health cards with fault trends, cluster CPU/MEM | `:pulses` | "feat(ui): add pulses dashboard" |
-| Manifests | Browse local manifests (view, diff, apply, edit), create from templates | `:dir` `:new` | "feat(manifests): add local manifest browser and templates" |
-| Security | Image vulnerability scan with trivy or grype, per-image severity counts and findings | `V` | "feat(security): add image vulnerability scan" |
-| Metrics | Prometheus history charts (CPU, memory, network) over a chosen range, auto-detected or PODLIGHT_PROMETHEUS_URL | `H` | "feat(metrics): add prometheus history charts" |
+| Actions | Kubeconfig from a ServiceAccount (TokenRequest), force finalize | `K` `ctrl-x` | `a62823b` |
+| Shell | Save a table as CSV, copy files in and out of pods (kubectl cp) | `ctrl-s` `ctrl-t` | `a10a278` |
+| Port-forward | HTTP benchmark through a port-forward: throughput, status codes, latency percentiles | `b` in `:pf` | `5f99b50` |
+| UX | Pulses: live per-kind health cards with fault trends, cluster CPU/MEM | `:pulses` | `30f4512` |
+| Manifests | Browse local manifests (view, diff, apply, edit), create from templates | `:dir` `:new` | `6f3844f` |
+| Security | Image vulnerability scan with trivy or grype, per-image severity counts and findings | `V` | `30c5547` |
+| Metrics | Prometheus history charts (CPU, memory, network) over a chosen range, auto-detected or PODLIGHT_PROMETHEUS_URL | `H` | `77aec4c` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `a754e39` |
 
 ## Roadmap
 
 Items come from comparing podlight with other Kubernetes tools, most worthwhile first.
 
-| # | Feature | Priority | Status |
-|---|---|---|---|
-
-P1 items 1–8 and P2 items 9–14 are done (see the table above).
+Every item so far is done: P1 items 1–8, P2 items 9–14 and P3 items 15–21 (see the table above). New ideas go in a table here.
 
 ## Known limitations
 
