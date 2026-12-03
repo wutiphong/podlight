@@ -167,6 +167,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 if restartable(kind) {
                     h.push(("r", "restart"));
                 }
+                if matches!(kind, "Deployment" | "ReplicaSet") {
+                    h.push(("u", "rollback"));
+                }
                 match kind {
                     "Node" => h.extend([("c", "cordon"), ("u", "uncordon"), ("r", "drain")]),
                     "CronJob" => h.extend([("t", "trigger"), ("s", "suspend/resume")]),
@@ -532,6 +535,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 ("F", "port-forward (pods, containers, services)"),
                 ("s", "scale (deploy, sts, rs)"),
                 ("r", "rollout restart (deploy, sts, ds)"),
+                ("u", "roll back a deploy (or its owner, to a replicaset)"),
                 ("t / s", "cronjob: run now / suspend or resume"),
                 ("c / u / r", "node: cordon / uncordon / drain"),
                 ("x", "secret: show decoded values"),

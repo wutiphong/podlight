@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use futures::{AsyncBufReadExt, StreamExt, future::join_all};
 use k8s_openapi::{
     api::{
+        apps::v1::{Deployment, ReplicaSet},
         batch::v1::{CronJob, Job},
         core::v1::{Node, Pod, Secret, Service},
     },
@@ -477,6 +478,61 @@ impl Kube {
         self.merge_patch(res, ns, name, body).await
     }
 
+    /// Roll a Deployment back, like `kubectl rollout undo`: copy the pod template
+    /// of an older ReplicaSet back into the Deployment. With `to_rs` that
+    /// ReplicaSet is the target (and its owner the Deployment); otherwise the
+    /// one with the highest revision below the current one. Returns the
+    /// Deployment's name and the revision rolled back to.
+    pub async fn rollout_undo(&self, ns: &str, deploy: Option<&str>, to_rs: Option<&str>) -> Result<(String, i64)> {
+        let rs_api: Api<ReplicaSet> = Api::namespaced(self.client.clone(), ns);
+        let target_rs = match to_rs {
+            Some(n) => Some(rs_api.get(n).await?),
+            None => None,
+        };
+        let deploy = match (deploy, &target_rs) {
+            (Some(d), _) => d.to_string(),
+            (None, Some(rs)) => controller_of(&rs.metadata)
+                .filter(|o| o.kind == "Deployment")
+                .map(|o| o.name.clone())
+                .ok_or_else(|| anyhow!("ReplicaSet {} is not owned by a Deployment", to_rs.unwrap_or_default()))?,
+            (None, None) => return Err(anyhow!("nothing to roll back")),
+        };
+        let dep = Api::<Deployment>::namespaced(self.client.clone(), ns).get(&deploy).await?;
+        let uid = dep.metadata.uid.clone().unwrap_or_default();
+        let current = revision_of(&dep.metadata);
+        let target = match target_rs {
+            Some(rs) => rs,
+            None => {
+                let owned = rs_api
+                    .list(&ListParams::default())
+                    .await?
+                    .items
+                    .into_iter()
+                    .filter(|rs| controller_of(&rs.metadata).is_some_and(|o| o.uid == uid));
+                owned
+                    .filter(|rs| revision_of(&rs.metadata) < current)
+                    .max_by_key(|rs| revision_of(&rs.metadata))
+                    .ok_or_else(|| anyhow!("Deployment {deploy} has no earlier revision"))?
+            }
+        };
+        let revision = revision_of(&target.metadata);
+        if revision == current {
+            return Err(anyhow!("Deployment {deploy} already runs this revision ({revision})"));
+        }
+        let mut template = serde_json::to_value(target.spec.template.unwrap_or_default())?;
+        // The ReplicaSet controller adds this label; the Deployment's template must not carry it.
+        if let Some(labels) = template["metadata"]["labels"].as_object_mut() {
+            labels.remove("pod-template-hash");
+        }
+        let patch = serde_json::json!([{ "op": "replace", "path": "/spec/template", "value": template }]);
+        let res = Resource::new("deployments", "Deployment", "apps", "v1", true, &[]);
+        let req = http::Request::patch(res.object_path(Some(ns), &deploy))
+            .header(http::header::CONTENT_TYPE, "application/json-patch+json")
+            .body(serde_json::to_vec(&patch)?)?;
+        self.client.request_text(req).await?;
+        Ok((deploy, revision))
+    }
+
     /// Mark a node (un)schedulable.
     pub async fn cordon(&self, node: &str, on: bool) -> Result<()> {
         let body = serde_json::json!({ "spec": { "unschedulable": on } });
@@ -726,6 +782,19 @@ fn encode(s: &str) -> String {
 }
 
 /// Label selector string (`a=b,c=d`) from a workload's spec.
+fn controller_of(meta: &ObjectMeta) -> Option<&OwnerReference> {
+    meta.owner_references.as_ref()?.iter().find(|o| o.controller == Some(true))
+}
+
+/// The `deployment.kubernetes.io/revision` annotation, 0 when absent.
+fn revision_of(meta: &ObjectMeta) -> i64 {
+    meta.annotations
+        .as_ref()
+        .and_then(|a| a.get("deployment.kubernetes.io/revision"))
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(0)
+}
+
 /// Percent-encode a query value (selectors only need a few characters escaped).
 fn url_escape(s: &str) -> String {
     s.chars()

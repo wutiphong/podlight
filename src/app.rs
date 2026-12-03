@@ -424,15 +424,51 @@ impl View {
 pub type Target = (Option<String>, String);
 
 pub enum Action {
-    Delete { res: Resource, targets: Vec<Target> },
-    Restart { res: Resource, targets: Vec<Target> },
-    Drain { node: String },
-    TriggerCronJob { ns: String, name: String },
-    HelmRollback { ns: String, name: String, revision: i64 },
-    HelmUninstall { ns: String, name: String },
-    SuspendCronJob { ns: String, name: String, suspend: bool },
-    Scale { res: Resource, ns: Option<String>, name: String },
-    PortForward { ns: String, pod: String, target: String },
+    Delete {
+        res: Resource,
+        targets: Vec<Target>,
+    },
+    Restart {
+        res: Resource,
+        targets: Vec<Target>,
+    },
+    Drain {
+        node: String,
+    },
+    TriggerCronJob {
+        ns: String,
+        name: String,
+    },
+    HelmRollback {
+        ns: String,
+        name: String,
+        revision: i64,
+    },
+    /// `kubectl rollout undo`: a Deployment to its previous revision, or its owner to a ReplicaSet.
+    RolloutUndo {
+        ns: String,
+        deploy: Option<String>,
+        rs: Option<String>,
+    },
+    HelmUninstall {
+        ns: String,
+        name: String,
+    },
+    SuspendCronJob {
+        ns: String,
+        name: String,
+        suspend: bool,
+    },
+    Scale {
+        res: Resource,
+        ns: Option<String>,
+        name: String,
+    },
+    PortForward {
+        ns: String,
+        pod: String,
+        target: String,
+    },
 }
 
 /// Kinds `kubectl rollout restart` works on.
@@ -1289,6 +1325,11 @@ impl App {
                                 a.push(k('r', "r", &format!("Restart {sel} (rollout)")));
                             }
                             match kind {
+                                "Deployment" => a.push(k('u', "u", "Roll back to the previous revision")),
+                                "ReplicaSet" => a.push(k('u', "u", "Roll the Deployment back to this ReplicaSet")),
+                                _ => {}
+                            }
+                            match kind {
                                 "Node" => {
                                     a.push(k('m', "m", "CPU/MEM charts"));
                                     a.push(k('c', "c", "Cordon (stop scheduling)"));
@@ -1916,6 +1957,14 @@ impl App {
                         };
                     }
                     KeyCode::Char(c @ ('c' | 'u')) if res.kind == "Node" => self.cordon(self.targets(), c == 'c'),
+                    KeyCode::Char('u') if res.kind == "Deployment" => self.confirm(
+                        format!("Roll back Deployment {name} to its previous revision?"),
+                        Action::RolloutUndo { ns: ns.unwrap_or_default(), deploy: Some(name), rs: None },
+                    ),
+                    KeyCode::Char('u') if res.kind == "ReplicaSet" => self.confirm(
+                        format!("Roll back the Deployment that owns {name} to this ReplicaSet's pod template?"),
+                        Action::RolloutUndo { ns: ns.unwrap_or_default(), deploy: None, rs: Some(name) },
+                    ),
                     KeyCode::Char('r') if res.kind == "Node" => {
                         self.mode = Mode::Confirm {
                             message: format!(
@@ -2354,6 +2403,17 @@ impl App {
                     match helm::cli(&k, &args).await {
                         Ok(_) => Msg::Flash(Level::Info, format!("Rolled back {name} to revision {revision}")),
                         Err(e) => Msg::Flash(Level::Error, format!("helm rollback: {e}")),
+                    }
+                });
+            }
+            Action::RolloutUndo { ns, deploy, rs } => {
+                let k = self.kube.clone();
+                self.spawn(async move {
+                    match k.rollout_undo(&ns, deploy.as_deref(), rs.as_deref()).await {
+                        Ok((d, rev)) => {
+                            Msg::Flash(Level::Info, format!("Rolled back Deployment {d} to revision {rev}"))
+                        }
+                        Err(e) => Msg::Flash(Level::Error, format!("Rollback failed: {e}")),
                     }
                 });
             }
