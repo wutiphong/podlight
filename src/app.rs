@@ -24,7 +24,7 @@ use crate::{
     k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
     manifests,
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot, fmt_cpu, fmt_mem, pct},
-    pulses, rbac, relations, vulns,
+    prom, pulses, rbac, relations, vulns,
 };
 
 const MAX_LOG_LINES: usize = 10_000;
@@ -580,6 +580,12 @@ pub enum Action {
     Scale {
         res: Resource,
         ns: Option<String>,
+        name: String,
+    },
+    /// Prometheus history charts of an object over the range typed in.
+    PromChart {
+        kind: String,
+        ns: String,
         name: String,
     },
     /// An HTTP benchmark against a local port-forward.
@@ -1742,6 +1748,9 @@ impl App {
                                 a.push(k('I', "I", "Set container image"));
                                 a.push(k('V', "V", "Scan images for vulnerabilities"));
                                 a.push(k('R', "R", "Resize container CPU / memory"));
+                            }
+                            if prom::queries(kind, "", "").is_some() {
+                                a.push(k('H', "H", "History charts from Prometheus"));
                             }
                             if restartable(kind) {
                                 a.push(k('r', "r", &format!("Restart {sel} (rollout)")));
@@ -2939,6 +2948,11 @@ impl App {
                     KeyCode::Char('D') if is_pod => self.debug(ns.unwrap_or_default(), name, None),
                     KeyCode::Char('s') if scalable(&res.kind) => self.begin_scale(res, ns, name),
                     KeyCode::Char('V') if containers::editable(&res.kind) => self.scan_images(res, ns, name),
+                    KeyCode::Char('H') if prom::queries(&res.kind, "", "").is_some() => self.on_msg(Msg::Prompt {
+                        prompt: format!("History of {} {name} from Prometheus: range (30m, 1h, 6h, 1d, 7d)", res.kind),
+                        initial: "1h".into(),
+                        action: Action::PromChart { kind: res.kind.clone(), ns: ns.unwrap_or_default(), name },
+                    }),
                     KeyCode::Char(c @ ('I' | 'R')) if containers::editable(&res.kind) => {
                         self.begin_edit_containers(res, ns, name, c == 'I')
                     }
@@ -3412,7 +3426,9 @@ impl App {
     }
 
     fn run_input(&mut self, action: Action, input: &str) {
-        if !matches!(action, Action::PortForward { .. } | Action::Bench { .. }) && self.denied() {
+        if !matches!(action, Action::PortForward { .. } | Action::Bench { .. } | Action::PromChart { .. })
+            && self.denied()
+        {
             return;
         }
         match action {
@@ -3428,6 +3444,47 @@ impl App {
                         Ok(()) => Msg::Flash(Level::Info, format!("Scaled {} {name} to {n}", res.kind)),
                         Err(e) => Msg::Flash(Level::Error, format!("Scale failed: {e}")),
                     }
+                });
+            }
+            Action::PromChart { kind, ns, name } => {
+                let range = match prom::parse_range(input) {
+                    Ok(r) => r,
+                    Err(e) => return self.flash(Level::Error, e.to_string()),
+                };
+                let Some(queries) = prom::queries(&kind, &ns, &name) else { return };
+                let label = if ns.is_empty() { name.clone() } else { format!("{ns}/{name}") };
+                let id = self.open_text(format!("History {kind} {label} ({})", input.trim()), TextKind::Describe);
+                if let Some(t) = self.find_text(id) {
+                    t.lines = vec!["Querying Prometheus...".into()];
+                }
+                let k = self.kube.clone();
+                self.spawn(async move {
+                    let ep = match prom::locate(&k).await {
+                        Ok(ep) => ep,
+                        Err(e) => return Msg::Text { id, result: Err(e.to_string()) },
+                    };
+                    let end = chrono::Utc::now();
+                    let start = end - range;
+                    let step = range / prom::WIDTH as i32;
+                    let runs = queries.iter().map(|(_, _, q)| prom::query_range(&k, &ep, q, start, end, step));
+                    let results = futures::future::join_all(runs).await;
+                    let mut lines =
+                        vec![format!("{kind} {label} from {} (step {}s)", ep.describe(), step.num_seconds())];
+                    for ((title, unit, query), r) in queries.iter().zip(results) {
+                        lines.push(String::new());
+                        match r {
+                            Ok(points) => lines.extend(prom::render(title, *unit, &points, start, end)),
+                            Err(e) => {
+                                // The first failure is usually the connection; say so once.
+                                if lines.len() == 2 {
+                                    return Msg::Text { id, result: Err(format!("{}: {e:#}", ep.describe())) };
+                                }
+                                lines.push(format!("{title}: {e:#}"));
+                            }
+                        }
+                        lines.push(format!("  {query}"));
+                    }
+                    Msg::Text { id, result: Ok(lines.join("\n")) }
                 });
             }
             Action::Bench { port } => {
@@ -3649,7 +3706,8 @@ impl App {
             | Action::EditContainers { .. }
             | Action::SaKubeconfig { .. }
             | Action::CopyFiles { .. }
-            | Action::Bench { .. } => {}
+            | Action::Bench { .. }
+            | Action::PromChart { .. } => {}
             Action::Apply { path } => {
                 let mut cmd = self.kube.kubectl_base();
                 cmd.extend(["apply".into(), "-f".into(), path.display().to_string()]);

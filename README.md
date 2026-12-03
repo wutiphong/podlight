@@ -119,6 +119,11 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 - `:new KIND` writes a starter manifest (deployment, service, configmap, secret, job, cronjob, ingress, pvc, namespace, serviceaccount) in the current namespace. It opens the manifest in your editor and offers to apply it when you save and quit.
 - Apply is refused in `--readonly`.
 
+**History from Prometheus**
+- `H` on a pod, workload, namespace or node prompts for a range (`30m`, `1h`, `6h`, `1d`, `7d`). It then charts CPU, memory and network over that range from Prometheus, with now/avg/min/max and the PromQL used.
+- Prometheus is found automatically: a service named like `prometheus-server` or `*-prometheus`, reached through the API server's service proxy, so no port-forward is needed. To point elsewhere, set `PODLIGHT_PROMETHEUS_URL=http://host:port` (plain http, e.g. a port-forward).
+- The queries use cAdvisor metrics (`container_cpu_usage_seconds_total`, `container_memory_working_set_bytes`, `container_network_*`).
+
 **Pulses**
 - `:pulses [ns]` is a live dashboard. It resamples every 5 seconds and keeps a 10-minute trend.
   - The top shows cluster CPU and memory.

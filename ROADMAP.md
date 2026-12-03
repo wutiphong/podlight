@@ -56,6 +56,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | UX | Pulses: live per-kind health cards with fault trends, cluster CPU/MEM | `:pulses` | "feat(ui): add pulses dashboard" |
 | Manifests | Browse local manifests (view, diff, apply, edit), create from templates | `:dir` `:new` | "feat(manifests): add local manifest browser and templates" |
 | Security | Image vulnerability scan with trivy or grype, per-image severity counts and findings | `V` | "feat(security): add image vulnerability scan" |
+| Metrics | Prometheus history charts (CPU, memory, network) over a chosen range, auto-detected or PODLIGHT_PROMETHEUS_URL | `H` | "feat(metrics): add prometheus history charts" |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `a754e39` |
 
 ## Roadmap
@@ -64,7 +65,6 @@ Items come from comparing podlight with other Kubernetes tools, most worthwhile 
 
 | # | Feature | Priority | Status |
 |---|---|---|---|
-| 20 | Historical charts from Prometheus with a time range | P3 | todo |
 
 P1 items 1–8 and P2 items 9–14 are done (see the table above).
 

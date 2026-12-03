@@ -10,6 +10,7 @@ mod helm;
 mod k8s;
 mod manifests;
 mod metrics;
+mod prom;
 mod pulses;
 mod rbac;
 mod relations;

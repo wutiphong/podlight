@@ -1,0 +1,407 @@
+//! Historical charts from Prometheus. Prometheus is reached through the API
+//! server's service proxy (found by looking for a Prometheus service), or at
+//! `PODLIGHT_PROMETHEUS_URL` (plain http, e.g. a port-forward).
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Duration, Local, Utc};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::k8s::Kube;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Endpoint {
+    /// `http://host:port/base`.
+    Url { host: String, port: u16, base: String },
+    /// A Service, reached through `/api/v1/namespaces/NS/services/NAME:PORT/proxy`.
+    Service { ns: String, name: String, port: String },
+}
+
+impl Endpoint {
+    pub fn describe(&self) -> String {
+        match self {
+            Endpoint::Url { host, port, base } => format!("http://{host}:{port}{base}"),
+            Endpoint::Service { ns, name, port } => format!("service {ns}/{name}:{port}"),
+        }
+    }
+}
+
+pub fn parse_url(url: &str) -> Result<Endpoint> {
+    let rest = match url.strip_prefix("http://") {
+        Some(r) => r,
+        None if url.starts_with("https://") => {
+            bail!("https is not supported for PODLIGHT_PROMETHEUS_URL: use a port-forward (http://localhost:9090)")
+        }
+        None => bail!("PODLIGHT_PROMETHEUS_URL must start with http://"),
+    };
+    let (hostport, base) = rest.split_once('/').map(|(h, b)| (h, format!("/{b}"))).unwrap_or((rest, String::new()));
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse().map_err(|_| anyhow!("bad port in {url}"))?),
+        None => (hostport.to_string(), 80),
+    };
+    Ok(Endpoint::Url { host, port, base: base.trim_end_matches('/').to_string() })
+}
+
+/// The most likely Prometheus server among the cluster's services.
+pub fn pick_service(services: &[Value]) -> Option<Endpoint> {
+    const NOT: [&str; 7] = ["alertmanager", "operator", "exporter", "pushgateway", "kube-state", "adapter", "blackbox"];
+    let mut best: Option<(i32, Endpoint)> = None;
+    for svc in services {
+        let name = svc["metadata"]["name"].as_str().unwrap_or_default();
+        let ns = svc["metadata"]["namespace"].as_str().unwrap_or_default();
+        let label = svc["metadata"]["labels"]["app.kubernetes.io/name"].as_str().unwrap_or_default();
+        if !(name.contains("prometheus") || label == "prometheus") || NOT.iter().any(|n| name.contains(n)) {
+            continue;
+        }
+        let ports = svc["spec"]["ports"].as_array().cloned().unwrap_or_default();
+        let port = ports
+            .iter()
+            .find(|p| p["port"] == 9090 || p["name"] == "web" || p["name"] == "http-web")
+            .or(ports.first())
+            .and_then(|p| p["port"].as_i64());
+        let Some(port) = port else { continue };
+        let score = match name {
+            "prometheus-operated" => 1, // headless; works, but prefer a ClusterIP service
+            n if n.ends_with("prometheus-server") || n.ends_with("-prometheus") || n == "prometheus" => 3,
+            _ => 2,
+        };
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            let ep = Endpoint::Service { ns: ns.into(), name: name.into(), port: port.to_string() };
+            best = Some((score, ep));
+        }
+    }
+    best.map(|(_, ep)| ep)
+}
+
+/// `PODLIGHT_PROMETHEUS_URL`, else a Prometheus service in the cluster.
+pub async fn locate(kube: &Kube) -> Result<Endpoint> {
+    if let Ok(url) = std::env::var("PODLIGHT_PROMETHEUS_URL")
+        && !url.trim().is_empty()
+    {
+        return parse_url(url.trim());
+    }
+    let req = http::Request::get("/api/v1/services").body(Vec::new())?;
+    let v: Value = serde_json::from_str(&kube.client.request_text(req).await?)?;
+    let items = v["items"].as_array().cloned().unwrap_or_default();
+    pick_service(&items).ok_or_else(|| anyhow!("no Prometheus service found; set PODLIGHT_PROMETHEUS_URL"))
+}
+
+/// Plain HTTP/1.1 GET, the whole body.
+async fn http_get(host: &str, port: u16, path: &str) -> Result<String> {
+    let mut sock = tokio::net::TcpStream::connect((host, port)).await.with_context(|| format!("{host}:{port}"))?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
+    sock.write_all(req.as_bytes()).await?;
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await?;
+    let text = String::from_utf8_lossy(&buf);
+    let (head, body) = text.split_once("\r\n\r\n").ok_or_else(|| anyhow!("bad HTTP response"))?;
+    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        return Ok(dechunk(body));
+    }
+    Ok(body.to_string())
+}
+
+fn dechunk(body: &str) -> String {
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some((size, after)) = rest.split_once("\r\n") {
+        let Ok(n) = usize::from_str_radix(size.trim(), 16) else { break };
+        if n == 0 || after.len() < n {
+            break;
+        }
+        out.push_str(&after[..n]);
+        rest = after[n..].trim_start_matches("\r\n");
+    }
+    out
+}
+
+fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// A range query; one series of (unix seconds, value), summed over whatever
+/// series came back.
+pub async fn query_range(
+    kube: &Kube,
+    ep: &Endpoint,
+    query: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    step: Duration,
+) -> Result<Vec<(i64, f64)>> {
+    let qs = format!(
+        "query={}&start={}&end={}&step={}",
+        encode(query),
+        start.timestamp(),
+        end.timestamp(),
+        step.num_seconds().max(1)
+    );
+    let body = match ep {
+        Endpoint::Url { host, port, base } => http_get(host, *port, &format!("{base}/api/v1/query_range?{qs}")).await?,
+        Endpoint::Service { ns, name, port } => {
+            let path = format!("/api/v1/namespaces/{ns}/services/{name}:{port}/proxy/api/v1/query_range?{qs}");
+            kube.client.request_text(http::Request::get(path).body(Vec::new())?).await?
+        }
+    };
+    parse_matrix(&body)
+}
+
+pub fn parse_matrix(body: &str) -> Result<Vec<(i64, f64)>> {
+    let v: Value = serde_json::from_str(body).with_context(|| {
+        let first = body.lines().next().unwrap_or_default();
+        format!("not a Prometheus response: {}", first.chars().take(120).collect::<String>())
+    })?;
+    if v["status"] != "success" {
+        bail!("{}: {}", v["errorType"].as_str().unwrap_or("error"), v["error"].as_str().unwrap_or("query failed"));
+    }
+    let mut sum: std::collections::BTreeMap<i64, f64> = Default::default();
+    for series in v["data"]["result"].as_array().into_iter().flatten() {
+        for p in series["values"].as_array().into_iter().flatten() {
+            let t = p[0].as_f64().unwrap_or_default() as i64;
+            let val = p[1].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(f64::NAN);
+            if val.is_finite() {
+                *sum.entry(t).or_default() += val;
+            }
+        }
+    }
+    Ok(sum.into_iter().collect())
+}
+
+/// `30m`, `1h`, `6h`, `1d`, `7d`.
+pub fn parse_range(s: &str) -> Result<Duration> {
+    let s = s.trim();
+    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+    let n: i64 = n.parse().map_err(|_| anyhow!("expected a range like 30m, 1h, 6h, 1d, 7d"))?;
+    let d = match unit {
+        "m" => Duration::minutes(n),
+        "h" | "" => Duration::hours(n),
+        "d" => Duration::days(n),
+        "w" => Duration::weeks(n),
+        _ => bail!("unknown unit {unit:?}: use m, h, d or w"),
+    };
+    if d < Duration::minutes(5) || d > Duration::days(90) {
+        bail!("range must be between 5m and 90d");
+    }
+    Ok(d)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Unit {
+    Cores,
+    Bytes,
+    BytesPerSec,
+}
+
+pub fn fmt(v: f64, unit: Unit) -> String {
+    let bytes = |v: f64| {
+        let units = ["B", "Ki", "Mi", "Gi", "Ti"];
+        let mut v = v;
+        let mut i = 0;
+        while v.abs() >= 1024.0 && i < units.len() - 1 {
+            v /= 1024.0;
+            i += 1;
+        }
+        if v.abs() < 10.0 && i > 0 { format!("{v:.1}{}", units[i]) } else { format!("{v:.0}{}", units[i]) }
+    };
+    match unit {
+        Unit::Cores if v < 1.0 => format!("{:.0}m", v * 1000.0),
+        Unit::Cores => format!("{v:.2}"),
+        Unit::Bytes => bytes(v),
+        Unit::BytesPerSec => format!("{}/s", bytes(v)),
+    }
+}
+
+/// The charts for an object: (title, unit, PromQL).
+pub fn queries(kind: &str, ns: &str, name: &str) -> Option<Vec<(&'static str, Unit, String)>> {
+    let sel = match kind {
+        "Pod" => format!(r#"namespace="{ns}",pod="{name}""#),
+        "Deployment" => format!(r#"namespace="{ns}",pod=~"{name}-[a-z0-9]+-[a-z0-9]+""#),
+        "StatefulSet" => format!(r#"namespace="{ns}",pod=~"{name}-[0-9]+""#),
+        "DaemonSet" | "ReplicaSet" | "Job" => format!(r#"namespace="{ns}",pod=~"{name}-[a-z0-9]+""#),
+        "Namespace" => format!(r#"namespace="{name}""#),
+        "Node" => {
+            let n = format!(r#"node="{name}""#);
+            let i = format!(r#"instance=~"{name}(:[0-9]+)?""#);
+            let both = |metric: &str, rate: bool| {
+                let one = |l: &str| {
+                    if rate {
+                        format!(r#"sum(rate({metric}{{{l},id="/"}}[5m]))"#)
+                    } else {
+                        format!(r#"sum({metric}{{{l},id="/"}})"#)
+                    }
+                };
+                format!("{} or {}", one(&n), one(&i))
+            };
+            return Some(vec![
+                ("CPU", Unit::Cores, both("container_cpu_usage_seconds_total", true)),
+                ("Memory (working set)", Unit::Bytes, both("container_memory_working_set_bytes", false)),
+                ("Network receive", Unit::BytesPerSec, both("container_network_receive_bytes_total", true)),
+            ]);
+        }
+        _ => return None,
+    };
+    Some(vec![
+        ("CPU", Unit::Cores, format!(r#"sum(rate(container_cpu_usage_seconds_total{{{sel},container!=""}}[5m]))"#)),
+        (
+            "Memory (working set)",
+            Unit::Bytes,
+            format!(r#"sum(container_memory_working_set_bytes{{{sel},container!=""}})"#),
+        ),
+        (
+            "Network receive",
+            Unit::BytesPerSec,
+            format!(r#"sum(rate(container_network_receive_bytes_total{{{sel}}}[5m]))"#),
+        ),
+        (
+            "Network transmit",
+            Unit::BytesPerSec,
+            format!(r#"sum(rate(container_network_transmit_bytes_total{{{sel}}}[5m]))"#),
+        ),
+    ])
+}
+
+/// Points across the chart's width; ~one per column.
+pub const WIDTH: usize = 100;
+const HEIGHT: usize = 8;
+
+/// A block chart, `HEIGHT` rows tall, with the y scale on the left and time below.
+pub fn render(title: &str, unit: Unit, points: &[(i64, f64)], start: DateTime<Utc>, end: DateTime<Utc>) -> Vec<String> {
+    let mut out = vec![title.to_string()];
+    if points.is_empty() {
+        out.push("  no data in this range".into());
+        return out;
+    }
+    let (t0, t1) = (start.timestamp(), end.timestamp().max(start.timestamp() + 1));
+    // Bucket into columns; a column with no sample stays empty.
+    let mut cols: Vec<Option<f64>> = vec![None; WIDTH];
+    for (t, v) in points.iter().filter(|(t, _)| (t0..=t1).contains(t)) {
+        let c = (((t - t0) as f64 / (t1 - t0) as f64) * (WIDTH - 1) as f64).round() as usize;
+        if let Some(slot) = cols.get_mut(c) {
+            *slot = Some(slot.map_or(*v, |o: f64| o.max(*v)));
+        }
+    }
+    // Bridge short gaps (fewer samples than columns) with the previous value.
+    let mut last_seen: Option<(usize, f64)> = None;
+    for c in 0..WIDTH {
+        let Some(v) = cols[c] else { continue };
+        if let Some((p, pv)) = last_seen
+            && c - p <= 3
+        {
+            cols[p + 1..c].iter_mut().for_each(|x| *x = Some(pv));
+        }
+        last_seen = Some((c, v));
+    }
+    let vals: Vec<f64> = points.iter().map(|p| p.1).collect();
+    let max = vals.iter().cloned().fold(f64::MIN, f64::max);
+    let min = vals.iter().cloned().fold(f64::MAX, f64::min);
+    let avg = vals.iter().sum::<f64>() / vals.len() as f64;
+    let last = vals[vals.len() - 1];
+    out[0] = format!(
+        "{title}   now {}  avg {}  min {}  max {}",
+        fmt(last, unit),
+        fmt(avg, unit),
+        fmt(min, unit),
+        fmt(max, unit)
+    );
+    let top = if max > 0.0 { max * 1.05 } else { 1.0 };
+    const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    for row in (0..HEIGHT).rev() {
+        let label = match row {
+            r if r == HEIGHT - 1 => fmt(top, unit),
+            r if r == HEIGHT / 2 => fmt(top / 2.0, unit),
+            0 => fmt(0.0, unit),
+            _ => String::new(),
+        };
+        let line: String = cols
+            .iter()
+            .map(|c| match c {
+                None => ' ',
+                Some(v) => {
+                    let eighths = ((v / top) * (HEIGHT * 8) as f64).round() as i64 - (row * 8) as i64;
+                    BLOCKS[eighths.clamp(0, 8) as usize]
+                }
+            })
+            .collect();
+        out.push(format!("{label:>9} ┤{line}"));
+    }
+    out.push(format!("{:>9} └{}", "", "─".repeat(WIDTH)));
+    let at = |t: i64| {
+        let fmt = if t1 - t0 > 86_400 { "%m-%d %H:%M" } else { "%H:%M" };
+        DateTime::from_timestamp(t, 0).map(|d| d.with_timezone(&Local).format(fmt).to_string()).unwrap_or_default()
+    };
+    let (a, b, c) = (at(t0), at((t0 + t1) / 2), at(t1));
+    let gap = (WIDTH - a.len() - b.len() - c.len()) / 2;
+    out.push(format!(
+        "{:>9}  {a}{}{b}{}{c}",
+        "",
+        " ".repeat(gap),
+        " ".repeat(WIDTH - a.len() - b.len() - c.len() - gap)
+    ));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn finds_prometheus() {
+        let svc = |ns: &str, name: &str, port: i64| json!({"metadata": {"namespace": ns, "name": name}, "spec": {"ports": [{"name": "http", "port": port}]}});
+        let all = [
+            svc("monitoring", "prometheus-operated", 9090),
+            svc("monitoring", "kube-prometheus-stack-alertmanager", 9093),
+            svc("monitoring", "kube-prometheus-stack-prometheus", 9090),
+            svc("monitoring", "prometheus-node-exporter", 9100),
+        ];
+        assert_eq!(
+            pick_service(&all),
+            Some(Endpoint::Service {
+                ns: "monitoring".into(),
+                name: "kube-prometheus-stack-prometheus".into(),
+                port: "9090".into()
+            })
+        );
+        assert_eq!(pick_service(&all[1..2]), None);
+        assert_eq!(
+            parse_url("http://localhost:9090/prom/").unwrap(),
+            Endpoint::Url { host: "localhost".into(), port: 9090, base: "/prom".into() }
+        );
+        assert!(parse_url("https://prom.example.com").is_err());
+    }
+
+    #[test]
+    fn parses_ranges_and_matrix() {
+        assert_eq!(parse_range("30m").unwrap(), Duration::minutes(30));
+        assert_eq!(parse_range("7d").unwrap(), Duration::days(7));
+        assert!(parse_range("1m").is_err() && parse_range("abc").is_err());
+        let body = r#"{"status":"success","data":{"resultType":"matrix","result":[
+            {"metric":{"pod":"a"},"values":[[100,"1"],[160,"2"]]},
+            {"metric":{"pod":"b"},"values":[[100,"0.5"],[160,"NaN"]]}]}}"#;
+        assert_eq!(parse_matrix(body).unwrap(), [(100, 1.5), (160, 2.0)]);
+        let err = r#"{"status":"error","errorType":"bad_data","error":"parse error"}"#;
+        assert_eq!(parse_matrix(err).unwrap_err().to_string(), "bad_data: parse error");
+        assert_eq!(dechunk("4\r\nabcd\r\n2\r\nef\r\n0\r\n\r\n"), "abcdef");
+        assert_eq!(fmt(0.25, Unit::Cores), "250m");
+        assert_eq!(fmt(64.0 * 1024.0 * 1024.0, Unit::Bytes), "64Mi");
+    }
+
+    #[test]
+    fn renders_a_chart() {
+        let start = DateTime::from_timestamp(0, 0).unwrap();
+        let end = DateTime::from_timestamp(3600, 0).unwrap();
+        let pts: Vec<(i64, f64)> = (0..=60).map(|i| (i * 60, i as f64 / 60.0)).collect();
+        let lines = render("CPU", Unit::Cores, &pts, start, end);
+        assert!(lines[0].contains("now 1.00") && lines[0].contains("min 0m"));
+        assert_eq!(lines.len(), 1 + HEIGHT + 2);
+        assert!(lines[1].contains('▅') && lines[8].ends_with('█'), "{lines:?}");
+        assert!(!lines[8].trim_end().contains("█ █"), "short gaps are bridged: {lines:?}");
+        assert!(render("CPU", Unit::Cores, &[], start, end)[1].contains("no data"));
+    }
+}
