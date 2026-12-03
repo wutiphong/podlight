@@ -43,6 +43,17 @@ fn sum(it: impl Iterator<Item = Usage>) -> Usage {
     it.fold(Usage::default(), |a, u| Usage { cpu: a.cpu + u.cpu, mem: a.mem + u.mem })
 }
 
+/// Which pods to fetch metrics for. Only what is on screen is fetched, so
+/// large clusters aren't asked for every pod's metrics every few seconds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PodScope {
+    /// Node metrics only.
+    #[default]
+    None,
+    Namespace(String),
+    All,
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub enum MetricKey {
     Cluster,
@@ -171,10 +182,18 @@ fn meta(v: &Value, key: &str) -> String {
     v["metadata"][key].as_str().unwrap_or_default().to_string()
 }
 
-pub async fn fetch(kube: &Kube) -> Result<Snapshot> {
+pub async fn fetch(kube: &Kube, scope: &PodScope) -> Result<Snapshot> {
+    let pods = async {
+        let path = match scope {
+            PodScope::None => return Ok(Value::Null),
+            PodScope::Namespace(ns) => format!("/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods"),
+            PodScope::All => "/apis/metrics.k8s.io/v1beta1/pods".to_string(),
+        };
+        get(kube, &path).await
+    };
     let (nodes, pods, alloc) = tokio::join!(
         get(kube, "/apis/metrics.k8s.io/v1beta1/nodes"),
-        get(kube, "/apis/metrics.k8s.io/v1beta1/pods"),
+        pods,
         get(kube, "/api/v1/nodes"),
     );
     let nodes = nodes.map_err(|e| {

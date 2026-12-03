@@ -100,6 +100,7 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, rx: &mut mpsc::Unbou
             if app.should_quit {
                 return Ok(());
             }
+            app.sync_metrics_scope();
         }
         drop(events);
 

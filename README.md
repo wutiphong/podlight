@@ -23,6 +23,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
   - Pod tables get `CPU`/`MEM` columns, and node tables get `CPU`/`%CPU`/`MEM`/`%MEM`.
   - `m` opens line charts for a pod (with request/limit lines) or a node (with allocatable). `:top` does the same for the whole cluster.
   - History is sampled every 5 seconds, and the last 15 minutes are kept.
+  - Pod metrics are fetched only for what is on screen: the namespace of the pod list, containers view or pod chart. Other views fetch node metrics only, and switching views fetches again right away.
   - Without metrics-server, the header shows `n/a` and everything else works as before.
 - Filter rows, sort by name or age, wide columns, and switch between contexts.
 - Rows are colored by status: red for errors, yellow for pending, gray for completed.

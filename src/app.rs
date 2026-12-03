@@ -7,11 +7,14 @@ use std::{
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
-use tokio::{sync::mpsc::UnboundedSender, task::AbortHandle};
+use tokio::{
+    sync::{mpsc::UnboundedSender, watch},
+    task::AbortHandle,
+};
 
 use crate::{
     k8s::{self, Column, Kube, ListQuery, Resource, Row, TableData},
-    metrics::{self, Bounds, MetricKey, Metrics, Snapshot, fmt_cpu, fmt_mem, pct},
+    metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot, fmt_cpu, fmt_mem, pct},
 };
 
 const MAX_LOG_LINES: usize = 10_000;
@@ -348,6 +351,8 @@ pub struct App {
     pub port_forwards: Vec<PortForward>,
     pub metrics: Metrics,
     metrics_task: Option<AbortHandle>,
+    /// Tells the metrics poller which pods are on screen.
+    metrics_scope: watch::Sender<PodScope>,
     tx: UnboundedSender<Msg>,
     next_id: u64,
 }
@@ -367,12 +372,14 @@ impl App {
             port_forwards: Vec::new(),
             metrics: Metrics::default(),
             metrics_task: None,
+            metrics_scope: watch::Sender::new(PodScope::None),
             tx,
             next_id: 0,
         };
         app.connect_tasks();
         let res = app.find_resource(start).unwrap_or_else(|| app.pods());
         app.set_root_list(res);
+        app.sync_metrics_scope();
         app
     }
 
@@ -393,15 +400,21 @@ impl App {
     }
 
     fn connect_tasks(&mut self) {
-        // Poll metrics-server for as long as this connection is active.
+        // Poll metrics-server for as long as this connection is active,
+        // re-polling at once when the on-screen pod scope changes.
         let (k, tx) = (self.kube.clone(), self.tx.clone());
+        let mut scope_rx = self.metrics_scope.subscribe();
         let poller = tokio::spawn(async move {
             loop {
-                let r = metrics::fetch(&k).await.map_err(|e| format!("{e:#}"));
+                let scope = scope_rx.borrow_and_update().clone();
+                let r = metrics::fetch(&k, &scope).await.map_err(|e| format!("{e:#}"));
                 if tx.send(Msg::Metrics(r)).is_err() {
                     break;
                 }
-                tokio::time::sleep(metrics::POLL_INTERVAL).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(metrics::POLL_INTERVAL) => {}
+                    changed = scope_rx.changed() => if changed.is_err() { break },
+                }
             }
         });
         if let Some(old) = self.metrics_task.replace(poller.abort_handle()) {
@@ -702,7 +715,17 @@ impl App {
             }
             Msg::Connected(Err(e)) => self.flash(Level::Error, e),
             Msg::Flash(level, text) => self.flash(level, text),
-            Msg::Metrics(r) => self.metrics.ingest(r),
+            Msg::Metrics(r) => {
+                self.metrics.ingest(r);
+                // Refill CPU/MEM columns now rather than at the next table refresh.
+                let i = self.views.len() - 1;
+                if let Some(View::Table(t)) = self.views.get(i)
+                    && !t.inflight
+                    && matches!(&t.source, Source::List(q) if q.resource.kind == "Pod")
+                {
+                    self.load(i);
+                }
+            }
             Msg::Bounds { id, bounds } => {
                 for v in &mut self.views {
                     if let View::Metrics(m) = v
@@ -1145,6 +1168,38 @@ impl App {
             });
         }
         self.views.push(View::Metrics(MetricsView { id, key, title, bounds: None }));
+    }
+
+    /// Pods whose metrics the current view needs.
+    fn wanted_metrics_scope(&self) -> PodScope {
+        let ns_scope = |ns: &Option<String>| match ns {
+            Some(ns) => PodScope::Namespace(ns.clone()),
+            None => PodScope::All,
+        };
+        match self.views.iter().rev().find(|v| !matches!(v, View::Help)) {
+            Some(View::Table(t)) => match &t.source {
+                Source::List(q) if q.resource.kind == "Pod" => ns_scope(&q.namespace),
+                Source::Containers { ns, .. } => PodScope::Namespace(ns.clone()),
+                _ => PodScope::None,
+            },
+            Some(View::Metrics(m)) => match &m.key {
+                MetricKey::Pod(ns, _) => PodScope::Namespace(ns.clone()),
+                _ => PodScope::None,
+            },
+            _ => PodScope::None,
+        }
+    }
+
+    /// Point the metrics poller at what is on screen; call after each update.
+    pub fn sync_metrics_scope(&self) {
+        let wanted = self.wanted_metrics_scope();
+        self.metrics_scope.send_if_modified(|cur| {
+            let changed = *cur != wanted;
+            if changed {
+                *cur = wanted;
+            }
+            changed
+        });
     }
 
     /// Look up the current replica count, then prompt for a new one.
