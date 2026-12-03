@@ -179,7 +179,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                     h.push(("s", "scale"));
                 }
                 if crate::containers::editable(kind) {
-                    h.extend([("I", "image"), ("R", "resources")]);
+                    h.extend([("I", "image"), ("R", "resources"), ("V", "vuln scan")]);
                 }
                 if restartable(kind) {
                     h.push(("r", "restart"));

@@ -89,6 +89,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
   - A temporary privileged pod is pinned to the node with host PID and network, and enters the node's namespaces with `nsenter`.
   - `kubectl run --rm` deletes the pod when you exit.
   - The pod runs in `default`, or in `$PODLIGHT_NODE_SHELL_NAMESPACE`. Its image is the debug image.
+- Scan a workload's images for vulnerabilities (`V` on pods, deployments, statefulsets, daemonsets, replicasets and cronjobs). This runs `trivy` or `grype`, whichever is installed; set `PODLIGHT_SCANNER=trivy|grype` to choose. The report shows severity counts per image and the findings, worst first, with fixed versions.
 - Copy files in and out of a pod or container (`ctrl-t`, via `kubectl cp`, so the container needs `tar`). Mark the pod side with a leading `:`: `:/etc/app.conf ./app.conf` downloads, and `./app.conf :/tmp/app.conf` uploads.
 - Attach to a container's main process (`T`, `kubectl attach`).
 - Debug a pod (`D`): add an ephemeral container that shares the target container's processes (`kubectl debug --target`). The image defaults to busybox and is set with `PODLIGHT_DEBUG_IMAGE`. podlight asks first, because the container stays in the pod spec until the pod is replaced.
@@ -180,6 +181,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | Pod, container | `s` | shell |
 | Pod, container | `T` | attach |
 | Pod, container | `ctrl-t` | copy files in or out |
+| Pod, workload | `V` | vulnerability scan of the images (trivy or grype) |
 | Pod, container | `D` | debug with an ephemeral container |
 | Pod, container, Service | `F` | port-forward, prompting for `LOCAL:REMOTE` |
 | Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, Service | `l` `p` | logs of all its pods |

@@ -14,6 +14,7 @@ mod pulses;
 mod rbac;
 mod relations;
 mod ui;
+mod vulns;
 
 use std::{io::stdout, time::Duration};
 

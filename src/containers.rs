@@ -124,6 +124,21 @@ pub fn parse_resources(input: &str, names: &[String]) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+/// Every distinct image of the pod spec, init containers included.
+pub fn images(obj: &Value, kind: &str) -> Vec<String> {
+    let spec = spec_path(kind).iter().fold(obj, |v, k| &v[*k]);
+    let mut out: Vec<String> = Vec::new();
+    for list in ["initContainers", "containers"] {
+        for c in spec[list].as_array().into_iter().flatten() {
+            let image = s(&c["image"]).to_string();
+            if !image.is_empty() && !out.contains(&image) {
+                out.push(image);
+            }
+        }
+    }
+    out
+}
+
 pub fn container_names(obj: &Value, kind: &str) -> Vec<String> {
     containers(obj, kind).iter().map(|c| s(&c["name"]).to_string()).collect()
 }

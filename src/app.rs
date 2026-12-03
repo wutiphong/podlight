@@ -24,7 +24,7 @@ use crate::{
     k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
     manifests,
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot, fmt_cpu, fmt_mem, pct},
-    pulses, rbac, relations,
+    pulses, rbac, relations, vulns,
 };
 
 const MAX_LOG_LINES: usize = 10_000;
@@ -1740,6 +1740,7 @@ impl App {
                             }
                             if containers::editable(kind) {
                                 a.push(k('I', "I", "Set container image"));
+                                a.push(k('V', "V", "Scan images for vulnerabilities"));
                                 a.push(k('R', "R", "Resize container CPU / memory"));
                             }
                             if restartable(kind) {
@@ -2937,6 +2938,7 @@ impl App {
                     KeyCode::Char('t') if is_pod && ctrl => self.begin_copy(ns.unwrap_or_default(), name, None),
                     KeyCode::Char('D') if is_pod => self.debug(ns.unwrap_or_default(), name, None),
                     KeyCode::Char('s') if scalable(&res.kind) => self.begin_scale(res, ns, name),
+                    KeyCode::Char('V') if containers::editable(&res.kind) => self.scan_images(res, ns, name),
                     KeyCode::Char(c @ ('I' | 'R')) if containers::editable(&res.kind) => {
                         self.begin_edit_containers(res, ns, name, c == 'I')
                     }
@@ -3305,6 +3307,30 @@ impl App {
     }
 
     /// Prompt with the current images (`image`) or resources, prefilled for editing.
+    /// Scan the object's images with trivy or grype, into a text view.
+    fn scan_images(&mut self, res: Resource, ns: Option<String>, name: String) {
+        let Some(scanner) = vulns::Scanner::find() else {
+            return self.flash(Level::Error, "No scanner found: install trivy or grype (or set PODLIGHT_SCANNER)");
+        };
+        let id = self.open_text(format!("Vulnerabilities {} {name}", res.kind), TextKind::Describe);
+        if let Some(t) = self.find_text(id) {
+            t.lines = vec![format!("Scanning the images of {} {name} with {}...", res.kind, scanner.name())];
+        }
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let obj = match k.get_json(&res, ns.as_deref(), &name).await {
+                Ok(o) => o,
+                Err(e) => return Msg::Text { id, result: Err(e.to_string()) },
+            };
+            let images = containers::images(&obj, &res.kind);
+            let scans = images.iter().map(|i| vulns::scan(scanner, i));
+            let results = futures::future::join_all(scans).await;
+            let results: Vec<_> =
+                images.into_iter().zip(results.into_iter().map(|r| r.map_err(|e| e.to_string()))).collect();
+            Msg::Text { id, result: Ok(vulns::report(scanner, &results)) }
+        });
+    }
+
     fn begin_edit_containers(&mut self, res: Resource, ns: Option<String>, name: String, image: bool) {
         if self.denied() {
             return;
