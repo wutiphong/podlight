@@ -586,6 +586,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 ("s", "node: root shell through a temporary privileged pod"),
                 ("x", "secret: show decoded values"),
                 ("E", "events of the selected object"),
+                ("ctrl-x", "force finalize: remove the finalizers of an object stuck deleting"),
+                ("K", "serviceaccount: write a kubeconfig with a fresh token"),
                 ("o / X / U", "jump to owner / xray tree / pods using a cm, secret, pvc, sa"),
             ],
         ),

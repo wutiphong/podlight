@@ -50,6 +50,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Port-forward | Auto-forward from the `podlight.io/port-forwards` annotation, several pairs per prompt, open in a browser | `F` `:pf` `enter` | `ccddea5` |
 | Browsing | RBAC: role rules, binding subjects, ServiceAccount policies, who-can | `enter` `:who-can` | `95bd839` |
 | UX | Config file: aliases, hotkeys, plugins, skin, custom columns | `~/.config/podlight/config.yaml` | `48a6d3d` |
+| Actions | Kubeconfig from a ServiceAccount (TokenRequest), force finalize | `K` `ctrl-x` | "feat: add serviceaccount kubeconfig and force finalize" |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `a754e39` |
 
 ## Roadmap
@@ -64,7 +65,6 @@ Items come from comparing podlight with other Kubernetes tools, most worthwhile 
 | 18 | Screen dump, copy files in and out of pods | P3 | todo |
 | 19 | Open local manifests and apply them, create resources from templates | P3 | todo |
 | 20 | Historical charts from Prometheus with a time range | P3 | todo |
-| 21 | Kubeconfig from a ServiceAccount, force finalize | P3 | todo |
 
 P1 items 1–8 and P2 items 9–14 are done (see the table above).
 

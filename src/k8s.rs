@@ -541,6 +541,59 @@ impl Kube {
         Ok((deploy, revision))
     }
 
+    /// A kubeconfig that signs in as a ServiceAccount with a token from the
+    /// TokenRequest API, valid for `hours`, for this context's cluster.
+    pub async fn sa_kubeconfig(&self, ns: &str, sa: &str, hours: i64) -> Result<String> {
+        let body = serde_json::json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenRequest",
+            "spec": { "expirationSeconds": hours * 3600 },
+        });
+        let req = http::Request::post(format!("/api/v1/namespaces/{ns}/serviceaccounts/{sa}/token"))
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&body)?)?;
+        let resp: Value = serde_json::from_str(&self.client.request_text(req).await?)?;
+        let token = resp["status"]["token"].as_str().ok_or_else(|| anyhow!("the API returned no token"))?;
+        let cluster = self
+            .kubeconfig
+            .clusters
+            .iter()
+            .find(|c| c.name == self.cluster)
+            .and_then(|c| c.cluster.clone())
+            .ok_or_else(|| anyhow!("cluster {} not found in kubeconfig", self.cluster))?;
+        let user = format!("{ns}-{sa}");
+        let context = format!("{user}@{}", self.cluster);
+        let config = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Config",
+            "clusters": [{ "name": self.cluster, "cluster": serde_json::to_value(&cluster)? }],
+            "users": [{ "name": user, "user": { "token": token } }],
+            "contexts": [{ "name": context, "context": { "cluster": self.cluster, "user": user, "namespace": ns } }],
+            "current-context": context,
+        });
+        Ok(serde_yaml::to_string(&config)?)
+    }
+
+    /// Remove the finalizers of an object that is being deleted, so the
+    /// deletion completes. Returns the finalizers removed.
+    pub async fn force_finalize(&self, res: &Resource, ns: Option<&str>, name: &str) -> Result<Vec<String>> {
+        let obj = self.get_json(res, ns, name).await?;
+        if obj["metadata"]["deletionTimestamp"].is_null() {
+            return Err(anyhow!("{} {name} is not being deleted: delete it first", res.kind));
+        }
+        let finalizers: Vec<String> = obj["metadata"]["finalizers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.as_str().map(str::to_string))
+            .collect();
+        if finalizers.is_empty() {
+            return Err(anyhow!("{} {name} has no finalizers", res.kind));
+        }
+        self.merge_patch(res, ns, name, serde_json::json!({ "metadata": { "finalizers": null } })).await?;
+        Ok(finalizers)
+    }
+
     /// Mark a node (un)schedulable.
     pub async fn cordon(&self, node: &str, on: bool) -> Result<()> {
         let body = serde_json::json!({ "spec": { "unschedulable": on } });

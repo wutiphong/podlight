@@ -535,6 +535,12 @@ pub enum Action {
         background: bool,
         name: String,
     },
+    /// Drop the finalizers of an object stuck in deletion.
+    ForceFinalize {
+        res: Resource,
+        ns: Option<String>,
+        name: String,
+    },
     HelmUninstall {
         ns: String,
         name: String,
@@ -547,6 +553,11 @@ pub enum Action {
     Scale {
         res: Resource,
         ns: Option<String>,
+        name: String,
+    },
+    /// A kubeconfig for a ServiceAccount, valid for the hours typed in.
+    SaKubeconfig {
+        ns: String,
         name: String,
     },
     /// Edit container images (`image`) or resources, from a prompt.
@@ -1235,23 +1246,17 @@ impl App {
     /// Write the text view's lines to a file and say where.
     fn save_text(&mut self) {
         let Some(View::Text(t)) = self.views.last() else { return };
-        let dir = std::env::var_os("PODLIGHT_DUMP_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("podlight"));
-        let stem: String =
-            t.title.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
         let ext = match t.kind {
             TextKind::Logs => "log",
             TextKind::Yaml => "yaml",
             TextKind::Describe => "txt",
         };
-        let path = dir.join(format!("{stem}-{}.{ext}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
         let mut body = t.lines.join("\n");
         body.push('\n');
-        let res = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, body));
-        match res {
-            Ok(()) => self.flash(Level::Info, format!("Saved {} lines to {}", t.lines.len(), path.display())),
-            Err(e) => self.flash(Level::Error, format!("Saving {}: {e}", path.display())),
+        let n = t.lines.len();
+        match dump_file(&t.title, ext, &body, false) {
+            Ok(path) => self.flash(Level::Info, format!("Saved {n} lines to {}", path.display())),
+            Err(e) => self.flash(Level::Error, format!("Saving: {e}")),
         }
     }
 
@@ -1337,7 +1342,9 @@ impl App {
             Msg::JumpTo { kind, ns, name } => self.jump_to(kind, ns, name),
             Msg::Prompt { prompt, initial, action } => {
                 // Don't clobber something the user is typing or confirming.
-                if matches!(action, Action::Scale { .. } | Action::EditContainers { .. }) && self.denied() {
+                if matches!(action, Action::Scale { .. } | Action::EditContainers { .. } | Action::SaKubeconfig { .. })
+                    && self.denied()
+                {
                     return;
                 }
                 if matches!(self.mode, Mode::Normal) {
@@ -1672,6 +1679,10 @@ impl App {
                             }
                             a.push(k('o', "o", "Jump to the owner"));
                             a.push(k('E', "E", &format!("Events of {sel}")));
+                            a.push((KeyCode::Char('x'), ctrl, "ctrl-x", "Force finalize (remove finalizers)".into()));
+                            if kind == "ServiceAccount" {
+                                a.push(k('K', "K", "Write a kubeconfig for this ServiceAccount"));
+                            }
                             a.push(k('Y', "Y", &format!("Copy the name {sel}")));
                             if q.resource.namespaced {
                                 a.push((KeyCode::Char('y'), ctrl, "ctrl-y", "Copy namespace/name".into()));
@@ -2590,6 +2601,24 @@ impl App {
                             Action::SuspendCronJob { ns: ns.unwrap_or_default(), name, suspend: !suspended },
                         );
                     }
+                    KeyCode::Char('K') if res.kind == "ServiceAccount" => {
+                        if self.denied() {
+                            return;
+                        }
+                        self.on_msg(Msg::Prompt {
+                            prompt: format!("Kubeconfig for ServiceAccount {name}: token valid for (hours)"),
+                            initial: "24".into(),
+                            action: Action::SaKubeconfig { ns: ns.unwrap_or_default(), name },
+                        });
+                    }
+                    KeyCode::Char('x') if ctrl => self.confirm(
+                        format!(
+                            "Remove all finalizers of {} {name}? Whatever they guard (cleanup, volumes, \
+                             cloud resources) will not run.",
+                            res.kind
+                        ),
+                        Action::ForceFinalize { res, ns, name },
+                    ),
                     KeyCode::Char('E') => {
                         let object = Some((res.kind.clone(), name));
                         let namespace = if res.namespaced { ns } else { None };
@@ -3119,6 +3148,32 @@ impl App {
                     }
                 });
             }
+            Action::SaKubeconfig { ns, name } => {
+                let Ok(hours) = input
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| ())
+                    .and_then(|h| if (1..=24 * 365).contains(&h) { Ok(h) } else { Err(()) })
+                else {
+                    return self.flash(Level::Error, format!("Expected hours between 1 and 8760, got {input:?}"));
+                };
+                let k = self.kube.clone();
+                let cluster = self.kube.cluster.clone();
+                self.spawn(async move {
+                    match k.sa_kubeconfig(&ns, &name, hours).await {
+                        Ok(yaml) => {
+                            match dump_file(&format!("kubeconfig-{cluster}-{ns}-{name}"), "yaml", &yaml, true) {
+                                Ok(path) => Msg::Flash(
+                                    Level::Info,
+                                    format!("Wrote a kubeconfig for {ns}/{name}, valid {hours}h: {}", path.display()),
+                                ),
+                                Err(e) => Msg::Flash(Level::Error, format!("Writing the kubeconfig: {e}")),
+                            }
+                        }
+                        Err(e) => Msg::Flash(Level::Error, format!("Token request failed: {e}")),
+                    }
+                });
+            }
             Action::EditContainers { res, ns, name, names, image } => {
                 let parsed = if image {
                     containers::parse_images(input, &names)
@@ -3257,7 +3312,22 @@ impl App {
                     }
                 });
             }
-            Action::Scale { .. } | Action::PortForward { .. } | Action::EditContainers { .. } => {}
+            Action::Scale { .. }
+            | Action::PortForward { .. }
+            | Action::EditContainers { .. }
+            | Action::SaKubeconfig { .. } => {}
+            Action::ForceFinalize { res, ns, name } => {
+                let k = self.kube.clone();
+                self.spawn(async move {
+                    match k.force_finalize(&res, ns.as_deref(), &name).await {
+                        Ok(f) => Msg::Flash(
+                            Level::Info,
+                            format!("Removed finalizers {} from {} {name}", f.join(", "), res.kind),
+                        ),
+                        Err(e) => Msg::Flash(Level::Error, format!("Force finalize failed: {e}")),
+                    }
+                });
+            }
         }
     }
 
@@ -3285,6 +3355,29 @@ fn plugin_scope(t: &TableView) -> (Option<&Resource>, String) {
         Source::List(q) => (Some(&q.resource), q.resource.plural.clone()),
         other => (None, TableView::crumb_of(other)),
     }
+}
+
+/// Write `body` to `<dump dir>/<title>-<time>.<ext>` and return the path. The dump
+/// dir is `$PODLIGHT_DUMP_DIR`, else `<tmp>/podlight`. `private` files are 0600.
+fn dump_file(title: &str, ext: &str, body: &str, private: bool) -> std::io::Result<std::path::PathBuf> {
+    let dir = std::env::var_os("PODLIGHT_DUMP_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("podlight"));
+    let stem: String =
+        title.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
+    let path = dir.join(format!("{stem}-{}.{ext}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    std::fs::create_dir_all(&dir)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    std::io::Write::write_all(&mut opts.open(&path)?, body.as_bytes())?;
+    Ok(path)
 }
 
 /// Open a URL in the default browser.
