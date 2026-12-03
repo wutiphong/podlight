@@ -830,7 +830,7 @@ fn grade_color(g: char) -> Color {
 /// Kinds are laid out two per line.
 fn doctor_summary_height(r: &Report) -> u16 {
     let kind_lines = r.kinds.len().div_ceil(2) as u16;
-    let skipped = u16::from(!r.skipped.is_empty());
+    let skipped = u16::from(!r.skipped.is_empty()) + u16::from(r.hidden_system > 0);
     2 + 1 + kind_lines + skipped
 }
 
@@ -891,6 +891,13 @@ fn draw_doctor_summary(f: &mut Frame, r: &Report, min: Severity, area: Rect) {
     if !r.skipped.is_empty() {
         let s = r.skipped.iter().map(|(k, why)| format!("{k}: {why}")).collect::<Vec<_>>().join("; ");
         lines.push(Line::styled(format!(" skipped: {s}"), Style::new().fg(Color::Red)));
+    }
+    if r.hidden_system > 0 {
+        let msg = format!(
+            " {} info and configuration findings in system namespaces hidden (:doctor kube-system shows them)",
+            r.hidden_system
+        );
+        lines.push(Line::styled(msg, Style::new().fg(Color::DarkGray)));
     }
     f.render_widget(Paragraph::new(lines), inner);
 }

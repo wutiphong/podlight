@@ -240,6 +240,8 @@ podlight doctor -A -o json > report.json
 | Job, CronJob | | job failed | cronjob suspended |
 | Node | not Ready; memory, disk or PID pressure | cordoned; CPU or memory at 90% or more of allocatable | |
 
+In an all-namespace scan, system namespaces (`kube-system`, `kube-public`, `kube-node-lease`, `local-path-storage`) report only real failures. Their info findings and configuration checks are left out: missing limits or probes, privileged, host namespaces, root, default service account, `latest` tags, unused objects. The report says how many it hid. Scan a system namespace by name (`-n kube-system`) to see everything.
+
 Scoring: each object counts 100 if it has no findings or only info, 50 if its worst finding is a warning, and 0 if it has an error. A kind's score is the average over its objects. The overall score is the average of the kind scores, so every kind counts the same. With `--weight objects` (or `doctor: {weight: objects}` in the config, or `W` in a doctor view) it is the average over all objects instead, so a namespace with many objects is not lifted by kinds that hold one object each. The report shows both scores. The grade comes from the chosen score: A ≥ 90, B ≥ 80, C ≥ 70, D ≥ 60, E ≥ 50, F below that. Kinds that RBAC does not let you list are skipped and shown as skipped.
 
 ## Cost

@@ -130,6 +130,9 @@ pub struct Report {
     pub findings: Vec<Finding>,
     /// Kinds that could not be listed (e.g. forbidden by RBAC), with the reason.
     pub skipped: Vec<(String, String)>,
+    /// Info and hygiene findings left out in system namespaces (all-namespace
+    /// scans only; scan a system namespace by name to see them).
+    pub hidden_system: usize,
 }
 
 impl Report {
@@ -186,16 +189,47 @@ pub fn grade(score: f64) -> char {
 
 type Issues = Vec<(Severity, &'static str, String)>;
 
+/// Namespaces that hold the cluster's own components.
+pub fn is_system_namespace(ns: &str) -> bool {
+    matches!(ns, "kube-system" | "kube-public" | "kube-node-lease" | "local-path-storage")
+}
+
+/// Configuration checks about how a workload is written, not whether it works.
+/// Platform components break these on purpose (kube-proxy needs the host
+/// network), and the user rarely owns them.
+const HYGIENE: [&str; 10] = [
+    "default-service-account",
+    "may-run-as-root",
+    "no-liveness-probe",
+    "unused",
+    "host-namespace",
+    "privileged",
+    "no-memory-limit",
+    "no-requests",
+    "no-readiness-probe",
+    "image-latest",
+];
+
 /// Collects findings and per-kind tallies while scanning.
 #[derive(Default)]
 struct Scan {
     findings: Vec<Finding>,
     kinds: BTreeMap<&'static str, KindScore>,
     skipped: Vec<(String, String)>,
+    /// Leave out info and hygiene findings in system namespaces.
+    quiet_system: bool,
+    hidden: usize,
 }
 
 impl Scan {
-    fn record(&mut self, kind: &'static str, ns: Option<String>, name: String, issues: Issues) {
+    fn record(&mut self, kind: &'static str, ns: Option<String>, name: String, mut issues: Issues) {
+        if self.quiet_system && ns.as_deref().is_some_and(is_system_namespace) {
+            let before = issues.len();
+            issues.retain(|(sev, check, _)| {
+                *sev == Severity::Error || (*sev == Severity::Warn && !HYGIENE.contains(check))
+            });
+            self.hidden += before - issues.len();
+        }
         let k = self.kinds.entry(kind).or_insert_with(|| KindScore { kind, ..Default::default() });
         k.objects += 1;
         match issues.iter().map(|i| i.0).max() {
@@ -251,6 +285,7 @@ impl Scan {
             kinds,
             findings: self.findings,
             skipped: self.skipped,
+            hidden_system: self.hidden,
         }
     }
 }
@@ -297,7 +332,9 @@ pub async fn run(kube: &Kube, namespace: Option<&str>) -> Report {
         metrics::fetch(kube, &PodScope::None),
     );
 
-    let mut scan = Scan::default();
+    // Scanning everything: keep system namespaces to real failures. Scanning
+    // kube-system by name: show it all.
+    let mut scan = Scan { quiet_system: namespace.is_none(), ..Default::default() };
     let now = Utc::now();
     let pods = scan.list("Pod", pods);
     let secrets = scan.list("Secret", secrets);
@@ -846,6 +883,13 @@ pub fn render_text(r: &Report, color: bool) -> String {
     for (kind, why) in &r.skipped {
         let _ = writeln!(out, "  {:<22} skipped: {why}", kind);
     }
+    if r.hidden_system > 0 {
+        let _ = writeln!(
+            out,
+            "\n  {} info and configuration findings in system namespaces are hidden (scan -n kube-system to see them)",
+            r.hidden_system
+        );
+    }
     if !r.findings.is_empty() {
         let _ = writeln!(out);
     }
@@ -923,6 +967,27 @@ mod tests {
         r.weigh(Weighting::Kinds);
         assert_eq!(r.score, 97.5);
         assert!(render_text(&r, false).contains("by kind; 92% by object"));
+    }
+
+    #[test]
+    fn quiets_system_namespaces() {
+        let issues = || {
+            vec![
+                (Severity::Warn, "privileged", String::new()),
+                (Severity::Info, "unused", String::new()),
+                (Severity::Warn, "pending", String::new()),
+            ]
+        };
+        let mut s = Scan { quiet_system: true, ..Default::default() };
+        s.record("Pod", Some("kube-system".into()), "kube-proxy".into(), issues());
+        s.record("Pod", Some("default".into()), "app".into(), issues());
+        let r = s.finish("ctx".into(), None);
+        let in_system: Vec<&str> =
+            r.findings.iter().filter(|f| f.namespace.as_deref() == Some("kube-system")).map(|f| f.check).collect();
+        assert_eq!(in_system, ["pending"]);
+        assert_eq!(r.findings.len(), 4);
+        assert_eq!(r.hidden_system, 2);
+        assert!(render_text(&r, false).contains("2 info and configuration findings in system namespaces are hidden"));
     }
 
     #[test]
