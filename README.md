@@ -99,6 +99,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 - The prompt takes several pairs at once: `8080:80, 9090`.
 - Auto-forward: a pod or service annotated with `podlight.io/port-forwards: "8080:80, 9090"` starts those forwards on `F` with no prompt. The ports are pod ports.
 - `:pf` lists active forwards. `enter` opens one in the browser (`http://localhost:PORT`), and `ctrl-d` stops one.
+- `b` in `:pf` benchmarks a forward over HTTP: `requests=200 concurrency=10 method=GET path=/`. The report shows throughput, status codes, errors and latency (min, p50, p90, p99, max).
 
 **Metrics** (from metrics-server)
 - The header shows cluster usage as a percentage of allocatable, with a sparkline.
@@ -122,7 +123,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). `kubectl` must be 
 | `:pods`, `:deploy kube-system`, `:svc all` | open a resource (with an optional namespace) |
 | `:overview [ns]` | home screen (`D` full doctor report, `$` full cost report, Enter describes a problem) |
 | `:ctx` / `:ctx NAME` | list or switch contexts |
-| `:pf` | list active port-forwards (`enter` opens in the browser, `ctrl-d` stops one) |
+| `:pf` | list active port-forwards (`enter` opens in the browser, `b` benchmarks, `ctrl-d` stops one) |
 | `:events` / `:warnings` | events, newest first / warnings only |
 | `:who-can VERB RESOURCE` | subjects allowed to do it |
 | `:helm [ns\|all]` | Helm releases (Enter history, `v` values, `m` manifest, `r` rollback, `ctrl-d` uninstall) |
@@ -287,6 +288,7 @@ What is done, what is planned and known limitations: [ROADMAP.md](ROADMAP.md).
 - `src/ui.rs`: rendering (header, tables, text views, popups)
 - `src/cost.rs`: cost model and the text report
 - `src/config.rs`: config file: aliases, hotkeys, plugins, skin, columns
+- `src/bench.rs`: HTTP benchmark through a port-forward
 - `src/clipboard.rs`: copy through OSC 52, plus pbcopy/wl-copy/xclip when local
 - `src/rbac.rs`: role rules, binding subjects, policies, who-can
 - `src/relations.rs`: owner, used-by and xray lookups

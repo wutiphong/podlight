@@ -14,7 +14,7 @@ use tokio::{
 };
 
 use crate::{
-    clipboard,
+    bench, clipboard,
     config::{self, Config},
     containers,
     cost::{self, CostReport, Prices},
@@ -554,6 +554,10 @@ pub enum Action {
         res: Resource,
         ns: Option<String>,
         name: String,
+    },
+    /// An HTTP benchmark against a local port-forward.
+    Bench {
+        port: u16,
     },
     /// `kubectl cp` between a container and this machine.
     CopyFiles {
@@ -2520,7 +2524,15 @@ impl App {
                 }
             }
             Source::PortForwards => {
-                if matches!(key.code, KeyCode::Enter | KeyCode::Char('o')) {
+                if key.code == KeyCode::Char('b') {
+                    let Ok(port) = row.name.parse::<u16>() else { return };
+                    let initial = bench::Spec::parse(port, "").map(|s| s.prompt_text()).unwrap_or_default();
+                    self.on_msg(Msg::Prompt {
+                        prompt: format!("Benchmark http://localhost:{port}"),
+                        initial,
+                        action: Action::Bench { port },
+                    });
+                } else if matches!(key.code, KeyCode::Enter | KeyCode::Char('o')) {
                     let url = format!("http://localhost:{}", row.name);
                     match open_url(&url) {
                         Ok(()) => self.flash(Level::Info, format!("Opened {url}")),
@@ -3165,7 +3177,7 @@ impl App {
     }
 
     fn run_input(&mut self, action: Action, input: &str) {
-        if !matches!(action, Action::PortForward { .. }) && self.denied() {
+        if !matches!(action, Action::PortForward { .. } | Action::Bench { .. }) && self.denied() {
             return;
         }
         match action {
@@ -3181,6 +3193,21 @@ impl App {
                         Ok(()) => Msg::Flash(Level::Info, format!("Scaled {} {name} to {n}", res.kind)),
                         Err(e) => Msg::Flash(Level::Error, format!("Scale failed: {e}")),
                     }
+                });
+            }
+            Action::Bench { port } => {
+                let spec = match bench::Spec::parse(port, input) {
+                    Ok(s) => s,
+                    Err(e) => return self.flash(Level::Error, e.to_string()),
+                };
+                let title = format!("Benchmark localhost:{port}{}", spec.path);
+                let id = self.open_text(title, TextKind::Describe);
+                if let Some(t) = self.find_text(id) {
+                    t.lines = vec![format!("Running {}...", spec.prompt_text())];
+                }
+                self.spawn(async move {
+                    let outcome = bench::run(spec.clone()).await;
+                    Msg::Text { id, result: Ok(bench::report(&spec, &outcome)) }
                 });
             }
             Action::CopyFiles { ns, pod, container } => {
@@ -3386,7 +3413,8 @@ impl App {
             | Action::PortForward { .. }
             | Action::EditContainers { .. }
             | Action::SaKubeconfig { .. }
-            | Action::CopyFiles { .. } => {}
+            | Action::CopyFiles { .. }
+            | Action::Bench { .. } => {}
             Action::ForceFinalize { res, ns, name } => {
                 let k = self.kube.clone();
                 self.spawn(async move {

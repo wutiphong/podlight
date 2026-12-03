@@ -52,6 +52,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | UX | Config file: aliases, hotkeys, plugins, skin, custom columns | `~/.config/podlight/config.yaml` | `48a6d3d` |
 | Actions | Kubeconfig from a ServiceAccount (TokenRequest), force finalize | `K` `ctrl-x` | "feat: add serviceaccount kubeconfig and force finalize" |
 | Shell | Save a table as CSV, copy files in and out of pods (kubectl cp) | `ctrl-s` `ctrl-t` | "feat: add table csv dump and pod file copy" |
+| Port-forward | HTTP benchmark through a port-forward: throughput, status codes, latency percentiles | `b` in `:pf` | "feat(port-forward): add http benchmark" |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `a754e39` |
 
 ## Roadmap
@@ -62,7 +63,6 @@ Items come from comparing podlight with other Kubernetes tools, most worthwhile 
 |---|---|---|---|
 | 15 | Pulses: cluster activity dashboard | P3 | todo |
 | 16 | Image vulnerability scan | P3 | todo |
-| 17 | HTTP benchmark through a port-forward / service | P3 | todo |
 | 19 | Open local manifests and apply them, create resources from templates | P3 | todo |
 | 20 | Historical charts from Prometheus with a time range | P3 | todo |
 

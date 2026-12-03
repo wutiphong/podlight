@@ -1,4 +1,5 @@
 mod app;
+mod bench;
 mod clipboard;
 mod config;
 mod containers;
