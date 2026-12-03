@@ -1,0 +1,970 @@
+//! Application state, key handling, and background task orchestration.
+
+use std::{
+    future::Future,
+    time::{Duration, Instant},
+};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::widgets::TableState;
+use tokio::{sync::mpsc::UnboundedSender, task::AbortHandle};
+
+use crate::k8s::{self, Column, Kube, ListQuery, Resource, Row, TableData};
+
+const MAX_LOG_LINES: usize = 10_000;
+const FLASH_TTL: Duration = Duration::from_secs(5);
+
+/// Results delivered from background tasks to the UI loop.
+pub enum Msg {
+    Discovered(Result<Vec<Resource>, String>),
+    Version(String),
+    Table { id: u64, result: Result<TableData, String> },
+    Text { id: u64, result: Result<String, String> },
+    LogLines { id: u64, lines: Vec<String> },
+    LogEnd { id: u64, error: Option<String> },
+    PushList(ListQuery),
+    Connected(Result<Kube, String>),
+    Flash(Level, String),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+pub struct Flash {
+    pub text: String,
+    pub level: Level,
+    at: Instant,
+}
+
+pub enum Source {
+    List(ListQuery),
+    Containers { ns: String, pod: String },
+    Contexts,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum SortKey {
+    Name,
+    Age,
+}
+
+pub struct TableView {
+    pub id: u64,
+    pub source: Source,
+    pub data: TableData,
+    pub loaded: bool,
+    pub error: Option<String>,
+    pub filter: String,
+    pub state: TableState,
+    pub sort: Option<(SortKey, bool)>,
+    pub wide: bool,
+    inflight: bool,
+}
+
+impl TableView {
+    fn new(id: u64, source: Source) -> Self {
+        Self {
+            id,
+            source,
+            data: TableData::default(),
+            loaded: false,
+            error: None,
+            filter: String::new(),
+            state: TableState::default().with_selected(0),
+            sort: None,
+            wide: false,
+            inflight: false,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        match &self.source {
+            Source::List(q) => {
+                let mut name = q.resource.plural.clone();
+                if let Some(c) = name.get_mut(0..1) {
+                    c.make_ascii_uppercase();
+                }
+                let ns = if q.resource.namespaced {
+                    format!("({})", q.namespace.as_deref().unwrap_or("all"))
+                } else {
+                    String::new()
+                };
+                let sel = [&q.label_selector, &q.field_selector]
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if sel.is_empty() { format!("{name}{ns}") } else { format!("{name}{ns} <{sel}>") }
+            }
+            Source::Containers { ns, pod } => format!("Containers({ns}/{pod})"),
+            Source::Contexts => "Contexts".into(),
+        }
+    }
+
+    pub fn crumb(&self) -> String {
+        match &self.source {
+            Source::List(q) => q.resource.plural.clone(),
+            Source::Containers { .. } => "containers".into(),
+            Source::Contexts => "contexts".into(),
+        }
+    }
+
+    pub fn visible_columns(&self) -> Vec<usize> {
+        (0..self.data.columns.len())
+            .filter(|&i| self.wide || self.data.columns[i].priority == 0)
+            .collect()
+    }
+
+    /// Indices of rows after filtering and sorting.
+    pub fn visible(&self) -> Vec<usize> {
+        let f = self.filter.to_lowercase();
+        let mut idx: Vec<usize> = (0..self.data.rows.len())
+            .filter(|&i| {
+                f.is_empty() || self.data.rows[i].cells.iter().any(|c| c.to_lowercase().contains(&f))
+            })
+            .collect();
+        if let Some((key, desc)) = self.sort {
+            let rows = &self.data.rows;
+            idx.sort_by(|&a, &b| {
+                let o = match key {
+                    SortKey::Name => rows[a].name.cmp(&rows[b].name),
+                    // Newest first when ascending by age.
+                    SortKey::Age => rows[b].created.cmp(&rows[a].created),
+                };
+                if desc { o.reverse() } else { o }
+            });
+        }
+        idx
+    }
+
+    pub fn selected(&self) -> Option<&Row> {
+        let vis = self.visible();
+        self.state.selected().and_then(|i| vis.get(i)).map(|&i| &self.data.rows[i])
+    }
+
+    fn select_by_key(&mut self, key: Option<(Option<String>, String)>) {
+        let vis = self.visible();
+        let pos = key.and_then(|(ns, name)| {
+            vis.iter().position(|&i| self.data.rows[i].name == name && self.data.rows[i].namespace == ns)
+        });
+        let cur = self.state.selected().unwrap_or(0);
+        self.state.select(Some(pos.unwrap_or(cur.min(vis.len().saturating_sub(1)))));
+    }
+
+    fn move_by(&mut self, delta: isize) {
+        let len = self.visible().len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.state.selected().unwrap_or(0) as isize;
+        self.state.select(Some((cur + delta).clamp(0, len as isize - 1) as usize));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum TextKind {
+    Yaml,
+    Describe,
+    Logs,
+}
+
+pub struct TextView {
+    pub id: u64,
+    pub title: String,
+    pub kind: TextKind,
+    pub lines: Vec<String>,
+    pub scroll: usize,
+    pub follow: bool,
+    pub wrap: bool,
+    pub search: String,
+    pub loading: bool,
+    pub ended: Option<String>,
+    /// Height of the text area at last render, for paging and clamping.
+    pub height: usize,
+    task: Option<AbortHandle>,
+}
+
+impl TextView {
+    fn new(id: u64, title: String, kind: TextKind) -> Self {
+        Self {
+            id,
+            title,
+            kind,
+            lines: Vec::new(),
+            scroll: 0,
+            follow: kind == TextKind::Logs,
+            wrap: false,
+            search: String::new(),
+            loading: true,
+            ended: None,
+            height: 20,
+            task: None,
+        }
+    }
+
+    pub fn max_scroll(&self) -> usize {
+        self.lines.len().saturating_sub(self.height)
+    }
+
+    fn scroll_by(&mut self, delta: isize) {
+        self.follow = false;
+        self.scroll = (self.scroll as isize + delta).clamp(0, self.max_scroll() as isize) as usize;
+    }
+
+    fn find(&mut self, forward: bool) -> bool {
+        if self.search.is_empty() {
+            return false;
+        }
+        let q = self.search.to_lowercase();
+        let n = self.lines.len();
+        let hit = |i: usize| self.lines[i].to_lowercase().contains(&q);
+        let found = if forward {
+            (self.scroll + 1..n).find(|&i| hit(i))
+        } else {
+            (0..self.scroll).rev().find(|&i| hit(i))
+        };
+        if let Some(i) = found {
+            self.follow = false;
+            self.scroll = i.min(self.max_scroll());
+        }
+        found.is_some()
+    }
+}
+
+impl Drop for TextView {
+    fn drop(&mut self) {
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+pub enum View {
+    Table(TableView),
+    Text(TextView),
+    Help,
+}
+
+impl View {
+    pub fn crumb(&self) -> String {
+        match self {
+            View::Table(t) => t.crumb(),
+            View::Text(t) => match t.kind {
+                TextKind::Yaml => "yaml".into(),
+                TextKind::Describe => "describe".into(),
+                TextKind::Logs => "logs".into(),
+            },
+            View::Help => "help".into(),
+        }
+    }
+}
+
+pub enum Action {
+    Delete { res: Resource, ns: Option<String>, name: String },
+}
+
+#[allow(clippy::large_enum_variant)]
+pub enum Mode {
+    Normal,
+    Command(String),
+    Filter,
+    Confirm { message: String, action: Action },
+}
+
+pub struct App {
+    pub kube: Kube,
+    pub resources: Vec<Resource>,
+    pub server_version: String,
+    pub views: Vec<View>,
+    pub mode: Mode,
+    pub flash: Option<Flash>,
+    /// Active namespace; `None` means all namespaces.
+    pub namespace: Option<String>,
+    /// Interactive command to run with the terminal suspended (shell, edit).
+    pub external: Option<Vec<String>>,
+    pub should_quit: bool,
+    tx: UnboundedSender<Msg>,
+    next_id: u64,
+}
+
+impl App {
+    pub fn new(kube: Kube, tx: UnboundedSender<Msg>, namespace: Option<String>, start: &str) -> Self {
+        let mut app = Self {
+            namespace,
+            kube,
+            resources: k8s::builtin_resources(),
+            server_version: "n/a".into(),
+            views: Vec::new(),
+            mode: Mode::Normal,
+            flash: None,
+            external: None,
+            should_quit: false,
+            tx,
+            next_id: 0,
+        };
+        app.connect_tasks();
+        let res = app.find_resource(start).unwrap_or_else(|| app.pods());
+        app.set_root_list(res);
+        app
+    }
+
+    fn id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn spawn<F>(&self, fut: F) -> AbortHandle
+    where
+        F: Future<Output = Msg> + Send + 'static,
+    {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(fut.await);
+        })
+        .abort_handle()
+    }
+
+    fn connect_tasks(&self) {
+        let k = self.kube.clone();
+        self.spawn(async move { Msg::Discovered(k.discover().await.map_err(|e| e.to_string())) });
+        let k = self.kube.clone();
+        self.spawn(async move { Msg::Version(k.server_version().await.unwrap_or_else(|_| "n/a".into())) });
+    }
+
+    pub fn flash(&mut self, level: Level, text: impl Into<String>) {
+        self.flash = Some(Flash { text: text.into(), level, at: Instant::now() });
+    }
+
+    pub fn find_resource(&self, q: &str) -> Option<Resource> {
+        self.resources
+            .iter()
+            .find(|r| r.matches(q))
+            .or_else(|| self.resources.iter().find(|r| r.plural.starts_with(&q.to_lowercase())))
+            .cloned()
+    }
+
+    fn pods(&self) -> Resource {
+        self.find_resource("pods").unwrap_or_else(|| k8s::builtin_resources().remove(0))
+    }
+
+    // ---------------------------------------------------------------- views
+
+    fn push(&mut self, view: View) {
+        self.views.push(view);
+        let i = self.views.len() - 1;
+        self.load(i);
+    }
+
+    fn push_table(&mut self, source: Source) {
+        let id = self.id();
+        self.push(View::Table(TableView::new(id, source)));
+    }
+
+    fn list_query(&self, res: Resource) -> ListQuery {
+        ListQuery {
+            namespace: if res.namespaced { self.namespace.clone() } else { None },
+            resource: res,
+            label_selector: None,
+            field_selector: None,
+        }
+    }
+
+    fn set_root_list(&mut self, res: Resource) {
+        self.views.clear();
+        let q = self.list_query(res);
+        self.push_table(Source::List(q));
+    }
+
+    fn pop(&mut self) {
+        if self.views.len() > 1 {
+            self.views.pop();
+            let i = self.views.len() - 1;
+            self.load(i); // refresh the view we return to
+        }
+    }
+
+    /// Start (or restart) loading data for the view at index `i`.
+    fn load(&mut self, i: usize) {
+        let kube = self.kube.clone();
+        let current_ctx = self.kube.context.clone();
+        let Some(View::Table(t)) = self.views.get_mut(i) else { return };
+        let id = t.id;
+        match &t.source {
+            Source::List(q) => {
+                t.inflight = true;
+                let q = q.clone();
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let result = kube.list_table(&q).await.map_err(|e| e.to_string());
+                    let _ = tx.send(Msg::Table { id, result });
+                });
+            }
+            Source::Containers { ns, pod } => {
+                t.inflight = true;
+                let (ns, pod) = (ns.clone(), pod.clone());
+                let pods = self.pods();
+                self.spawn(async move {
+                    let result = kube
+                        .get_json(&pods, Some(&ns), &pod)
+                        .await
+                        .map(|v| k8s::container_rows(&v))
+                        .map_err(|e| e.to_string());
+                    Msg::Table { id, result }
+                });
+            }
+            Source::Contexts => {
+                let rows = kube
+                    .contexts()
+                    .into_iter()
+                    .map(|c| Row {
+                        cells: vec![
+                            if c.name == current_ctx { format!("{}(*)", c.name) } else { c.name.clone() },
+                            c.cluster,
+                            c.user,
+                            c.namespace,
+                        ],
+                        name: c.name,
+                        ..Default::default()
+                    })
+                    .collect();
+                let columns = ["NAME", "CLUSTER", "USER", "NAMESPACE"]
+                    .iter()
+                    .map(|n| Column { name: n.to_string(), priority: 0 })
+                    .collect();
+                t.data = TableData { columns, rows };
+                t.loaded = true;
+                t.select_by_key(Some((None, current_ctx)));
+            }
+        }
+    }
+
+    fn open_text(&mut self, title: String, kind: TextKind) -> u64 {
+        let id = self.id();
+        self.views.push(View::Text(TextView::new(id, title, kind)));
+        id
+    }
+
+    fn open_yaml(&mut self, res: Resource, ns: Option<String>, name: String) {
+        let id = self.open_text(format!("YAML {}/{}", res.kind, name), TextKind::Yaml);
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let result = k.get_yaml(&res, ns.as_deref(), &name).await.map_err(|e| e.to_string());
+            Msg::Text { id, result }
+        });
+    }
+
+    fn open_describe(&mut self, res: Resource, ns: Option<String>, name: String) {
+        let id = self.open_text(format!("Describe {}/{}", res.kind, name), TextKind::Describe);
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let result = k.describe(&res, ns.as_deref(), &name).await.map_err(|e| e.to_string());
+            Msg::Text { id, result }
+        });
+    }
+
+    fn open_logs(&mut self, ns: String, pod: String, container: Option<String>, previous: bool) {
+        let label = match &container {
+            Some(c) => format!("{ns}/{pod}:{c}"),
+            None => format!("{ns}/{pod}"),
+        };
+        let title = if previous { format!("Logs(previous) {label}") } else { format!("Logs {label}") };
+        let id = self.open_text(title, TextKind::Logs);
+        let k = self.kube.clone();
+        let tx = self.tx.clone();
+        let handle = self.spawn(async move {
+            let container = match container {
+                Some(c) => Some(c),
+                None => k.default_container(&ns, &pod).await.ok().flatten(),
+            };
+            let r = k
+                .stream_logs(&ns, &pod, container, previous, |lines| {
+                    tx.send(Msg::LogLines { id, lines }).is_ok()
+                })
+                .await;
+            Msg::LogEnd { id, error: r.err().map(|e| e.to_string()) }
+        });
+        if let Some(View::Text(t)) = self.views.last_mut() {
+            t.task = Some(handle);
+        }
+    }
+
+    fn switch_context(&mut self, name: String) {
+        self.flash(Level::Info, format!("Switching to context {name}..."));
+        self.spawn(async move { Msg::Connected(Kube::connect(Some(name)).await.map_err(|e| e.to_string())) });
+    }
+
+    // ------------------------------------------------------------- messages
+
+    fn find_table(&mut self, id: u64) -> Option<&mut TableView> {
+        self.views.iter_mut().find_map(|v| match v {
+            View::Table(t) if t.id == id => Some(t),
+            _ => None,
+        })
+    }
+
+    fn find_text(&mut self, id: u64) -> Option<&mut TextView> {
+        self.views.iter_mut().find_map(|v| match v {
+            View::Text(t) if t.id == id => Some(t),
+            _ => None,
+        })
+    }
+
+    pub fn on_msg(&mut self, msg: Msg) {
+        match msg {
+            Msg::Discovered(Ok(list)) => self.resources = list,
+            Msg::Discovered(Err(e)) => self.flash(Level::Error, format!("Discovery failed: {e}")),
+            Msg::Version(v) => self.server_version = v,
+            Msg::Table { id, result } => {
+                if let Some(t) = self.find_table(id) {
+                    t.inflight = false;
+                    t.loaded = true;
+                    match result {
+                        Ok(data) => {
+                            let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+                            t.data = data;
+                            t.error = None;
+                            t.select_by_key(key);
+                        }
+                        Err(e) => t.error = Some(e),
+                    }
+                }
+            }
+            Msg::Text { id, result } => {
+                if let Some(t) = self.find_text(id) {
+                    t.loading = false;
+                    match result {
+                        Ok(s) => t.lines = s.lines().map(str::to_string).collect(),
+                        Err(e) => t.ended = Some(e),
+                    }
+                }
+            }
+            Msg::LogLines { id, lines } => {
+                if let Some(t) = self.find_text(id) {
+                    t.loading = false;
+                    t.lines.extend(lines);
+                    if t.lines.len() > MAX_LOG_LINES {
+                        let drop = t.lines.len() - MAX_LOG_LINES;
+                        t.lines.drain(..drop);
+                        t.scroll = t.scroll.saturating_sub(drop);
+                    }
+                }
+            }
+            Msg::LogEnd { id, error } => {
+                if let Some(t) = self.find_text(id) {
+                    t.loading = false;
+                    t.ended = Some(error.unwrap_or_else(|| "stream closed".into()));
+                }
+            }
+            Msg::PushList(q) => self.push_table(Source::List(q)),
+            Msg::Connected(Ok(kube)) => {
+                self.flash(Level::Info, format!("Switched to context {}", kube.context));
+                self.namespace = Some(kube.default_ns.clone());
+                self.kube = kube;
+                self.server_version = "n/a".into();
+                self.connect_tasks();
+                let pods = self.pods();
+                self.set_root_list(pods);
+            }
+            Msg::Connected(Err(e)) => self.flash(Level::Error, e),
+            Msg::Flash(level, text) => self.flash(level, text),
+        }
+    }
+
+    /// Periodic refresh of the visible table.
+    pub fn tick(&mut self) {
+        if self.flash.as_ref().is_some_and(|f| f.at.elapsed() > FLASH_TTL) {
+            self.flash = None;
+        }
+        let i = self.views.len() - 1;
+        if let Some(View::Table(t)) = self.views.get(i)
+            && !t.inflight
+            && !matches!(t.source, Source::Contexts)
+        {
+            self.load(i);
+        }
+    }
+
+    // ------------------------------------------------------------------ keys
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.should_quit = true;
+            return;
+        }
+        match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Command(input) => self.on_command_key(key, input),
+            Mode::Filter => self.on_filter_key(key),
+            Mode::Confirm { message, action } => match key.code {
+                KeyCode::Char('y') | KeyCode::Enter => self.run_action(action),
+                KeyCode::Char('n') | KeyCode::Esc => {}
+                _ => self.mode = Mode::Confirm { message, action },
+            },
+            Mode::Normal => self.on_normal_key(key),
+        }
+    }
+
+    pub fn command_suggestion(&self, input: &str) -> Option<String> {
+        if input.is_empty() || input.contains(' ') {
+            return None;
+        }
+        let builtins = ["ctx", "contexts", "help", "quit"];
+        builtins
+            .iter()
+            .map(|s| s.to_string())
+            .chain(self.resources.iter().flat_map(|r| {
+                std::iter::once(r.plural.clone()).chain(r.short_names.iter().cloned())
+            }))
+            .find(|c| c.starts_with(input) && c != input)
+    }
+
+    fn on_command_key(&mut self, key: KeyEvent, mut input: String) {
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => return self.exec_command(input.trim()),
+            KeyCode::Tab | KeyCode::Right => {
+                if let Some(s) = self.command_suggestion(&input) {
+                    input = s;
+                }
+            }
+            KeyCode::Backspace => {
+                if input.pop().is_none() {
+                    return;
+                }
+            }
+            KeyCode::Char(c) => input.push(c),
+            _ => {}
+        }
+        self.mode = Mode::Command(input);
+    }
+
+    fn exec_command(&mut self, input: &str) {
+        let mut parts = input.split_whitespace();
+        let Some(cmd) = parts.next() else { return };
+        let arg = parts.next();
+        match cmd {
+            "q" | "q!" | "quit" | "exit" => self.should_quit = true,
+            "ctx" | "context" | "contexts" => match arg {
+                Some(name) => self.switch_context(name.to_string()),
+                None => {
+                    self.views.truncate(1);
+                    self.push_table(Source::Contexts);
+                }
+            },
+            "help" | "h" | "?" => self.views.push(View::Help),
+            _ => match self.find_resource(cmd) {
+                Some(res) => {
+                    if let Some(ns) = arg {
+                        self.namespace = match ns {
+                            "all" | "-A" | "*" => None,
+                            ns => Some(ns.to_string()),
+                        };
+                    }
+                    self.set_root_list(res);
+                }
+                None => self.flash(Level::Error, format!("Unknown command or resource: {cmd}")),
+            },
+        }
+    }
+
+    fn on_filter_key(&mut self, key: KeyEvent) {
+        let Some(view) = self.views.last_mut() else { return };
+        let buf = match view {
+            View::Table(t) => &mut t.filter,
+            View::Text(t) => &mut t.search,
+            View::Help => return,
+        };
+        let mut keep = true;
+        match key.code {
+            KeyCode::Esc => {
+                buf.clear();
+                keep = false;
+            }
+            KeyCode::Enter => keep = false,
+            KeyCode::Backspace => {
+                buf.pop();
+            }
+            KeyCode::Char(c) => buf.push(c),
+            _ => {}
+        }
+        match view {
+            View::Table(t) => t.state.select(Some(0)),
+            View::Text(t) if !keep && !t.search.is_empty() => {
+                // Jump to the first match at or after the current position.
+                t.scroll = t.scroll.saturating_sub(1);
+                if !t.find(true) {
+                    t.find(false);
+                }
+            }
+            _ => {}
+        }
+        if keep {
+            self.mode = Mode::Filter;
+        }
+    }
+
+    fn on_normal_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char(':') => return self.mode = Mode::Command(String::new()),
+            KeyCode::Char('?') => {
+                if matches!(self.views.last(), Some(View::Help)) {
+                    self.views.pop();
+                } else {
+                    self.views.push(View::Help);
+                }
+                return;
+            }
+            _ => {}
+        }
+        match self.views.last() {
+            Some(View::Table(_)) => self.on_table_key(key),
+            Some(View::Text(_)) => self.on_text_key(key),
+            _ => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                    self.views.pop();
+                }
+            }
+        }
+    }
+
+    fn on_text_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(View::Text(t)) = self.views.last_mut() else { return };
+        let page = t.height.max(1) as isize;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                if !t.search.is_empty() && key.code == KeyCode::Esc {
+                    t.search.clear();
+                } else {
+                    self.pop();
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => t.scroll_by(1),
+            KeyCode::Up | KeyCode::Char('k') => t.scroll_by(-1),
+            KeyCode::PageDown | KeyCode::Char(' ') => t.scroll_by(page),
+            KeyCode::Char('f') if ctrl => t.scroll_by(page),
+            KeyCode::PageUp => t.scroll_by(-page),
+            KeyCode::Char('b') if ctrl => t.scroll_by(-page),
+            KeyCode::Home | KeyCode::Char('g') => {
+                t.follow = false;
+                t.scroll = 0;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                t.scroll = t.max_scroll();
+                t.follow = t.kind == TextKind::Logs;
+            }
+            KeyCode::Char('f') if t.kind == TextKind::Logs => {
+                t.follow = !t.follow;
+            }
+            KeyCode::Char('w') => t.wrap = !t.wrap,
+            KeyCode::Char('/') => self.mode = Mode::Filter,
+            KeyCode::Char('n') => {
+                if !t.find(true) {
+                    self.flash(Level::Warn, "No more matches");
+                }
+            }
+            KeyCode::Char('N') => {
+                if !t.find(false) {
+                    self.flash(Level::Warn, "No more matches");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_table_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let i = self.views.len() - 1;
+        let Some(View::Table(t)) = self.views.last_mut() else { return };
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => t.move_by(1),
+            KeyCode::Up | KeyCode::Char('k') => t.move_by(-1),
+            KeyCode::PageDown => t.move_by(20),
+            KeyCode::Char('f') if ctrl => t.move_by(20),
+            KeyCode::PageUp => t.move_by(-20),
+            KeyCode::Char('b') if ctrl => t.move_by(-20),
+            KeyCode::Home | KeyCode::Char('g') => t.state.select(Some(0)),
+            KeyCode::End | KeyCode::Char('G') => t.move_by(isize::MAX / 2),
+            KeyCode::Char('/') => self.mode = Mode::Filter,
+            KeyCode::Char('w') => t.wide = !t.wide,
+            KeyCode::Char('N') => toggle_sort(t, SortKey::Name),
+            KeyCode::Char('A') => toggle_sort(t, SortKey::Age),
+            KeyCode::Char('r') if ctrl => self.load(i),
+            KeyCode::Esc => {
+                if !t.filter.is_empty() {
+                    t.filter.clear();
+                } else {
+                    self.pop();
+                }
+            }
+            KeyCode::Char('q') => {
+                if self.views.len() > 1 {
+                    self.pop();
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            KeyCode::Char('0') => self.set_namespace(None),
+            _ => self.on_row_key(key),
+        }
+    }
+
+    fn set_namespace(&mut self, ns: Option<String>) {
+        self.namespace = ns.clone();
+        let i = self.views.len() - 1;
+        if let Some(View::Table(t)) = self.views.last_mut()
+            && let Source::List(q) = &mut t.source
+            && q.resource.namespaced
+        {
+            q.namespace = ns.clone();
+            self.load(i);
+        }
+        self.flash(Level::Info, format!("Namespace: {}", ns.as_deref().unwrap_or("all")));
+    }
+
+    /// Actions on the selected row.
+    fn on_row_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(View::Table(t)) = self.views.last() else { return };
+        let Some(row) = t.selected().cloned() else { return };
+        match &t.source {
+            Source::Contexts => {
+                if key.code == KeyCode::Enter {
+                    self.switch_context(row.name);
+                }
+            }
+            Source::Containers { ns, pod } => {
+                let (ns, pod) = (ns.clone(), pod.clone());
+                let pods = self.pods();
+                match key.code {
+                    KeyCode::Enter | KeyCode::Char('l') => self.open_logs(ns, pod, Some(row.name), false),
+                    KeyCode::Char('p') => self.open_logs(ns, pod, Some(row.name), true),
+                    KeyCode::Char('s') => self.shell(ns, pod, Some(row.name)),
+                    KeyCode::Char('y') => self.open_yaml(pods, Some(ns), pod),
+                    KeyCode::Char('d') => self.open_describe(pods, Some(ns), pod),
+                    _ => {}
+                }
+            }
+            Source::List(q) => {
+                let res = q.resource.clone();
+                let ns = row.namespace.clone().or_else(|| q.namespace.clone());
+                let name = row.name.clone();
+                let is_pod = res.kind == "Pod";
+                match key.code {
+                    KeyCode::Enter => self.drill(res, ns, name),
+                    KeyCode::Char('y') => self.open_yaml(res, ns, name),
+                    KeyCode::Char('d') if ctrl => {
+                        if res.can("delete") {
+                            self.mode = Mode::Confirm {
+                                message: format!("Delete {} {}?", res.kind, name),
+                                action: Action::Delete { res, ns, name },
+                            };
+                        } else {
+                            self.flash(Level::Warn, format!("{} cannot be deleted", res.kind));
+                        }
+                    }
+                    KeyCode::Char('d') => self.open_describe(res, ns, name),
+                    KeyCode::Char('e') => {
+                        let mut cmd = self.kube.kubectl_base();
+                        cmd.extend(["edit".into(), res.kubectl_name(), name]);
+                        if let (Some(ns), true) = (ns, res.namespaced) {
+                            cmd.extend(["-n".into(), ns]);
+                        }
+                        self.external = Some(cmd);
+                    }
+                    KeyCode::Char('l') | KeyCode::Char('p') if is_pod => {
+                        let prev = key.code == KeyCode::Char('p');
+                        self.open_logs(ns.unwrap_or_default(), name, None, prev);
+                    }
+                    KeyCode::Char('s') if is_pod => self.shell(ns.unwrap_or_default(), name, None),
+                    KeyCode::Char('l' | 's' | 'p') => {
+                        self.flash(Level::Warn, "Logs/shell are available on pods (Enter to drill down)")
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn shell(&mut self, ns: String, pod: String, container: Option<String>) {
+        let mut cmd = self.kube.kubectl_base();
+        cmd.extend(["exec".into(), "-it".into(), "-n".into(), ns, pod]);
+        if let Some(c) = container {
+            cmd.extend(["-c".into(), c]);
+        }
+        cmd.extend(
+            ["--", "sh", "-c", "clear; command -v bash >/dev/null 2>&1 && exec bash || exec sh"]
+                .map(String::from),
+        );
+        self.external = Some(cmd);
+    }
+
+    /// Enter on a row: navigate to the related objects, or show YAML.
+    fn drill(&mut self, res: Resource, ns: Option<String>, name: String) {
+        let pods = self.pods();
+        match res.kind.as_str() {
+            "Namespace" => {
+                self.namespace = Some(name.clone());
+                let q = self.list_query(pods);
+                self.push_table(Source::List(q));
+            }
+            "Pod" => self.push_table(Source::Containers { ns: ns.unwrap_or_default(), pod: name }),
+            "Node" => {
+                let q = ListQuery {
+                    resource: pods,
+                    namespace: None,
+                    label_selector: None,
+                    field_selector: Some(format!("spec.nodeName={name}")),
+                };
+                self.push_table(Source::List(q));
+            }
+            "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" | "Service"
+            | "ReplicationController" => {
+                let k = self.kube.clone();
+                self.spawn(async move {
+                    let obj = match k.get_json(&res, ns.as_deref(), &name).await {
+                        Ok(o) => o,
+                        Err(e) => return Msg::Flash(Level::Error, e.to_string()),
+                    };
+                    match k8s::selector_of(&res.kind, &obj) {
+                        Some(sel) => Msg::PushList(ListQuery {
+                            resource: pods,
+                            namespace: ns,
+                            label_selector: Some(sel),
+                            field_selector: None,
+                        }),
+                        None => Msg::Flash(Level::Warn, format!("{} {name} has no selector", res.kind)),
+                    }
+                });
+            }
+            _ => self.open_yaml(res, ns, name),
+        }
+    }
+
+    fn run_action(&mut self, action: Action) {
+        match action {
+            Action::Delete { res, ns, name } => {
+                let k = self.kube.clone();
+                self.flash(Level::Info, format!("Deleting {} {name}...", res.kind));
+                self.spawn(async move {
+                    match k.delete(&res, ns.as_deref(), &name).await {
+                        Ok(()) => Msg::Flash(Level::Info, format!("Deleted {} {name}", res.kind)),
+                        Err(e) => Msg::Flash(Level::Error, format!("Delete failed: {e}")),
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn toggle_sort(t: &mut TableView, key: SortKey) {
+    t.sort = match t.sort {
+        Some((k, desc)) if k == key => Some((key, !desc)),
+        _ => Some((key, false)),
+    };
+}

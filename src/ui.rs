@@ -1,0 +1,442 @@
+//! Rendering. Layout: header (info, key hints, logo), optional
+//! prompt, main view, and a footer with breadcrumbs and flash messages.
+
+use ratatui::{
+    Frame,
+    layout::{Alignment, Constraint, Layout, Rect},
+    style::{Color, Modifier, Style, Stylize},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table, Wrap},
+};
+
+use crate::app::{App, Level, Mode, Source, TableView, TextKind, TextView, View};
+
+const ACCENT: Color = Color::Cyan;
+const KEY: Color = Color::Magenta;
+const LABEL: Color = Color::Yellow;
+
+const LOGO_LETTERS: [[&str; 5]; 7] = [
+    [" _  __", "| |/ /", "| ' / ", "| . \\ ", "|_|\\_\\"],
+    ["       ", " _   _ ", "| | | |", "| |_| |", " \\__,_|"],
+    [" _     ", "| |__  ", "| '_ \\ ", "| |_) |", "|_.__/ "],
+    ["      ", "  ___ ", " / _ \\", "|  __/", " \\___|"],
+    [" _     ", "| |__  ", "| '_ \\ ", "| |_) |", "|_.__/ "],
+    ["       ", "  ___  ", " / _ \\ ", "| (_) |", " \\___/ "],
+    ["       ", "__  __ ", "\\ \\/ / ", " >  <  ", "/_/\\_\\ "],
+];
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let prompt = matches!(app.mode, Mode::Command(_) | Mode::Filter);
+    let [header, prompt_area, main, footer] = Layout::vertical([
+        Constraint::Length(6),
+        Constraint::Length(if prompt { 3 } else { 0 }),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
+
+    draw_header(f, app, header);
+    if prompt {
+        draw_prompt(f, app, prompt_area);
+    }
+
+    // Help is an overlay; draw the view underneath it.
+    let base = app.views.iter().rposition(|v| !matches!(v, View::Help));
+    if let Some(i) = base {
+        match &mut app.views[i] {
+            View::Table(t) => draw_table(f, t, main),
+            View::Text(t) => draw_text(f, t, main),
+            View::Help => {}
+        }
+    }
+    draw_footer(f, app, footer);
+
+    if matches!(app.views.last(), Some(View::Help)) {
+        draw_help(f, main);
+    }
+    if let Mode::Confirm { message, .. } = &app.mode {
+        draw_confirm(f, message);
+    }
+}
+
+fn draw_header(f: &mut Frame, app: &App, area: Rect) {
+    let logo_w = LOGO_LETTERS.iter().map(|l| l[0].len() as u16).sum::<u16>() + 1;
+    let [info, hints, logo] =
+        Layout::horizontal([Constraint::Length(42), Constraint::Fill(1), Constraint::Length(logo_w)])
+            .areas(area);
+
+    let ns = app.namespace.as_deref().unwrap_or("all");
+    let kv = |k: &str, v: &str| {
+        Line::from(vec![
+            Span::styled(format!(" {k:<12}"), Style::new().fg(LABEL).bold()),
+            Span::raw(v.to_string()),
+        ])
+    };
+    let lines = vec![
+        kv("Context:", &app.kube.context),
+        kv("Cluster:", &app.kube.cluster),
+        kv("User:", &app.kube.user),
+        kv("Namespace:", ns),
+        kv("K8s Rev:", &app.server_version),
+        kv("Kubebox:", concat!("v", env!("CARGO_PKG_VERSION"))),
+    ];
+    f.render_widget(Paragraph::new(lines), info);
+
+    // Key hints in columns of up to 6 rows.
+    let hints_list = key_hints(app);
+    let cols = hints_list.chunks(6).collect::<Vec<_>>();
+    let col_areas = Layout::horizontal(cols.iter().map(|_| Constraint::Length(24))).split(hints);
+    for (chunk, a) in cols.iter().zip(col_areas.iter()) {
+        let lines = chunk
+            .iter()
+            .map(|(k, d)| {
+                Line::from(vec![
+                    Span::styled(format!("<{k}>"), Style::new().fg(KEY).bold()),
+                    Span::raw(format!(" {d}")),
+                ])
+            })
+            .collect::<Vec<_>>();
+        f.render_widget(Paragraph::new(lines), *a);
+    }
+
+    let logo_lines = (0..5)
+        .map(|row| {
+            let s: String = LOGO_LETTERS.iter().map(|l| l[row]).collect();
+            Line::styled(s, Style::new().fg(Color::LightYellow).bold())
+        })
+        .collect::<Vec<_>>();
+    f.render_widget(Paragraph::new(logo_lines), logo);
+}
+
+fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
+    let mut h = vec![(":", "command"), ("/", "filter"), ("?", "help")];
+    match app.views.last() {
+        Some(View::Table(t)) => match &t.source {
+            Source::List(q) => {
+                h.extend([("enter", "view"), ("d", "describe"), ("y", "yaml"), ("e", "edit")]);
+                if q.resource.kind == "Pod" {
+                    h.extend([("l", "logs"), ("p", "logs-prev"), ("s", "shell")]);
+                }
+                h.extend([("ctrl-d", "delete"), ("0", "all ns"), ("w", "wide")]);
+                h.extend([("N", "sort name"), ("A", "sort age"), ("esc", "back")]);
+            }
+            Source::Containers { .. } => {
+                h.extend([("enter/l", "logs"), ("p", "logs-prev"), ("s", "shell")]);
+                h.extend([("d", "describe pod"), ("y", "pod yaml"), ("esc", "back")]);
+            }
+            Source::Contexts => h.extend([("enter", "switch"), ("esc", "back")]),
+        },
+        Some(View::Text(t)) => {
+            h.extend([("j/k", "scroll"), ("g/G", "top/bottom"), ("n/N", "next/prev")]);
+            h.extend([("w", "wrap"), ("esc", "back")]);
+            if t.kind == TextKind::Logs {
+                h.push(("f", "follow"));
+            }
+        }
+        _ => h.push(("esc", "close")),
+    }
+    h.push(("ctrl-c", "quit"));
+    h
+}
+
+fn draw_prompt(f: &mut Frame, app: &App, area: Rect) {
+    let (icon, text, hint) = match &app.mode {
+        Mode::Command(s) => (":", s.clone(), app.command_suggestion(s).map(|c| c[s.len()..].to_string())),
+        _ => {
+            let s = match app.views.last() {
+                Some(View::Table(t)) => t.filter.clone(),
+                Some(View::Text(t)) => t.search.clone(),
+                _ => String::new(),
+            };
+            ("/", s, None)
+        }
+    };
+    let line = Line::from(vec![
+        Span::styled(format!(" {icon} "), Style::new().fg(ACCENT).bold()),
+        Span::raw(text.clone()),
+        Span::styled(hint.unwrap_or_default(), Style::new().fg(Color::DarkGray)),
+    ]);
+    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT));
+    f.render_widget(Paragraph::new(line).block(block), area);
+    f.set_cursor_position((area.x + 4 + text.chars().count() as u16, area.y + 1));
+}
+
+fn status_color(cols: &[usize], t: &TableView, row: &crate::k8s::Row) -> Color {
+    let col = |name: &str| {
+        cols.iter().copied().find(|&i| t.data.columns[i].name == name).and_then(|i| row.cells.get(i))
+    };
+    let status = col("STATUS").or_else(|| col("STATE")).map(String::as_str).unwrap_or("");
+    let bad = ["Error", "Crash", "Fail", "BackOff", "Evicted", "OOM", "NotReady", "Unknown", "Lost", "Invalid"];
+    let pending = ["Pending", "Creating", "Terminating", "Init", "Waiting", "Released", "Unschedulable"];
+    if bad.iter().any(|b| status.contains(b)) {
+        return Color::Red;
+    }
+    if pending.iter().any(|p| status.contains(p)) {
+        return Color::Yellow;
+    }
+    if ["Completed", "Succeeded", "Terminated"].contains(&status) {
+        return Color::DarkGray;
+    }
+    // A running pod with unready containers.
+    if let Some((a, b)) = col("READY").and_then(|r| r.split_once('/'))
+        && a != b
+        && status == "Running"
+    {
+        return Color::Yellow;
+    }
+    if col("READY").is_some_and(|r| r == "false") {
+        return Color::Yellow;
+    }
+    ACCENT
+}
+
+fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
+    let vis = t.visible();
+    let cols = t.visible_columns();
+    let mut title = vec![
+        Span::styled(format!(" {}", t.title()), Style::new().fg(ACCENT).bold()),
+        Span::styled(format!("[{}] ", vis.len()), Style::new().fg(Color::White).bold()),
+    ];
+    if !t.filter.is_empty() {
+        title.push(Span::styled(format!("</{}> ", t.filter), Style::new().fg(LABEL)));
+    }
+    if let Some((k, desc)) = t.sort {
+        let k = if k == crate::app::SortKey::Name { "name" } else { "age" };
+        title.push(Span::styled(format!("↕{k}{} ", if desc { "↓" } else { "↑" }), Style::new().fg(Color::Gray)));
+    }
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Line::from(title).alignment(Alignment::Center));
+
+    if let Some(err) = &t.error {
+        let p = Paragraph::new(format!("Error: {err}"))
+            .style(Style::new().fg(Color::Red))
+            .wrap(Wrap { trim: true })
+            .block(block);
+        return f.render_widget(p, area);
+    }
+    if !t.loaded {
+        return f.render_widget(Paragraph::new(" Loading...").fg(Color::DarkGray).block(block), area);
+    }
+
+    let mut widths: Vec<usize> = cols.iter().map(|&i| t.data.columns[i].name.len()).collect();
+    for &r in &vis {
+        for (w, &c) in widths.iter_mut().zip(&cols) {
+            let len = t.data.rows[r].cells.get(c).map_or(0, |s| s.chars().count());
+            *w = (*w).max(len.min(60));
+        }
+    }
+    let header = Row::new(cols.iter().map(|&i| Cell::from(t.data.columns[i].name.clone())))
+        .style(Style::new().fg(Color::White).bold());
+    let rows = vis.iter().map(|&r| {
+        let row = &t.data.rows[r];
+        let color = status_color(&cols, t, row);
+        Row::new(cols.iter().map(|&c| Cell::from(row.cells.get(c).cloned().unwrap_or_default())))
+            .style(Style::new().fg(color))
+    });
+    let table = Table::new(rows, widths.iter().map(|&w| Constraint::Length(w as u16)))
+        .header(header)
+        .column_spacing(2)
+        .block(block)
+        .row_highlight_style(Style::new().bg(ACCENT).fg(Color::Black).add_modifier(Modifier::BOLD));
+    f.render_stateful_widget(table, area, &mut t.state);
+}
+
+/// Color `key:` prefixes in YAML / describe output.
+fn colorize(line: &str) -> Vec<Span<'static>> {
+    let trimmed = line.trim_start();
+    let body = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+    let indent = line.len() - body.len();
+    if let Some(pos) = body.find(':') {
+        let key = &body[..pos];
+        let after = &body[pos + 1..];
+        if !key.is_empty() && key.len() < 50 && !key.contains('"') && (after.is_empty() || after.starts_with(' ')) {
+            return vec![
+                Span::raw(line[..indent].to_string()),
+                Span::styled(format!("{key}:"), Style::new().fg(ACCENT)),
+                Span::styled(after.to_string(), Style::new().fg(Color::White)),
+            ];
+        }
+    }
+    vec![Span::styled(line.to_string(), Style::new().fg(Color::White))]
+}
+
+/// Highlight case-insensitive occurrences of `q` within spans.
+fn highlight(spans: Vec<Span<'static>>, q: &str) -> Vec<Span<'static>> {
+    if q.is_empty() {
+        return spans;
+    }
+    let q = q.to_ascii_lowercase();
+    let hl = Style::new().bg(Color::Yellow).fg(Color::Black);
+    let mut out = Vec::new();
+    for s in spans {
+        let text = s.content.to_string();
+        let lower = text.to_ascii_lowercase();
+        let mut last = 0;
+        for (i, _) in lower.match_indices(&q) {
+            if i > last {
+                out.push(Span::styled(text[last..i].to_string(), s.style));
+            }
+            out.push(Span::styled(text[i..i + q.len()].to_string(), hl));
+            last = i + q.len();
+        }
+        if last < text.len() {
+            out.push(Span::styled(text[last..].to_string(), s.style));
+        }
+    }
+    out
+}
+
+fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
+    let mut flags = Vec::new();
+    if t.kind == TextKind::Logs {
+        flags.push(if t.follow { "follow:on" } else { "follow:off" });
+    }
+    if t.wrap {
+        flags.push("wrap");
+    }
+    let mut title = vec![Span::styled(format!(" {} ", t.title), Style::new().fg(ACCENT).bold())];
+    if !flags.is_empty() {
+        title.push(Span::styled(format!("[{}] ", flags.join(" ")), Style::new().fg(Color::Gray)));
+    }
+    if !t.search.is_empty() {
+        title.push(Span::styled(format!("</{}> ", t.search), Style::new().fg(LABEL)));
+    }
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Line::from(title).alignment(Alignment::Center));
+    let inner = block.inner(area);
+    t.height = inner.height as usize;
+    if t.follow {
+        t.scroll = t.max_scroll();
+    }
+    t.scroll = t.scroll.min(t.max_scroll());
+
+    let mut lines: Vec<Line> = t.lines[t.scroll..]
+        .iter()
+        .take(t.height)
+        .map(|l| {
+            let l = l.replace('\t', "    ");
+            let spans = match t.kind {
+                TextKind::Logs => vec![Span::raw(l)],
+                _ => colorize(&l),
+            };
+            Line::from(highlight(spans, &t.search))
+        })
+        .collect();
+    if t.loading && t.lines.is_empty() {
+        lines.push(Line::styled("Loading...", Style::new().fg(Color::DarkGray)));
+    }
+    if let Some(end) = &t.ended
+        && t.scroll + t.height >= t.lines.len()
+    {
+        let color = if t.kind == TextKind::Logs && end == "stream closed" { Color::DarkGray } else { Color::Red };
+        lines.push(Line::styled(format!("-- {end} --"), Style::new().fg(color)));
+    }
+    let mut p = Paragraph::new(lines).block(block);
+    if t.wrap {
+        p = p.wrap(Wrap { trim: false });
+    }
+    f.render_widget(p, area);
+}
+
+fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
+    let mut spans = Vec::new();
+    for (i, v) in app.views.iter().enumerate() {
+        let last = i + 1 == app.views.len();
+        let style = if last {
+            Style::new().bg(Color::LightYellow).fg(Color::Black).bold()
+        } else {
+            Style::new().bg(Color::Blue).fg(Color::White)
+        };
+        spans.push(Span::styled(format!(" <{}> ", v.crumb()), style));
+        spans.push(Span::raw(" "));
+    }
+    if let Some(fl) = &app.flash {
+        let color = match fl.level {
+            Level::Info => Color::Green,
+            Level::Warn => Color::Yellow,
+            Level::Error => Color::Red,
+        };
+        spans.push(Span::styled(format!(" {}", fl.text), Style::new().fg(color).bold()));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width);
+    let h = h.min(area.height);
+    Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
+}
+
+fn draw_help(f: &mut Frame, area: Rect) {
+    let sections: [(&str, &[(&str, &str)]); 4] = [
+        ("GENERAL", &[
+            (":<resource> [ns]", "open resource (e.g. :deploy, :po kube-system, :svc all)"),
+            (":ctx [name]", "list / switch contexts"),
+            (":q, ctrl-c", "quit"),
+            ("/", "filter rows / search text"),
+            ("esc", "clear filter, go back"),
+            ("?", "toggle help"),
+        ]),
+        ("TABLE", &[
+            ("j/k ↑/↓ g/G", "move"),
+            ("enter", "drill down (ns→pods, deploy→pods, pod→containers, …)"),
+            ("d / y / e", "describe / yaml / edit ($EDITOR via kubectl)"),
+            ("ctrl-d", "delete (with confirmation)"),
+            ("0", "all namespaces"),
+            ("N / A / w", "sort by name / age, toggle wide columns"),
+            ("ctrl-r", "refresh now"),
+        ]),
+        ("PODS & CONTAINERS", &[
+            ("l / p", "logs / previous logs"),
+            ("s", "shell into container"),
+        ]),
+        ("TEXT & LOGS", &[
+            ("j/k space g/G", "scroll"),
+            ("/ n N", "search, next, previous"),
+            ("f / w", "follow logs / wrap lines"),
+        ]),
+    ];
+    let mut lines = Vec::new();
+    for (title, keys) in sections {
+        lines.push(Line::styled(title, Style::new().fg(LABEL).bold()));
+        for (k, d) in keys {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {k:<18}"), Style::new().fg(KEY).bold()),
+                Span::raw(*d),
+            ]));
+        }
+    }
+    let r = centered(area, 84, lines.len() as u16 + 2);
+    f.render_widget(Clear, r);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Line::from(" Help ").alignment(Alignment::Center).bold());
+    f.render_widget(Paragraph::new(lines).block(block), r);
+}
+
+fn draw_confirm(f: &mut Frame, message: &str) {
+    let r = centered(f.area(), (message.len() as u16 + 8).max(30), 5);
+    f.render_widget(Clear, r);
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::new().fg(Color::Red))
+        .title(Line::from(" Confirm ").alignment(Alignment::Center).bold());
+    let lines = vec![
+        Line::from(message.to_string()).alignment(Alignment::Center),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("<y>", Style::new().fg(KEY).bold()),
+            Span::raw(" yes    "),
+            Span::styled("<n>", Style::new().fg(KEY).bold()),
+            Span::raw(" no"),
+        ])
+        .alignment(Alignment::Center),
+    ];
+    f.render_widget(Paragraph::new(lines).block(block), r);
+}
