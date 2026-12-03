@@ -5,11 +5,9 @@ use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
-    text::{Line, Span},
     symbols::Marker,
-    widgets::{
-        Axis, Block, BorderType, Borders, Cell, Chart, Clear, Dataset, GraphType, Paragraph, Row, Table, Wrap,
-    },
+    text::{Line, Span},
+    widgets::{Axis, Block, BorderType, Borders, Cell, Chart, Clear, Dataset, GraphType, Paragraph, Row, Table, Wrap},
 };
 
 use crate::{
@@ -70,15 +68,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let logo_w = LOGO_LETTERS.iter().map(|l| l[0].len() as u16).sum::<u16>() + 1;
     let [info, hints, logo] =
-        Layout::horizontal([Constraint::Length(42), Constraint::Fill(1), Constraint::Length(logo_w)])
-            .areas(area);
+        Layout::horizontal([Constraint::Length(42), Constraint::Fill(1), Constraint::Length(logo_w)]).areas(area);
 
     let ns = app.namespace.as_deref().unwrap_or("all");
     let kv = |k: &str, v: &str| {
-        Line::from(vec![
-            Span::styled(format!(" {k:<12}"), Style::new().fg(LABEL).bold()),
-            Span::raw(v.to_string()),
-        ])
+        Line::from(vec![Span::styled(format!(" {k:<12}"), Style::new().fg(LABEL).bold()), Span::raw(v.to_string())])
     };
     let lines = vec![
         kv("Context:", &app.kube.context),
@@ -187,9 +181,8 @@ fn draw_prompt(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn status_color(cols: &[usize], t: &TableView, row: &crate::k8s::Row) -> Color {
-    let col = |name: &str| {
-        cols.iter().copied().find(|&i| t.data.columns[i].name == name).and_then(|i| row.cells.get(i))
-    };
+    let col =
+        |name: &str| cols.iter().copied().find(|&i| t.data.columns[i].name == name).and_then(|i| row.cells.get(i));
     let status = col("STATUS").or_else(|| col("STATE")).map(String::as_str).unwrap_or("");
     let bad = ["Error", "Crash", "Fail", "BackOff", "Evicted", "OOM", "NotReady", "Unknown", "Lost", "Invalid"];
     let pending = ["Pending", "Creating", "Terminating", "Init", "Waiting", "Released", "Unschedulable"];
@@ -404,47 +397,53 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 
 fn draw_help(f: &mut Frame, area: Rect) {
     let sections: [(&str, &[(&str, &str)]); 4] = [
-        ("GENERAL", &[
-            (":<resource> [ns]", "open resource (e.g. :deploy, :po kube-system, :svc all)"),
-            (":ctx [name]", "list / switch contexts"),
-            (":pf", "active port-forwards (ctrl-d to stop)"),
-            (":top", "cluster CPU/MEM charts (metrics-server)"),
-            (":q, ctrl-c", "quit"),
-            ("/", "filter rows / search text"),
-            ("esc", "clear filter, go back"),
-            ("?", "toggle help"),
-        ]),
-        ("TABLE", &[
-            ("j/k ↑/↓ g/G", "move"),
-            ("enter", "drill down (ns→pods, deploy→pods, pod→containers, …)"),
-            ("d / y / e", "describe / yaml / edit ($EDITOR via kubectl)"),
-            ("ctrl-d", "delete (with confirmation)"),
-            ("0", "all namespaces"),
-            ("N / A / w", "sort by name / age, toggle wide columns"),
-            ("C / M", "sort by CPU / memory (pods, nodes)"),
-            ("m", "CPU/MEM charts for the pod or node"),
-            ("ctrl-r", "refresh now"),
-        ]),
-        ("PODS & WORKLOADS", &[
-            ("l / p", "logs / previous logs"),
-            ("s", "shell into container"),
-            ("F", "port-forward (pods, containers, services)"),
-            ("s", "scale (deploy, sts, rs)"),
-        ]),
-        ("TEXT & LOGS", &[
-            ("j/k space g/G", "scroll"),
-            ("/ n N", "search, next, previous"),
-            ("f / w", "follow logs / wrap lines"),
-        ]),
+        (
+            "GENERAL",
+            &[
+                (":<resource> [ns]", "open resource (e.g. :deploy, :po kube-system, :svc all)"),
+                (":ctx [name]", "list / switch contexts"),
+                (":pf", "active port-forwards (ctrl-d to stop)"),
+                (":top", "cluster CPU/MEM charts (metrics-server)"),
+                (":q, ctrl-c", "quit"),
+                ("/", "filter rows / search text"),
+                ("esc", "clear filter, go back"),
+                ("?", "toggle help"),
+            ],
+        ),
+        (
+            "TABLE",
+            &[
+                ("j/k ↑/↓ g/G", "move"),
+                ("enter", "drill down (ns→pods, deploy→pods, pod→containers, …)"),
+                ("d / y / e", "describe / yaml / edit ($EDITOR via kubectl)"),
+                ("ctrl-d", "delete (with confirmation)"),
+                ("0", "all namespaces"),
+                ("N / A / w", "sort by name / age, toggle wide columns"),
+                ("C / M", "sort by CPU / memory (pods, nodes)"),
+                ("m", "CPU/MEM charts for the pod or node"),
+                ("ctrl-r", "refresh now"),
+            ],
+        ),
+        (
+            "PODS & WORKLOADS",
+            &[
+                ("l / p", "logs / previous logs"),
+                ("s", "shell into container"),
+                ("F", "port-forward (pods, containers, services)"),
+                ("s", "scale (deploy, sts, rs)"),
+            ],
+        ),
+        (
+            "TEXT & LOGS",
+            &[("j/k space g/G", "scroll"), ("/ n N", "search, next, previous"), ("f / w", "follow logs / wrap lines")],
+        ),
     ];
     let mut lines = Vec::new();
     for (title, keys) in sections {
         lines.push(Line::styled(title, Style::new().fg(LABEL).bold()));
         for (k, d) in keys {
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {k:<18}"), Style::new().fg(KEY).bold()),
-                Span::raw(*d),
-            ]));
+            lines
+                .push(Line::from(vec![Span::styled(format!("  {k:<18}"), Style::new().fg(KEY).bold()), Span::raw(*d)]));
         }
     }
     let r = centered(area, 84, lines.len() as u16 + 2);
@@ -561,10 +560,7 @@ fn draw_metrics(f: &mut Frame, m: &Metrics, v: &MetricsView, area: Rect) {
     let [top, bottom] = Layout::vertical([Constraint::Fill(1), Constraint::Fill(1)]).areas(inner);
     let now = chrono::Utc::now();
     let points = |pick: fn(&crate::metrics::Usage) -> f64, scale: f64| -> Vec<(f64, f64)> {
-        samples
-            .iter()
-            .map(|s| (-((now - s.at).num_milliseconds() as f64) / 1000.0, pick(&s.usage) / scale))
-            .collect()
+        samples.iter().map(|s| (-((now - s.at).num_milliseconds() as f64) / 1000.0, pick(&s.usage) / scale)).collect()
     };
     let mib = 1024.0 * 1024.0;
     chart(f, top, "CPU", &points(|u| u.cpu, 1.0), &cpu_refs, 1.0, Color::Cyan, fmt_cpu);
@@ -590,10 +586,7 @@ fn chart(
 
     // Only draw reference lines that are in the same ballpark as usage,
     // otherwise a huge node capacity would flatten the graph to zero.
-    let refs: Vec<(&str, f64, Color)> = refs
-        .iter()
-        .filter_map(|(n, v, c)| v.map(|v| (*n, v / scale, *c)))
-        .collect();
+    let refs: Vec<(&str, f64, Color)> = refs.iter().filter_map(|(n, v, c)| v.map(|v| (*n, v / scale, *c))).collect();
     let shown: Vec<&(&str, f64, Color)> = refs.iter().filter(|r| r.1 <= max.max(1e-9) * 4.0).collect();
     let y_max = shown.iter().map(|r| r.1).fold(max, f64::max).max(1e-6) * 1.15;
 
@@ -630,15 +623,13 @@ fn chart(
         Span::raw(format!("-{}s", (window / 2.0).round() as i64)),
         Span::raw("now"),
     ];
-    let y_labels = vec![
-        Span::raw(fmt(0.0)),
-        Span::raw(fmt(y_max * scale / 2.0)),
-        Span::raw(fmt(y_max * scale)),
-    ];
+    let y_labels = vec![Span::raw(fmt(0.0)), Span::raw(fmt(y_max * scale / 2.0)), Span::raw(fmt(y_max * scale))];
     // The title already carries the legend; the box would hide the newest points.
     let chart = Chart::new(datasets)
         .legend_position(None)
-        .block(Block::new().borders(Borders::TOP).border_style(Style::new().fg(Color::DarkGray)).title(Line::from(title)))
+        .block(
+            Block::new().borders(Borders::TOP).border_style(Style::new().fg(Color::DarkGray)).title(Line::from(title)),
+        )
         .x_axis(Axis::default().bounds([-window, 0.0]).labels(x_labels).style(Style::new().fg(Color::Gray)))
         .y_axis(Axis::default().bounds([0.0, y_max]).labels(y_labels).style(Style::new().fg(Color::Gray)));
     f.render_widget(chart, area);

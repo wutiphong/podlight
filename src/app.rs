@@ -24,17 +24,36 @@ const FLASH_TTL: Duration = Duration::from_secs(5);
 pub enum Msg {
     Discovered(Result<Vec<Resource>, String>),
     Version(String),
-    Table { id: u64, result: Result<TableData, String> },
-    Text { id: u64, result: Result<String, String> },
-    LogLines { id: u64, lines: Vec<String> },
-    LogEnd { id: u64, error: Option<String> },
+    Table {
+        id: u64,
+        result: Result<TableData, String>,
+    },
+    Text {
+        id: u64,
+        result: Result<String, String>,
+    },
+    LogLines {
+        id: u64,
+        lines: Vec<String>,
+    },
+    LogEnd {
+        id: u64,
+        error: Option<String>,
+    },
     PushList(ListQuery),
     /// Ask the user for a value, then run `action` with it.
-    Prompt { prompt: String, initial: String, action: Action },
+    Prompt {
+        prompt: String,
+        initial: String,
+        action: Action,
+    },
     Connected(Result<Kube, String>),
     Flash(Level, String),
     Metrics(Result<Snapshot, String>),
-    Bounds { id: u64, bounds: Bounds },
+    Bounds {
+        id: u64,
+        bounds: Bounds,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -106,12 +125,8 @@ impl TableView {
                 } else {
                     String::new()
                 };
-                let sel = [&q.label_selector, &q.field_selector]
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let sel =
+                    [&q.label_selector, &q.field_selector].into_iter().flatten().cloned().collect::<Vec<_>>().join(" ");
                 if sel.is_empty() { format!("{name}{ns}") } else { format!("{name}{ns} <{sel}>") }
             }
             Source::Containers { ns, pod } => format!("Containers({ns}/{pod})"),
@@ -130,18 +145,14 @@ impl TableView {
     }
 
     pub fn visible_columns(&self) -> Vec<usize> {
-        (0..self.data.columns.len())
-            .filter(|&i| self.wide || self.data.columns[i].priority == 0)
-            .collect()
+        (0..self.data.columns.len()).filter(|&i| self.wide || self.data.columns[i].priority == 0).collect()
     }
 
     /// Indices of rows after filtering and sorting.
     pub fn visible(&self) -> Vec<usize> {
         let f = self.filter.to_lowercase();
         let mut idx: Vec<usize> = (0..self.data.rows.len())
-            .filter(|&i| {
-                f.is_empty() || self.data.rows[i].cells.iter().any(|c| c.to_lowercase().contains(&f))
-            })
+            .filter(|&i| f.is_empty() || self.data.rows[i].cells.iter().any(|c| c.to_lowercase().contains(&f)))
             .collect();
         if let Some((key, desc)) = self.sort {
             let rows = &self.data.rows;
@@ -241,11 +252,8 @@ impl TextView {
         let q = self.search.to_lowercase();
         let n = self.lines.len();
         let hit = |i: usize| self.lines[i].to_lowercase().contains(&q);
-        let found = if forward {
-            (self.scroll + 1..n).find(|&i| hit(i))
-        } else {
-            (0..self.scroll).rev().find(|&i| hit(i))
-        };
+        let found =
+            if forward { (self.scroll + 1..n).find(|&i| hit(i)) } else { (0..self.scroll).rev().find(|&i| hit(i)) };
         if let Some(i) = found {
             self.follow = false;
             self.scroll = i.min(self.max_scroll());
@@ -609,9 +617,7 @@ impl App {
                 None => k.default_container(&ns, &pod).await.ok().flatten(),
             };
             let r = k
-                .stream_logs(&ns, &pod, container, previous, |lines| {
-                    tx.send(Msg::LogLines { id, lines }).is_ok()
-                })
+                .stream_logs(&ns, &pod, container, previous, |lines| tx.send(Msg::LogLines { id, lines }).is_ok())
                 .await;
             Msg::LogEnd { id, error: r.err().map(|e| e.to_string()) }
         });
@@ -793,9 +799,11 @@ impl App {
         builtins
             .iter()
             .map(|s| s.to_string())
-            .chain(self.resources.iter().flat_map(|r| {
-                std::iter::once(r.plural.clone()).chain(r.short_names.iter().cloned())
-            }))
+            .chain(
+                self.resources
+                    .iter()
+                    .flat_map(|r| std::iter::once(r.plural.clone()).chain(r.short_names.iter().cloned())),
+            )
             .find(|c| c.starts_with(input) && c != input)
     }
 
@@ -947,13 +955,9 @@ impl App {
             }
             KeyCode::Char('w') => t.wrap = !t.wrap,
             KeyCode::Char('/') => self.mode = Mode::Filter,
-            KeyCode::Char('n') => {
-                if !t.find(true) {
-                    self.flash(Level::Warn, "No more matches");
-                }
-            }
-            KeyCode::Char('N') => {
-                if !t.find(false) {
+            KeyCode::Char(c @ ('n' | 'N')) => {
+                let found = t.find(c == 'n');
+                if !found {
                     self.flash(Level::Warn, "No more matches");
                 }
             }
@@ -1081,7 +1085,9 @@ impl App {
                     KeyCode::Char('F') if is_pod || res.kind == "Service" => {
                         self.begin_forward(res.kind.clone(), ns.unwrap_or_default(), name, None)
                     }
-                    KeyCode::Char('F') => self.flash(Level::Warn, "Port-forward works on pods, containers and services"),
+                    KeyCode::Char('F') => {
+                        self.flash(Level::Warn, "Port-forward works on pods, containers and services")
+                    }
                     KeyCode::Char('m') if is_pod => {
                         let ns = ns.unwrap_or_default();
                         self.open_metrics(MetricKey::Pod(ns.clone(), name.clone()), format!("Pod {ns}/{name}"))
@@ -1105,8 +1111,7 @@ impl App {
             cmd.extend(["-c".into(), c]);
         }
         cmd.extend(
-            ["--", "sh", "-c", "clear; command -v bash >/dev/null 2>&1 && exec bash || exec sh"]
-                .map(String::from),
+            ["--", "sh", "-c", "clear; command -v bash >/dev/null 2>&1 && exec bash || exec sh"].map(String::from),
         );
         self.external = Some(cmd);
     }
@@ -1130,8 +1135,7 @@ impl App {
                 };
                 self.push_table(Source::List(q));
             }
-            "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" | "Service"
-            | "ReplicationController" => {
+            "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" | "Service" | "ReplicationController" => {
                 let k = self.kube.clone();
                 self.spawn(async move {
                     let obj = match k.get_json(&res, ns.as_deref(), &name).await {

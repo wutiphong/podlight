@@ -65,11 +65,7 @@ impl Resource {
 
     /// Name as kubectl understands it, e.g. `deployments.apps`.
     pub fn kubectl_name(&self) -> String {
-        if self.group.is_empty() {
-            self.plural.clone()
-        } else {
-            format!("{}.{}", self.plural, self.group)
-        }
+        if self.group.is_empty() { self.plural.clone() } else { format!("{}.{}", self.plural, self.group) }
     }
 
     pub fn matches(&self, q: &str) -> bool {
@@ -139,11 +135,8 @@ impl Kube {
             .iter()
             .find(|c| c.name == ctx)
             .ok_or_else(|| anyhow!("context {ctx:?} not found in kubeconfig"))?;
-        let (cluster, user) = named
-            .context
-            .as_ref()
-            .map(|c| (c.cluster.clone(), c.user.clone().unwrap_or_default()))
-            .unwrap_or_default();
+        let (cluster, user) =
+            named.context.as_ref().map(|c| (c.cluster.clone(), c.user.clone().unwrap_or_default())).unwrap_or_default();
         let opts = KubeConfigOptions { context: Some(ctx.clone()), ..Default::default() };
         let config = Config::from_custom_kubeconfig(kc.clone(), &opts)
             .await
@@ -197,9 +190,7 @@ impl Kube {
     }
 
     async fn get_text(&self, path: &str, accept: &str) -> Result<String> {
-        let req = http::Request::get(path)
-            .header(http::header::ACCEPT, accept)
-            .body(Vec::new())?;
+        let req = http::Request::get(path).header(http::header::ACCEPT, accept).body(Vec::new())?;
         Ok(self.client.request_text(req).await?)
     }
 
@@ -281,19 +272,14 @@ impl Kube {
                 Some(n) => containers.iter().find(|c| c.name == n),
                 None => containers.iter().find(|c| c.ports.as_ref().is_some_and(|p| !p.is_empty())),
             };
-            let port = c
-                .and_then(|c| c.ports.as_ref())
-                .and_then(|p| p.first())
-                .map(|p| p.container_port as u16);
+            let port = c.and_then(|c| c.ports.as_ref()).and_then(|p| p.first()).map(|p| p.container_port as u16);
             return Ok((name.to_string(), port));
         }
 
         let svc = Api::<Service>::namespaced(self.client.clone(), ns).get(name).await?;
         let spec = svc.spec.ok_or_else(|| anyhow!("service {name} has no spec"))?;
-        let selector = spec
-            .selector
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("service {name} has no selector"))?;
+        let selector =
+            spec.selector.filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("service {name} has no selector"))?;
         let labels = selector.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
         let list = pods.list(&ListParams::default().labels(&labels)).await?;
         let pod = list
@@ -328,8 +314,8 @@ impl Kube {
         remote: u16,
         on_error: impl Fn(String) + Send + Sync + 'static,
     ) -> Result<tokio::task::JoinHandle<()>> {
-        let std_listener = std::net::TcpListener::bind(("127.0.0.1", local))
-            .with_context(|| format!("binding 127.0.0.1:{local}"))?;
+        let std_listener =
+            std::net::TcpListener::bind(("127.0.0.1", local)).with_context(|| format!("binding 127.0.0.1:{local}"))?;
         std_listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(std_listener)?;
         let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
@@ -390,13 +376,7 @@ impl Kube {
         mut on_lines: impl FnMut(Vec<String>) -> bool,
     ) -> Result<()> {
         let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
-        let lp = LogParams {
-            container,
-            follow: !previous,
-            previous,
-            tail_lines: Some(500),
-            ..Default::default()
-        };
+        let lp = LogParams { container, follow: !previous, previous, tail_lines: Some(500), ..Default::default() };
         let mut lines = api.log_stream(pod, &lp).await?.lines().ready_chunks(256);
         while let Some(batch) = lines.next().await {
             let batch = batch.into_iter().collect::<Result<Vec<_>, _>>()?;
@@ -411,11 +391,8 @@ impl Kube {
     pub async fn default_container(&self, ns: &str, pod: &str) -> Result<Option<String>> {
         let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
         let p = api.get(pod).await?;
-        let ann = p
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|a| a.get("kubectl.kubernetes.io/default-container").cloned());
+        let ann =
+            p.metadata.annotations.as_ref().and_then(|a| a.get("kubectl.kubernetes.io/default-container").cloned());
         Ok(ann.or_else(|| p.spec.and_then(|s| s.containers.first().map(|c| c.name.clone()))))
     }
 
@@ -513,10 +490,7 @@ fn parse_table(v: &Value) -> TableData {
 
 /// Fallback for servers that ignore the Table accept header.
 fn parse_list(v: &Value) -> TableData {
-    let columns = vec![
-        Column { name: "NAME".into(), priority: 0 },
-        Column { name: "AGE".into(), priority: 0 },
-    ];
+    let columns = vec![Column { name: "NAME".into(), priority: 0 }, Column { name: "AGE".into(), priority: 0 }];
     let rows = v["items"]
         .as_array()
         .into_iter()
@@ -568,12 +542,7 @@ pub fn selector_of(kind: &str, obj: &Value) -> Option<String> {
     if map.is_empty() {
         return None;
     }
-    Some(
-        map.iter()
-            .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
-            .collect::<Vec<_>>()
-            .join(","),
-    )
+    Some(map.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default())).collect::<Vec<_>>().join(","))
 }
 
 /// Rows describing a pod's containers (init containers first).
@@ -582,14 +551,11 @@ pub fn container_rows(pod: &Value) -> TableData {
         .iter()
         .map(|n| Column { name: n.to_string(), priority: 0 })
         .collect();
-    let statuses = |key: &str| -> Vec<Value> {
-        pod["status"][key].as_array().cloned().unwrap_or_default()
-    };
+    let statuses = |key: &str| -> Vec<Value> { pod["status"][key].as_array().cloned().unwrap_or_default() };
     let mut rows = Vec::new();
-    for (spec_key, status_key, typ) in [
-        ("initContainers", "initContainerStatuses", "init"),
-        ("containers", "containerStatuses", "main"),
-    ] {
+    for (spec_key, status_key, typ) in
+        [("initContainers", "initContainerStatuses", "init"), ("containers", "containerStatuses", "main")]
+    {
         let st = statuses(status_key);
         for c in pod["spec"][spec_key].as_array().into_iter().flatten() {
             let name = c["name"].as_str().unwrap_or_default().to_string();

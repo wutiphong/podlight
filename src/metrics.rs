@@ -137,9 +137,7 @@ impl Metrics {
 /// Parse a Kubernetes quantity (`250m`, `1.5`, `128Mi`, `2G`, `1e3`) into base units.
 pub fn parse_quantity(q: &str) -> Option<f64> {
     let q = q.trim();
-    let split = q
-        .find(|c: char| c.is_ascii_alphabetic() && c != 'e' && c != 'E')
-        .unwrap_or(q.len());
+    let split = q.find(|c: char| c.is_ascii_alphabetic() && c != 'e' && c != 'E').unwrap_or(q.len());
     let (num, suffix) = q.split_at(split);
     let n: f64 = num.parse().ok()?;
     let mult = match suffix {
@@ -191,11 +189,8 @@ pub async fn fetch(kube: &Kube, scope: &PodScope) -> Result<Snapshot> {
         };
         get(kube, &path).await
     };
-    let (nodes, pods, alloc) = tokio::join!(
-        get(kube, "/apis/metrics.k8s.io/v1beta1/nodes"),
-        pods,
-        get(kube, "/api/v1/nodes"),
-    );
+    let (nodes, pods, alloc) =
+        tokio::join!(get(kube, "/apis/metrics.k8s.io/v1beta1/nodes"), pods, get(kube, "/api/v1/nodes"),);
     let nodes = nodes.map_err(|e| {
         let e = e.to_string();
         if e.contains("404") {
