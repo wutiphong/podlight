@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>podlight</title>
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><img src="/favicon.svg" alt=""><span>podlight</span></div>
+  <label class="pick">Context <select id="ctx" aria-label="Context"></select></label>
+  <label class="pick">Namespace <select id="ns" aria-label="Namespace"></select></label>
+  <span id="ro" class="badge warn" hidden>read-only</span>
+  <span class="spacer"></span>
+  <span id="cluster" class="muted small"></span>
+  <button id="explainBtn" class="ghost" title="How this view gets its data (ctrl-k)">kubectl <kbd>ctrl-k</kbd></button>
+  <button id="helpBtn" class="ghost" title="Help (?)">?</button>
+</header>
+<div class="layout">
+  <nav class="side">
+    <input id="resFilter" type="search" placeholder="Find a resource…" aria-label="Find a resource">
+    <div class="sec">Workloads &amp; config</div>
+    <ul id="fav"></ul>
+    <div class="sec">Tools</div>
+    <ul id="tools"></ul>
+    <div class="sec">All resources <span id="resCount" class="muted"></span></div>
+    <ul id="allres"></ul>
+  </nav>
+  <main>
+    <div class="bar">
+      <h1 id="title">podlight</h1>
+      <span id="count" class="muted"></span>
+      <span class="spacer"></span>
+      <span id="extra" class="extra"></span>
+      <input id="filter" type="search" placeholder="Filter rows  ( / )" aria-label="Filter rows">
+      <label class="chk" title="Show every column the API server offers"><input type="checkbox" id="wide"> wide</label>
+      <label class="chk" title="Refresh every 5 seconds"><input type="checkbox" id="auto" checked> auto</label>
+      <button id="refresh" class="ghost" title="Refresh (r)">↻</button>
+    </div>
+    <div id="summary"></div>
+    <div class="tablewrap"><table id="grid"><thead></thead><tbody></tbody></table></div>
+    <div id="empty" class="muted center"></div>
+  </main>
+  <aside id="drawer" hidden>
+    <div class="dhead">
+      <div class="dtitle"><div id="dkind" class="muted small"></div><h2 id="dname"></h2></div>
+      <span class="spacer"></span>
+      <span id="dactions"></span>
+      <button id="dclose" class="ghost" title="Close (esc)">✕</button>
+    </div>
+    <div class="tabs" id="dtabs"></div>
+    <div id="dbody"></div>
+  </aside>
+</div>
+<div id="toast" role="status"></div>
+<dialog id="modal"></dialog>
+<script src="/app.js"></script>
+</body>
+</html>

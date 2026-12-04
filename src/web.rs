@@ -1,0 +1,737 @@
+//! Local web UI: an HTTP server on 127.0.0.1 that serves a single-page app
+//! (`src/web/`, embedded in the binary) and a JSON API over the same
+//! Kubernetes layer the TUI uses.
+//!
+//! Security: the server binds to loopback only and every request needs the
+//! random token printed with the URL. The token is swapped for an HttpOnly,
+//! SameSite=Strict cookie on the first visit. The Host header must name the
+//! loopback address (against DNS rebinding), and requests that change anything
+//! must come from the page itself (Origin check). `--readonly` refuses every
+//! write, as in the TUI. Writes reach the activity history through
+//! `history::AuditLayer` like any other request.
+
+use std::{collections::HashMap, convert::Infallible, io::Read as _, sync::Arc};
+
+use anyhow::{Context as _, Result, anyhow};
+use axum::{
+    Json, Router,
+    extract::{Query, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{
+        Html, IntoResponse, Redirect, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{get, post},
+};
+use futures::Stream;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::RwLock;
+
+use crate::{
+    cost::{self, Prices},
+    doctor::{self, Weighting},
+    events::{self, EventQuery},
+    explain::{self, Item},
+    history,
+    k8s::{self, Kube, ListQuery, LogSpec, LogTarget, Resource, TableData},
+};
+
+const INDEX: &str = include_str!("web/index.html");
+const APP_JS: &str = include_str!("web/app.js");
+const STYLE: &str = include_str!("web/style.css");
+const FAVICON: &str = include_str!("web/favicon.svg");
+
+/// Port tried first; if it is taken, any free port.
+pub const DEFAULT_PORT: u16 = 7777;
+
+pub struct Options {
+    pub port: u16,
+    pub readonly: bool,
+    pub prices: Prices,
+    pub weight: Weighting,
+    /// Namespace the page opens in; `None` = all namespaces.
+    pub namespace: Option<String>,
+}
+
+/// A running server.
+pub struct Running {
+    /// The URL to open, with the access token.
+    pub url: String,
+    task: tokio::task::AbortHandle,
+}
+
+impl Running {
+    pub fn stop(&self) {
+        self.task.abort();
+    }
+}
+
+struct Conn {
+    kube: Kube,
+    resources: Vec<Resource>,
+    server_version: String,
+}
+
+struct Srv {
+    conn: RwLock<Conn>,
+    token: String,
+    port: u16,
+    readonly: bool,
+    prices: Prices,
+    weight: Weighting,
+    namespace: Option<String>,
+}
+
+type S = State<Arc<Srv>>;
+
+/// Bind to loopback, start serving in the background, and return the URL.
+pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", opts.port)).await {
+        Ok(l) => l,
+        Err(_) if opts.port == DEFAULT_PORT => tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?,
+        Err(e) => return Err(e).with_context(|| format!("binding 127.0.0.1:{}", opts.port)),
+    };
+    let port = listener.local_addr()?.port();
+    let token = new_token()?;
+    let (resources, server_version) = tokio::join!(kube.discover(), kube.server_version());
+    let srv = Arc::new(Srv {
+        conn: RwLock::new(Conn {
+            kube,
+            resources: resources.unwrap_or_else(|_| k8s::builtin_resources()),
+            server_version: server_version.unwrap_or_else(|_| "n/a".into()),
+        }),
+        token: token.clone(),
+        port,
+        readonly: opts.readonly,
+        prices: opts.prices,
+        weight: opts.weight,
+        namespace: opts.namespace,
+    });
+    let app = router(srv);
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(Running { url: format!("http://127.0.0.1:{port}/?token={token}"), task: task.abort_handle() })
+}
+
+fn router(srv: Arc<Srv>) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS) }))
+        .route("/style.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE) }))
+        .route("/favicon.svg", get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], FAVICON) }))
+        .route("/api/info", get(info))
+        .route("/api/context", post(switch_context))
+        .route("/api/resources", get(resources))
+        .route("/api/namespaces", get(namespaces))
+        .route("/api/list", get(list))
+        .route("/api/object", get(object))
+        .route("/api/events", get(events_list))
+        .route("/api/logs", get(logs))
+        .route("/api/doctor", get(doctor_report))
+        .route("/api/cost", get(cost_report))
+        .route("/api/history", get(history_list))
+        .route("/api/explain", get(explain_view))
+        .route("/api/action", post(action))
+        .layer(middleware::from_fn_with_state(srv.clone(), guard))
+        .with_state(srv)
+}
+
+/// 16 random bytes as hex.
+fn new_token() -> Result<String> {
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .context("reading /dev/urandom for the web UI token")?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Compare without stopping at the first difference.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Cookies are shared by every port of a host, so the name carries the port.
+fn cookie_name(port: u16) -> String {
+    format!("podlight_{port}")
+}
+
+fn cookie_ok(headers: &HeaderMap, token: &str, port: u16) -> bool {
+    let name = cookie_name(port);
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .any(|c| c.trim().split_once('=').is_some_and(|(k, v)| k == name && same(v, token)))
+}
+
+/// Hosts the page may be reached as: loopback only, which stops DNS rebinding.
+fn host_ok(host: &str, port: u16) -> bool {
+    host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
+}
+
+/// Pure check of a request's access, apart from the response it leads to.
+#[derive(Debug, PartialEq)]
+enum Access {
+    Allow,
+    /// A valid `?token=` on the page: set the cookie and drop the token from the URL.
+    SetCookie,
+    BadHost,
+    NoToken,
+    BadOrigin,
+}
+
+fn access(method: &Method, path: &str, query: Option<&str>, headers: &HeaderMap, token: &str, port: u16) -> Access {
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
+    if !host_ok(host, port) {
+        return Access::BadHost;
+    }
+    if matches!(path, "/app.js" | "/style.css" | "/favicon.svg") {
+        return Access::Allow;
+    }
+    if path == "/" {
+        let given = query.into_iter().flat_map(|q| q.split('&')).find_map(|kv| kv.strip_prefix("token="));
+        if given.is_some_and(|t| same(t, token)) {
+            return Access::SetCookie;
+        }
+    }
+    if !cookie_ok(headers, token, port) {
+        return Access::NoToken;
+    }
+    if method != Method::GET {
+        // Only the page itself may change things: a request from another site
+        // carries that site's Origin (and, being SameSite=Strict, no cookie).
+        let origin = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok());
+        if origin != Some(format!("http://{host}").as_str()) {
+            return Access::BadOrigin;
+        }
+    }
+    Access::Allow
+}
+
+async fn guard(State(srv): S, req: Request, next: Next) -> Response {
+    let verdict = access(req.method(), req.uri().path(), req.uri().query(), req.headers(), &srv.token, srv.port);
+    let mut resp = match verdict {
+        Access::Allow => next.run(req).await,
+        Access::SetCookie => {
+            let cookie = format!("{}={}; Path=/; HttpOnly; SameSite=Strict", cookie_name(srv.port), srv.token);
+            let mut r = Redirect::to("/").into_response();
+            if let Ok(v) = HeaderValue::from_str(&cookie) {
+                r.headers_mut().insert(header::SET_COOKIE, v);
+            }
+            r
+        }
+        Access::BadHost => (StatusCode::FORBIDDEN, "podlight: unexpected Host header").into_response(),
+        Access::BadOrigin => (StatusCode::FORBIDDEN, "podlight: request from another origin").into_response(),
+        Access::NoToken if req.uri().path().starts_with("/api/") => {
+            (StatusCode::UNAUTHORIZED, Json(json!({"error": "open the URL podlight printed (it carries the token)"})))
+                .into_response()
+        }
+        Access::NoToken => (
+            StatusCode::UNAUTHORIZED,
+            Html("<!doctype html><title>podlight</title><p>Open the URL that podlight printed: it carries the access token.</p>"),
+        )
+            .into_response(),
+    };
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        ),
+    );
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn index() -> Html<&'static str> {
+    Html(INDEX)
+}
+
+/// An error as a JSON response.
+struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}"))
+    }
+}
+
+fn bad(msg: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, msg.into())
+}
+
+type ApiResult = Result<Json<Value>, ApiError>;
+
+/// A resource by its kubectl name (`deployments.apps`), else any name kubectl takes.
+fn find_resource(list: &[Resource], q: &str) -> Option<Resource> {
+    list.iter().find(|r| r.kubectl_name() == q).or_else(|| list.iter().find(|r| r.matches(q))).cloned()
+}
+
+fn resource_json(r: &Resource) -> Value {
+    json!({
+        "name": r.kubectl_name(),
+        "plural": r.plural,
+        "kind": r.kind,
+        "group": r.group,
+        "version": r.version,
+        "namespaced": r.namespaced,
+        "short": r.short_names,
+        "verbs": r.verbs,
+    })
+}
+
+pub fn table_json(t: &TableData) -> Value {
+    json!({
+        "columns": t.columns.iter().map(|c| json!({"name": c.name, "priority": c.priority})).collect::<Vec<_>>(),
+        "rows": t.rows.iter().map(|r| json!({"name": r.name, "namespace": r.namespace, "cells": r.cells})).collect::<Vec<_>>(),
+    })
+}
+
+fn items_json(items: &[Item]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|i| match i {
+            Item::Note(n) => json!({ "note": n }),
+            Item::Cmd(c) => json!({ "cmd": c }),
+        })
+        .collect()
+}
+
+/// `ns` from the page: empty or `all` = every namespace.
+fn ns_param(ns: &Option<String>) -> Option<String> {
+    ns.clone().filter(|n| !n.is_empty() && n != "all")
+}
+
+/// Record that the page read something, as the TUI does when a view opens.
+fn note_read(context: &str, title: &str, items: &[Item]) {
+    let Some(cmd) = items.iter().find_map(|i| if let Item::Cmd(c) = i { Some(c) } else { None }) else { return };
+    let words: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+    let verb = history::classify_command(&words).map(|c| c.1).unwrap_or_else(|| "get".into());
+    history::add(context, history::Kind::Read, &verb, &format!("web: {title}"), cmd, "ok");
+}
+
+async fn info(State(srv): S) -> Json<Value> {
+    let c = srv.conn.read().await;
+    let contexts: Vec<String> = c.kube.contexts().into_iter().map(|c| c.name).collect();
+    let namespace = srv.namespace.clone().unwrap_or_default();
+    Json(json!({
+        "context": c.kube.context,
+        "cluster": c.kube.cluster,
+        "user": c.kube.user,
+        "server_version": c.server_version,
+        "version": env!("CARGO_PKG_VERSION"),
+        "namespace": if namespace.is_empty() { "all".to_string() } else { namespace },
+        "default_namespace": c.kube.default_ns,
+        "readonly": srv.readonly,
+        "contexts": contexts,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ContextBody {
+    name: String,
+}
+
+async fn switch_context(State(srv): S, Json(body): Json<ContextBody>) -> ApiResult {
+    let kube = Kube::connect(Some(body.name.clone())).await?;
+    let (resources, version) = tokio::join!(kube.discover(), kube.server_version());
+    let mut c = srv.conn.write().await;
+    *c = Conn {
+        kube,
+        resources: resources.unwrap_or_else(|_| k8s::builtin_resources()),
+        server_version: version.unwrap_or_else(|_| "n/a".into()),
+    };
+    history::add(&body.name, history::Kind::Command, "web: context", &body.name, "switch context", "ok");
+    Ok(Json(json!({ "context": body.name })))
+}
+
+async fn resources(State(srv): S) -> Json<Value> {
+    let c = srv.conn.read().await;
+    let mut list: Vec<&Resource> = c.resources.iter().filter(|r| r.can("list")).collect();
+    list.sort_by(|a, b| a.plural.cmp(&b.plural).then(a.group.cmp(&b.group)));
+    Json(Value::Array(list.into_iter().map(resource_json).collect()))
+}
+
+async fn namespaces(State(srv): S) -> ApiResult {
+    let c = srv.conn.read().await;
+    let res = find_resource(&c.resources, "namespaces").ok_or_else(|| anyhow!("namespaces not found"))?;
+    let q = ListQuery { resource: res, namespace: None, label_selector: None, field_selector: None };
+    let mut names: Vec<String> = c.kube.list_table(&q).await?.rows.into_iter().map(|r| r.name).collect();
+    names.sort();
+    Ok(Json(json!(names)))
+}
+
+#[derive(Deserialize, Default)]
+struct Target {
+    res: Option<String>,
+    ns: Option<String>,
+    name: Option<String>,
+    label: Option<String>,
+    /// `yaml`, `describe` or `json`.
+    view: Option<String>,
+    container: Option<String>,
+    previous: Option<bool>,
+    all: Option<bool>,
+    since: Option<i64>,
+    warnings: Option<bool>,
+    kind: Option<String>,
+    weight: Option<String>,
+    by_namespace: Option<bool>,
+    /// Refreshes pass this so the history keeps one read per view.
+    quiet: Option<bool>,
+}
+
+impl Target {
+    fn resource(&self, list: &[Resource]) -> Result<Resource, ApiError> {
+        let name = self.res.as_deref().ok_or_else(|| bad("missing res"))?;
+        find_resource(list, name).ok_or_else(|| bad(format!("unknown resource {name:?}")))
+    }
+
+    fn name(&self) -> Result<&str, ApiError> {
+        self.name.as_deref().filter(|n| !n.is_empty()).ok_or_else(|| bad("missing name"))
+    }
+
+    fn list_query(&self, list: &[Resource]) -> Result<ListQuery, ApiError> {
+        let resource = self.resource(list)?;
+        let namespace = ns_param(&self.ns).filter(|_| resource.namespaced);
+        let label_selector = self.label.clone().filter(|l| !l.is_empty());
+        Ok(ListQuery { resource, namespace, label_selector, field_selector: None })
+    }
+
+    fn log_spec(&self, list: &[Resource]) -> Result<LogSpec, ApiError> {
+        let res = self.resource(list)?;
+        let name = self.name()?.to_string();
+        let ns = ns_param(&self.ns).ok_or_else(|| bad("logs need a namespace"))?;
+        let target = if res.kind == "Pod" {
+            LogTarget::Pod { pod: name, container: self.container.clone().filter(|c| !c.is_empty()) }
+        } else if k8s::has_pod_selector(&res.kind) {
+            LogTarget::Workload { res, name }
+        } else {
+            return Err(bad(format!("{} has no logs", res.kind)));
+        };
+        Ok(LogSpec {
+            ns,
+            target,
+            all_containers: self.all.unwrap_or(false),
+            previous: self.previous.unwrap_or(false),
+            since: self.since.filter(|s| *s > 0),
+        })
+    }
+
+    fn event_query(&self) -> EventQuery {
+        let object = match (&self.kind, &self.name) {
+            (Some(k), Some(n)) if !k.is_empty() && !n.is_empty() => Some((k.clone(), n.clone())),
+            _ => None,
+        };
+        EventQuery { namespace: ns_param(&self.ns), warnings_only: self.warnings.unwrap_or(false), object }
+    }
+}
+
+async fn list(State(srv): S, Query(t): Query<Target>) -> ApiResult {
+    let c = srv.conn.read().await;
+    let q = t.list_query(&c.resources)?;
+    let table = c.kube.list_table(&q).await?;
+    if !t.quiet.unwrap_or(false) {
+        let cols: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+        let items = explain::list(&explain::Cmds { context: &c.kube.context }, &q, &cols);
+        note_read(&c.kube.context, &q.resource.plural, &items);
+    }
+    Ok(Json(table_json(&table)))
+}
+
+async fn object(State(srv): S, Query(t): Query<Target>) -> ApiResult {
+    let c = srv.conn.read().await;
+    let res = t.resource(&c.resources)?;
+    let name = t.name()?;
+    let ns = ns_param(&t.ns).filter(|_| res.namespaced);
+    let ns = ns.as_deref();
+    let cmds = explain::Cmds { context: &c.kube.context };
+    let title = format!("{} {}{name}", res.kind, ns.map(|n| format!("{n}/")).unwrap_or_default());
+    let (body, items) = match t.view.as_deref().unwrap_or("yaml") {
+        "yaml" => (json!(c.kube.get_yaml(&res, ns, name).await?), explain::yaml(&cmds, &res, ns, name)),
+        "describe" => (json!(c.kube.describe(&res, ns, name).await?), explain::describe(&cmds, &res, ns, name)),
+        // The page reads fields (a pod's containers) from this; it is not shown as a view.
+        "json" => return Ok(Json(c.kube.get_json(&res, ns, name).await?)),
+        other => return Err(bad(format!("unknown view {other:?}"))),
+    };
+    if !t.quiet.unwrap_or(false) {
+        note_read(&c.kube.context, &title, &items);
+    }
+    Ok(Json(json!({ "text": body })))
+}
+
+async fn events_list(State(srv): S, Query(t): Query<Target>) -> ApiResult {
+    let c = srv.conn.read().await;
+    let q = t.event_query();
+    let table = events::list(&c.kube, &q).await?;
+    if !t.quiet.unwrap_or(false) {
+        let items = explain::events(&explain::Cmds { context: &c.kube.context }, &q);
+        note_read(&c.kube.context, "events", &items);
+    }
+    Ok(Json(table_json(&table)))
+}
+
+/// Stops the log task when the page closes the stream.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Log lines as server-sent events: `lines` carries a JSON array of lines (each
+/// starting with its timestamp), `failed` an error, `end` the end of the stream.
+async fn logs(
+    State(srv): S,
+    Query(t): Query<Target>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let (kube, spec) = {
+        let c = srv.conn.read().await;
+        (c.kube.clone(), t.log_spec(&c.resources)?)
+    };
+    let items = explain::logs(&explain::Cmds { context: &kube.context }, &spec);
+    note_read(&kube.context, &spec.title(), &items);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+    let task = tokio::spawn(async move {
+        let send = |lines: Vec<String>| {
+            let ev = Event::default().event("lines").data(serde_json::to_string(&lines).unwrap_or_default());
+            tx.send(ev).is_ok()
+        };
+        let end = match kube.stream_logs(&spec, send).await {
+            Ok(()) => Event::default().event("end").data(""),
+            Err(e) => Event::default().event("failed").data(format!("{e:#}")),
+        };
+        let _ = tx.send(end);
+    });
+    let guard = AbortOnDrop(task.abort_handle());
+    let stream = futures::stream::unfold((rx, guard), |(mut rx, guard)| async move {
+        rx.recv().await.map(|ev| (Ok(ev), (rx, guard)))
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn doctor_report(State(srv): S, Query(t): Query<Target>) -> ApiResult {
+    let kube = srv.conn.read().await.kube.clone();
+    let ns = ns_param(&t.ns);
+    let mut report = doctor::run(&kube, ns.as_deref()).await;
+    let weight = t.weight.as_deref().and_then(Weighting::parse).unwrap_or(srv.weight);
+    report.weigh(weight);
+    let items = explain::scans(&explain::Cmds { context: &kube.context }, ns.as_deref(), "Doctor");
+    note_read(&kube.context, "doctor", &items);
+    let table = table_json(&report.to_table());
+    Ok(Json(json!({ "report": report, "table": table })))
+}
+
+async fn cost_report(State(srv): S, Query(t): Query<Target>) -> ApiResult {
+    let kube = srv.conn.read().await.kube.clone();
+    let ns = ns_param(&t.ns);
+    let report = cost::run(&kube, ns.as_deref(), srv.prices.clone(), None).await;
+    let items = explain::scans(&explain::Cmds { context: &kube.context }, ns.as_deref(), "Cost");
+    note_read(&kube.context, "cost", &items);
+    let table = table_json(&report.to_table(t.by_namespace.unwrap_or(false)));
+    let money = |v: f64| report.prices.fmt(v);
+    let summary = json!({
+        "nodes": report.cluster.nodes,
+        "capacity": money(report.cluster.capacity_monthly),
+        "requested": money(report.cluster.requested_monthly),
+        "used": report.cluster.used_monthly.map(money),
+        "total": money(report.total.monthly),
+        "basis": report.usage_basis,
+    });
+    Ok(Json(json!({ "summary": summary, "table": table, "skipped": report.skipped })))
+}
+
+async fn history_list(Query(t): Query<Target>) -> Json<Value> {
+    let kind = t.kind.as_deref().and_then(history::Kind::parse);
+    Json(json!({ "table": table_json(&history::table(kind)), "file": history::file() }))
+}
+
+/// ctrl-k on the page: the API request and kubectl command behind a view.
+async fn explain_view(State(srv): S, Query(t): Query<Target>, Query(raw): Query<HashMap<String, String>>) -> ApiResult {
+    let c = srv.conn.read().await;
+    let cmds = explain::Cmds { context: &c.kube.context };
+    let ns = ns_param(&t.ns);
+    let what = raw.get("what").map(String::as_str).unwrap_or("list");
+    let (title, items) = match what {
+        "list" => {
+            let q = t.list_query(&c.resources)?;
+            let mut items = explain::list(&cmds, &q, &[]);
+            if let Some(name) = t.name.as_deref().filter(|n| !n.is_empty()) {
+                items.push(explain::note(""));
+                items.extend(explain::object(&cmds, &q.resource, ns.as_deref(), name));
+            }
+            (q.resource.plural.clone(), items)
+        }
+        "yaml" | "describe" => {
+            let res = t.resource(&c.resources)?;
+            let name = t.name()?;
+            let ns = ns.as_deref().filter(|_| res.namespaced);
+            let items = if what == "yaml" {
+                explain::yaml(&cmds, &res, ns, name)
+            } else {
+                explain::describe(&cmds, &res, ns, name)
+            };
+            (format!("{} {name}", res.kind), items)
+        }
+        "logs" => {
+            let spec = t.log_spec(&c.resources)?;
+            (spec.title(), explain::logs(&cmds, &spec))
+        }
+        "events" => ("events".into(), explain::events(&cmds, &t.event_query())),
+        "doctor" => ("doctor".into(), explain::scans(&cmds, ns.as_deref(), "Doctor")),
+        "cost" => ("cost".into(), explain::scans(&cmds, ns.as_deref(), "Cost")),
+        "history" => (
+            "history".into(),
+            vec![explain::note(format!(
+                "History is podlight's own log: in memory, and in {} (one JSON object per line).",
+                history::file()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "no file (PODLIGHT_HISTORY=off)".into())
+            ))],
+        ),
+        other => return Err(bad(format!("nothing to explain for {other:?}"))),
+    };
+    Ok(Json(json!({ "title": title, "items": items_json(&items) })))
+}
+
+#[derive(Deserialize)]
+struct ActionBody {
+    verb: String,
+    res: String,
+    ns: Option<String>,
+    name: String,
+    replicas: Option<i64>,
+}
+
+/// Kinds a rolling restart applies to.
+fn restartable(kind: &str) -> bool {
+    matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet")
+}
+
+/// Kinds with a `/scale` subresource podlight offers.
+fn scalable(kind: &str) -> bool {
+    matches!(kind, "Deployment" | "StatefulSet" | "ReplicaSet" | "ReplicationController")
+}
+
+async fn action(State(srv): S, Json(b): Json<ActionBody>) -> ApiResult {
+    // Every path that changes the cluster checks this first, as `App::denied` does.
+    if srv.readonly {
+        return Err(ApiError(StatusCode::FORBIDDEN, "read-only mode: changes are disabled (--readonly)".into()));
+    }
+    let c = srv.conn.read().await;
+    let res = find_resource(&c.resources, &b.res).ok_or_else(|| bad(format!("unknown resource {:?}", b.res)))?;
+    let ns = ns_param(&b.ns).filter(|_| res.namespaced);
+    let ns = ns.as_deref();
+    let what = format!("{} {}{}", res.kind, ns.map(|n| format!("{n}/")).unwrap_or_default(), b.name);
+    let done = match b.verb.as_str() {
+        "delete" => {
+            if !res.can("delete") {
+                return Err(bad(format!("{} cannot be deleted", res.kind)));
+            }
+            c.kube.delete(&res, ns, &b.name).await?;
+            format!("Deleted {what}")
+        }
+        "scale" => {
+            let n = b.replicas.filter(|n| *n >= 0).ok_or_else(|| bad("replicas must be 0 or more"))?;
+            if !scalable(&res.kind) {
+                return Err(bad(format!("{} cannot be scaled", res.kind)));
+            }
+            c.kube.scale(&res, ns, &b.name, n).await?;
+            format!("Scaled {what} to {n}")
+        }
+        "restart" => {
+            if !restartable(&res.kind) {
+                return Err(bad(format!("{} cannot be restarted", res.kind)));
+            }
+            c.kube.restart(&res, ns, &b.name).await?;
+            format!("Restarted {what}")
+        }
+        other => return Err(bad(format!("unknown action {other:?}"))),
+    };
+    Ok(Json(json!({ "message": done })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(header::HeaderName::from_static(k), HeaderValue::from_str(v).unwrap());
+        }
+        h
+    }
+
+    fn check(method: Method, path: &str, query: Option<&str>, pairs: &[(&'static str, &str)]) -> Access {
+        access(&method, path, query, &headers(pairs), TOKEN, 7777)
+    }
+
+    #[test]
+    fn tokens() {
+        assert!(same("abc", "abc"));
+        assert!(!same("abc", "abd"));
+        assert!(!same("abc", "abcd"));
+        let t = new_token().unwrap();
+        assert_eq!(t.len(), 32);
+        assert_ne!(t, new_token().unwrap());
+    }
+
+    #[test]
+    fn access_rules() {
+        let host = ("host", "127.0.0.1:7777");
+        let cookie = ("cookie", "other=1; podlight_7777=0123456789abcdef0123456789abcdef");
+        let origin = ("origin", "http://127.0.0.1:7777");
+        // DNS rebinding: any other host name, or another port, is refused.
+        assert_eq!(check(Method::GET, "/api/info", None, &[("host", "evil.test:7777"), cookie]), Access::BadHost);
+        assert_eq!(check(Method::GET, "/", None, &[("host", "127.0.0.1:7778")]), Access::BadHost);
+        // Static files need no token; the page and the API do.
+        assert_eq!(check(Method::GET, "/app.js", None, &[host]), Access::Allow);
+        assert_eq!(check(Method::GET, "/", None, &[host]), Access::NoToken);
+        assert_eq!(check(Method::GET, "/api/info", None, &[host]), Access::NoToken);
+        // The token works on the page only, and is traded for the cookie.
+        let q = Some("token=0123456789abcdef0123456789abcdef");
+        assert_eq!(check(Method::GET, "/", q, &[host]), Access::SetCookie);
+        assert_eq!(check(Method::GET, "/", Some("token=wrong"), &[host]), Access::NoToken);
+        assert_eq!(check(Method::GET, "/api/info", q, &[host]), Access::NoToken);
+        // A cookie for another port's server is not this one's.
+        let other_port = ("cookie", "podlight_7778=0123456789abcdef0123456789abcdef");
+        assert_eq!(check(Method::GET, "/api/info", None, &[host, other_port]), Access::NoToken);
+        assert_eq!(check(Method::GET, "/api/info", None, &[("host", "localhost:7777"), cookie]), Access::Allow);
+        // Writes must come from the page's own origin.
+        assert_eq!(check(Method::POST, "/api/action", None, &[host, cookie]), Access::BadOrigin);
+        let evil = ("origin", "http://evil.test");
+        assert_eq!(check(Method::POST, "/api/action", None, &[host, cookie, evil]), Access::BadOrigin);
+        assert_eq!(check(Method::POST, "/api/action", None, &[host, cookie, origin]), Access::Allow);
+    }
+
+    #[test]
+    fn params() {
+        assert_eq!(ns_param(&None), None);
+        assert_eq!(ns_param(&Some("all".into())), None);
+        assert_eq!(ns_param(&Some(String::new())), None);
+        assert_eq!(ns_param(&Some("default".into())), Some("default".into()));
+        let list = k8s::builtin_resources();
+        assert_eq!(find_resource(&list, "pods").map(|r| r.kind), Some("Pod".into()));
+        assert_eq!(find_resource(&list, "deployments.apps").map(|r| r.kind), Some("Deployment".into()));
+        assert_eq!(find_resource(&list, "deploy").map(|r| r.kind), Some("Deployment".into()));
+        assert!(find_resource(&list, "nope").is_none());
+        assert!(restartable("Deployment") && !restartable("Pod"));
+        assert!(scalable("StatefulSet") && !scalable("DaemonSet"));
+    }
+}

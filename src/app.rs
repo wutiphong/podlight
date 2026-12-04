@@ -109,6 +109,8 @@ pub enum Msg {
         cmd: Vec<String>,
     },
     Metrics(Result<Snapshot, String>),
+    /// `:web` started the web UI server (or failed to).
+    Web(Result<crate::web::Running, String>),
     Bounds {
         id: u64,
         bounds: Bounds,
@@ -839,6 +841,10 @@ pub struct App {
     /// How far the help is scrolled (clamped when drawn).
     pub help_scroll: u16,
     pub config_path: Option<std::path::PathBuf>,
+    /// The web UI server, when `--web` or `:web` started it.
+    pub web: Option<crate::web::Running>,
+    /// Port `:web` asks for (`--port`).
+    pub web_port: u16,
     /// What to ask once an interactive command (an editor) exits successfully.
     after_external: Option<(String, Action)>,
     /// Commands that opened views, oldest first, for `[` `]` `-` and up/down at `:`.
@@ -878,6 +884,8 @@ impl App {
             should_quit: false,
             port_forwards: Vec::new(),
             show_details: true,
+            web: None,
+            web_port: crate::web::DEFAULT_PORT,
             readonly: false,
             details_visible: false,
             details: None,
@@ -1133,7 +1141,7 @@ impl App {
             && let Source::History(kind) = t.source
         {
             let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
-            t.data = history_rows(kind);
+            t.data = history::table(kind);
             t.loaded = true;
             t.select_by_key(key);
             return;
@@ -1428,6 +1436,12 @@ impl App {
             Msg::Discovered(Ok(list)) => self.resources = list,
             Msg::Discovered(Err(e)) => self.flash(Level::Error, format!("Discovery failed: {e}")),
             Msg::Version(v) => self.server_version = v,
+            Msg::Web(Ok(running)) => {
+                let _ = open_url(&running.url);
+                self.flash(Level::Info, format!("Web UI: {} (:web stop to stop it)", running.url));
+                self.web = Some(running);
+            }
+            Msg::Web(Err(e)) => self.flash(Level::Error, format!("Web UI failed to start: {e}")),
             Msg::Table { id, mut result } => {
                 let res = self.views.iter().find_map(|v| match v {
                     View::Table(TableView { id: vid, source: Source::List(q), .. }) if *vid == id => {
@@ -1761,6 +1775,8 @@ impl App {
             cmd("Cluster CPU/MEM charts", "top"),
             cmd("Contexts: list and switch", "ctx"),
             cmd("Port-forwards: list and stop", "pf"),
+            cmd("Web UI: open it in the browser", "web"),
+            cmd("Web UI: stop its server", "web stop"),
             cmd("Help", "help"),
             cmd("Quit", "quit"),
         ]);
@@ -2458,6 +2474,10 @@ impl App {
                 };
                 self.push_table(Source::History(kind));
                 return true;
+            }
+            "web" | "webui" => {
+                self.web_command(arg);
+                return false;
             }
             "kubectl" | "how" => {
                 self.explain();
@@ -4100,6 +4120,38 @@ impl App {
         }
     }
 
+    /// `:web` opens the web UI (starting its server on 127.0.0.1 if needed);
+    /// `:web stop` stops it. The server gets its own connection to the current
+    /// context, and keeps read-only mode.
+    fn web_command(&mut self, arg: Option<&str>) {
+        match (arg, &self.web) {
+            (Some("stop"), Some(w)) => {
+                w.stop();
+                self.web = None;
+                self.flash(Level::Info, "Web UI stopped");
+            }
+            (Some("stop"), None) => self.flash(Level::Warn, "The web UI is not running"),
+            (Some(other), _) => self.flash(Level::Error, format!("Usage: :web [stop] (not {other:?})")),
+            (None, Some(w)) => {
+                let url = w.url.clone();
+                let _ = open_url(&url);
+                self.flash(Level::Info, format!("Web UI: {url}"));
+            }
+            (None, None) => {
+                let opts = crate::web::Options {
+                    port: self.web_port,
+                    readonly: self.readonly,
+                    prices: self.prices.clone(),
+                    weight: self.doctor_weight,
+                    namespace: self.namespace.clone(),
+                };
+                let kube = self.kube.clone();
+                self.flash(Level::Info, "Starting the web UI…");
+                self.spawn(async move { Msg::Web(crate::web::start(kube, opts).await.map_err(|e| format!("{e:#}"))) });
+            }
+        }
+    }
+
     /// In read-only mode, refuse (with a message) anything that changes the cluster
     /// or runs commands in it. Every such path calls this first.
     fn denied(&mut self) -> bool {
@@ -4179,7 +4231,7 @@ fn dump_file(title: &str, ext: &str, body: &str, private: bool) -> std::io::Resu
 }
 
 /// Open a URL in the default browser.
-fn open_url(url: &str) -> std::io::Result<()> {
+pub fn open_url(url: &str) -> std::io::Result<()> {
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else if cfg!(windows) {
@@ -4257,31 +4309,6 @@ fn toggle_sort(t: &mut TableView, key: SortKey) {
 }
 
 /// Rows of the history view, newest first.
-fn history_rows(kind: Option<history::Kind>) -> TableData {
-    let columns = ["TIME", "TYPE", "VERB", "TARGET", "RESULT", "CONTEXT", "DETAIL"]
-        .iter()
-        .map(|n| Column { name: n.to_string(), priority: if *n == "DETAIL" { 1 } else { 0 } })
-        .collect();
-    let rows = history::entries(kind)
-        .into_iter()
-        .enumerate()
-        .map(|(i, e)| Row {
-            name: format!("{}#{i}", e.at.timestamp_nanos_opt().unwrap_or_default()),
-            cells: vec![
-                history::local_time(e.at),
-                e.kind.name().into(),
-                e.verb,
-                e.target,
-                e.result,
-                e.context,
-                e.detail,
-            ],
-            ..Default::default()
-        })
-        .collect();
-    TableData { columns, rows }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

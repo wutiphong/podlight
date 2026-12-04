@@ -19,6 +19,7 @@ mod rbac;
 mod relations;
 mod ui;
 mod vulns;
+mod web;
 
 use std::{io::stdout, time::Duration};
 
@@ -42,6 +43,7 @@ USAGE:
     podlight [OPTIONS]          open the terminal UI
     podlight doctor [OPTIONS]   scan for problems, print a report, and exit
     podlight cost [OPTIONS]     print a monthly cost estimate, and exit
+    podlight web [OPTIONS]      serve the web UI on 127.0.0.1 (no terminal UI)
 
 OPTIONS:
     --context <name>       kubeconfig context to use
@@ -61,11 +63,17 @@ OPTIONS:
     --cpu-price <n>        cost per vCPU-hour (default 0.031611, or PODLIGHT_CPU_PRICE)
     --mem-price <n>        cost per GiB-hour (default 0.004237, or PODLIGHT_MEM_PRICE)
     --currency <s>         currency symbol (default $, or PODLIGHT_CURRENCY)
+    --web                  also serve the web UI while the terminal UI runs
+    --port <n>             web UI port on 127.0.0.1 (default 7777, or any free one)
+    --no-open              web UI: print its URL instead of opening a browser
     -h, --help             show this help
     -V, --version          print the version
 
 doctor exits with status 1 when it finds errors, and 2 when it could not list
 anything (no access, or the API server is unreachable), so it can gate CI.
+
+The web UI listens on 127.0.0.1 only and needs the token in the URL it prints.
+In the terminal UI, :web starts it and :web stop stops it.
 ";
 
 struct Args {
@@ -82,6 +90,12 @@ struct Args {
     config: Option<std::path::PathBuf>,
     json: bool,
     prices: cost::Prices,
+    /// `podlight web`: serve the web UI without the TUI.
+    web: bool,
+    /// `--web`: serve the web UI alongside the TUI.
+    with_web: bool,
+    port: Option<u16>,
+    no_open: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -99,14 +113,19 @@ fn parse_args() -> Result<Args> {
         config: None,
         json: false,
         prices: cost::Prices::from_env(),
+        web: false,
+        with_web: false,
+        port: None,
+        no_open: false,
     };
     let mut it = std::env::args().skip(1).peekable();
     match it.peek().map(String::as_str) {
         Some("doctor") => a.doctor = true,
         Some("cost") => a.cost = true,
+        Some("web") => a.web = true,
         _ => {}
     }
-    if a.doctor || a.cost {
+    if a.doctor || a.cost || a.web {
         it.next();
     }
     let price = |name: &str, v: String| -> Result<f64> {
@@ -142,6 +161,12 @@ fn parse_args() -> Result<Args> {
                 )
             }
             "--readonly" | "--read-only" => a.readonly = true,
+            "--web" => a.with_web = true,
+            "--no-open" => a.no_open = true,
+            "--port" => {
+                let v = val("--port")?;
+                a.port = Some(v.parse().map_err(|_| anyhow::anyhow!("--port takes a port number, not {v:?}"))?);
+            }
             "--config" => a.config = Some(val("--config")?.into()),
             "--cpu-price" => a.prices.cpu_hour = price("--cpu-price", val("--cpu-price")?)?,
             "--mem-price" => a.prices.mem_gib_hour = price("--mem-price", val("--mem-price")?)?,
@@ -217,15 +242,35 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let config_path = args.config.or_else(config::path);
+    let config = config::Config::load(config_path.clone());
+    let web_opts = |config: &Result<config::Config>| web::Options {
+        port: args.port.unwrap_or(web::DEFAULT_PORT),
+        readonly: args.readonly,
+        prices: args.prices.clone(),
+        weight: args.weight.unwrap_or(config.as_ref().map(|c| c.doctor.weight).unwrap_or_default()),
+        namespace: namespace.clone(),
+    };
+    if args.web {
+        let running = web::start(kube, web_opts(&config)).await?;
+        println!("podlight web UI: {}", running.url);
+        println!("Listening on 127.0.0.1 only. Press ctrl-c to stop.");
+        if !args.no_open {
+            let _ = app::open_url(&running.url);
+        }
+        tokio::signal::ctrl_c().await?;
+        running.stop();
+        return Ok(());
+    }
+
     // While a child (shell, attach, debug) owns the terminal, ctrl-c sends SIGINT
     // to the whole foreground process group, podlight included. Handling the
     // signal keeps podlight alive; in the TUI, ctrl-c arrives as a key instead.
     #[cfg(unix)]
     let _sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
-    // Load the config (and its skin) before the first frame is drawn.
-    let config_path = args.config.or_else(config::path);
-    let config = config::Config::load(config_path.clone());
+    // The config (and its skin) was loaded above, before the first frame is drawn.
+    let web = if args.with_web { Some(web::start(kube.clone(), web_opts(&config)).await) } else { None };
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(kube, tx, namespace, &args.command);
@@ -237,6 +282,18 @@ async fn main() -> Result<()> {
     app.doctor_weight = args.weight.unwrap_or(app.config.doctor.weight);
     app.prices = args.prices;
     app.readonly = args.readonly;
+    app.web_port = args.port.unwrap_or(web::DEFAULT_PORT);
+    match web {
+        Some(Ok(running)) => {
+            if !args.no_open {
+                let _ = app::open_url(&running.url);
+            }
+            app.flash(Level::Info, format!("Web UI: {}", running.url));
+            app.web = Some(running);
+        }
+        Some(Err(e)) => app.flash(Level::Error, format!("Web UI failed to start: {e:#}")),
+        None => {}
+    }
 
     let mut terminal = ratatui::init();
     let res = run(&mut terminal, &mut app, &mut rx).await;

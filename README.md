@@ -14,6 +14,8 @@ Or build from source with `cargo install --git https://github.com/wutiphong/podl
 cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c RESOURCE] [--readonly]
 ```
 
+`podlight web` serves the same cluster as a web page on 127.0.0.1 (see [Web UI](#features)), and `--web` serves it alongside the terminal UI.
+
 `--readonly` (or `PODLIGHT_READONLY=1`) is for browsing a cluster you must not touch. It refuses deletes, edits, scaling, restarts, rollbacks, node cordon, drain and shell, CronJob trigger and suspend, Helm rollback and uninstall, and shell, attach and debug. Port-forwarding and reading (logs, YAML, decoded secrets) still work. The footer shows a red READ-ONLY badge.
 
 It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most actions talk to the API server directly. `kubectl` on `PATH` is needed only for edit, shell, attach, debug, copy, and apply/diff of local manifests.
@@ -149,6 +151,23 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - **command**: the `:` commands you typed.
 - The history is appended to `~/.local/state/podlight/history.jsonl` (or under `$XDG_STATE_HOME`), readable only by you. Set `PODLIGHT_HISTORY` to another path, or to `off` to keep it in memory only. Write entries record the request path, not the body sent.
 
+**Web UI**
+- The same cluster in a browser: `podlight web` serves it on its own, `podlight --web` serves it while the terminal UI runs, and `:web` starts it from the terminal UI (`:web stop` stops it). It opens your browser unless you pass `--no-open`.
+- It serves `http://127.0.0.1:7777` (another free port if 7777 is taken, or `--port N`).
+- What the page covers so far:
+  - A sidebar with workload kinds, tools and every resource the cluster serves (CRDs included). Pick a context and namespace at the top.
+  - Sortable, filterable tables with live refresh. Click a row for its YAML, describe, events and logs. Logs stream and merge several pods by time, with container, since, previous, timestamps and filter options.
+  - Restart, scale and delete, each confirmed first.
+  - Events, doctor (grade, score, findings that open their object), cost (per workload or namespace) and history.
+  - `ctrl-k` shows the kubectl command behind the view, as in the terminal.
+  - The rest of the terminal UI's features are planned (see [ROADMAP.md](ROADMAP.md)).
+- Security:
+  - It listens on 127.0.0.1 only, and every request needs the random token in the URL podlight prints. The page trades the token for an HttpOnly, SameSite=Strict cookie.
+  - Other host names are refused (against DNS rebinding), and changes must come from the page's own origin.
+  - `--readonly` refuses changes here too, and the page hides the action buttons.
+- Reads from the page go to the history tagged `web:`. Writes are recorded like any other.
+- The web UI keeps its own connection: switching context on the page does not switch the terminal UI.
+
 **Reports** (also available as CLI subcommands)
 - **Doctor** scans for problems and risky configuration and grades the cluster from A to F: `:doctor [ns|all]`, or `podlight doctor`. See [Doctor](#doctor).
 - **Cost** estimates what each workload or namespace costs per month and how much of it is requested but idle: `:cost [ns|all]`, or `podlight cost`. See [Cost](#cost).
@@ -161,6 +180,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | --- | --- |
 | `ctrl-p` | action menu and command palette (type to search, enter runs) |
 | `ctrl-k` | how this view gets its data, as kubectl commands |
+| `:web` / `:web stop` | open the web UI in the browser (starting its server) / stop it |
 | `:pods`, `:deploy kube-system`, `:svc all` | open a resource (with an optional namespace) |
 | `:overview [ns]` | home screen (`D` full doctor report, `$` full cost report, Enter describes a problem) |
 | `:ctx` / `:ctx NAME` | list or switch contexts |
@@ -350,6 +370,7 @@ What is done, what is planned and known limitations: [ROADMAP.md](ROADMAP.md).
 - `src/helm.rs`: reads Helm releases from their storage Secrets, runs `helm` for rollback and uninstall
 - `src/doctor.rs`: health checks, scoring, and the text report
 - `src/main.rs`: arguments, event loop, and suspending the terminal for shell and edit
+- `src/web.rs`: the web UI server (127.0.0.1, token, JSON API, log streaming); `src/web/`: the page it embeds
 
 ## License
 

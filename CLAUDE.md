@@ -22,7 +22,7 @@ cargo test --locked
 
 ## Architecture
 
-**Event loop (`main.rs`).** Arguments are parsed by hand into `Args` (no clap). `doctor` and `cost` print a report and exit. Otherwise `run()` uses `tokio::select!` over three sources: terminal key events go to `App::on_key`, `Msg`s from background tasks go to `App::on_msg`, and a 2s tick goes to `App::tick`. It redraws through `ui::draw` on every iteration. Interactive child processes (kubectl edit, exec, attach, debug, `$EDITOR`, plugins) work like this: code sets `app.external = Some(argv)`, the loop drops the `EventStream` so it doesn't steal keystrokes, restores the terminal, runs the child, re-enters the TUI, and then calls `app.external_done(ok)`.
+**Event loop (`main.rs`).** Arguments are parsed by hand into `Args` (no clap). `doctor` and `cost` print a report and exit, and `web` serves the web UI until ctrl-c. Otherwise `run()` uses `tokio::select!` over three sources: terminal key events go to `App::on_key`, `Msg`s from background tasks go to `App::on_msg`, and a 2s tick goes to `App::tick`. It redraws through `ui::draw` on every iteration. Interactive child processes (kubectl edit, exec, attach, debug, `$EDITOR`, plugins) work like this: code sets `app.external = Some(argv)`, the loop drops the `EventStream` so it doesn't steal keystrokes, restores the terminal, runs the child, re-enters the TUI, and then calls `app.external_done(ok)`.
 
 **State (`app.rs`, the largest file).** `App` holds everything: the kube client, discovered resources, a **view stack** `views: Vec<View>` (Table, Text, Metrics, Overview, Pulses, Help), the current `Mode` (prompt, confirm, palette, and so on), the flash message and port-forwards. New views are pushed on top and `esc` pops them; the overview is the bottom of the stack.
 - Async work goes through `App::spawn(fut)`, which runs a future returning a `Msg` and sends it over the mpsc channel. Results carry the `id` of the view that asked for them (`next_id`), and `on_msg` uses that id to find the view. A result for a view that has since been popped is dropped.
@@ -44,6 +44,7 @@ cargo test --locked
 - `config`: the YAML config file with aliases, hotkeys, plugins, skin and columns.
 - `explain`: the `ctrl-k` "kubectl equivalent" for each view.
 - `history`: a JSON-lines activity log.
+- `web`: the web UI. An axum server on 127.0.0.1, behind a token, Host and Origin guard. It serves a JSON API over the same `k8s` and feature modules, and the plain HTML/JS/CSS page in `src/web/` (embedded with `include_str!`, so there is no build step). It has its own `Kube` connection; `--readonly` refuses `/api/action`.
 
 ## Conventions when adding a feature
 
@@ -52,6 +53,7 @@ cargo test --locked
   - an entry in the `ctrl-p` palette (`palette_items`)
   - a line in `draw_help` in `ui.rs`
   - the README Features/Keys sections
+  - in the web UI, once the view is ported (`src/web.rs` endpoint, `src/web/app.js`), the same `explain` entry and the read-only check
 - Hotkeys and plugin keys from the user config take precedence over built-in keys, so check for key collisions in `on_key`.
 - `ROADMAP.md` must be updated in the same change as a finished feature: move the item into the Done table with its commit hash. Fixed known limitations are ticked with their commit.
 - Commits use Conventional Commits with a scope, e.g. `feat(doctor): ...`, `fix(keys)!: ...`, `docs(roadmap): ...`.

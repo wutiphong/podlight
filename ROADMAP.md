@@ -59,6 +59,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Manifests | Browse local manifests (view, diff, apply, edit), create from templates | `:dir` `:new` | `45f135c` |
 | Security | Image vulnerability scan with trivy or grype, per-image severity counts and findings | `V` | `f5a7bf2` |
 | Metrics | Prometheus history charts (CPU, memory, network) over a chosen range, auto-detected or PODLIGHT_PROMETHEUS_URL | `H` | `19c19e2` |
+| Web | Web UI, phase 1: local server (127.0.0.1, token), any resource with YAML/describe/events/logs, restart/scale/delete, events, doctor, cost, history, kubectl explain | `podlight web` `--web` `:web` | "feat(web): serve a local web UI" |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -66,6 +67,22 @@ All features below are tested on a kind cluster and pushed to `main`.
 Items come from comparing podlight with other Kubernetes tools, most worthwhile first.
 
 Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15–21 (see the table above). New ideas go in a table here.
+
+### Web UI: the rest of the terminal UI
+
+Phase 1 is done (see the table above). Each later phase brings a group of terminal UI features to the page, with its `explain` entry and the read-only check.
+
+| # | Feature | Priority | Status |
+|---|---|---|---|
+| 30 | Overview home page and pulses dashboard | P1 | todo |
+| 31 | Shell, attach and debug in the browser (exec over WebSocket, an xterm.js-like terminal) | P1 | todo |
+| 32 | Port-forwards: start, list, stop, open in the browser, benchmark | P1 | todo |
+| 33 | Helm releases: history, values, manifest, rollback, uninstall | P2 | todo |
+| 34 | Relations: owner, used-by, xray tree | P2 | todo |
+| 35 | Remaining actions: edit YAML in the page, rollback, set image, resize, cordon/drain, CronJob trigger/suspend, force finalize, ServiceAccount kubeconfig, decode secrets, copy files | P2 | todo |
+| 36 | Metrics: live CPU/MEM columns, cluster charts, Prometheus history charts | P2 | todo |
+| 37 | RBAC views and who-can, image vulnerability scan, local manifests and templates | P3 | todo |
+| 38 | Config file in the page: aliases, plugins, skin colours, custom columns | P3 | todo |
 
 ### Release: public repo and Homebrew
 
@@ -91,6 +108,8 @@ Planned, not started. The release workflow (`release.yml`) and `packaging/homebr
 - [x] `r` means two things: restart on workloads, drain on nodes. Fixed: drain moved to `n`; `r` on a node only points there (`4c626ff`)
 - [x] Describe still calls `kubectl`, so kubectl must be installed. Fixed: a built-in describe is used when kubectl is not installed (`PODLIGHT_DESCRIBE` picks either) (`d9fba7f`)
 - [ ] Helm rollback / uninstall call the `helm` CLI and have only been tested against a stub, not real helm.
+- [ ] Web UI: `:web stop` stops new connections, but a log stream already open keeps going until its page closes it.
+- [ ] Web UI: doctor and cost run a fresh scan on each load; cost uses one metrics sample, not the averaged history the terminal UI keeps.
 - [x] Helm: the release list trusted the name and namespace inside the release payload, which anyone able to create a Secret controls, passed the name to `helm` where it could be read as a flag, and gunzipped it with no size limit. Fixed: identity comes from the storage Secret, `--` precedes positional arguments, and decoding stops at 32 MiB (`8ff7a8a`)
 - [x] API paths did not escape object names, so deleting a Role named `ns-admin?` deleted `ns-admin`. Fixed: names and namespaces are percent-encoded (`b6dd856`)
 - [x] A confirm or input prompt opened during a context switch ran against the new cluster once the switch landed. Fixed: the switch cancels it, and late prompts from tasks of the old connection are dropped (`58fc171`)

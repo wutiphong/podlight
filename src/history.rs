@@ -20,6 +20,8 @@ use std::{
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::k8s::{Column, Row, TableData};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -304,6 +306,24 @@ where
             res
         })
     }
+}
+
+/// The history as a table, newest first.
+pub fn table(kind: Option<Kind>) -> TableData {
+    let columns = ["TIME", "TYPE", "VERB", "TARGET", "RESULT", "CONTEXT", "DETAIL"]
+        .iter()
+        .map(|n| Column { name: n.to_string(), priority: if *n == "DETAIL" { 1 } else { 0 } })
+        .collect();
+    let rows = entries(kind)
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| Row {
+            name: format!("{}#{i}", e.at.timestamp_nanos_opt().unwrap_or_default()),
+            cells: vec![local_time(e.at), e.kind.name().into(), e.verb, e.target, e.result, e.context, e.detail],
+            ..Default::default()
+        })
+        .collect();
+    TableData { columns, rows }
 }
 
 #[cfg(test)]

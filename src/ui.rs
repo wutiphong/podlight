@@ -561,6 +561,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("ctrl-p", "action menu: what you can do here, and every command (type to search)"),
                 ("ctrl-k, :kubectl", "how this view gets its data: the API call and kubectl command"),
                 (":history [kind]", "what podlight read, wrote and ran (kind: read, write, command)"),
+                (":web [stop]", "open the web UI in the browser (127.0.0.1, token in the URL) / stop it"),
                 (":q, ctrl-c", "quit"),
                 ("/", "filter rows / search text"),
                 ("/!x  /-f x", "rows without x / fuzzy match on name"),
