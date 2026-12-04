@@ -64,7 +64,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Web | Web UI, phase 3: Helm releases (history, values, manifest, rollback, uninstall) and relations (owner, used-by, xray) | Helm releases, Relations tab | `a38b54f` |
 | Web | Web UI, phase 4: edit YAML in the page, rollout undo, set image, resources, cordon/uncordon/drain, CronJob trigger/suspend/resume, force finalize, ServiceAccount kubeconfig, decoded secrets, file download/upload; confirms show the kubectl command | More…, Edit, Decoded, Files tabs | `644671a` |
 | Web | Web UI, phase 5: live CPU/MEM columns on pods and nodes, Metrics tab charts with requests/limits, cluster charts, Prometheus history charts | Metrics, History tabs, Cluster metrics | `e0e3fdb` |
-| Web | Web UI, phase 6: RBAC rules, subjects, policies and who-can; image vulnerability scans; local manifests (browse, diff, apply) and templates | Rules/Subjects/Policies, Vulns tabs, Who can, Manifests | `TBD` |
+| Web | Web UI, phase 6: RBAC rules, subjects, policies and who-can; image vulnerability scans; local manifests (browse, diff, apply) and templates | Rules/Subjects/Policies, Vulns tabs, Who can, Manifests | `6f4bcb6` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
