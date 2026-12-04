@@ -2898,7 +2898,7 @@ impl App {
                     KeyCode::Char('v') => self.open_helm_text(ns, name, revision, false),
                     KeyCode::Char('m') => self.open_helm_text(ns, name, revision, true),
                     KeyCode::Char('r') if revision > 1 => self.confirm(
-                        format!("Roll back release {name} to revision {}?", revision - 1),
+                        format!("Roll back release {name} in {ns} to revision {}?", revision - 1),
                         Action::HelmRollback { ns, name, revision: revision - 1 },
                     ),
                     KeyCode::Char('r') => self.flash(Level::Warn, format!("{name} has no earlier revision")),
@@ -3029,7 +3029,7 @@ impl App {
                     KeyCode::Enter | KeyCode::Char('v') => self.open_helm_text(ns, name, revision, false),
                     KeyCode::Char('m') => self.open_helm_text(ns, name, revision, true),
                     KeyCode::Char('r') => self.confirm(
-                        format!("Roll back release {name} to revision {revision}?"),
+                        format!("Roll back release {name} in {ns} to revision {revision}?"),
                         Action::HelmRollback { ns, name, revision },
                     ),
                     _ => {}
@@ -3960,7 +3960,8 @@ impl App {
                 let k = self.kube.clone();
                 self.flash(Level::Info, format!("Rolling back {name} to revision {revision}..."));
                 self.spawn(async move {
-                    let args = ["rollback", &name, &revision.to_string(), "-n", &ns].map(String::from);
+                    // `--` ends the flags, so no name can be read as one.
+                    let args = ["rollback", "-n", &ns, "--", &name, &revision.to_string()].map(String::from);
                     match helm::cli(&k, &args).await {
                         Ok(_) => Msg::Flash(Level::Info, format!("Rolled back {name} to revision {revision}")),
                         Err(e) => Msg::Flash(Level::Error, format!("helm rollback: {e}")),
@@ -4003,7 +4004,7 @@ impl App {
                 let k = self.kube.clone();
                 self.flash(Level::Info, format!("Uninstalling {name}..."));
                 self.spawn(async move {
-                    match helm::cli(&k, &["uninstall", &name, "-n", &ns].map(String::from)).await {
+                    match helm::cli(&k, &["uninstall", "-n", &ns, "--", &name].map(String::from)).await {
                         Ok(_) => Msg::Flash(Level::Info, format!("Uninstalled {name}")),
                         Err(e) => Msg::Flash(Level::Error, format!("helm uninstall: {e}")),
                     }

@@ -63,13 +63,25 @@ impl Release {
     }
 }
 
+/// The most a release may decompress to. Secrets hold at most 1 MiB, but gzip
+/// can expand that a thousandfold, and anyone who can create a Secret can
+/// label it `owner=helm`.
+const MAX_RELEASE_BYTES: u64 = 32 << 20;
+
 /// Decode the `release` field of a Helm storage Secret: base64, then
 /// (usually) gzip, then JSON.
 pub fn decode(data: &[u8]) -> Result<Value> {
+    decode_limited(data, MAX_RELEASE_BYTES)
+}
+
+fn decode_limited(data: &[u8], limit: u64) -> Result<Value> {
     let raw = base64::engine::general_purpose::STANDARD.decode(data).context("release is not base64")?;
     let json = if raw.starts_with(&[0x1f, 0x8b]) {
         let mut out = Vec::new();
-        GzDecoder::new(raw.as_slice()).read_to_end(&mut out).context("release is not valid gzip")?;
+        GzDecoder::new(raw.as_slice()).take(limit + 1).read_to_end(&mut out).context("release is not valid gzip")?;
+        if out.len() as u64 > limit {
+            return Err(anyhow!("release decompresses to more than {} MiB", limit >> 20));
+        }
         out
     } else {
         raw
@@ -77,14 +89,39 @@ pub fn decode(data: &[u8]) -> Result<Value> {
     Ok(serde_json::from_slice(&json)?)
 }
 
+/// A name Helm itself would accept for a release (DNS-1123 label, at most 53
+/// characters). Anything else did not come from Helm, and must not reach the
+/// `helm` command line, where a leading `-` would be read as a flag.
+pub fn valid_release_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 53
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || *c == b'.')
+        && b[0].is_ascii_alphanumeric()
+        && b[b.len() - 1].is_ascii_alphanumeric()
+}
+
 /// Helm stores revision N of release R in Secret `sh.helm.release.v1.R.vN`.
 fn secret_name(name: &str, revision: i64) -> String {
     format!("sh.helm.release.v1.{name}.v{revision}")
 }
 
+/// The release a storage Secret holds. Its name and namespace come from the
+/// Secret itself (its `name` label and its namespace), not from the payload:
+/// whoever can create a Secret controls the payload, and could otherwise make
+/// a release appear in, and be rolled back or uninstalled from, another
+/// namespace.
 fn release_of(secret: &Secret) -> Option<Release> {
+    let name = secret.metadata.labels.as_ref()?.get("name")?;
+    let namespace = secret.metadata.namespace.as_ref()?;
+    if !valid_release_name(name) {
+        return None;
+    }
     let data = secret.data.as_ref()?.get("release")?;
-    decode(&data.0).ok().map(|v| Release::from_json(&v))
+    let mut r = Release::from_json(&decode(&data.0).ok()?);
+    r.name = name.clone();
+    r.namespace = namespace.clone();
+    Some(r)
 }
 
 /// Every stored revision, optionally of one release.
@@ -95,6 +132,9 @@ pub async fn revisions(kube: &Kube, ns: Option<&str>, name: Option<&str>) -> Res
     };
     let mut labels = "owner=helm".to_string();
     if let Some(n) = name {
+        if !valid_release_name(n) {
+            return Err(anyhow!("{n:?} is not a valid release name"));
+        }
         labels.push_str(&format!(",name={n}"));
     }
     let list = api.list(&ListParams::default().labels(&labels)).await?;
@@ -216,6 +256,45 @@ mod tests {
         assert_eq!((r.chart.as_str(), r.chart_version.as_str(), r.app_version.as_str()), ("nginx", "1.2.3", "1.27"));
         assert_eq!(r.values_yaml(), "replicaCount: 2\n");
         assert_eq!(secret_name("web", 3), "sh.helm.release.v1.web.v3");
+    }
+
+    #[test]
+    fn refuses_decompression_bombs() {
+        let v = serde_json::json!({ "manifest": "x".repeat(4096) });
+        assert!(decode_limited(&encode(&v), 1 << 20).is_ok());
+        let err = decode_limited(&encode(&v), 1024).unwrap_err();
+        assert!(err.to_string().contains("decompresses to more than"), "{err}");
+    }
+
+    #[test]
+    fn release_identity_comes_from_the_secret() {
+        use std::collections::BTreeMap;
+
+        use k8s_openapi::ByteString;
+
+        let secret = |label: &str, payload: &Value| Secret {
+            metadata: kube::api::ObjectMeta {
+                namespace: Some("tenant".into()),
+                labels: Some(BTreeMap::from([("name".to_string(), label.to_string())])),
+                ..Default::default()
+            },
+            data: Some(BTreeMap::from([("release".to_string(), ByteString(encode(payload)))])),
+            ..Default::default()
+        };
+        let forged =
+            serde_json::json!({ "name": "--kube-apiserver=http://evil", "namespace": "production", "version": 9 });
+        let r = release_of(&secret("web", &forged)).unwrap();
+        assert_eq!((r.name.as_str(), r.namespace.as_str(), r.revision), ("web", "tenant", 9));
+        assert!(release_of(&secret("--kube-apiserver=http://evil", &forged)).is_none());
+    }
+
+    #[test]
+    fn validates_release_names() {
+        assert!(valid_release_name("web"));
+        assert!(valid_release_name("my-app.v2"));
+        for bad in ["", "-x", "--kube-apiserver=http://evil", "Web", "a b", "x-", &"a".repeat(54)] {
+            assert!(!valid_release_name(bad), "{bad:?}");
+        }
     }
 
     #[test]
