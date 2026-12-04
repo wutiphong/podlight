@@ -1,0 +1,56 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+podlight is a terminal UI for Kubernetes in Rust (edition 2024, ratatui + crossterm + kube-rs on tokio). It is a single binary crate with no lib target and no workspace.
+
+## Commands
+
+CI (`.github/workflows/ci.yml`) runs these three, and all must pass:
+
+```sh
+cargo fmt --all --check                               # rustfmt.toml: max_width 120, use_small_heuristics Max
+cargo clippy --locked --all-targets -- -D warnings    # any warning fails CI
+cargo test --locked
+```
+
+- Run one test: `cargo test <substring>`, e.g. `cargo test doctor::tests::` or `cargo test weighting`. Tests are unit tests in `#[cfg(test)]` modules inside each `src/*.rs`, and none of them need a cluster.
+- Run the TUI: `cargo run --release -- [--context NAME] [-n NS | -A] [-c RESOURCE] [--readonly]`
+- Headless subcommands: `cargo run -- doctor [-o json]` (exits 1 when it finds errors) and `cargo run -- cost [--sample 5m] [--by-namespace]`.
+- Features are checked by hand against a kind cluster. There is no automated end-to-end harness.
+
+## Architecture
+
+**Event loop (`main.rs`).** Arguments are parsed by hand into `Args` (no clap). `doctor` and `cost` print a report and exit. Otherwise `run()` uses `tokio::select!` over three sources: terminal key events go to `App::on_key`, `Msg`s from background tasks go to `App::on_msg`, and a 2s tick goes to `App::tick`. It redraws through `ui::draw` on every iteration. Interactive child processes (kubectl edit, exec, attach, debug, `$EDITOR`, plugins) work like this: code sets `app.external = Some(argv)`, the loop drops the `EventStream` so it doesn't steal keystrokes, restores the terminal, runs the child, re-enters the TUI, and then calls `app.external_done(ok)`.
+
+**State (`app.rs`, the largest file).** `App` holds everything: the kube client, discovered resources, a **view stack** `views: Vec<View>` (Table, Text, Metrics, Overview, Pulses, Help), the current `Mode` (prompt, confirm, palette, and so on), the flash message and port-forwards. New views are pushed on top and `esc` pops them; the overview is the bottom of the stack.
+- Async work goes through `App::spawn(fut)`, which runs a future returning a `Msg` and sends it over the mpsc channel. Results carry the `id` of the view that asked for them (`next_id`), and `on_msg` uses that id to find the view. A result for a view that has since been popped is dropped.
+- Things that change the cluster are `Action` variants. When one needs confirmation, it goes through a confirm `Mode` before it runs.
+- **Read-only mode.** Every path that changes the cluster or runs a command in it must call `self.denied()` first. Any new mutating action needs this guard, and the README's `--readonly` list needs to say what it refuses.
+
+**Kubernetes access (`k8s.rs`).**
+- List views request the API server's `Table` representation (`Accept: application/json;as=Table;...`), so every kind, including CRDs found through discovery, gets kubectl's columns without per-kind code. Add per-kind logic only when the generic path cannot do the job.
+- The client is built with a tower layer, `history::AuditLayer`, that records every request that is not a GET. Writes therefore appear in history whichever code path sent them, so don't add separate logging for them.
+- `kubectl` is needed only for edit, shell, attach, debug, copy, and apply/diff of local manifests. `helm` is needed only for rollback and uninstall. Everything else talks to the API directly: Helm releases are decoded from their storage Secrets (`helm.rs`), and when kubectl is missing, describe uses a built-in version (`describe.rs`, `PODLIGHT_DESCRIBE` picks which).
+
+**Rendering (`ui.rs`).** This is pure drawing from `&App`/`&mut App`. Help is an overlay drawn on top of the view beneath it. `draw_help` holds the hand-written list of every command and key.
+
+**Feature modules.** Each one computes its data and usually renders its own text report, and `app.rs` wires it in:
+- `doctor` and `cost`: these are shared by the TUI and the CLI subcommands. Both produce a serde report with a `render_text`.
+- `metrics`: metrics-server polling and the averaged history.
+- `prom`: Prometheus charts.
+- `pulses`, `relations`, `rbac`, `events`, `containers`, `manifests`, `vulns`, `bench`, `clipboard` (OSC 52).
+- `config`: the YAML config file with aliases, hotkeys, plugins, skin and columns.
+- `explain`: the `ctrl-k` "kubectl equivalent" for each view.
+- `history`: a JSON-lines activity log.
+
+## Conventions when adding a feature
+
+- A new view or action also needs:
+  - its `explain` entry (the API request plus the equivalent kubectl/helm command)
+  - an entry in the `ctrl-p` palette (`palette_items`)
+  - a line in `draw_help` in `ui.rs`
+  - the README Features/Keys sections
+- Hotkeys and plugin keys from the user config take precedence over built-in keys, so check for key collisions in `on_key`.
+- `ROADMAP.md` must be updated in the same change as a finished feature: move the item into the Done table with its commit hash. Fixed known limitations are ticked with their commit.
+- Commits use Conventional Commits with a scope, e.g. `feat(doctor): ...`, `fix(keys)!: ...`, `docs(roadmap): ...`.
