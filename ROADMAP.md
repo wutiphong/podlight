@@ -59,7 +59,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Manifests | Browse local manifests (view, diff, apply, edit), create from templates | `:dir` `:new` | `45f135c` |
 | Security | Image vulnerability scan with trivy or grype, per-image severity counts and findings | `V` | `f5a7bf2` |
 | Metrics | Prometheus history charts (CPU, memory, network) over a chosen range, auto-detected or PODLIGHT_PROMETHEUS_URL | `H` | `19c19e2` |
-| Web | Web UI, phase 1: local server (127.0.0.1, token), any resource with YAML/describe/events/logs, restart/scale/delete, events, doctor, cost, history, kubectl explain | `podlight web` `--web` `:web` | "feat(web): serve a local web UI" |
+| Web | Web UI, phase 1: local server (127.0.0.1, token), any resource with YAML/describe/events/logs, restart/scale/delete, events, doctor, cost, history, kubectl explain | `podlight web` `--web` `:web` | `d4db9d8` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
