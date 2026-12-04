@@ -3,6 +3,10 @@
 use std::{
     collections::BTreeSet,
     future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -109,6 +113,23 @@ pub enum Msg {
         id: u64,
         bounds: Bounds,
     },
+}
+
+impl Msg {
+    /// Messages that ask the user something, act on the cluster, or open a view
+    /// of a named object. Coming from a task started before a context switch,
+    /// they would apply to the wrong cluster, so `App::spawn` drops them.
+    fn acts_on_cluster(&self) -> bool {
+        matches!(
+            self,
+            Msg::Prompt { .. }
+                | Msg::ConfirmExternal { .. }
+                | Msg::RunExternal(_)
+                | Msg::AutoForward { .. }
+                | Msg::PushList(_)
+                | Msg::JumpTo { .. }
+        )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -827,6 +848,10 @@ pub struct App {
     /// While browsing history at the `:` prompt: the entry shown.
     cmd_hist: Option<usize>,
     tx: UnboundedSender<Msg>,
+    /// Bumped when a context switch starts and when it lands. A background
+    /// task that would ask or act (a prompt, a jump, a port-forward) is dropped
+    /// if this moved while it ran: its answer belongs to the old cluster.
+    conn_gen: Arc<AtomicU64>,
     next_id: u64,
 }
 
@@ -865,6 +890,7 @@ impl App {
             doctor_weight: doctor::Weighting::Kinds,
             help_scroll: 0,
             after_external: None,
+            conn_gen: Arc::new(AtomicU64::new(0)),
             config_path: None,
             history: Vec::new(),
             hist_pos: 0,
@@ -895,8 +921,13 @@ impl App {
         F: Future<Output = Msg> + Send + 'static,
     {
         let tx = self.tx.clone();
+        let (conn_gen, started) = (self.conn_gen.clone(), self.conn_gen.load(Ordering::SeqCst));
         tokio::spawn(async move {
-            let _ = tx.send(fut.await);
+            let msg = fut.await;
+            if msg.acts_on_cluster() && conn_gen.load(Ordering::SeqCst) != started {
+                return;
+            }
+            let _ = tx.send(msg);
         })
         .abort_handle()
     }
@@ -1371,6 +1402,7 @@ impl App {
     }
 
     fn switch_context(&mut self, name: String) {
+        self.conn_gen.fetch_add(1, Ordering::SeqCst);
         self.flash(Level::Info, format!("Switching to context {name}..."));
         self.spawn(async move { Msg::Connected(Kube::connect(Some(name)).await.map_err(|e| e.to_string())) });
     }
@@ -1467,7 +1499,16 @@ impl App {
                 }
             }
             Msg::Connected(Ok(kube)) => {
-                self.flash(Level::Info, format!("Switched to context {}", kube.context));
+                self.conn_gen.fetch_add(1, Ordering::SeqCst);
+                // A question asked about the old cluster must not be answered
+                // against the new one: its action names only namespace/name.
+                let pending = matches!(self.mode, Mode::Confirm { .. } | Mode::Input { .. });
+                if pending {
+                    self.mode = Mode::Normal;
+                }
+                self.after_external = None;
+                let cancelled = if pending { " (pending action cancelled)" } else { "" };
+                self.flash(Level::Info, format!("Switched to context {}{cancelled}", kube.context));
                 self.namespace = Some(kube.default_ns.clone());
                 self.kube = kube;
                 self.server_version = "n/a".into();
