@@ -28,7 +28,7 @@ use crate::{
     helm, history,
     k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
     manifests,
-    metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot, fmt_cpu, fmt_mem, pct},
+    metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot},
     prom, pulses, rbac, relations, vulns,
 };
 
@@ -4251,40 +4251,8 @@ fn fmt_window(secs: i64) -> String {
 
 /// Append live CPU/MEM columns (before AGE) to pod and node tables.
 fn add_metric_columns(m: &Metrics, kind: &str, data: &mut TableData) {
-    if !m.ready() || !matches!(kind, "Pod" | "Node") {
-        return;
-    }
-    let at = match data.columns.last() {
-        Some(c) if c.name == "AGE" => data.columns.len() - 1,
-        _ => data.columns.len(),
-    };
-    let names: &[&str] = if kind == "Pod" { &["CPU", "MEM"] } else { &["CPU", "%CPU", "MEM", "%MEM"] };
-    for (i, n) in names.iter().enumerate() {
-        data.columns.insert(at + i, Column { name: n.to_string(), priority: 0 });
-    }
-    let pct_s = |p: Option<f64>| p.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "n/a".into());
-    for row in &mut data.rows {
-        let (usage, alloc) = if kind == "Pod" {
-            (m.pod(row.namespace.as_deref().unwrap_or_default(), &row.name), None)
-        } else {
-            (m.latest.nodes.get(&row.name).copied(), m.latest.node_alloc.get(&row.name).copied())
-        };
-        row.cpu = usage.map(|u| u.cpu);
-        row.mem = usage.map(|u| u.mem);
-        let cells: Vec<String> = match usage {
-            None => names.iter().map(|_| "n/a".to_string()).collect(),
-            Some(u) if kind == "Pod" => vec![fmt_cpu(u.cpu), fmt_mem(u.mem)],
-            Some(u) => vec![
-                fmt_cpu(u.cpu),
-                pct_s(alloc.and_then(|a| pct(u.cpu, a.cpu))),
-                fmt_mem(u.mem),
-                pct_s(alloc.and_then(|a| pct(u.mem, a.mem))),
-            ],
-        };
-        for (i, c) in cells.into_iter().enumerate() {
-            let pos = (at + i).min(row.cells.len());
-            row.cells.insert(pos, c);
-        }
+    if m.ready() {
+        metrics::add_columns(&m.latest, kind, data);
     }
 }
 

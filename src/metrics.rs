@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 
-use crate::k8s::Kube;
+use crate::k8s::{Column, Kube, TableData};
 
 /// How often metrics-server is polled.
 pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -143,10 +143,6 @@ impl Metrics {
         self.history.get(key)
     }
 
-    pub fn pod(&self, ns: &str, name: &str) -> Option<Usage> {
-        self.latest.pods.get(&(ns.to_string(), name.to_string())).copied()
-    }
-
     pub fn ready(&self) -> bool {
         self.available == Some(true)
     }
@@ -279,6 +275,44 @@ fn items_of(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
 
+/// Insert live CPU/MEM columns (before AGE) into a pod or node table, from a
+/// snapshot; `n/a` where it has no figure. Rows also get `cpu`/`mem` for sorting.
+pub fn add_columns(snap: &Snapshot, kind: &str, data: &mut TableData) {
+    if !matches!(kind, "Pod" | "Node") {
+        return;
+    }
+    // Before AGE wherever it is (wide columns may follow it), else at the end.
+    let at = data.columns.iter().position(|c| c.name == "AGE").unwrap_or(data.columns.len());
+    let names: &[&str] = if kind == "Pod" { &["CPU", "MEM"] } else { &["CPU", "%CPU", "MEM", "%MEM"] };
+    for (i, n) in names.iter().enumerate() {
+        data.columns.insert(at + i, Column { name: n.to_string(), priority: 0 });
+    }
+    let pct_s = |p: Option<f64>| p.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "n/a".into());
+    for row in &mut data.rows {
+        let (usage, alloc) = if kind == "Pod" {
+            (snap.pods.get(&(row.namespace.clone().unwrap_or_default(), row.name.clone())).copied(), None)
+        } else {
+            (snap.nodes.get(&row.name).copied(), snap.node_alloc.get(&row.name).copied())
+        };
+        row.cpu = usage.map(|u| u.cpu);
+        row.mem = usage.map(|u| u.mem);
+        let cells: Vec<String> = match usage {
+            None => names.iter().map(|_| "n/a".to_string()).collect(),
+            Some(u) if kind == "Pod" => vec![fmt_cpu(u.cpu), fmt_mem(u.mem)],
+            Some(u) => vec![
+                fmt_cpu(u.cpu),
+                pct_s(alloc.and_then(|a| pct(u.cpu, a.cpu))),
+                fmt_mem(u.mem),
+                pct_s(alloc.and_then(|a| pct(u.mem, a.mem))),
+            ],
+        };
+        for (i, c) in cells.into_iter().enumerate() {
+            let pos = (at + i).min(row.cells.len());
+            row.cells.insert(pos, c);
+        }
+    }
+}
+
 /// Requests/limits of a pod, for the reference lines in its chart.
 pub async fn pod_bounds(kube: &Kube, ns: &str, name: &str) -> Result<Bounds> {
     let pod = get(kube, &format!("/api/v1/namespaces/{ns}/pods/{name}")).await?;
@@ -316,6 +350,27 @@ pub fn pct(used: f64, total: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metric_columns_go_before_age() {
+        use crate::k8s::Row;
+        let col = |n: &str, p| Column { name: n.into(), priority: p };
+        let mut t = TableData {
+            columns: vec![col("NAME", 0), col("STATUS", 0), col("AGE", 0), col("IP", 1)],
+            rows: vec![Row {
+                name: "p".into(),
+                namespace: Some("a".into()),
+                cells: ["p", "Running", "1m", "10.0.0.1"].map(String::from).to_vec(),
+                ..Default::default()
+            }],
+        };
+        let mut snap = Snapshot::default();
+        snap.pods.insert(("a".into(), "p".into()), Usage { cpu: 250.0, mem: 64.0 * 1024.0 * 1024.0 });
+        add_columns(&snap, "Pod", &mut t);
+        let names: Vec<&str> = t.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["NAME", "STATUS", "CPU", "MEM", "AGE", "IP"]);
+        assert_eq!(t.rows[0].cells, ["p", "Running", "250m", "64Mi", "1m", "10.0.0.1"]);
+    }
 
     #[test]
     fn averages_pod_history() {

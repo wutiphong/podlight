@@ -343,3 +343,24 @@ textarea.editor { flex: 1; margin: 0; border: 0; border-radius: 0; resize: none;
 .files .row { display: grid; grid-template-columns: 90px 1fr; gap: 10px; align-items: center; margin: 8px 0; }
 .files .row > :last-child { justify-self: start; }
 .files input.path { width: 100%; max-width: 480px; font-family: var(--mono); justify-self: stretch; }
+
+/* charts */
+.charts { padding: 8px 14px 14px; overflow: auto; display: grid; gap: 12px; }
+.charts.wide { padding: 0 16px; width: 100%; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
+.charts.wide > p { grid-column: 1 / -1; margin: 0; }
+.chartbox { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px 4px; background: var(--panel); }
+.charthead { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; margin-bottom: 4px; }
+svg.chart { width: 100%; height: auto; display: block; }
+svg.chart .grid { stroke: var(--line); stroke-width: 1; }
+svg.chart .ylab { fill: var(--muted); font-size: 10px; text-anchor: end; }
+svg.chart .xlab { fill: var(--muted); font-size: 10px; text-anchor: middle; }
+svg.chart .xlab.start { text-anchor: start; }
+svg.chart .xlab.end { text-anchor: end; }
+svg.chart .line { fill: none; stroke: var(--accent); stroke-width: 1.6; }
+svg.chart .area { fill: var(--accent); opacity: .12; }
+svg.chart .ref { stroke-dasharray: 4 3; stroke-width: 1; stroke: var(--muted); }
+svg.chart .ref.limit { stroke: var(--bad); }
+svg.chart .ref.request { stroke: var(--warn); }
+svg.chart .reflab { font-size: 10px; text-anchor: end; fill: var(--muted); }
+svg.chart .reflab.limit { fill: var(--bad); }
+svg.chart .reflab.request { fill: var(--warn); }

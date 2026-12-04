@@ -19,7 +19,10 @@ const TOOLS = [
   ['history', 'History'],
   ['forwards', 'Port-forwards'],
   ['helm', 'Helm releases'],
+  ['metrics', 'Cluster metrics'],
 ];
+const PROM_KINDS = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Job', 'Namespace', 'Node'];
+const PROM_RANGES = ['30m', '1h', '6h', '1d', '7d'];
 const PULSE_HISTORY = 120; // samples kept for the trend lines (10 minutes at 5s)
 const RESTARTABLE = ['Deployment', 'StatefulSet', 'DaemonSet'];
 const SCALABLE = ['Deployment', 'StatefulSet', 'ReplicaSet', 'ReplicationController'];
@@ -45,6 +48,7 @@ const state = {
   logs: null, // {source, lines, ended}
   term: null, // {ws, xterm, observer}
   pulses: [], // pulses samples, oldest first
+  chartTimer: null, // refreshes the drawer's Metrics tab
 };
 
 // ---------- helpers ----------
@@ -128,10 +132,22 @@ function ageSecs(s) {
   return (((y * 365 + d) * 24 + h) * 60 + mi) * 60 + se;
 }
 
+// "250m" (CPU), "1.5" (cores), "64Mi", "1.2Gi" → one number, for sorting CPU/MEM columns.
+function quantity(s) {
+  const m = /^(\d+(?:\.\d+)?)(m|Ki|Mi|Gi|Ti)?$/.exec(s);
+  if (!m) return null;
+  const scale = { m: 0.001, Ki: 2 ** 10, Mi: 2 ** 20, Gi: 2 ** 30, Ti: 2 ** 40 }[m[2]] || 1;
+  return parseFloat(m[1]) * scale;
+}
+
 function compare(a, b) {
+  // "12m" reads both as an age and as millicores; either way it orders the same.
   const aa = ageSecs(a);
   const bb = ageSecs(b);
   if (aa !== null && bb !== null) return aa - bb;
+  const qa = quantity(a);
+  const qb = quantity(b);
+  if (qa !== null && qb !== null) return qa - qb;
   return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
 }
 
@@ -367,6 +383,10 @@ async function load(quiet) {
       table = forwardsTable(await api('/api/forwards'));
     } else if (v.tool === 'helm') {
       table = await api('/api/helm', { ns: nsParam(), quiet });
+    } else if (v.tool === 'metrics') {
+      const out = await api('/api/metrics', { kind: 'cluster', quiet });
+      table = null;
+      summary.push(...clusterCharts(out));
     }
     if (!current()) return;
     state.table = table;
@@ -464,7 +484,14 @@ function visibleRows(t) {
   }
   if (state.sort) {
     const { col, dir } = state.sort;
-    rows = [...rows].sort((a, b) => dir * compare(a.cells[col] ?? '', b.cells[col] ?? ''));
+    // Cells with no figure (n/a, <none>, empty) go last in either direction.
+    const blank = (v) => v === '' || v === 'n/a' || v === '<none>';
+    rows = [...rows].sort((a, b) => {
+      const x = a.cells[col] ?? '';
+      const y = b.cells[col] ?? '';
+      if (blank(x) || blank(y)) return blank(x) - blank(y);
+      return dir * compare(x, y);
+    });
   }
   return rows;
 }
@@ -600,7 +627,8 @@ function openDetail(d) {
   stopTerm();
   if (state.drawer.tab === 'logs' && !WITH_LOGS.includes(res.kind)) state.drawer.tab = 'yaml';
   const tabOk = { terminal: res.kind === 'Pod' && !state.info.readonly, files: res.kind === 'Pod' && !state.info.readonly,
-    decoded: res.kind === 'Secret', edit: res.verbs.includes('update') && !state.info.readonly };
+    decoded: res.kind === 'Secret', edit: res.verbs.includes('update') && !state.info.readonly,
+    metrics: res.kind === 'Pod' || res.kind === 'Node', prom: PROM_KINDS.includes(res.kind) };
   if (state.drawer.tab in tabOk && !tabOk[state.drawer.tab]) state.drawer.tab = 'yaml';
   $('drawer').hidden = false;
   $('dkind').textContent = `${res.kind}${d.ns ? ` · ${d.ns}` : ''}`;
@@ -807,6 +835,8 @@ function renderTabs(res) {
   if (res.kind === 'Pod' && !state.info.readonly) tabs.push(['terminal', 'Terminal']);
   if (res.kind === 'Pod' && !state.info.readonly) tabs.push(['files', 'Files']);
   if (res.kind === 'Secret') tabs.push(['decoded', 'Decoded']);
+  if (res.kind === 'Pod' || res.kind === 'Node') tabs.push(['metrics', 'Metrics']);
+  if (PROM_KINDS.includes(res.kind)) tabs.push(['prom', 'History']);
   if (res.verbs.includes('update') && !state.info.readonly) tabs.push(['edit', 'Edit']);
   $('dtabs').replaceChildren(...tabs.map(([t, label]) => el('button', {
     class: state.drawer.tab === t ? 'on' : '',
@@ -845,6 +875,10 @@ async function showTab() {
       textPane(body, out.text);
     } else if (d.tab === 'edit') {
       await editPane(body, d);
+    } else if (d.tab === 'metrics') {
+      await metricsPane(body, d);
+    } else if (d.tab === 'prom') {
+      await promPane(body, d);
     } else if (d.tab === 'files') {
       await filesPane(body, d);
     } else if (d.tab === 'relations') {
@@ -991,6 +1025,128 @@ async function filesPane(body, d) {
   ));
 }
 
+// ---------- charts ----------
+
+const fmtCpu = (m) => (m >= 10000 ? (m / 1000).toFixed(1) : `${Math.round(m)}m`); // millicores
+function fmtBytes(b) {
+  const units = ['B', 'Ki', 'Mi', 'Gi', 'Ti'];
+  let v = b;
+  let i = 0;
+  while (Math.abs(v) >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
+  return `${Math.abs(v) < 10 && i ? v.toFixed(1) : Math.round(v)}${units[i]}`;
+}
+const UNIT_FMT = {
+  millicores: fmtCpu,
+  cores: (v) => fmtCpu(v * 1000),
+  bytes: fmtBytes,
+  'bytes/s': (v) => `${fmtBytes(v)}/s`,
+};
+
+function clock(t, withDate) {
+  const d = new Date(t * 1000);
+  const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return withDate ? `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${hm}` : hm;
+}
+
+// A line chart: points [[unix seconds, value]], reference lines [{label, v}], over [start, end].
+function lineChart(title, points, fmt, start, end, refs = []) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const W = 560;
+  const H = 150;
+  const L = 58;
+  const B = 20;
+  const T = 8;
+  const mk = (tag, attrs, text) => {
+    const e = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    if (text !== undefined) e.textContent = text;
+    return e;
+  };
+  const values = points.map((p) => p[1]);
+  const refVals = refs.map((r) => r.v).filter((v) => v != null && v > 0);
+  const max = Math.max(1e-9, ...values, ...refVals) * 1.1;
+  const x = (t) => L + ((t - start) / Math.max(1, end - start)) * (W - L - 4);
+  const y = (v) => T + (1 - v / max) * (H - T - B);
+  const svg = mk('svg', { viewBox: `0 0 ${W} ${H}`, class: 'chart' });
+  for (const f of [0, 0.5, 1]) {
+    svg.append(mk('line', { x1: L, x2: W - 4, y1: y(max * f / 1.1), y2: y(max * f / 1.1), class: 'grid' }));
+    svg.append(mk('text', { x: L - 6, y: y(max * f / 1.1) + 4, class: 'ylab' }, fmt(max * f / 1.1)));
+  }
+  const days = end - start > 86400;
+  for (const f of [0, 0.5, 1]) {
+    const t = start + (end - start) * f;
+    svg.append(mk('text', { x: x(t), y: H - 4, class: `xlab ${f === 0 ? 'start' : f === 1 ? 'end' : ''}` }, clock(t, days)));
+  }
+  for (const r of refs) {
+    if (r.v == null || r.v <= 0) continue;
+    svg.append(mk('line', { x1: L, x2: W - 4, y1: y(r.v), y2: y(r.v), class: `ref ${r.label}` }));
+    svg.append(mk('text', { x: W - 8, y: y(r.v) - 3, class: `reflab ${r.label}` }, `${r.label} ${fmt(r.v)}`));
+  }
+  if (points.length > 1) {
+    const pts = points.map(([t, v]) => `${x(t).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+    svg.append(mk('polygon', { points: `${x(points[0][0])},${y(0)} ${pts} ${x(points[points.length - 1][0])},${y(0)}`, class: 'area' }));
+    svg.append(mk('polyline', { points: pts, class: 'line' }));
+  }
+  const last = points.length ? fmt(points[points.length - 1][1]) : 'no data';
+  return el('div', { class: 'chartbox' },
+    el('div', { class: 'charthead' }, el('span', { text: title }), el('span', { class: 'muted', text: last })),
+    svg);
+}
+
+// CPU and memory from metrics-server samples, with reference lines.
+function usageCharts(out, cpuTitle = 'CPU', memTitle = 'Memory') {
+  if (out.available === false) return [el('div', { class: 'err', text: out.error || 'metrics-server is not available' })];
+  const s = out.samples;
+  const end = out.now;
+  const start = Math.min(end - 300, s.length ? s[0].t : end - 300); // at least five minutes wide
+  const ref = (key) => out.refs.map((r) => ({ label: r.label, v: r[key] }));
+  return [
+    lineChart(cpuTitle, s.map((x) => [x.t, x.cpu]), fmtCpu, start, end, ref('cpu')),
+    lineChart(memTitle, s.map((x) => [x.t, x.mem]), fmtBytes, start, end, ref('mem')),
+    el('p', { class: 'muted', text: `metrics-server every 5 seconds; ${s.length} samples kept by the web UI (up to 15 minutes).` }),
+  ];
+}
+
+function clusterCharts(out) {
+  return [el('div', { class: 'charts wide' }, ...usageCharts(out, 'Cluster CPU', 'Cluster memory'),
+    el('p', { class: 'muted', text: 'Open a node or pod for its own Metrics tab; History charts need Prometheus.' }))];
+}
+
+async function metricsPane(body, d) {
+  const kind = d.kind === 'Node' ? 'node' : 'pod';
+  let first = true;
+  const draw = async () => {
+    try {
+      const out = await api('/api/metrics', { kind, ns: d.ns, name: d.name, quiet: !first });
+      first = false;
+      if (state.drawer !== d || d.tab !== 'metrics') return;
+      body.replaceChildren(el('div', { class: 'charts' }, ...usageCharts(out)));
+    } catch (e) {
+      if (state.drawer === d) body.replaceChildren(el('div', { class: 'err', text: e.message }));
+    }
+  };
+  await draw();
+  if (state.drawer === d && d.tab === 'metrics') state.chartTimer = setInterval(draw, REFRESH_MS);
+}
+
+// Prometheus history over a range.
+async function promPane(body, d) {
+  const range = d.promRange || (d.promRange = '1h');
+  const seg = el('span', { class: 'seg' }, ...PROM_RANGES.map((r) => el('button', {
+    class: r === range ? 'on' : '', text: r, onclick: () => { d.promRange = r; showTab(); } })));
+  body.replaceChildren(el('div', { class: 'tools' }, seg, el('span', { class: 'muted', text: 'Querying Prometheus…' })));
+  const out = await api('/api/prom', { res_kind: d.kind, ns: d.ns, name: d.name, range });
+  if (state.drawer !== d || d.tab !== 'prom') return;
+  const fmt = (u) => UNIT_FMT[u] || String;
+  const charts = out.charts.map((c) => (c.error
+    ? el('div', { class: 'chartbox' }, el('div', { class: 'charthead', text: c.title }), el('div', { class: 'err', text: c.error }))
+    : lineChart(c.title, c.points, fmt(c.unit), out.start, out.end)));
+  body.replaceChildren(
+    el('div', { class: 'tools' }, seg, el('span', { class: 'muted', text: `${out.endpoint}, step ${out.step}s` })),
+    el('div', { class: 'charts' }, ...charts, el('p', { class: 'muted', text: 'ctrl-k shows the PromQL behind each chart.' })),
+  );
+}
+
 // ---------- relations ----------
 
 // Owner, used-by and xray, each only when the kind has it.
@@ -1128,9 +1284,12 @@ function helmHistoryPane(body, d, t) {
 
 // ---------- logs ----------
 
+// Stop what the drawer's tab streams: logs, and the Metrics tab's refresh.
 function stopLogs() {
   if (state.logs && state.logs.source) state.logs.source.close();
   state.logs = null;
+  clearInterval(state.chartTimer);
+  state.chartTimer = null;
 }
 
 async function logsPane(body, d) {
@@ -1505,6 +1664,7 @@ async function explain() {
   } else if (d && d.tab !== 'events') {
     params = { what: d.tab, res: d.res, ns: d.ns, name: d.name, ...(d.tab === 'logs' && d.logOpts ? d.logOpts : {}) };
     if (d.tab === 'files' && d.fileOpts) Object.assign(params, { container: d.fileOpts.container, path: d.fileOpts.path });
+    if (d.tab === 'metrics') Object.assign(params, { kind: d.kind === 'Node' ? 'node' : 'pod' });
     delete params.ts; delete params.follow; delete params.wrap; delete params.grep;
   } else if (d) {
     params = { what: 'events', ns: d.ns, kind: d.kind, name: d.name };
@@ -1557,6 +1717,8 @@ function help() {
       el('dt', { text: 'Port-forwards' }), el('dd', { text: 'Port-forward on a pod or service; the Port-forwards page opens, benchmarks and stops them' }),
       el('dt', { text: 'Relations' }), el('dd', { text: 'an object\'s Relations tab: its owner, the pods that use a config, secret, claim or service account, and the xray tree of a workload' }),
       el('dt', { text: 'Helm releases' }), el('dd', { text: 'releases read from helm\'s storage Secrets: history, values, manifest; rollback and uninstall run helm (not in read-only mode)' }),
+      el('dt', { text: 'Metrics' }), el('dd', { text: 'live CPU/MEM columns on pods and nodes; a pod or node\'s Metrics tab charts the last 15 minutes with requests, limits or allocatable; Cluster metrics charts the whole cluster' }),
+      el('dt', { text: 'History' }), el('dd', { text: 'Prometheus charts (CPU, memory, network) of a pod, workload, namespace or node over 30m to 7d' }),
       el('dt', { text: 'Events' }), el('dd', { text: 'newest first; Warnings shows warnings only' }),
       el('dt', { text: 'Doctor' }), el('dd', { text: 'health scan with a grade; click a finding to open its object' }),
       el('dt', { text: 'Cost' }), el('dd', { text: 'monthly estimate per workload or namespace' }),
@@ -1654,7 +1816,7 @@ function bindUI() {
   });
   state.timer = setInterval(() => {
     const v = state.view;
-    const cheap = v && (v.type === 'res' || ['events', 'history', 'pulses', 'forwards'].includes(v.tool));
+    const cheap = v && (v.type === 'res' || ['events', 'history', 'pulses', 'forwards', 'metrics'].includes(v.tool));
     if ($('auto').checked && cheap && !document.hidden) load(true);
   }, REFRESH_MS);
 }

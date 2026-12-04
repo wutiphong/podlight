@@ -18,6 +18,7 @@ mod act;
 mod files;
 mod forward;
 mod helm;
+mod live;
 mod relate;
 mod term;
 
@@ -110,6 +111,7 @@ struct Srv {
     /// Set to true when the server stops; long-lived streams watch it.
     shutdown: watch::Sender<bool>,
     forwards: forward::Forwards,
+    live: live::Live,
 }
 
 type S = State<Arc<Srv>>;
@@ -138,7 +140,9 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
         namespace: opts.namespace,
         shutdown: watch::channel(false).0,
         forwards: forward::Forwards::default(),
+        live: live::Live::default(),
     });
+    tokio::spawn(live::poll(srv.clone(), srv.shutdown.subscribe()));
     let app = router(srv.clone());
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -192,6 +196,8 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/helm/text", get(helm::text))
         .route("/api/helm/action", post(helm::action))
         .route("/api/relations", get(relate::relations))
+        .route("/api/metrics", get(live::chart))
+        .route("/api/prom", get(live::prom_charts))
         .layer(middleware::from_fn_with_state(srv.clone(), guard))
         .with_state(srv)
 }
@@ -421,6 +427,7 @@ async fn switch_context(State(srv): S, Json(body): Json<ContextBody>) -> ApiResu
         resources: resources.unwrap_or_else(|_| k8s::builtin_resources()),
         server_version: version.unwrap_or_else(|_| "n/a".into()),
     };
+    srv.live.reset();
     history::add(&body.name, history::Kind::Command, "web: context", &body.name, "switch context", "ok");
     Ok(Json(json!({ "context": body.name })))
 }
@@ -510,7 +517,8 @@ impl Target {
 async fn list(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let c = srv.conn.read().await;
     let q = t.list_query(&c.resources)?;
-    let table = c.kube.list_table(&q).await?;
+    let mut table = c.kube.list_table(&q).await?;
+    srv.live.add_columns(&c.kube, &q.resource.kind, q.namespace.as_deref(), &mut table).await;
     if !t.quiet.unwrap_or(false) {
         let cols: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
         let items = explain::list(&explain::Cmds { context: &c.kube.context }, &q, &cols);
@@ -727,6 +735,23 @@ async fn explain_view(
                 raw.get("path").map(String::as_str).filter(|p| !p.is_empty()).unwrap_or("/PATH"),
             ),
         ),
+        "metrics" => {
+            let kind = raw.get("kind").map(String::as_str).unwrap_or("cluster");
+            let key = match (kind, ns.clone(), t.name.clone().filter(|n| !n.is_empty())) {
+                ("pod", Some(ns), Some(n)) => metrics::MetricKey::Pod(ns, n),
+                ("node", _, Some(n)) => metrics::MetricKey::Node(n),
+                _ => metrics::MetricKey::Cluster,
+            };
+            ("metrics".into(), live::explain_metrics(&cmds, &key))
+        }
+        "prom" => {
+            let res = t.resource(&c.resources)?;
+            let name = t.name()?;
+            (
+                format!("Prometheus history of {} {name}", res.kind),
+                live::explain_prom(&res.kind, ns.as_deref().unwrap_or_default(), name),
+            )
+        }
         "helm" => helm::explain(&cmds, raw.get("view").map(String::as_str).unwrap_or("list"), &hq)?,
         "relations" => {
             let res = t.resource(&c.resources)?;
