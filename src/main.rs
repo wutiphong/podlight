@@ -72,6 +72,7 @@ OPTIONS:
     --mcp                  also serve MCP tools while the terminal UI runs
     --mcp-port <n>         MCP port on 127.0.0.1 (default 7787; podlight mcp: --port too)
     --stdio                podlight mcp: use stdin/stdout instead of HTTP
+    --list                 podlight mcp: list the tools (names for mcp.tools in the config)
     -h, --help             show this help
     -V, --version          print the version
 
@@ -114,6 +115,8 @@ struct Args {
     with_mcp: bool,
     mcp_port: Option<u16>,
     stdio: bool,
+    /// `podlight mcp --list`: print the tools.
+    list: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -139,6 +142,7 @@ fn parse_args() -> Result<Args> {
         with_mcp: false,
         mcp_port: None,
         stdio: false,
+        list: false,
     };
     let mut it = std::env::args().skip(1).peekable();
     match it.peek().map(String::as_str) {
@@ -188,6 +192,7 @@ fn parse_args() -> Result<Args> {
             "--no-open" => a.no_open = true,
             "--mcp" => a.with_mcp = true,
             "--stdio" => a.stdio = true,
+            "--list" => a.list = true,
             "--mcp-port" => {
                 let v = val("--mcp-port")?;
                 a.mcp_port = Some(v.parse().map_err(|_| anyhow::anyhow!("--mcp-port takes a port number, not {v:?}"))?);
@@ -222,6 +227,14 @@ fn parse_args() -> Result<Args> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = parse_args()?;
+    // Needs no cluster.
+    if args.mcp && args.list {
+        for (name, write, description) in mcp::tools::catalog() {
+            let first = description.split(". ").next().unwrap_or_default();
+            println!("{name:<26} {:<6} {first}", if write { "write" } else { "read" });
+        }
+        return Ok(());
+    }
     history::init(history::default_path());
     let kube = k8s::Kube::connect(args.context).await?;
     let namespace = if args.all { None } else { Some(args.namespace.unwrap_or_else(|| kube.default_ns.clone())) };
@@ -280,15 +293,23 @@ async fn main() -> Result<()> {
         weight: args.weight.unwrap_or(config.as_ref().map(|c| c.doctor.weight).unwrap_or_default()),
         namespace: namespace.clone(),
     };
-    let mcp_opts = |config: &Result<config::Config>, port: Option<u16>| mcp::Options {
-        port: port.unwrap_or(mcp::DEFAULT_PORT),
-        readonly: args.readonly,
-        prices: args.prices.clone(),
-        weight: args.weight.unwrap_or(config.as_ref().map(|c| c.doctor.weight).unwrap_or_default()),
-        namespace: namespace.clone(),
+    // The config's mcp section can only make the server stricter, so a broken
+    // file stops it from starting rather than being ignored.
+    let mcp_opts = |config: &Result<config::Config>, port: Option<u16>| -> Result<mcp::Options> {
+        let c = config.as_ref().map_err(|e| anyhow::anyhow!("the config file has an error: {e:#}"))?;
+        Ok(mcp::Options {
+            port: port.unwrap_or(mcp::DEFAULT_PORT),
+            readonly: args.readonly,
+            prices: args.prices.clone(),
+            weight: args.weight.unwrap_or(c.doctor.weight),
+            namespace: namespace.clone(),
+            allow: vec![],
+            disable: vec![],
+        }
+        .with_config(&c.mcp, port.is_some()))
     };
     if args.mcp {
-        let opts = mcp_opts(&config, args.mcp_port.or(args.port));
+        let opts = mcp_opts(&config, args.mcp_port.or(args.port))?;
         if args.stdio {
             // stdout carries the protocol: nothing else may print there.
             return mcp::serve_stdio(kube, opts).await;
@@ -298,6 +319,11 @@ async fn main() -> Result<()> {
         if running.readonly {
             println!("Read-only: tools that change the cluster are hidden.");
         }
+        let (shown, off) = running.tools();
+        println!(
+            "{shown} tools{}",
+            if off > 0 { format!(" ({off} turned off in the config file)") } else { String::new() }
+        );
         println!("\nAdd it to Claude Code:\n  {}", running.claude_command());
         println!("\nOther clients:\n{}", running.client_config());
         println!(
@@ -331,7 +357,11 @@ async fn main() -> Result<()> {
 
     // The config (and its skin) was loaded above, before the first frame is drawn.
     let web = if args.with_web { Some(web::start(kube.clone(), web_opts(&config)).await) } else { None };
-    let mcp = if args.with_mcp { Some(mcp::start(kube.clone(), mcp_opts(&config, args.mcp_port)).await) } else { None };
+    let mcp = match args.with_mcp.then(|| mcp_opts(&config, args.mcp_port)) {
+        Some(Ok(opts)) => Some(mcp::start(kube.clone(), opts).await),
+        Some(Err(e)) => Some(Err(e)),
+        None => None,
+    };
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(kube, tx, namespace, &args.command);
@@ -344,7 +374,7 @@ async fn main() -> Result<()> {
     app.prices = args.prices;
     app.readonly = args.readonly;
     app.web_port = args.port.unwrap_or(web::DEFAULT_PORT);
-    app.mcp_port = args.mcp_port.unwrap_or(mcp::DEFAULT_PORT);
+    app.mcp_port = args.mcp_port;
     match mcp {
         Some(Ok(running)) => {
             app.flash(Level::Info, format!("MCP server: {} (:mcp shows its calls)", running.url));

@@ -23,6 +23,22 @@ pub struct Config {
     /// `resource: [COLUMN, ...]`: the columns to show, in order.
     pub columns: HashMap<String, Vec<String>>,
     pub doctor: DoctorConfig,
+    pub mcp: McpConfig,
+}
+
+/// The MCP server (`:mcp`, `--mcp`, `podlight mcp`).
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpConfig {
+    /// Always read-only: write tools hidden and refused, as with `--readonly`.
+    pub readonly: bool,
+    /// Port on 127.0.0.1 (default 7787); `--mcp-port` wins.
+    pub port: Option<u16>,
+    /// Only these tools; empty means all. Each is a tool name, `prefix*`,
+    /// `read` (every tool that does not change the cluster) or `write`.
+    pub tools: Vec<String>,
+    /// Tools turned off, in the same forms; wins over `tools`.
+    pub disable: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -123,6 +139,8 @@ impl Config {
             parse_key(&p.key).with_context(|| format!("key of plugin {:?}", p.name))?;
         }
         cfg.skin()?;
+        crate::mcp::tools::check_patterns(&cfg.mcp.tools).map_err(|e| anyhow!("mcp.tools: {e}"))?;
+        crate::mcp::tools::check_patterns(&cfg.mcp.disable).map_err(|e| anyhow!("mcp.disable: {e}"))?;
         Ok(cfg)
     }
 

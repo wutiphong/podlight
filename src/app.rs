@@ -854,7 +854,8 @@ pub struct App {
     pub web_port: u16,
     /// The MCP server, while it runs (`:mcp`).
     pub mcp: Option<crate::mcp::Running>,
-    pub mcp_port: u16,
+    /// `--mcp-port`, which wins over the config file's mcp.port.
+    pub mcp_port: Option<u16>,
     /// Forwards MCP calls as `Msg::McpCall` while the server runs.
     mcp_watch: Option<tokio::task::AbortHandle>,
     /// What to ask once an interactive command (an editor) exits successfully.
@@ -899,7 +900,7 @@ impl App {
             web: None,
             web_port: crate::web::DEFAULT_PORT,
             mcp: None,
-            mcp_port: crate::mcp::DEFAULT_PORT,
+            mcp_port: None,
             mcp_watch: None,
             readonly: false,
             details_visible: false,
@@ -4243,13 +4244,28 @@ impl App {
             (Some("info"), Some(_)) => self.mcp_info(),
             (None | Some("log" | "calls" | "ro" | "readonly"), Some(_)) => self.open_mcp_view(),
             (None | Some("ro" | "readonly"), None) => {
+                // Read the file again, so a change to its mcp section applies on
+                // the next start. Its section only makes the server stricter, so
+                // an error stops the start rather than being ignored.
+                let cfg = match Config::read(self.config_path.as_deref()) {
+                    Ok(c) => c.mcp,
+                    Err(e) => {
+                        return self.flash(
+                            Level::Error,
+                            format!("MCP server not started: the config file has an error: {e:#}"),
+                        );
+                    }
+                };
                 let opts = crate::mcp::Options {
-                    port: self.mcp_port,
+                    port: self.mcp_port.unwrap_or(crate::mcp::DEFAULT_PORT),
                     readonly: self.readonly || arg.is_some(),
                     prices: self.prices.clone(),
                     weight: self.doctor_weight,
                     namespace: self.namespace.clone(),
-                };
+                    allow: vec![],
+                    disable: vec![],
+                }
+                .with_config(&cfg, self.mcp_port.is_some());
                 let kube = self.kube.clone();
                 self.flash(Level::Info, "Starting the MCP server…");
                 self.spawn(async move { Msg::Mcp(crate::mcp::start(kube, opts).await.map_err(|e| format!("{e:#}"))) });
@@ -4292,6 +4308,12 @@ impl App {
             format!("podlight MCP server on {}", m.url),
             format!("Context {}, {}", m.context, if m.readonly { "read-only" } else { "read and write" }),
             format!("Started {}, {} calls answered", history::local_time(m.started), crate::mcp::log::count()),
+            {
+                let (shown, off) = m.tools();
+                let off =
+                    if off > 0 { format!(", {off} turned off by mcp.tools / mcp.disable") } else { String::new() };
+                format!("{shown} tools offered{off} (podlight mcp --list names them all)")
+            },
             String::new(),
             "Claude Code (c in the MCP view copies it):".into(),
             format!("  {}", m.claude_command()),

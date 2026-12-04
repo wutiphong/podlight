@@ -203,7 +203,8 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Security:
   - It listens on 127.0.0.1 only, and every request needs `Authorization: Bearer TOKEN`. The token is kept in `~/.local/state/podlight/mcp-token` (mode 0600), so a client set up once keeps working after restarts; `PODLIGHT_MCP_TOKEN` sets it instead.
   - Other host names are refused (against DNS rebinding), and so are browser requests from other origins.
-  - `--readonly` (or `:mcp ro`) hides the write tools and refuses them if called.
+  - `--readonly`, `:mcp ro` or `mcp.readonly: true` in the [config file](#config) hides the write tools and refuses them if called.
+  - The config file's `mcp.tools` and `mcp.disable` choose which tools agents get; turned-off tools are hidden and refused. `podlight mcp --list` names them all, and `i` in the MCP view shows how many are on.
 - It has its own connection: `use_context` switches the MCP server, not the terminal UI.
 
 **Reports** (also available as CLI subcommands)
@@ -377,7 +378,14 @@ columns:                 # which columns a resource shows, in order
   pods: [NAME, STATUS, NODE, AGE]
 doctor:
   weight: objects        # overall score: kinds (default) or objects
+mcp:                     # the MCP server for AI agents
+  readonly: true         # always read-only, as with --readonly (default false)
+  port: 7787             # --mcp-port wins
+  tools: [read, scale]   # only these tools (default: all); names, prefix*, read or write
+  disable: [exec, "helm_*", decode_secret]   # turned off, even if tools lists them
 ```
+
+`podlight mcp --list` prints every MCP tool and whether it reads or writes. A name in `mcp.tools` or `mcp.disable` that matches no tool is an error, so a typo does not leave a tool on. The `mcp` section can only make the server stricter, so while the file has an error the MCP server does not start. The terminal UI reads the file again each time `:mcp` starts the server.
 
 In plugin arguments, podlight replaces these variables:
 - `$NAME`, `$NAMESPACE`, `$CONTEXT`, `$KIND`, `$RESOURCE`, `$POD` and `$CONTAINER`.

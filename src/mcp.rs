@@ -21,7 +21,7 @@
 //! through `history::AuditLayer`.
 
 pub mod log;
-mod tools;
+pub(crate) mod tools;
 
 use std::{
     collections::HashMap,
@@ -75,6 +75,23 @@ pub struct Options {
     pub weight: Weighting,
     /// Namespace tools use when one is needed and none is given.
     pub namespace: Option<String>,
+    /// Tool patterns from the config file (`mcp.tools`, `mcp.disable`).
+    pub allow: Vec<String>,
+    pub disable: Vec<String>,
+}
+
+impl Options {
+    /// Take the config file's `mcp` section: it can only make the server
+    /// stricter (read-only, fewer tools). A port given on the command line wins.
+    pub fn with_config(mut self, c: &crate::config::McpConfig, port_given: bool) -> Self {
+        self.readonly |= c.readonly;
+        if !port_given && let Some(p) = c.port {
+            self.port = p;
+        }
+        self.allow = c.tools.clone();
+        self.disable = c.disable.clone();
+        self
+    }
 }
 
 /// What every transport shares.
@@ -85,6 +102,8 @@ pub(crate) struct Srv {
     pub prices: Prices,
     pub weight: Weighting,
     pub namespace: Option<String>,
+    /// Tools the config leaves on.
+    pub enabled: std::collections::BTreeSet<&'static str>,
     pub forwards: web::forward::Forwards,
     /// Session id → client name, from `initialize`.
     sessions: Mutex<HashMap<String, String>>,
@@ -100,9 +119,15 @@ impl Srv {
             prices: opts.prices.clone(),
             weight: opts.weight,
             namespace: opts.namespace.clone(),
+            enabled: tools::enabled(&opts.allow, &opts.disable),
             forwards: Default::default(),
             sessions: Mutex::default(),
         })
+    }
+
+    /// How many tools a client sees.
+    pub fn tool_count(&self) -> usize {
+        tools::list(self).len()
     }
 
     fn client_of(&self, session: Option<&str>) -> String {
@@ -124,6 +149,11 @@ pub struct Running {
 
 impl Running {
     /// Stop serving, and stop the port-forwards started through it.
+    /// Tools a client sees, and the tools the config turned off.
+    pub fn tools(&self) -> (usize, usize) {
+        (self.srv.tool_count(), tools::catalog().len() - self.srv.enabled.len())
+    }
+
     pub fn stop(&self) {
         self.srv.forwards.stop_all();
         self.task.abort();
@@ -365,7 +395,7 @@ async fn handle(srv: &Arc<Srv>, msg: Value, transport: &str, session: Option<&st
         }
         "ping" => Ok(json!({})),
         "tools/list" => {
-            let list = tools::list(srv.readonly);
+            let list = tools::list(srv);
             entry.output = format!("{} tools", list.len());
             Ok(json!({ "tools": list }))
         }
@@ -414,6 +444,8 @@ mod tests {
             prices: Prices::from_env(),
             weight: Weighting::default(),
             namespace: Some("default".into()),
+            allow: vec![],
+            disable: vec!["get".into(), "helm_*".into()],
         };
         Some(Arc::new(Srv {
             kube: RwLock::new(kube),
@@ -422,6 +454,7 @@ mod tests {
             prices: opts.prices,
             weight: opts.weight,
             namespace: opts.namespace,
+            enabled: tools::enabled(&opts.allow, &opts.disable),
             forwards: Default::default(),
             sessions: Mutex::default(),
         }))
@@ -442,7 +475,8 @@ mod tests {
         assert!(handle(&s, note, "test", Some(&session)).await.reply.is_none());
 
         let list = handle(&s, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), "test", Some(&session)).await;
-        let names: Vec<String> = list.reply.unwrap()["result"]["tools"]
+        let reply = list.reply.unwrap();
+        let names: Vec<String> = reply["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
@@ -450,6 +484,18 @@ mod tests {
             .collect();
         assert!(names.contains(&"list_resources".to_string()));
         assert!(!names.contains(&"delete".to_string()), "read-only hides writes");
+        assert!(!names.contains(&"get".to_string()) && !names.contains(&"helm_get".to_string()), "disabled");
+        assert!(
+            reply["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["annotations"]["destructiveHint"] == false || t["name"] == "run_plugin")
+        );
+        let call =
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "get", "arguments": {}}});
+        let r = handle(&s, call, "test", Some(&session)).await.reply.unwrap();
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("turned off"));
 
         let call =
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "delete", "arguments": {}}});

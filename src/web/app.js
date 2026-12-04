@@ -1558,6 +1558,12 @@ function configPage() {
   const skin = el('div', { class: 'card wide' }, el('h4', { text: 'Skin' }), Object.keys(c.skin || {}).length
     ? el('p', {}, ...Object.entries(c.skin).map(([k, v]) => el('span', { class: 'swatch' }, el('i', { style: `background:${v}` }), `${k} ${v}`)))
     : el('p', { class: 'muted', text: 'the page\'s own colors' }));
+  const m = c.mcp || {};
+  const mcp = el('div', { class: 'card wide' }, el('h4', { text: 'MCP server (podlight mcp, :mcp)' }),
+    el('p', { text: `${m.readonly ? 'Always read-only' : 'Read-only only with --readonly'}, port ${m.port || 7787}. `
+      + `${(m.enabled || []).length} of ${m.total || 0} tools on`
+      + `${(m.tools || []).length ? `; only ${m.tools.join(', ')}` : ''}${(m.disable || []).length ? `; off: ${m.disable.join(', ')}` : ''}.` }),
+    el('p', { class: 'muted', text: (m.enabled || []).join(', ') }));
   const area = el('textarea', { class: 'editor', spellcheck: 'false' });
   area.value = c.text || '';
   const save = el('button', { class: 'small', text: 'Save', onclick: async () => {
@@ -1583,6 +1589,7 @@ function configPage() {
     plugins,
     kv('Columns', c.columns, 'RESOURCE', 'COLUMNS'),
     skin,
+    mcp,
     editor);
 }
 

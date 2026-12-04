@@ -86,6 +86,14 @@ fn describe(cfg: &Config, error: Option<String>) -> Value {
         "plugins": plugins,
         "columns": cfg.columns,
         "skin": skin,
+        "mcp": {
+            "readonly": cfg.mcp.readonly,
+            "port": cfg.mcp.port,
+            "tools": cfg.mcp.tools,
+            "disable": cfg.mcp.disable,
+            "enabled": crate::mcp::tools::enabled(&cfg.mcp.tools, &cfg.mcp.disable),
+            "total": crate::mcp::tools::catalog().len(),
+        },
     })
 }
 

@@ -466,11 +466,51 @@ fn all() -> Vec<Tool> {
     ]
 }
 
-/// The tools a client sees (writes hidden in read-only mode).
-pub fn list(readonly: bool) -> Vec<Value> {
+/// Whether a config pattern (`name`, `prefix*`, `read`, `write`, `all`) names a tool.
+fn pattern_matches(p: &str, t: &Tool) -> bool {
+    match p {
+        "all" | "*" => true,
+        "read" => !t.write,
+        "write" => t.write,
+        _ => match p.strip_suffix('*') {
+            Some(prefix) => t.name.starts_with(prefix),
+            None => t.name == p,
+        },
+    }
+}
+
+/// Every pattern must name at least one tool, so a typo is not silently ignored.
+pub fn check_patterns(patterns: &[String]) -> Result<(), String> {
+    let tools = all();
+    for p in patterns {
+        if !tools.iter().any(|t| pattern_matches(p, t)) {
+            return Err(format!("{p:?} names no tool (a tool name, prefix*, read or write; see podlight mcp --list)"));
+        }
+    }
+    Ok(())
+}
+
+/// The names of the tools the config leaves on: those in `allow` (all when
+/// empty), minus those in `disable`.
+pub fn enabled(allow: &[String], disable: &[String]) -> std::collections::BTreeSet<&'static str> {
+    all()
+        .iter()
+        .filter(|t| allow.is_empty() || allow.iter().any(|p| pattern_matches(p, t)))
+        .filter(|t| !disable.iter().any(|p| pattern_matches(p, t)))
+        .map(|t| t.name)
+        .collect()
+}
+
+/// Every tool with whether it changes the cluster, for `podlight mcp --list`.
+pub fn catalog() -> Vec<(&'static str, bool, &'static str)> {
+    all().into_iter().map(|t| (t.name, t.write, t.description)).collect()
+}
+
+/// The tools a client sees: those the config enables, without writes in read-only mode.
+pub fn list(srv: &Srv) -> Vec<Value> {
     all()
         .into_iter()
-        .filter(|t| !(readonly && t.write))
+        .filter(|t| srv.enabled.contains(t.name) && !(srv.readonly && t.write))
         .map(|t| {
             json!({
                 "name": t.name,
@@ -612,8 +652,14 @@ pub async fn call(srv: &Srv, name: &str, args: &Value) -> Out {
     let Some(tool) = all().into_iter().find(|t| t.name == name) else {
         return Err(format!("unknown tool {name:?}"));
     };
+    if !srv.enabled.contains(tool.name) {
+        return Err(format!("the tool {name} is turned off in podlight's config file (mcp.tools / mcp.disable)"));
+    }
     if tool.write && srv.readonly {
-        return Err("read-only mode: podlight's MCP server refuses changes (started with --readonly or :mcp ro)".into());
+        return Err(
+            "read-only mode: podlight's MCP server refuses changes (--readonly, :mcp ro or mcp.readonly in the config)"
+                .into(),
+        );
     }
     let empty = Map::new();
     let a = Args(args.as_object().unwrap_or(&empty));
@@ -1308,9 +1354,23 @@ mod tests {
                 assert!(t.props.get(r).is_some(), "{}: required {r} is a property", t.name);
             }
         }
-        let ro = list(true);
-        assert!(ro.iter().all(|t| t["annotations"]["destructiveHint"] == false || t["name"] == "run_plugin"));
-        assert!(list(false).len() > ro.len());
+    }
+
+    #[test]
+    fn config_patterns_turn_tools_off() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let every = enabled(&[], &[]);
+        assert_eq!(every.len(), all().len());
+        let reads = enabled(&s(&["read"]), &[]);
+        assert!(reads.contains("logs") && !reads.contains("delete"));
+        let some = enabled(&s(&["list_resources", "helm_*"]), &s(&["helm_uninstall"]));
+        assert!(some.contains("list_resources") && some.contains("helm_get") && some.contains("helm_rollback"));
+        assert!(!some.contains("helm_uninstall") && !some.contains("logs"));
+        let no_writes = enabled(&[], &s(&["write"]));
+        assert!(no_writes.contains("describe") && !no_writes.contains("exec"));
+        assert!(check_patterns(&s(&["logs", "helm_*", "read", "write"])).is_ok());
+        assert!(check_patterns(&s(&["log"])).is_err());
+        assert!(check_patterns(&s(&["nope*"])).is_err());
     }
 
     #[test]
