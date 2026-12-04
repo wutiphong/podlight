@@ -61,7 +61,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Metrics | Prometheus history charts (CPU, memory, network) over a chosen range, auto-detected or PODLIGHT_PROMETHEUS_URL | `H` | `19c19e2` |
 | Web | Web UI, phase 1: local server (127.0.0.1, token), any resource with YAML/describe/events/logs, restart/scale/delete, events, doctor, cost, history, kubectl explain | `podlight web` `--web` `:web` | `d4db9d8` |
 | Web | Web UI, phase 2: overview home page, pulses, terminals (shell, attach, ephemeral debug) over WebSocket with xterm.js, port-forwards with open and HTTP benchmark | Overview, Pulses, Terminal tab, Port-forwards | `51c0571` |
-| Web | Web UI, phase 3: Helm releases (history, values, manifest, rollback, uninstall) and relations (owner, used-by, xray) | Helm releases, Relations tab | `TBD` |
+| Web | Web UI, phase 3: Helm releases (history, values, manifest, rollback, uninstall) and relations (owner, used-by, xray) | Helm releases, Relations tab | `a38b54f` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
