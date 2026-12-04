@@ -159,7 +159,10 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - **Pulses**: health per kind every 5 seconds, with fault trend lines and cluster CPU/MEM.
   - A sidebar with workload kinds, tools and every resource the cluster serves (CRDs included). Pick a context and namespace at the top.
   - Sortable, filterable tables with live refresh. Click a row for its YAML, describe, events and logs. Logs stream and merge several pods by time, with container, since, previous, timestamps and filter options.
-  - Restart, scale and delete, each confirmed first.
+  - Restart, scale and delete, each confirmed first. **More…** has the rest of the terminal UI's actions for the kind: roll back a Deployment (or its owner to a ReplicaSet), set images, CPU/memory requests and limits (a pod is resized in place), cordon, uncordon and drain a node, trigger, suspend and resume a CronJob, force-finalize an object stuck deleting, and download a kubeconfig for a ServiceAccount with a short-lived token. Every confirm shows the kubectl command that does the same.
+  - The **Edit** tab edits an object's YAML in the page and saves it whole; if the object changed since it was loaded, the save is refused (resourceVersion), so nothing is overwritten.
+  - A Secret's **Decoded** tab shows its values base64-decoded (also in `--readonly`).
+  - A pod's **Files** tab downloads a file from a container, or uploads one (up to 64 MiB), through the exec API, so kubectl is not needed. Uploads check the size that arrived.
   - A pod's **Terminal** tab opens a shell, attaches to the main process, or adds an ephemeral **debug** container (busybox, or `PODLIGHT_DEBUG_IMAGE`, asked first) sharing the target's processes. It runs in the page through the API's exec/attach WebSocket, so kubectl is not needed. It is refused in `--readonly`.
   - **Port-forward** on a pod or service takes `LOCAL:REMOTE` pairs (`:REMOTE` picks a free local port; empty uses the `podlight.io/port-forwards` annotation, else the first port). The Port-forwards page lists them with their errors, opens them, runs the HTTP benchmark, and stops them. They work in `--readonly`, as in the terminal UI.
   - Every object's **Relations** tab shows its owner (click to walk up the chain), the pods that use a ConfigMap, Secret, PersistentVolumeClaim or ServiceAccount, and the xray tree of a workload, service or pod.
@@ -170,7 +173,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Security:
   - It listens on 127.0.0.1 only, and every request needs the random token in the URL podlight prints. The page trades the token for an HttpOnly, SameSite=Strict cookie.
   - Other host names are refused (against DNS rebinding), and changes must come from the page's own origin.
-  - `--readonly` refuses changes here too, and the page hides the action buttons.
+  - `--readonly` refuses changes here too (actions, edits, Helm rollback and uninstall, terminals and file copies), and the page hides their buttons and tabs.
 - Reads from the page go to the history tagged `web:`. Writes are recorded like any other.
 - The web UI keeps its own connection: switching context on the page does not switch the terminal UI.
 - Stopping it (`:web stop`, or ctrl-c for `podlight web`) also ends its log streams, terminals and port-forwards.

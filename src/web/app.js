@@ -23,6 +23,7 @@ const TOOLS = [
 const PULSE_HISTORY = 120; // samples kept for the trend lines (10 minutes at 5s)
 const RESTARTABLE = ['Deployment', 'StatefulSet', 'DaemonSet'];
 const SCALABLE = ['Deployment', 'StatefulSet', 'ReplicaSet', 'ReplicationController'];
+const EDITABLE = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'CronJob']; // images and resources
 const WITH_LOGS = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Job', 'Service', 'ReplicationController'];
 const BAD = /CrashLoopBackOff|Error|Failed|ImagePull|ErrImage|OOMKilled|Evicted|NotReady|Unknown|Terminating|ContainerCannotRun|Pending|Lost/;
 const MAX_LOG_LINES = 20000;
@@ -598,7 +599,9 @@ function openDetail(d) {
   state.drawer = { ...d, kind: res.kind, tab: d.tab || keep };
   stopTerm();
   if (state.drawer.tab === 'logs' && !WITH_LOGS.includes(res.kind)) state.drawer.tab = 'yaml';
-  if (state.drawer.tab === 'terminal' && (res.kind !== 'Pod' || state.info.readonly)) state.drawer.tab = 'yaml';
+  const tabOk = { terminal: res.kind === 'Pod' && !state.info.readonly, files: res.kind === 'Pod' && !state.info.readonly,
+    decoded: res.kind === 'Secret', edit: res.verbs.includes('update') && !state.info.readonly };
+  if (state.drawer.tab in tabOk && !tabOk[state.drawer.tab]) state.drawer.tab = 'yaml';
   $('drawer').hidden = false;
   $('dkind').textContent = `${res.kind}${d.ns ? ` · ${d.ns}` : ''}`;
   $('dname').textContent = d.name;
@@ -623,29 +626,96 @@ function renderActions(res) {
   }
   if (state.info.readonly) return;
   const what = `${res.kind} ${d.ns ? `${d.ns}/` : ''}${d.name}`;
-  const act = async (body, ok) => {
-    try {
-      const out = await post('/api/action', { res: d.res, ns: d.ns, name: d.name, ...body });
-      toast(out.message || ok, 'ok');
-      load(true);
-    } catch (e) {
-      toast(e.message, 'error');
-    }
-  };
   if (RESTARTABLE.includes(res.kind)) {
     a.append(el('button', { class: 'ghost small', text: 'Restart', onclick: () =>
-      confirmAction(`Rolling restart of ${what}?`, 'Restart', () => act({ verb: 'restart' })) }));
+      confirmVerb(d, 'restart', `Rolling restart of ${what}?`, 'Restart') }));
   }
   if (SCALABLE.includes(res.kind)) {
-    a.append(el('button', { class: 'ghost small', text: 'Scale', onclick: () => scaleDialog(what, act) }));
+    a.append(el('button', { class: 'ghost small', text: 'Scale', onclick: () => scaleDialog(what) }));
+  }
+  if (moreActions(res).length) {
+    a.append(el('button', { class: 'ghost small', text: 'More…', onclick: () => moreDialog(res, what) }));
   }
   if (res.verbs.includes('delete')) {
     a.append(el('button', { class: 'danger small', text: 'Delete', onclick: () =>
-      confirmAction(`Delete ${what}?`, 'Delete', async () => { await act({ verb: 'delete' }); closeDetail(); }) }));
+      confirmVerb(d, 'delete', `Delete ${what}?`, 'Delete', {}, () => closeDetail()) }));
   }
 }
 
-async function scaleDialog(what, act) {
+// Run an action on the drawer's object; the answer's message is toasted.
+async function act(d, body) {
+  try {
+    const out = await post('/api/action', { res: d.res, ns: d.ns, name: d.name, ...body });
+    toast(out.message || 'Done', out.warn ? 'error' : 'ok');
+    load(true);
+    return out;
+  } catch (e) {
+    toast(e.message, 'error');
+    return null;
+  }
+}
+
+// The kubectl command behind an action, as lines for its confirm.
+async function verbCommands(d, verb) {
+  try {
+    const out = await api('/api/explain', { what: 'action', verb, res: d.res, ns: d.ns, name: d.name });
+    return out.items.map((i) => (i.cmd ? el('code', { class: 'cmdline', text: i.cmd }) : el('p', { class: 'muted', text: i.note })));
+  } catch {
+    return [];
+  }
+}
+
+// Confirm an action, showing the kubectl command that does the same, then run it.
+async function confirmVerb(d, verb, message, label, body = {}, after) {
+  const how = await verbCommands(d, verb);
+  modal('Confirm', el('div', {}, el('p', { text: message }), ...(how.length ? [el('p', { class: 'muted', text: 'Same as:' }), ...how] : [])), [
+    { label: 'Cancel' },
+    { label, class: 'danger', run: async () => { const out = await act(d, { verb, ...body }); if (out && after) after(out); } },
+  ]);
+}
+
+// The actions the More… menu offers for a kind: [verb, label, help].
+function moreActions(res) {
+  const k = res.kind;
+  const out = [];
+  if (k === 'Deployment') out.push(['rollback', 'Roll back', 'to the previous revision (rollout undo)']);
+  if (k === 'ReplicaSet') out.push(['rollback', 'Roll back to this', 'give the owning Deployment this ReplicaSet\'s pod template']);
+  if (EDITABLE.includes(k)) {
+    out.push(['image', 'Set image…', 'change container images']);
+    out.push(['resources', 'Resources…', k === 'Pod' ? 'CPU/memory requests and limits, resized in place' : 'CPU/memory requests and limits']);
+  }
+  if (k === 'Node') {
+    out.push(['cordon', 'Cordon', 'mark unschedulable']);
+    out.push(['uncordon', 'Uncordon', 'mark schedulable again']);
+    out.push(['drain', 'Drain', 'cordon, then evict its pods (DaemonSet and static pods stay)']);
+  }
+  if (k === 'CronJob') {
+    out.push(['trigger', 'Trigger now', 'create a Job from its template']);
+    out.push(['suspend', 'Suspend', 'stop scheduling new runs']);
+    out.push(['resume', 'Resume', 'schedule runs again']);
+  }
+  if (k === 'ServiceAccount') out.push(['kubeconfig', 'Kubeconfig…', 'download a kubeconfig that signs in as it, with a short-lived token']);
+  if (res.verbs.includes('patch')) out.push(['finalize', 'Force finalize', 'remove the finalizers of an object stuck deleting']);
+  return out;
+}
+
+function moreDialog(res, what) {
+  const d = state.drawer;
+  const run = (verb, label) => {
+    $('modal').close();
+    if (verb === 'image' || verb === 'resources') containersDialog(d, verb, what);
+    else if (verb === 'kubeconfig') kubeconfigDialog(d, what);
+    else if (verb === 'finalize') {
+      confirmVerb(d, verb, `Remove the finalizers of ${what}? Whatever they wait for (volumes, cloud resources, cleanup) is skipped. Only objects already being deleted.`, label);
+    } else confirmVerb(d, verb, `${label} ${what}?`, label);
+  };
+  modal(`Actions: ${what}`, el('div', { class: 'more' }, ...moreActions(res).map(([verb, label, help]) =>
+    el('div', { class: 'moreitem' },
+      el('button', { class: verb === 'drain' || verb === 'finalize' ? 'danger small' : 'ghost small', text: label, onclick: () => run(verb, label) }),
+      el('span', { class: 'muted', text: help })))));
+}
+
+async function scaleDialog(what) {
   const d = state.drawer;
   let current = '';
   try {
@@ -654,7 +724,8 @@ async function scaleDialog(what, act) {
   } catch { /* the field is only a hint */ }
   const input = el('input', { type: 'number', min: '0', value: String(current) });
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') $('modal').querySelector('.foot button:last-child').click(); });
-  modal(`Scale ${what}`, el('p', {}, 'Replicas: ', input), [
+  const how = await verbCommands(d, 'scale');
+  modal(`Scale ${what}`, el('div', {}, el('p', {}, 'Replicas: ', input), ...how), [
     { label: 'Cancel' },
     {
       label: 'Scale',
@@ -665,17 +736,78 @@ async function scaleDialog(what, act) {
           toast('Replicas must be a whole number, 0 or more', 'error');
           return false;
         }
-        act({ verb: 'scale', replicas: n });
+        act(d, { verb: 'scale', replicas: n });
         return true;
       },
     },
   ]);
 }
 
+// Set image / resources: the current values in the same form the terminal UI's prompt uses.
+async function containersDialog(d, verb, what) {
+  let text = '';
+  try {
+    text = (await api('/api/containers', { verb, res: d.res, ns: d.ns, name: d.name })).text;
+  } catch (e) {
+    toast(e.message, 'error');
+    return;
+  }
+  const image = verb === 'image';
+  const input = el('textarea', { class: 'mono', rows: '4', spellcheck: 'false' });
+  input.value = image ? text.split(', ').join('\n') : text.split('; ').join('\n');
+  const how = await verbCommands(d, verb);
+  modal(`${image ? 'Images' : 'Resources'}: ${what}`, el('div', {},
+    el('p', { class: 'muted', text: image
+      ? 'One container per line: name=image.'
+      : 'One container per line: name cpu=REQUEST/LIMIT mem=REQUEST/LIMIT, - leaves a value unset.' }),
+    input, ...how), [
+    { label: 'Cancel' },
+    {
+      label: 'Apply',
+      primary: true,
+      run: async () => {
+        const lines = input.value.split('\n').map((l) => l.trim()).filter(Boolean);
+        return (await act(d, { verb, text: lines.join(image ? ', ' : '; ') })) !== null;
+      },
+    },
+  ]);
+}
+
+async function kubeconfigDialog(d, what) {
+  const input = el('input', { type: 'number', min: '1', max: '8760', value: '24' });
+  const how = await verbCommands(d, 'kubeconfig');
+  modal(`Kubeconfig: ${what}`, el('div', {},
+    el('p', {}, 'Token valid for (hours): ', input),
+    el('p', { class: 'muted', text: 'The file holds a live token for this ServiceAccount: keep it like a password.' }), ...how), [
+    { label: 'Cancel' },
+    {
+      label: 'Download',
+      primary: true,
+      run: async () => {
+        const out = await act(d, { verb: 'kubeconfig', hours: Number(input.value) });
+        if (out && out.yaml) saveFile(out.file, new Blob([out.yaml], { type: 'application/yaml' }));
+        return out !== null;
+      },
+    },
+  ]);
+}
+
+function saveFile(name, blob) {
+  const url = URL.createObjectURL(blob);
+  const link = el('a', { href: url, download: name });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
 function renderTabs(res) {
   const tabs = [['yaml', 'YAML'], ['describe', 'Describe'], ['events', 'Events'], ['relations', 'Relations']];
   if (WITH_LOGS.includes(res.kind)) tabs.push(['logs', 'Logs']);
   if (res.kind === 'Pod' && !state.info.readonly) tabs.push(['terminal', 'Terminal']);
+  if (res.kind === 'Pod' && !state.info.readonly) tabs.push(['files', 'Files']);
+  if (res.kind === 'Secret') tabs.push(['decoded', 'Decoded']);
+  if (res.verbs.includes('update') && !state.info.readonly) tabs.push(['edit', 'Edit']);
   $('dtabs').replaceChildren(...tabs.map(([t, label]) => el('button', {
     class: state.drawer.tab === t ? 'on' : '',
     text: label,
@@ -707,6 +839,14 @@ async function showTab() {
       await logsPane(body, d);
     } else if (d.tab === 'terminal') {
       await termPane(body, d);
+    } else if (d.tab === 'decoded') {
+      const out = await api('/api/object', { ...params, view: 'decoded' });
+      if (state.drawer !== d) return;
+      textPane(body, out.text);
+    } else if (d.tab === 'edit') {
+      await editPane(body, d);
+    } else if (d.tab === 'files') {
+      await filesPane(body, d);
     } else if (d.tab === 'relations') {
       const out = await api('/api/relations', params);
       if (state.drawer !== d) return;
@@ -758,6 +898,97 @@ function eventsPane(body, t) {
     el('tbody', {}, ...t.rows.map((r) => el('tr', { class: r.cells.includes('Warning') ? 'warn' : '' },
       ...r.cells.map((v, i) => el('td', { class: t.columns[i].name === 'MESSAGE' ? 'wrap' : '', text: v }))))));
   body.replaceChildren(el('div', { class: 'tablewrap' }, table));
+}
+
+// ---------- edit ----------
+
+// The object's YAML in a text box; Save sends it back whole. The API server
+// refuses it when the object changed since it was loaded (resourceVersion).
+async function editPane(body, d) {
+  const out = await api('/api/object', { res: d.res, ns: d.ns, name: d.name, view: 'yaml', quiet: true });
+  if (state.drawer !== d) return;
+  const area = el('textarea', { class: 'editor', spellcheck: 'false' });
+  area.value = out.text;
+  const original = out.text;
+  const status = el('span', { class: 'muted', text: 'managedFields left out; status changes are ignored by the API server' });
+  area.addEventListener('input', () => { status.textContent = area.value === original ? 'unchanged' : 'edited, not saved'; });
+  const save = async () => {
+    if (area.value === original) { toast('Nothing changed', 'info'); return; }
+    const how = await verbCommands(d, 'apply');
+    modal('Save', el('div', {}, el('p', { text: `Save your edit of ${d.kind} ${d.name}?` }), ...how), [
+      { label: 'Cancel' },
+      {
+        label: 'Save',
+        class: 'danger',
+        run: async () => {
+          const ok = await act(d, { verb: 'apply', text: area.value });
+          if (ok && state.drawer === d) showTab();
+        },
+      },
+    ]);
+  };
+  body.replaceChildren(
+    el('div', { class: 'tools' },
+      el('button', { class: 'small', text: 'Save', onclick: save }),
+      el('button', { class: 'ghost small', text: 'Reload', onclick: () => showTab() }),
+      status),
+    area,
+  );
+}
+
+// ---------- files ----------
+
+// Download or upload one file of a container, through the exec API.
+async function filesPane(body, d) {
+  let containers = [];
+  try {
+    const pod = await api('/api/object', { res: d.res, ns: d.ns, name: d.name, view: 'json', quiet: true });
+    containers = (pod.spec?.containers || []).map((c) => c.name);
+  } catch { /* the server picks the default container */ }
+  if (state.drawer !== d) return;
+  const o = d.fileOpts || (d.fileOpts = { container: containers[0] || '', path: '/' });
+  const sel = el('select', { onchange: (e) => { o.container = e.target.value; } },
+    ...containers.map((c) => el('option', { value: c, text: c, selected: c === o.container })));
+  const path = el('input', { type: 'text', value: o.path, placeholder: '/path/in/container', class: 'path' });
+  path.addEventListener('input', () => { o.path = path.value; });
+  const file = el('input', { type: 'file' });
+  const q = () => ({ ns: d.ns, pod: d.name, container: o.container, path: o.path });
+  const download = async () => {
+    try {
+      const r = await fetch(`/api/file?${qs(q())}`);
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+      saveFile(o.path.split('/').pop() || 'download', await r.blob());
+      toast(`Downloaded ${o.path}`, 'ok');
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  };
+  const upload = () => {
+    const f = file.files[0];
+    if (!f) { toast('Pick a file to upload', 'error'); return; }
+    let dest = o.path;
+    if (!dest || dest.endsWith('/')) dest = `${dest || '/'}${f.name}`;
+    confirmAction(`Upload ${f.name} (${f.size} bytes) to ${dest} in ${d.name}? An existing file there is replaced.`, 'Upload', async () => {
+      try {
+        const r = await fetch(`/api/file/upload?${qs({ ...q(), path: dest })}`, { method: 'POST', body: f });
+        const out = await r.json();
+        if (!r.ok) throw new Error(out.error || r.statusText);
+        toast(out.message, 'ok');
+      } catch (e) {
+        toast(e.message, 'error');
+      }
+    });
+  };
+  body.replaceChildren(el('div', { class: 'files' },
+    el('p', { class: 'muted', text: 'One file at a time, up to 64 MiB. Downloads run cat in the container; uploads need sh, head and wc there.' }),
+    el('div', { class: 'row' }, el('label', { text: 'Container' }), sel),
+    el('div', { class: 'row' }, el('label', { text: 'Path' }), path),
+    el('div', { class: 'row' }, el('span'), el('button', { class: 'small', text: 'Download', onclick: download })),
+    el('h4', { text: 'Upload' }),
+    el('div', { class: 'row' }, el('label', { text: 'File' }), file),
+    el('div', { class: 'row' }, el('span'), el('button', { class: 'small', text: 'Upload to path', onclick: upload })),
+    el('p', { class: 'muted', text: 'Upload goes to Path; a path ending in / gets the file\'s own name.' }),
+  ));
 }
 
 // ---------- relations ----------
@@ -1273,6 +1504,7 @@ async function explain() {
     params = { what: 'term', ns: d.ns, name: d.name, mode: o.mode || 'shell', container: o.container, image: o.image };
   } else if (d && d.tab !== 'events') {
     params = { what: d.tab, res: d.res, ns: d.ns, name: d.name, ...(d.tab === 'logs' && d.logOpts ? d.logOpts : {}) };
+    if (d.tab === 'files' && d.fileOpts) Object.assign(params, { container: d.fileOpts.container, path: d.fileOpts.path });
     delete params.ts; delete params.follow; delete params.wrap; delete params.grep;
   } else if (d) {
     params = { what: 'events', ns: d.ns, kind: d.kind, name: d.name };
@@ -1317,7 +1549,10 @@ function help() {
       el('dt', { text: 'Resources' }), el('dd', { text: 'any kind the cluster serves, CRDs included; click a row for YAML, describe, events and logs' }),
       el('dt', { text: 'Overview' }), el('dd', { text: 'health grade, cluster usage, nodes, cost and the problems to fix (the home page)' }),
       el('dt', { text: 'Pulses' }), el('dd', { text: 'live health per kind with fault trends, every 5 seconds' }),
-      el('dt', { text: 'Actions' }), el('dd', { text: 'restart, scale and delete in the panel (hidden in read-only mode)' }),
+      el('dt', { text: 'Actions' }), el('dd', { text: 'restart, scale and delete in the panel; More… has rollback, set image, resources, cordon/drain, CronJob trigger/suspend, force finalize and a ServiceAccount kubeconfig. Each confirm shows the kubectl command (hidden in read-only mode)' }),
+      el('dt', { text: 'Edit' }), el('dd', { text: 'edit an object\'s YAML and save it; a change made meanwhile is refused' }),
+      el('dt', { text: 'Files' }), el('dd', { text: 'a pod\'s Files tab downloads or uploads a file of a container' }),
+      el('dt', { text: 'Decoded' }), el('dd', { text: 'a Secret\'s values, base64-decoded' }),
       el('dt', { text: 'Terminal' }), el('dd', { text: 'a pod\'s Terminal tab: shell, attach, or an ephemeral debug container (not in read-only mode)' }),
       el('dt', { text: 'Port-forwards' }), el('dd', { text: 'Port-forward on a pod or service; the Port-forwards page opens, benchmarks and stops them' }),
       el('dt', { text: 'Relations' }), el('dd', { text: 'an object\'s Relations tab: its owner, the pods that use a config, secret, claim or service account, and the xray tree of a workload' }),

@@ -1185,7 +1185,7 @@ pub struct DrainResult {
     pub failed: Vec<String>,
 }
 
-fn short_error(e: kube::Error) -> String {
+pub fn short_error(e: kube::Error) -> String {
     match e {
         kube::Error::Api(s) => s.message.clone(),
         e => e.to_string(),

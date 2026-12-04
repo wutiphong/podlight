@@ -14,6 +14,8 @@
 //! Stopping the server (`:web stop`) also ends its log streams, terminals
 //! and port-forwards.
 
+mod act;
+mod files;
 mod forward;
 mod helm;
 mod relate;
@@ -171,7 +173,13 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/cost", get(cost_report))
         .route("/api/history", get(history_list))
         .route("/api/explain", get(explain_view))
-        .route("/api/action", post(action))
+        .route("/api/action", post(act::action))
+        .route("/api/containers", get(act::containers_text))
+        .route("/api/file", get(files::download))
+        .route(
+            "/api/file/upload",
+            post(files::upload).layer(axum::extract::DefaultBodyLimit::max(files::MAX_BYTES + 4096)),
+        )
         .route("/api/overview", get(overview))
         .route("/api/pulses", get(pulses_sample))
         .route("/api/term", get(terminal))
@@ -367,6 +375,13 @@ fn ns_param(ns: &Option<String>) -> Option<String> {
     ns.clone().filter(|n| !n.is_empty() && n != "all")
 }
 
+/// How a Secret's values are decoded: the go-template kubectl line.
+fn decoded_explain(cmds: &explain::Cmds, res: &Resource, ns: &str, name: &str) -> Vec<Item> {
+    let mut items = vec![explain::note("The Secret's data, base64-decoded by podlight:")];
+    items.extend(explain::object(cmds, res, Some(ns), name).split_off(4));
+    items
+}
+
 /// Record that the page read something, as the TUI does when a view opens.
 fn note_read(context: &str, title: &str, items: &[Item]) {
     let Some(cmd) = items.iter().find_map(|i| if let Item::Cmd(c) = i { Some(c) } else { None }) else { return };
@@ -515,6 +530,11 @@ async fn object(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let (body, items) = match t.view.as_deref().unwrap_or("yaml") {
         "yaml" => (json!(c.kube.get_yaml(&res, ns, name).await?), explain::yaml(&cmds, &res, ns, name)),
         "describe" => (json!(c.kube.describe(&res, ns, name).await?), explain::describe(&cmds, &res, ns, name)),
+        // Reading decoded values works in read-only mode, as in the terminal UI.
+        "decoded" if res.kind == "Secret" => {
+            let ns = ns.ok_or_else(|| bad("missing namespace"))?;
+            (json!(c.kube.decoded_secret(ns, name).await?), decoded_explain(&cmds, &res, ns, name))
+        }
         // The page reads fields (a pod's containers) from this; it is not shown as a view.
         "json" => return Ok(Json(c.kube.get_json(&res, ns, name).await?)),
         other => return Err(bad(format!("unknown view {other:?}"))),
@@ -681,6 +701,32 @@ async fn explain_view(
             };
             (format!("terminal {}", q.pod), vec![explain::note(note), q.kubectl(&cmds, target.as_deref())])
         }
+        "decoded" => {
+            let res = t.resource(&c.resources)?;
+            let name = t.name()?;
+            (format!("Secret {name} (decoded)"), decoded_explain(&cmds, &res, ns.as_deref().unwrap_or_default(), name))
+        }
+        "action" => {
+            let res = t.resource(&c.resources)?;
+            let ns = ns.as_deref().filter(|_| res.namespaced);
+            act::explain(&cmds, raw.get("verb").map(String::as_str).unwrap_or_default(), &res, ns, t.name()?)
+        }
+        "edit" => {
+            let res = t.resource(&c.resources)?;
+            let ns = ns.as_deref().filter(|_| res.namespaced);
+            let name = t.name()?;
+            (format!("edit {} {name}", res.kind), act::kubectl(&cmds, "apply", &res, ns, name))
+        }
+        "files" => (
+            format!("files of {}", t.name.clone().unwrap_or_default()),
+            files::explain(
+                &cmds,
+                ns.as_deref().unwrap_or_default(),
+                t.name.as_deref().unwrap_or_default(),
+                t.container.clone().filter(|c| !c.is_empty()),
+                raw.get("path").map(String::as_str).filter(|p| !p.is_empty()).unwrap_or("/PATH"),
+            ),
+        ),
         "helm" => helm::explain(&cmds, raw.get("view").map(String::as_str).unwrap_or("list"), &hq)?,
         "relations" => {
             let res = t.resource(&c.resources)?;
@@ -702,63 +748,6 @@ async fn explain_view(
         other => return Err(bad(format!("nothing to explain for {other:?}"))),
     };
     Ok(Json(json!({ "title": title, "items": items_json(&items) })))
-}
-
-#[derive(Deserialize)]
-struct ActionBody {
-    verb: String,
-    res: String,
-    ns: Option<String>,
-    name: String,
-    replicas: Option<i64>,
-}
-
-/// Kinds a rolling restart applies to.
-fn restartable(kind: &str) -> bool {
-    matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet")
-}
-
-/// Kinds with a `/scale` subresource podlight offers.
-fn scalable(kind: &str) -> bool {
-    matches!(kind, "Deployment" | "StatefulSet" | "ReplicaSet" | "ReplicationController")
-}
-
-async fn action(State(srv): S, Json(b): Json<ActionBody>) -> ApiResult {
-    // Every path that changes the cluster checks this first, as `App::denied` does.
-    if srv.readonly {
-        return Err(ApiError(StatusCode::FORBIDDEN, "read-only mode: changes are disabled (--readonly)".into()));
-    }
-    let c = srv.conn.read().await;
-    let res = find_resource(&c.resources, &b.res).ok_or_else(|| bad(format!("unknown resource {:?}", b.res)))?;
-    let ns = ns_param(&b.ns).filter(|_| res.namespaced);
-    let ns = ns.as_deref();
-    let what = format!("{} {}{}", res.kind, ns.map(|n| format!("{n}/")).unwrap_or_default(), b.name);
-    let done = match b.verb.as_str() {
-        "delete" => {
-            if !res.can("delete") {
-                return Err(bad(format!("{} cannot be deleted", res.kind)));
-            }
-            c.kube.delete(&res, ns, &b.name).await?;
-            format!("Deleted {what}")
-        }
-        "scale" => {
-            let n = b.replicas.filter(|n| *n >= 0).ok_or_else(|| bad("replicas must be 0 or more"))?;
-            if !scalable(&res.kind) {
-                return Err(bad(format!("{} cannot be scaled", res.kind)));
-            }
-            c.kube.scale(&res, ns, &b.name, n).await?;
-            format!("Scaled {what} to {n}")
-        }
-        "restart" => {
-            if !restartable(&res.kind) {
-                return Err(bad(format!("{} cannot be restarted", res.kind)));
-            }
-            c.kube.restart(&res, ns, &b.name).await?;
-            format!("Restarted {what}")
-        }
-        other => return Err(bad(format!("unknown action {other:?}"))),
-    };
-    Ok(Json(json!({ "message": done })))
 }
 
 /// Overview: health, cluster usage, nodes, cost and the problems, in one call.
@@ -1031,7 +1020,5 @@ mod tests {
         assert_eq!(find_resource(&list, "deployments.apps").map(|r| r.kind), Some("Deployment".into()));
         assert_eq!(find_resource(&list, "deploy").map(|r| r.kind), Some("Deployment".into()));
         assert!(find_resource(&list, "nope").is_none());
-        assert!(restartable("Deployment") && !restartable("Pod"));
-        assert!(scalable("StatefulSet") && !scalable("DaemonSet"));
     }
 }

@@ -329,3 +329,17 @@ pre.text.xray { flex: none; border-radius: 6px; max-height: none; }
 td.acts { white-space: nowrap; }
 td.acts button { margin-right: 4px; }
 #dbody > .note { padding: 8px 14px 0; }
+
+/* actions, edit and files */
+code.cmdline { display: block; font: 12px/1.5 var(--mono); background: var(--code); color: var(--code-text); padding: 6px 10px; border-radius: 6px; margin: 4px 0; white-space: pre-wrap; word-break: break-all; }
+.more { display: grid; gap: 8px; min-width: 420px; }
+.moreitem { display: grid; grid-template-columns: 140px 1fr; gap: 10px; align-items: center; }
+.moreitem button { width: 100%; }
+textarea { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+textarea.mono { width: 100%; min-width: 460px; font: 12px/1.5 var(--mono); }
+textarea.editor { flex: 1; margin: 0; border: 0; border-radius: 0; resize: none; padding: 12px 14px; font: 12px/1.5 var(--mono); background: var(--code); color: var(--code-text); white-space: pre; tab-size: 2; }
+.files { padding: 4px 14px 14px; overflow: auto; }
+.files h4 { margin: 18px 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.files .row { display: grid; grid-template-columns: 90px 1fr; gap: 10px; align-items: center; margin: 8px 0; }
+.files .row > :last-child { justify-self: start; }
+.files input.path { width: 100%; max-width: 480px; font-family: var(--mono); justify-self: stretch; }
