@@ -30,7 +30,7 @@ fn is_manifest(p: &Path) -> bool {
 }
 
 /// An absolute, existing path; `None` = the directory podlight runs in.
-fn resolve(path: Option<&str>) -> Result<PathBuf, ApiError> {
+pub fn resolve(path: Option<&str>) -> Result<PathBuf, ApiError> {
     let p = match path.filter(|p| !p.trim().is_empty()) {
         Some(p) => PathBuf::from(p.trim()),
         None => std::env::current_dir().map_err(|e| bad(e.to_string()))?,
@@ -38,7 +38,7 @@ fn resolve(path: Option<&str>) -> Result<PathBuf, ApiError> {
     std::fs::canonicalize(&p).map_err(|e| bad(format!("{}: {e}", p.display())))
 }
 
-fn manifest_file(path: Option<&str>) -> Result<PathBuf, ApiError> {
+pub fn manifest_file(path: Option<&str>) -> Result<PathBuf, ApiError> {
     let p = resolve(path)?;
     if !p.is_file() || !is_manifest(&p) {
         return Err(bad(format!("{} is not a .yaml, .yml or .json file", p.display())));
@@ -122,7 +122,13 @@ pub async fn run(State(srv): S, Json(b): Json<RunBody>) -> ApiResult {
         _ => return Err(bad("give a manifest file or its text")),
     };
     let kube = srv.conn.read().await.kube.clone();
-    let cmd = command(&kube, &b.verb, file.as_deref());
+    let text = kubectl_run(&kube, &b.verb, file.as_deref(), b.text.as_deref()).await?;
+    Ok(Json(json!({ "output": text })))
+}
+
+/// `kubectl apply|diff -f FILE`, or `-f -` with `text` on stdin; recorded in history.
+pub async fn kubectl_run(kube: &Kube, verb: &str, file: Option<&Path>, text: Option<&str>) -> Result<String, ApiError> {
+    let cmd = command(kube, verb, file);
     let mut child = tokio::process::Command::new(&cmd[0])
         .args(&cmd[1..])
         .stdin(std::process::Stdio::piped())
@@ -130,13 +136,13 @@ pub async fn run(State(srv): S, Json(b): Json<RunBody>) -> ApiResult {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("kubectl: {e} (is it installed?)")))?;
-    if let (None, Some(text), Some(mut stdin)) = (&file, &b.text, child.stdin.take()) {
+    if let (None, Some(text), Some(mut stdin)) = (file, text, child.stdin.take()) {
         stdin.write_all(text.as_bytes()).await.map_err(|e| bad(e.to_string()))?;
     }
     let out = child.wait_with_output().await.map_err(|e| bad(e.to_string()))?;
     let code = out.status.code();
     // kubectl diff exits 1 when there are differences.
-    let ok = code == Some(0) || (b.verb == "diff" && code == Some(1));
+    let ok = code == Some(0) || (verb == "diff" && code == Some(1));
     history::add_command(&kube.context, &cmd, if ok { "ok" } else { "failed" });
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     if !ok {
@@ -146,11 +152,10 @@ pub async fn run(State(srv): S, Json(b): Json<RunBody>) -> ApiResult {
             if err.is_empty() { format!("kubectl exited {code:?}") } else { err },
         ));
     }
-    let text = match (b.verb.as_str(), code) {
+    Ok(match (verb, code) {
         ("diff", Some(0)) => "No differences with the cluster.".to_string(),
         _ => stdout,
-    };
-    Ok(Json(json!({ "output": text })))
+    })
 }
 
 #[cfg(test)]

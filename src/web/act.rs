@@ -120,6 +120,12 @@ pub async fn action(State(srv): S, Json(b): Json<ActionBody>) -> ApiResult {
     writable(srv.readonly)?;
     let c = srv.conn.read().await;
     let res = find_resource(&c.resources, &b.res).ok_or_else(|| bad(format!("unknown resource {:?}", b.res)))?;
+    Ok(Json(run(&c.kube, &res, &b).await?))
+}
+
+/// Run `b.verb` on the object; the answer has a `message`. The caller checks read-only mode.
+pub async fn run(k: &Kube, res: &Resource, b: &ActionBody) -> Result<Value, ApiError> {
+    let res = res.clone();
     if !applies(&b.verb, &res) {
         return Err(bad(format!("{} does not apply to {}", b.verb, res.kind)));
     }
@@ -130,7 +136,6 @@ pub async fn action(State(srv): S, Json(b): Json<ActionBody>) -> ApiResult {
         return Err(bad("missing namespace"));
     }
     let what = format!("{} {}{name}", res.kind, ns.map(|n| format!("{n}/")).unwrap_or_default());
-    let k = &c.kube;
     let text = || b.text.as_deref().filter(|t| !t.trim().is_empty()).ok_or_else(|| bad("nothing given"));
     let out = match b.verb.as_str() {
         "delete" => {
@@ -206,7 +211,7 @@ pub async fn action(State(srv): S, Json(b): Json<ActionBody>) -> ApiResult {
         }
         other => return Err(bad(format!("unknown action {other:?}"))),
     };
-    Ok(Json(out))
+    Ok(out)
 }
 
 /// The current images or resources, in the form `image` / `resources` take.
@@ -249,7 +254,7 @@ fn check_edit(res: &Resource, ns: Option<&str>, name: &str, obj: &Value) -> Resu
     Ok(())
 }
 
-async fn put_yaml(k: &Kube, res: &Resource, ns: Option<&str>, name: &str, yaml: &str) -> Result<(), ApiError> {
+pub async fn put_yaml(k: &Kube, res: &Resource, ns: Option<&str>, name: &str, yaml: &str) -> Result<(), ApiError> {
     let obj: Value = serde_yaml::from_str(yaml).map_err(|e| bad(format!("not valid YAML: {e}")))?;
     check_edit(res, ns, name, &obj).map_err(bad)?;
     let req = http::Request::put(res.object_path(ns, name))

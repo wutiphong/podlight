@@ -115,13 +115,13 @@ pub async fn save(State(srv): S, Json(b): Json<SaveBody>) -> ApiResult {
 
 #[derive(Deserialize)]
 pub struct PluginBody {
-    name: String,
+    pub name: String,
     /// `$NAME`, `$NAMESPACE`, the row's columns...; `CONTEXT` is always the server's.
     #[serde(default)]
-    vars: HashMap<String, String>,
+    pub vars: HashMap<String, String>,
 }
 
-fn plugin_command(cfg: &Config, b: &PluginBody, context: &str) -> Result<(config::Plugin, Vec<String>), ApiError> {
+pub fn plugin_command(cfg: &Config, b: &PluginBody, context: &str) -> Result<(config::Plugin, Vec<String>), ApiError> {
     let p = cfg.plugins.iter().find(|p| p.name == b.name).ok_or_else(|| bad(format!("no plugin {:?}", b.name)))?;
     let mut vars: Vec<(&str, &str)> =
         b.vars.iter().filter(|(k, _)| k.as_str() != "CONTEXT").map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -152,6 +152,13 @@ pub async fn run(State(srv): S, Json(b): Json<PluginBody>) -> ApiResult {
     if p.dangerous {
         writable(srv.readonly)?;
     }
+    Ok(Json(run_plugin(&p, &cmd, &context).await?))
+}
+
+/// Run a plugin's command line without a terminal (stdin closed, a minute at
+/// most), record it in history, and return its output. The caller checks read-only mode.
+pub async fn run_plugin(p: &config::Plugin, cmd: &[String], context: &str) -> Result<Value, ApiError> {
+    let context = context.to_string();
     let child = tokio::process::Command::new(&cmd[0])
         .args(&cmd[1..])
         .stdin(std::process::Stdio::null())
@@ -178,13 +185,13 @@ pub async fn run(State(srv): S, Json(b): Json<PluginBody>) -> ApiResult {
     let result = if out.status.success() { "ok".to_string() } else { out.status.to_string() };
     history::add(&context, history::Kind::Command, "plugin", &p.name, &line, &result);
     let text = |b: &[u8]| String::from_utf8_lossy(&b[..b.len().min(MAX_OUTPUT)]).to_string();
-    Ok(Json(json!({
+    Ok(json!({
         "ok": out.status.success(),
         "status": out.status.code(),
         "stdout": text(&out.stdout),
         "stderr": text(&out.stderr),
         "command": line,
-    })))
+    }))
 }
 
 #[cfg(test)]

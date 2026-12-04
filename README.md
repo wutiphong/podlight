@@ -16,7 +16,9 @@ cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c RESOURCE] [--rea
 
 `podlight web` serves the same cluster as a web page on 127.0.0.1 (see [Web UI](#features)), and `--web` serves it alongside the terminal UI.
 
-`--readonly` (or `PODLIGHT_READONLY=1`) is for browsing a cluster you must not touch. It refuses deletes, edits, scaling, restarts, rollbacks, node cordon, drain and shell, CronJob trigger and suspend, Helm rollback and uninstall, and shell, attach and debug. Port-forwarding and reading (logs, YAML, decoded secrets) still work. The footer shows a red READ-ONLY badge.
+`podlight mcp` gives AI agents podlight's features as MCP tools (see [MCP server](#features)), and `--mcp` serves them alongside the terminal UI.
+
+`--readonly` (or `PODLIGHT_READONLY=1`) is for browsing a cluster you must not touch. It refuses deletes, edits, scaling, restarts, rollbacks, node cordon, drain and shell, CronJob trigger and suspend, Helm rollback and uninstall, and shell, attach and debug. The MCP server hides and refuses its write tools (delete, scale, restart, rollback, set image or resources, node and CronJob actions, force finalize, replace, apply, Helm rollback and uninstall, exec, pod file copies, ServiceAccount kubeconfigs, plugins). Port-forwarding and reading (logs, YAML, decoded secrets) still work. The footer shows a red READ-ONLY badge.
 
 It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most actions talk to the API server directly. `kubectl` on `PATH` is needed only for edit, shell, attach, debug, copy, and apply/diff of local manifests.
 
@@ -184,6 +186,26 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - The web UI keeps its own connection: switching context on the page does not switch the terminal UI.
 - Stopping it (`:web stop`, or ctrl-c for `podlight web`) also ends its log streams, terminals and port-forwards.
 
+**MCP server** (for AI agents)
+- AI agents such as Claude Code call podlight's features as [MCP](https://modelcontextprotocol.io) tools: `:mcp` starts the server from the terminal UI and shows its call log, `podlight --mcp` starts it with the terminal UI, and `podlight mcp` serves it on its own. The terminal UI stays usable while it runs, and it keeps serving until `:mcp stop` or podlight exits.
+- It serves `http://127.0.0.1:7787/mcp` (Streamable HTTP; `--mcp-port N`, or `--port N` for `podlight mcp`). Connect Claude Code once with the command `i` shows (`c` copies it):
+  `claude mcp add --transport http podlight http://127.0.0.1:7787/mcp --header "Authorization: Bearer TOKEN"`
+- Clients that start the server themselves use stdio: `podlight mcp --stdio [--context NAME] [--readonly]`.
+- Tools (50, grouped):
+  - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), get as YAML or JSON, describe, events, logs (merged across a workload's pods), containers, decoded Secrets, relations (owner, used-by, xray).
+  - **Health and usage**: doctor, cost, top, pulses, Prometheus history.
+  - **RBAC, Helm, images**: rules, subjects, policies and who-can; Helm releases, history, values and manifests; image vulnerability scans.
+  - **Local manifests**: browse a directory, read a file, starter templates, diff against the cluster.
+  - **Other**: podlight's history, port-forwards (start, list, stop) and the HTTP benchmark, plugins from the config file.
+  - **Changes**: delete, scale, restart, rollback, set image, set resources, node cordon/uncordon/drain, CronJob trigger/suspend/resume, force finalize, replace an object's YAML (refused if it changed meanwhile), apply a manifest, Helm rollback and uninstall, exec a command, read and write a file in a pod, ServiceAccount kubeconfig, run a plugin. Write tools are marked destructive, so clients ask before calling them.
+- The **MCP view** (`:mcp`) lists every call live, newest first: time, client, method, tool, arguments, result and duration. `enter` shows a call in full (arguments and answer), `i` how to connect, `c` copies the `claude mcp add` command. The footer shows a magenta `MCP` badge with the call count while it runs.
+- Calls are kept in `~/.local/state/podlight/mcp.jsonl` (or under `$XDG_STATE_HOME`), readable only by you, and the view shows the last 2000. Set `PODLIGHT_MCP_LOG` to another path, or to `off` to keep them in memory only. What a tool reads or changes in the cluster also goes to the history, as from the terminal UI.
+- Security:
+  - It listens on 127.0.0.1 only, and every request needs `Authorization: Bearer TOKEN`. The token is kept in `~/.local/state/podlight/mcp-token` (mode 0600), so a client set up once keeps working after restarts; `PODLIGHT_MCP_TOKEN` sets it instead.
+  - Other host names are refused (against DNS rebinding), and so are browser requests from other origins.
+  - `--readonly` (or `:mcp ro`) hides the write tools and refuses them if called.
+- It has its own connection: `use_context` switches the MCP server, not the terminal UI.
+
 **Reports** (also available as CLI subcommands)
 - **Doctor** scans for problems and risky configuration and grades the cluster from A to F: `:doctor [ns|all]`, or `podlight doctor`. See [Doctor](#doctor).
 - **Cost** estimates what each workload or namespace costs per month and how much of it is requested but idle: `:cost [ns|all]`, or `podlight cost`. See [Cost](#cost).
@@ -197,6 +219,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `ctrl-p` | action menu and command palette (type to search, enter runs) |
 | `ctrl-k` | how this view gets its data, as kubectl commands |
 | `:web` / `:web stop` | open the web UI in the browser (starting its server) / stop it |
+| `:mcp` / `:mcp ro` / `:mcp stop` | start the MCP server for AI agents (read-only) and show its calls / stop it |
 | `:pods`, `:deploy kube-system`, `:svc all` | open a resource (with an optional namespace) |
 | `:overview [ns]` | home screen (`D` full doctor report, `$` full cost report, Enter describes a problem) |
 | `:ctx` / `:ctx NAME` | list or switch contexts |

@@ -1,0 +1,1343 @@
+//! The MCP tools: each podlight feature as a tool an agent can call, built on
+//! the same modules as the terminal and web UIs. Tools that change the
+//! cluster or run something in it are `write` tools: hidden and refused in
+//! read-only mode, and marked destructive so clients ask before using them.
+
+use std::{collections::HashMap, time::Duration};
+
+use chrono::Utc;
+use k8s_openapi::api::core::v1::Pod;
+use kube::{Api, api::AttachParams};
+use serde_json::{Map, Value, json};
+use tokio::io::AsyncReadExt;
+
+use super::Srv;
+use crate::{
+    bench, config, containers, cost, doctor,
+    events::{self, EventQuery},
+    helm, history,
+    k8s::{self, Kube, ListQuery, LogSpec, LogTarget, Resource, TableData},
+    manifests, metrics, prom, pulses, rbac, relations, vulns,
+    web::{act, files, local, settings},
+};
+
+/// Longest answer sent back; the rest is cut with a note.
+const MAX_ANSWER: usize = 200_000;
+/// Rows a table answer shows unless the call asks for fewer or more.
+const DEFAULT_ROWS: usize = 500;
+
+type Out = Result<String, String>;
+
+struct Tool {
+    name: &'static str,
+    description: &'static str,
+    /// Properties of the input object, and which are required.
+    props: Value,
+    required: &'static [&'static str],
+    /// Changes the cluster or runs something: hidden and refused in read-only mode.
+    write: bool,
+}
+
+fn t(
+    name: &'static str,
+    description: &'static str,
+    props: Value,
+    required: &'static [&'static str],
+    write: bool,
+) -> Tool {
+    Tool { name, description, props, required, write }
+}
+
+fn str_p(d: &str) -> Value {
+    json!({ "type": "string", "description": d })
+}
+fn int_p(d: &str) -> Value {
+    json!({ "type": "integer", "description": d })
+}
+fn bool_p(d: &str) -> Value {
+    json!({ "type": "boolean", "description": d })
+}
+fn enum_p(d: &str, values: &[&str]) -> Value {
+    json!({ "type": "string", "description": d, "enum": values })
+}
+
+const NS_ANY: &str = "Namespace; omit or \"all\" for every namespace";
+const NS_ONE: &str = "Namespace (defaults to podlight's namespace)";
+const RES: &str = "Resource as kubectl names it: pods, deploy, deployments.apps, svc, nodes, a CRD plural...";
+
+/// resource + name + namespace, the target of most object tools.
+fn object(extra: Value) -> Value {
+    let mut m = json!({ "resource": str_p(RES), "name": str_p("Object name"), "namespace": str_p(NS_ONE) });
+    if let (Some(m), Some(e)) = (m.as_object_mut(), extra.as_object()) {
+        m.extend(e.clone());
+    }
+    m
+}
+
+fn all() -> Vec<Tool> {
+    vec![
+        // ----- cluster and discovery -----
+        t(
+            "cluster_info",
+            "The context, cluster, API server version, default namespace and whether podlight is read-only.",
+            json!({}),
+            &[],
+            false,
+        ),
+        t("list_contexts", "Kubeconfig contexts; the current one is marked.", json!({}), &[], false),
+        t(
+            "use_context",
+            "Switch this MCP server to another kubeconfig context (the terminal UI keeps its own).",
+            json!({ "name": str_p("Context name") }),
+            &["name"],
+            false,
+        ),
+        t(
+            "api_resources",
+            "Resource kinds the cluster serves (kubectl api-resources), CRDs included.",
+            json!({ "filter": str_p("Only names or kinds containing this") }),
+            &[],
+            false,
+        ),
+        // ----- reading objects -----
+        t(
+            "list_resources",
+            "List objects with kubectl's columns (kubectl get). Pods and nodes also get live CPU/MEM from metrics-server.",
+            json!({
+                "resource": str_p(RES), "namespace": str_p(NS_ANY),
+                "label_selector": str_p("e.g. app=web,tier!=db"), "field_selector": str_p("e.g. status.phase=Running"),
+                "limit": int_p("Rows to show (default 500)"),
+            }),
+            &["resource"],
+            false,
+        ),
+        t(
+            "get",
+            "An object as YAML (managedFields left out) or JSON (kubectl get -o yaml).",
+            object(json!({ "format": enum_p("yaml (default) or json", &["yaml", "json"]) })),
+            &["resource", "name"],
+            false,
+        ),
+        t(
+            "describe",
+            "kubectl describe of an object (kubectl if installed, else podlight's own).",
+            object(json!({})),
+            &["resource", "name"],
+            false,
+        ),
+        t(
+            "events",
+            "Events, newest first; optionally only warnings, or only those about one object.",
+            json!({
+                "namespace": str_p(NS_ANY), "warnings_only": bool_p("Only Warning events"),
+                "kind": str_p("Only events about this kind (with name)"), "name": str_p("Only events about this object"),
+            }),
+            &[],
+            false,
+        ),
+        t(
+            "logs",
+            "Recent logs of a pod, or of every pod of a workload (deployment, statefulset, daemonset, job, service...), merged by time.",
+            json!({
+                "namespace": str_p(NS_ONE), "pod": str_p("Pod name (or give resource + name)"),
+                "resource": str_p("Workload resource, e.g. deploy"), "name": str_p("Workload name"),
+                "container": str_p("Container (default: the pod's default)"), "all_containers": bool_p("Every container"),
+                "previous": bool_p("The previous (crashed) container's logs"), "tail": int_p("Lines (default 200, max 5000)"),
+                "since_seconds": int_p("Only lines newer than this"), "timestamps": bool_p("Keep timestamps (default true)"),
+            }),
+            &[],
+            false,
+        ),
+        t(
+            "containers",
+            "A pod's containers: image, state, restarts, ports, requests and limits.",
+            json!({ "namespace": str_p(NS_ONE), "pod": str_p("Pod name") }),
+            &["pod"],
+            false,
+        ),
+        t(
+            "decode_secret",
+            "A Secret's values, base64-decoded.",
+            json!({ "namespace": str_p(NS_ONE), "name": str_p("Secret name") }),
+            &["name"],
+            false,
+        ),
+        t(
+            "relations",
+            "An object's owner, the pods that use it (ConfigMap, Secret, PVC, ServiceAccount) and its xray tree (workload → pods → what they reference).",
+            object(json!({})),
+            &["resource", "name"],
+            false,
+        ),
+        // ----- health, usage, cost -----
+        t(
+            "doctor",
+            "Scan for problems (crash loops, pending pods, missing probes and limits, bad images, unready workloads...) with a score and grade.",
+            json!({ "namespace": str_p(NS_ANY), "format": enum_p("text (default) or json", &["text", "json"]) }),
+            &[],
+            false,
+        ),
+        t(
+            "cost",
+            "Monthly cost estimate per workload (or per namespace) from requests and live usage.",
+            json!({
+                "namespace": str_p(NS_ANY), "by_namespace": bool_p("Group by namespace"), "format": enum_p("text (default) or json", &["text", "json"]),
+            }),
+            &[],
+            false,
+        ),
+        t(
+            "top",
+            "Live CPU and memory of nodes or pods from metrics-server (kubectl top), busiest first.",
+            json!({
+                "kind": enum_p("nodes or pods", &["nodes", "pods"]), "namespace": str_p(NS_ANY), "sort": enum_p("cpu (default) or mem", &["cpu", "mem"]),
+            }),
+            &["kind"],
+            false,
+        ),
+        t(
+            "pulses",
+            "How many pods, workloads, jobs, PVCs, nodes are healthy, and recent warning events.",
+            json!({ "namespace": str_p(NS_ANY) }),
+            &[],
+            false,
+        ),
+        t(
+            "prometheus",
+            "CPU, memory and network history of a pod, workload, namespace or node from Prometheus (found through the service proxy, or PODLIGHT_PROMETHEUS_URL): min/avg/max/last per chart.",
+            json!({
+                "kind": enum_p("Object kind", &["Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "Namespace", "Node"]),
+                "name": str_p("Object name"), "namespace": str_p(NS_ONE), "range": str_p("30m, 1h (default), 6h, 1d, 7d"),
+            }),
+            &["kind", "name"],
+            false,
+        ),
+        // ----- RBAC, helm, images -----
+        t(
+            "rbac",
+            "RBAC: a Role/ClusterRole's rules, a binding's subjects, what a ServiceAccount/User/Group may do (policies), or who may do something (who_can).",
+            json!({
+                "view": enum_p("What to show", &["rules", "binding", "policies", "who_can"]),
+                "kind": str_p("Role, ClusterRole, RoleBinding, ClusterRoleBinding, ServiceAccount, User or Group"),
+                "name": str_p("Its name"), "namespace": str_p("Namespace (Role, RoleBinding, ServiceAccount; who_can: omit for all)"),
+                "verb": str_p("who_can: verb, e.g. delete"), "verb_resource": str_p("who_can: resource, e.g. pods, deployments.apps, pods/log"),
+            }),
+            &["view"],
+            false,
+        ),
+        t(
+            "helm_releases",
+            "Helm releases (read from helm's storage Secrets; no helm binary needed).",
+            json!({ "namespace": str_p(NS_ANY) }),
+            &[],
+            false,
+        ),
+        t(
+            "helm_history",
+            "A Helm release's revisions.",
+            json!({ "namespace": str_p(NS_ONE), "name": str_p("Release") }),
+            &["name"],
+            false,
+        ),
+        t(
+            "helm_get",
+            "A Helm release revision's user-supplied values or rendered manifest.",
+            json!({
+                "namespace": str_p(NS_ONE), "name": str_p("Release"), "part": enum_p("values or manifest", &["values", "manifest"]),
+                "revision": int_p("Revision (default: the latest)"),
+            }),
+            &["name", "part"],
+            false,
+        ),
+        t(
+            "scan_images",
+            "Scan a workload's or pod's images for vulnerabilities with trivy or grype on this machine (slow: may pull images).",
+            object(json!({})),
+            &["resource", "name"],
+            false,
+        ),
+        // ----- local manifests -----
+        t(
+            "list_manifests",
+            "The .yaml/.yml/.json files of a directory on this machine and the objects in each.",
+            json!({ "path": str_p("Directory (default: where podlight runs)") }),
+            &[],
+            false,
+        ),
+        t(
+            "read_manifest",
+            "A local manifest file (.yaml, .yml or .json only).",
+            json!({ "path": str_p("File path") }),
+            &["path"],
+            false,
+        ),
+        t(
+            "manifest_template",
+            "A starter manifest for a kind.",
+            json!({
+                "kind": enum_p("Kind", &manifests::TEMPLATE_KINDS), "namespace": str_p(NS_ONE),
+            }),
+            &["kind"],
+            false,
+        ),
+        t(
+            "diff_manifest",
+            "kubectl diff of a manifest (text or a local file) against the cluster.",
+            json!({ "text": str_p("Manifest YAML"), "path": str_p("Or a local manifest file") }),
+            &[],
+            false,
+        ),
+        // ----- history, port-forwards, plugins -----
+        t(
+            "history",
+            "podlight's activity history: what it read, wrote and ran, from the TUI, web UI and MCP.",
+            json!({
+                "kind": enum_p("Only one kind", &["read", "write", "command"]), "limit": int_p("Entries (default 100)"),
+            }),
+            &[],
+            false,
+        ),
+        t("port_forwards", "Port-forwards this MCP server started.", json!({}), &[], false),
+        t(
+            "port_forward",
+            "Forward local ports to a pod or service (LOCAL:REMOTE pairs; empty uses the podlight.io/port-forwards annotation, else the first port). Lives until stopped or the server stops.",
+            json!({
+                "kind": enum_p("pod or service", &["pod", "service"]), "namespace": str_p(NS_ONE), "name": str_p("Pod or service name"),
+                "ports": str_p("e.g. 8080:80 or :80 (a free local port)"),
+            }),
+            &["kind", "name"],
+            false,
+        ),
+        t(
+            "stop_port_forward",
+            "Stop a port-forward by id.",
+            json!({ "id": int_p("Id from port_forwards") }),
+            &["id"],
+            false,
+        ),
+        t(
+            "http_benchmark",
+            "A small HTTP load test against a port-forward.",
+            json!({
+                "id": int_p("Port-forward id"), "requests": int_p("Total requests (default 200)"),
+                "concurrency": int_p("Connections (default 10)"), "method": str_p("GET (default)"), "path": str_p("/ (default)"),
+            }),
+            &["id"],
+            false,
+        ),
+        t("list_plugins", "Plugins from the config file, with the kinds they apply to.", json!({}), &[], false),
+        // ----- changes (write) -----
+        t("delete", "Delete an object.", object(json!({})), &["resource", "name"], true),
+        t(
+            "scale",
+            "Set the replicas of a Deployment, StatefulSet, ReplicaSet or ReplicationController.",
+            object(json!({ "replicas": int_p("Replicas, 0 or more") })),
+            &["resource", "name", "replicas"],
+            true,
+        ),
+        t(
+            "restart",
+            "Rolling restart of a Deployment, StatefulSet or DaemonSet (kubectl rollout restart).",
+            object(json!({})),
+            &["resource", "name"],
+            true,
+        ),
+        t(
+            "rollback",
+            "Roll a Deployment back to its previous revision, or give a Deployment the pod template of one of its ReplicaSets (resource replicasets).",
+            object(json!({})),
+            &["resource", "name"],
+            true,
+        ),
+        t(
+            "set_image",
+            "Change container images (kubectl set image).",
+            object(
+                json!({ "images": json!({ "type": "object", "description": "container name → image", "additionalProperties": { "type": "string" } }) }),
+            ),
+            &["resource", "name", "images"],
+            true,
+        ),
+        t(
+            "set_resources",
+            "Change container requests/limits; a pod is resized in place. Format: \"app cpu=100m/500m mem=64Mi/128Mi; sidecar cpu=-/-\" (request/limit, - removes).",
+            object(json!({ "resources": str_p("name cpu=REQ/LIM mem=REQ/LIM; ...") })),
+            &["resource", "name", "resources"],
+            true,
+        ),
+        t(
+            "node",
+            "Cordon, uncordon or drain a node (drain evicts its pods; DaemonSet and static pods stay).",
+            json!({ "action": enum_p("What to do", &["cordon", "uncordon", "drain"]), "name": str_p("Node") }),
+            &["action", "name"],
+            true,
+        ),
+        t(
+            "cronjob",
+            "Trigger a CronJob now (creates a Job), or suspend/resume its schedule.",
+            json!({ "action": enum_p("What to do", &["trigger", "suspend", "resume"]), "namespace": str_p(NS_ONE), "name": str_p("CronJob") }),
+            &["action", "name"],
+            true,
+        ),
+        t(
+            "force_finalize",
+            "Remove the finalizers of an object stuck deleting (what they wait for is skipped).",
+            object(json!({})),
+            &["resource", "name"],
+            true,
+        ),
+        t(
+            "replace_object",
+            "Replace an object with edited YAML (as kubectl edit saves it). Keep kind, name, namespace and metadata.resourceVersion; a change made meanwhile is refused.",
+            object(json!({ "yaml": str_p("The whole object") })),
+            &["resource", "name", "yaml"],
+            true,
+        ),
+        t(
+            "apply_manifest",
+            "kubectl apply of a manifest (text or a local file).",
+            json!({ "text": str_p("Manifest YAML"), "path": str_p("Or a local manifest file") }),
+            &[],
+            true,
+        ),
+        t(
+            "helm_rollback",
+            "helm rollback of a release (to the previous revision, or one given).",
+            json!({ "namespace": str_p(NS_ONE), "name": str_p("Release"), "revision": int_p("Revision") }),
+            &["name"],
+            true,
+        ),
+        t(
+            "helm_uninstall",
+            "helm uninstall of a release.",
+            json!({ "namespace": str_p(NS_ONE), "name": str_p("Release") }),
+            &["name"],
+            true,
+        ),
+        t(
+            "exec",
+            "Run a command in a container and return its output (no terminal, no stdin; kubectl exec).",
+            json!({
+                "namespace": str_p(NS_ONE), "pod": str_p("Pod"), "container": str_p("Container (default: the pod's default)"),
+                "command": { "type": "array", "items": { "type": "string" }, "description": "argv, e.g. [\"sh\", \"-c\", \"env | sort\"]" },
+                "timeout_seconds": int_p("Default 60, max 600"),
+            }),
+            &["pod", "command"],
+            true,
+        ),
+        t(
+            "read_pod_file",
+            "A file from a container (cat through exec), as text.",
+            json!({
+                "namespace": str_p(NS_ONE), "pod": str_p("Pod"), "container": str_p("Container"), "path": str_p("Absolute path"),
+            }),
+            &["pod", "path"],
+            true,
+        ),
+        t(
+            "write_pod_file",
+            "Write text to a file in a container (through exec).",
+            json!({
+                "namespace": str_p(NS_ONE), "pod": str_p("Pod"), "container": str_p("Container"), "path": str_p("Absolute path"),
+                "content": str_p("File content"),
+            }),
+            &["pod", "path", "content"],
+            true,
+        ),
+        t(
+            "serviceaccount_kubeconfig",
+            "A kubeconfig that signs in as a ServiceAccount, with a short-lived token.",
+            json!({
+                "namespace": str_p(NS_ONE), "name": str_p("ServiceAccount"), "hours": int_p("Token lifetime (default 1, max 8760)"),
+            }),
+            &["name"],
+            true,
+        ),
+        t(
+            "run_plugin",
+            "Run a config-file plugin on this machine without a terminal (a minute at most). Plugins marked dangerous count as changes.",
+            json!({
+                "name": str_p("Plugin name (see list_plugins)"),
+                "vars": json!({ "type": "object", "description": "$NAME, $NAMESPACE, $KIND, $RESOURCE, $POD, $CONTAINER and column values", "additionalProperties": { "type": "string" } }),
+            }),
+            &["name"],
+            false,
+        ),
+    ]
+}
+
+/// The tools a client sees (writes hidden in read-only mode).
+pub fn list(readonly: bool) -> Vec<Value> {
+    all()
+        .into_iter()
+        .filter(|t| !(readonly && t.write))
+        .map(|t| {
+            json!({
+                "name": t.name,
+                "description": t.description,
+                "inputSchema": { "type": "object", "properties": t.props, "required": t.required },
+                "annotations": {
+                    "readOnlyHint": !t.write && !matches!(t.name, "port_forward" | "stop_port_forward" | "use_context" | "run_plugin"),
+                    "destructiveHint": t.write || t.name == "run_plugin",
+                    "openWorldHint": false,
+                },
+            })
+        })
+        .collect()
+}
+
+// ---------- arguments ----------
+
+struct Args<'a>(&'a Map<String, Value>);
+
+impl Args<'_> {
+    fn opt(&self, k: &str) -> Option<String> {
+        match self.0.get(k)? {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    }
+    fn req(&self, k: &str) -> Result<String, String> {
+        self.opt(k).ok_or_else(|| format!("missing argument {k:?}"))
+    }
+    fn int(&self, k: &str) -> Option<i64> {
+        match self.0.get(k)? {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse().ok(),
+            _ => None,
+        }
+    }
+    fn flag(&self, k: &str) -> bool {
+        matches!(self.0.get(k), Some(Value::Bool(true))) || self.opt(k).is_some_and(|v| v == "true")
+    }
+    /// A namespace where "all" or none means every namespace.
+    fn ns_any(&self) -> Option<String> {
+        self.opt("namespace").filter(|n| n != "all" && n != "*")
+    }
+}
+
+/// An error as one line: the API server's message rather than kube's dump of it.
+fn e(err: impl Into<anyhow::Error>) -> String {
+    let err = err.into();
+    if let Some(kube::Error::Api(s)) = err.downcast_ref::<kube::Error>() {
+        return format!("{} ({}, {})", s.message, s.reason, s.code);
+    }
+    format!("{err:#}")
+}
+
+fn api_err(err: crate::web::ApiError) -> String {
+    err.1
+}
+
+/// The namespace an object tool works in: the argument, else podlight's.
+async fn ns_one(srv: &Srv, a: &Args<'_>) -> String {
+    match a.opt("namespace").filter(|n| n != "all") {
+        Some(n) => n,
+        None => srv.namespace.clone().unwrap_or(srv.kube.read().await.default_ns.clone()),
+    }
+}
+
+async fn resource(srv: &Srv, name: &str) -> Result<Resource, String> {
+    let list = srv.resources.read().await;
+    crate::web::find_resource(&list, name).ok_or_else(|| format!("unknown resource {name:?} (see api_resources)"))
+}
+
+/// The object an object tool names: (resource, namespace if namespaced, name).
+async fn target(srv: &Srv, a: &Args<'_>) -> Result<(Resource, Option<String>, String), String> {
+    let res = resource(srv, &a.req("resource")?).await?;
+    let ns = if res.namespaced { Some(ns_one(srv, a).await) } else { None };
+    Ok((res, ns, a.req("name")?))
+}
+
+/// A table as kubectl prints it: padded columns, a NAMESPACE column when rows have one.
+pub fn table_text(t: &TableData, limit: usize) -> String {
+    let with_ns = t.rows.iter().any(|r| r.namespace.is_some()) && !t.columns.iter().any(|c| c.name == "NAMESPACE");
+    let cut = |s: &str| {
+        let s = s.replace('\n', " ");
+        if s.chars().count() > 80 { format!("{}…", s.chars().take(79).collect::<String>()) } else { s }
+    };
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut head: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
+    if with_ns {
+        head.insert(0, "NAMESPACE".into());
+    }
+    rows.push(head);
+    for r in t.rows.iter().take(limit) {
+        let mut cells: Vec<String> = r.cells.iter().map(|c| cut(c)).collect();
+        if with_ns {
+            cells.insert(0, r.namespace.clone().unwrap_or_default());
+        }
+        rows.push(cells);
+    }
+    let n = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..n)
+        .map(|i| rows.iter().map(|r| r.get(i).map(|c| c.chars().count()).unwrap_or(0)).max().unwrap_or(0))
+        .collect();
+    let mut out: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            r.iter()
+                .enumerate()
+                .map(|(i, c)| if i + 1 == r.len() { c.clone() } else { format!("{c:<w$}", w = widths[i]) })
+                .collect::<Vec<_>>()
+                .join("   ")
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    if t.rows.is_empty() {
+        out = vec!["No resources found.".into()];
+    } else if t.rows.len() > limit {
+        out.push(format!("… {} more rows (raise limit, or filter with a selector)", t.rows.len() - limit));
+    }
+    out.join("\n")
+}
+
+fn cap(mut s: String) -> String {
+    if s.len() > MAX_ANSWER {
+        let mut end = MAX_ANSWER;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        let total = s.len();
+        s.truncate(end);
+        s.push_str(&format!("\n… cut at {MAX_ANSWER} of {total} bytes; ask for less (tail, selectors, limit)"));
+    }
+    s
+}
+
+/// Run a tool. Errors come back as the tool's error text.
+pub async fn call(srv: &Srv, name: &str, args: &Value) -> Out {
+    let Some(tool) = all().into_iter().find(|t| t.name == name) else {
+        return Err(format!("unknown tool {name:?}"));
+    };
+    if tool.write && srv.readonly {
+        return Err("read-only mode: podlight's MCP server refuses changes (started with --readonly or :mcp ro)".into());
+    }
+    let empty = Map::new();
+    let a = Args(args.as_object().unwrap_or(&empty));
+    run(srv, name, &a).await.map(cap)
+}
+
+async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
+    let kube = srv.kube.read().await.clone();
+    let k = &kube;
+    match name {
+        "cluster_info" => {
+            let version = k.server_version().await.unwrap_or_else(|e| format!("unknown ({e})"));
+            Ok([
+                format!("context: {}", k.context),
+                format!("cluster: {}", k.cluster),
+                format!("user: {}", k.user),
+                format!("server version: {version}"),
+                format!("default namespace: {}", srv.namespace.clone().unwrap_or(k.default_ns.clone())),
+                format!("read-only: {}", srv.readonly),
+                format!("resource kinds: {}", srv.resources.read().await.len()),
+            ]
+            .join("\n"))
+        }
+        "list_contexts" => {
+            let lines: Vec<String> = k
+                .contexts()
+                .into_iter()
+                .map(|c| {
+                    let mark = if c.name == k.context { "*" } else { " " };
+                    format!("{mark} {}   cluster={} user={} namespace={}", c.name, c.cluster, c.user, c.namespace)
+                })
+                .collect();
+            Ok(lines.join("\n"))
+        }
+        "use_context" => {
+            let name = a.req("name")?;
+            let next = Kube::connect(Some(name.clone())).await.map_err(e)?;
+            let resources = next.discover().await.unwrap_or_else(|_| k8s::builtin_resources());
+            *srv.resources.write().await = resources;
+            *srv.kube.write().await = next;
+            history::add(&name, history::Kind::Command, "mcp use_context", &name, &format!("use_context {name}"), "ok");
+            Ok(format!("Now using context {name}"))
+        }
+        "api_resources" => {
+            let f = a.opt("filter").map(|f| f.to_lowercase());
+            let list = srv.resources.read().await;
+            let mut out = vec!["NAME   SHORTNAMES   KIND   NAMESPACED   VERBS".to_string()];
+            for r in list.iter() {
+                if f.as_ref().is_some_and(|f| !r.kubectl_name().contains(f) && !r.kind.to_lowercase().contains(f)) {
+                    continue;
+                }
+                out.push(format!(
+                    "{}   {}   {}   {}   {}",
+                    r.kubectl_name(),
+                    r.short_names.join(","),
+                    r.kind,
+                    r.namespaced,
+                    r.verbs.join(",")
+                ));
+            }
+            Ok(out.join("\n"))
+        }
+        "list_resources" => {
+            let res = resource(srv, &a.req("resource")?).await?;
+            let namespace = if res.namespaced { a.ns_any() } else { None };
+            let q = ListQuery {
+                resource: res.clone(),
+                namespace: namespace.clone(),
+                label_selector: a.opt("label_selector"),
+                field_selector: a.opt("field_selector"),
+            };
+            let mut t = k.list_table(&q).await.map_err(e)?;
+            if matches!(res.kind.as_str(), "Pod" | "Node") {
+                let scope = match (res.kind.as_str(), &namespace) {
+                    ("Node", _) => metrics::PodScope::None,
+                    (_, Some(ns)) => metrics::PodScope::Namespace(ns.clone()),
+                    _ => metrics::PodScope::All,
+                };
+                if let Ok(snap) = metrics::fetch(k, &scope).await {
+                    metrics::add_columns(&snap, &res.kind, &mut t);
+                }
+            }
+            history::add(&k.context, history::Kind::Read, "mcp list", &res.plural, "", "ok");
+            Ok(table_text(&t, a.int("limit").map(|l| l.max(1) as usize).unwrap_or(DEFAULT_ROWS)))
+        }
+        "get" => {
+            let (res, ns, name) = target(srv, a).await?;
+            if a.opt("format").as_deref() == Some("json") {
+                let v = k.get_json(&res, ns.as_deref(), &name).await.map_err(e)?;
+                serde_json::to_string_pretty(&v).map_err(e)
+            } else {
+                k.get_yaml(&res, ns.as_deref(), &name).await.map_err(e)
+            }
+        }
+        "describe" => {
+            let (res, ns, name) = target(srv, a).await?;
+            k.describe(&res, ns.as_deref(), &name).await.map_err(e)
+        }
+        "events" => {
+            let object = match (a.opt("kind"), a.opt("name")) {
+                (Some(kind), Some(name)) => {
+                    // Events name kinds as Kind (Pod), not as resources.
+                    let kind = match resource(srv, &kind).await {
+                        Ok(r) => r.kind,
+                        Err(_) => kind,
+                    };
+                    Some((kind, name))
+                }
+                _ => None,
+            };
+            let q = EventQuery { namespace: a.ns_any(), warnings_only: a.flag("warnings_only"), object };
+            let t = events::list(k, &q).await.map_err(e)?;
+            Ok(table_text(&t, a.int("limit").map(|l| l.max(1) as usize).unwrap_or(DEFAULT_ROWS)))
+        }
+        "logs" => {
+            let ns = ns_one(srv, a).await;
+            let target = match (a.opt("pod"), a.opt("resource"), a.opt("name")) {
+                (Some(pod), _, _) => LogTarget::Pod { pod, container: a.opt("container") },
+                (None, Some(r), Some(name)) => {
+                    let res = resource(srv, &r).await?;
+                    if res.kind == "Pod" {
+                        LogTarget::Pod { pod: name, container: a.opt("container") }
+                    } else if k8s::has_pod_selector(&res.kind) {
+                        LogTarget::Workload { res, name }
+                    } else {
+                        return Err(format!("{} has no logs", res.kind));
+                    }
+                }
+                _ => return Err("give pod, or resource and name".into()),
+            };
+            let spec = LogSpec {
+                ns,
+                target,
+                all_containers: a.flag("all_containers"),
+                previous: a.flag("previous"),
+                since: a.int("since_seconds").filter(|s| *s > 0),
+            };
+            let tail = a.int("tail").unwrap_or(200).clamp(1, 5000);
+            let lines = k.fetch_logs(&spec, tail).await.map_err(e)?;
+            let keep_ts = !matches!(a.0.get("timestamps"), Some(Value::Bool(false)));
+            let lines: Vec<&str> =
+                lines.iter().map(|l| if keep_ts { l.as_str() } else { k8s::strip_timestamp(l) }).collect();
+            Ok(if lines.is_empty() { "(no log lines)".into() } else { lines.join("\n") })
+        }
+        "containers" => {
+            let ns = ns_one(srv, a).await;
+            let pods = resource(srv, "pods").await?;
+            let pod = k.get_json(&pods, Some(&ns), &a.req("pod")?).await.map_err(e)?;
+            Ok(table_text(&k8s::container_rows(&pod), DEFAULT_ROWS))
+        }
+        "decode_secret" => {
+            let ns = ns_one(srv, a).await;
+            k.decoded_secret(&ns, &a.req("name")?).await.map_err(e)
+        }
+        "relations" => {
+            let (res, ns, name) = target(srv, a).await?;
+            let obj = k.get_json(&res, ns.as_deref(), &name).await.map_err(e)?;
+            let mut out = Vec::new();
+            let refs = obj["metadata"]["ownerReferences"].as_array().cloned().unwrap_or_default();
+            match refs.iter().find(|r| r["controller"] == true).or(refs.first()) {
+                Some(o) => out.push(format!(
+                    "Owner: {} {}",
+                    o["kind"].as_str().unwrap_or(""),
+                    o["name"].as_str().unwrap_or("")
+                )),
+                None => out.push("Owner: none".into()),
+            }
+            let n = ns.clone().unwrap_or_default();
+            if relations::has_users(&res.kind) {
+                out.push(String::new());
+                out.push("Used by:".into());
+                out.push(match relations::used_by(k, &n, &res.kind, &name).await {
+                    Ok(t) => table_text(&t, DEFAULT_ROWS),
+                    Err(err) => e(err),
+                });
+            }
+            if relations::xrayable(&res.kind) {
+                out.push(String::new());
+                out.push("Xray:".into());
+                out.push(match relations::xray(k, &n, &res.kind, &name).await {
+                    Ok(t) => t.replace(relations::ROLLBACK_HINT, ""),
+                    Err(err) => e(err),
+                });
+            }
+            Ok(out.join("\n"))
+        }
+        "doctor" => {
+            let mut r = doctor::run(k, a.ns_any().as_deref()).await;
+            r.weigh(srv.weight);
+            if a.opt("format").as_deref() == Some("json") {
+                serde_json::to_string_pretty(&r).map_err(e)
+            } else {
+                Ok(doctor::render_text(&r, false))
+            }
+        }
+        "cost" => {
+            let r = cost::run(k, a.ns_any().as_deref(), srv.prices.clone(), None).await;
+            if a.opt("format").as_deref() == Some("json") {
+                serde_json::to_string_pretty(&r).map_err(e)
+            } else {
+                Ok(cost::render_text(&r, a.flag("by_namespace")))
+            }
+        }
+        "top" => {
+            let pods = a.req("kind")? == "pods";
+            let res = resource(srv, if pods { "pods" } else { "nodes" }).await?;
+            let namespace = if pods { a.ns_any() } else { None };
+            let scope = match (&namespace, pods) {
+                (_, false) => metrics::PodScope::None,
+                (Some(ns), true) => metrics::PodScope::Namespace(ns.clone()),
+                (None, true) => metrics::PodScope::All,
+            };
+            let snap = metrics::fetch(k, &scope).await.map_err(|err| format!("metrics-server: {}", e(err)))?;
+            let q = ListQuery { resource: res.clone(), namespace, label_selector: None, field_selector: None };
+            let mut t = k.list_table(&q).await.map_err(e)?;
+            metrics::add_columns(&snap, &res.kind, &mut t);
+            let by_mem = a.opt("sort").as_deref() == Some("mem");
+            t.rows.sort_by(|x, y| {
+                let (vx, vy) = if by_mem { (x.mem, y.mem) } else { (x.cpu, y.cpu) };
+                vy.unwrap_or(-1.0).total_cmp(&vx.unwrap_or(-1.0))
+            });
+            let keep: Vec<usize> = t
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    matches!(c.name.as_str(), "NAME" | "STATUS" | "CPU" | "%CPU" | "MEM" | "%MEM" | "NODE")
+                })
+                .map(|(i, _)| i)
+                .collect();
+            t.columns = keep.iter().map(|&i| t.columns[i].clone()).collect();
+            for r in &mut t.rows {
+                r.cells = keep.iter().map(|&i| r.cells.get(i).cloned().unwrap_or_default()).collect();
+            }
+            Ok(table_text(&t, DEFAULT_ROWS))
+        }
+        "pulses" => {
+            let s = pulses::sample(k, a.ns_any().as_deref()).await;
+            let lines: Vec<String> = pulses::KINDS
+                .iter()
+                .zip(&s.counts)
+                .map(|((title, _, _), c)| match c {
+                    Some(c) if *title == "Events" => format!("{title}: {} recent warnings of {}", c.faults(), c.total),
+                    Some(c) => format!("{title}: {}/{} healthy", c.ok, c.total),
+                    None => format!("{title}: could not list"),
+                })
+                .collect();
+            Ok(lines.join("\n"))
+        }
+        "prometheus" => {
+            let kind = a.req("kind")?;
+            let name = a.req("name")?;
+            let ns = ns_one(srv, a).await;
+            let queries = prom::queries(&kind, &ns, &name).ok_or_else(|| format!("no Prometheus charts for {kind}"))?;
+            let range = prom::parse_range(a.opt("range").as_deref().unwrap_or("1h")).map_err(e)?;
+            let ep = prom::locate(k).await.map_err(e)?;
+            let end = Utc::now();
+            let start = end - range;
+            let step = range / prom::WIDTH as i32;
+            let runs = queries.iter().map(|(_, _, q)| prom::query_range(k, &ep, q, start, end, step));
+            let results = futures::future::join_all(runs).await;
+            let mut out =
+                vec![format!("Prometheus {}, {} to {}", ep.describe(), start.format("%H:%M"), end.format("%H:%M UTC"))];
+            for ((title, unit, query), r) in queries.iter().zip(results) {
+                out.push(String::new());
+                out.push(format!("{title}  ({query})"));
+                match r {
+                    Ok(p) if p.is_empty() => out.push("  no data".into()),
+                    Ok(p) => {
+                        let vals: Vec<f64> = p.iter().map(|(_, v)| *v).collect();
+                        let (min, max) = vals.iter().fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+                        let avg = vals.iter().sum::<f64>() / vals.len() as f64;
+                        let f = |v: f64| prom::fmt(v, *unit);
+                        out.push(format!(
+                            "  last {}  avg {}  min {}  max {}  ({} points)",
+                            f(*vals.last().unwrap_or(&0.0)),
+                            f(avg),
+                            f(min),
+                            f(max),
+                            vals.len()
+                        ));
+                    }
+                    Err(err) => out.push(format!("  error: {}", e(err))),
+                }
+            }
+            Ok(out.join("\n"))
+        }
+        "rbac" => {
+            let view = a.req("view")?;
+            let q = match view.as_str() {
+                "who_can" => {
+                    rbac::Query::WhoCan { verb: a.req("verb")?, resource: a.req("verb_resource")?, ns: a.ns_any() }
+                }
+                v => {
+                    let kind = a.req("kind")?;
+                    let name = a.req("name")?;
+                    let ns = a.ns_any();
+                    match v {
+                        "rules" => rbac::Query::Rules { ns: ns.filter(|_| kind == "Role"), kind, name },
+                        "binding" => rbac::Query::Binding { ns: ns.filter(|_| kind == "RoleBinding"), kind, name },
+                        "policies" => rbac::Query::Policies { ns: ns.filter(|_| kind == "ServiceAccount"), kind, name },
+                        other => return Err(format!("unknown view {other:?}")),
+                    }
+                }
+            };
+            let t = rbac::run(k, &q).await.map_err(e)?;
+            Ok(format!("{}\n{}", q.title(), table_text(&t, DEFAULT_ROWS)))
+        }
+        "helm_releases" => {
+            let revs = helm::revisions(k, a.ns_any().as_deref(), None).await.map_err(e)?;
+            Ok(table_text(&helm::list_table(helm::latest(revs)), DEFAULT_ROWS))
+        }
+        "helm_history" => {
+            let ns = ns_one(srv, a).await;
+            let revs = helm::revisions(k, Some(&ns), Some(&a.req("name")?)).await.map_err(e)?;
+            Ok(table_text(&helm::history_table(revs), DEFAULT_ROWS))
+        }
+        "helm_get" => {
+            let ns = ns_one(srv, a).await;
+            let name = a.req("name")?;
+            let rel = match a.int("revision") {
+                Some(r) => helm::revision(k, &ns, &name, r).await.map_err(e)?,
+                None => helm::revisions(k, Some(&ns), Some(&name))
+                    .await
+                    .map_err(e)?
+                    .into_iter()
+                    .max_by_key(|r| r.revision)
+                    .ok_or_else(|| format!("no release {name} in {ns}"))?,
+            };
+            Ok(if a.req("part")? == "manifest" { rel.manifest } else { rel.values_yaml() })
+        }
+        "scan_images" => {
+            let scanner =
+                vulns::Scanner::find().ok_or("no scanner found: install trivy or grype (or set PODLIGHT_SCANNER)")?;
+            let (res, ns, name) = target(srv, a).await?;
+            if !containers::editable(&res.kind) {
+                return Err(format!("{} has no images to scan", res.kind));
+            }
+            let obj = k.get_json(&res, ns.as_deref(), &name).await.map_err(e)?;
+            let images = containers::images(&obj, &res.kind);
+            let results = futures::future::join_all(images.iter().map(|i| vulns::scan(scanner, i))).await;
+            let results: Vec<_> = images.into_iter().zip(results.into_iter().map(|r| r.map_err(e))).collect();
+            Ok(vulns::report(scanner, &results))
+        }
+        "list_manifests" => {
+            let dir = local::resolve(a.opt("path").as_deref()).map_err(api_err)?;
+            let t = manifests::list_dir(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+            Ok(format!("{}\n{}", dir.display(), table_text(&t, DEFAULT_ROWS)))
+        }
+        "read_manifest" => {
+            let p = local::manifest_file(Some(&a.req("path")?)).map_err(api_err)?;
+            std::fs::read_to_string(&p).map_err(|err| format!("{}: {err}", p.display()))
+        }
+        "manifest_template" => {
+            let kind = a.req("kind")?;
+            let ns = ns_one(srv, a).await;
+            manifests::template(&kind, &ns).ok_or_else(|| format!("no template for {kind:?}"))
+        }
+        "diff_manifest" | "apply_manifest" => {
+            let verb = if name == "diff_manifest" { "diff" } else { "apply" };
+            let file = match a.opt("path") {
+                Some(p) => Some(local::manifest_file(Some(&p)).map_err(api_err)?),
+                None => None,
+            };
+            let text = a.opt("text");
+            if file.is_none() && text.is_none() {
+                return Err("give text or path".into());
+            }
+            local::kubectl_run(k, verb, file.as_deref(), text.as_deref()).await.map_err(api_err)
+        }
+        "history" => {
+            let kind = a.opt("kind").and_then(|k| history::Kind::parse(&k));
+            let limit = a.int("limit").unwrap_or(100).max(1) as usize;
+            let lines: Vec<String> = history::entries(kind)
+                .into_iter()
+                .take(limit)
+                .map(|h| {
+                    format!(
+                        "{}  {:<7} {:<16} {}  [{}] {}",
+                        history::local_time(h.at),
+                        h.kind.name(),
+                        h.verb,
+                        h.target,
+                        h.result,
+                        h.context
+                    )
+                })
+                .collect();
+            Ok(if lines.is_empty() { "No history.".into() } else { lines.join("\n") })
+        }
+        "port_forwards" => {
+            let list = srv.forwards.infos();
+            if list.is_empty() {
+                return Ok("No port-forwards.".into());
+            }
+            serde_json::to_string_pretty(&list).map_err(e)
+        }
+        "port_forward" => {
+            let kind = if a.req("kind")? == "service" { "Service" } else { "Pod" };
+            let ns = ns_one(srv, a).await;
+            let started = srv
+                .forwards
+                .start(k, kind, &ns, &a.req("name")?, &a.opt("ports").unwrap_or_default())
+                .await
+                .map_err(e)?;
+            serde_json::to_string_pretty(&started).map_err(e)
+        }
+        "stop_port_forward" => {
+            let id = a.int("id").ok_or("missing argument \"id\"")? as u64;
+            srv.forwards.stop(id).map(|what| format!("Stopped {what}")).ok_or_else(|| format!("no port-forward {id}"))
+        }
+        "http_benchmark" => {
+            let id = a.int("id").ok_or("missing argument \"id\"")? as u64;
+            let port = srv.forwards.local_port(id).ok_or_else(|| format!("no port-forward {id}"))?;
+            let mut words = Vec::new();
+            for key in ["requests", "concurrency", "method", "path"] {
+                if let Some(v) = a.opt(key) {
+                    words.push(format!("{key}={v}"));
+                }
+            }
+            let spec = bench::Spec::parse(port, &words.join(" ")).map_err(e)?;
+            let outcome = bench::run(spec.clone()).await;
+            Ok(bench::report(&spec, &outcome))
+        }
+        "list_plugins" => {
+            let cfg = config::Config::read(config::path().as_deref()).map_err(e)?;
+            if cfg.plugins.is_empty() {
+                return Ok("No plugins in the config file.".into());
+            }
+            Ok(cfg
+                .plugins
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{}  scopes={}  command={} {}{}",
+                        p.name,
+                        p.scopes.join(","),
+                        p.command,
+                        p.args.join(" "),
+                        if p.dangerous { "  (dangerous)" } else { "" }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        "run_plugin" => {
+            let cfg = config::Config::read(config::path().as_deref()).map_err(e)?;
+            let vars: HashMap<String, String> =
+                a.0.get("vars")
+                    .and_then(Value::as_object)
+                    .map(|m| {
+                        m.iter()
+                            .map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or(v.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            let body = settings::PluginBody { name: a.req("name")?, vars };
+            let (p, cmd) = settings::plugin_command(&cfg, &body, &k.context).map_err(api_err)?;
+            if p.dangerous && srv.readonly {
+                return Err(format!("{} is marked dangerous: refused in read-only mode", p.name));
+            }
+            let out = settings::run_plugin(&p, &cmd, &k.context).await.map_err(api_err)?;
+            let text = [out["stdout"].as_str().unwrap_or(""), out["stderr"].as_str().unwrap_or("")]
+                .iter()
+                .filter(|s| !s.trim().is_empty())
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n");
+            let status = if out["ok"] == true { "ok".to_string() } else { format!("exit {}", out["status"]) };
+            Ok(format!("$ {}\n{status}\n{text}", out["command"].as_str().unwrap_or("")))
+        }
+        // ----- writes, through the web UI's action code -----
+        "delete" | "scale" | "restart" | "rollback" | "set_image" | "set_resources" | "force_finalize"
+        | "replace_object" => {
+            let (res, ns, obj) = target(srv, a).await?;
+            let verb = match name {
+                "set_image" => "image",
+                "set_resources" => "resources",
+                "force_finalize" => "finalize",
+                "replace_object" => "apply",
+                v => v,
+            };
+            let text = match verb {
+                "image" => {
+                    let m =
+                        a.0.get("images")
+                            .and_then(Value::as_object)
+                            .ok_or("images must map container names to images")?;
+                    Some(
+                        m.iter()
+                            .map(|(c, i)| format!("{c}={}", i.as_str().unwrap_or_default()))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    )
+                }
+                "resources" => Some(a.req("resources")?),
+                "apply" => Some(a.req("yaml")?),
+                _ => None,
+            };
+            let body = act::ActionBody {
+                verb: verb.into(),
+                res: res.kubectl_name(),
+                ns: ns.clone(),
+                name: obj,
+                replicas: a.int("replicas"),
+                text,
+                hours: None,
+            };
+            action(k, &res, &body).await
+        }
+        "node" => {
+            let res = resource(srv, "nodes").await?;
+            let body = act::ActionBody {
+                verb: a.req("action")?,
+                res: "nodes".into(),
+                name: a.req("name")?,
+                ..Default::default()
+            };
+            action(k, &res, &body).await
+        }
+        "cronjob" => {
+            let res = resource(srv, "cronjobs").await?;
+            let body = act::ActionBody {
+                verb: a.req("action")?,
+                res: res.kubectl_name(),
+                ns: Some(ns_one(srv, a).await),
+                name: a.req("name")?,
+                ..Default::default()
+            };
+            action(k, &res, &body).await
+        }
+        "serviceaccount_kubeconfig" => {
+            let res = resource(srv, "serviceaccounts").await?;
+            let body = act::ActionBody {
+                verb: "kubeconfig".into(),
+                res: res.kubectl_name(),
+                ns: Some(ns_one(srv, a).await),
+                name: a.req("name")?,
+                hours: Some(a.int("hours").unwrap_or(1)),
+                ..Default::default()
+            };
+            let out = act::run(k, &res, &body).await.map_err(api_err)?;
+            Ok(format!("{}\n\n{}", out["message"].as_str().unwrap_or(""), out["yaml"].as_str().unwrap_or("")))
+        }
+        "helm_rollback" | "helm_uninstall" => {
+            let ns = ns_one(srv, a).await;
+            let release = a.req("name")?;
+            if !helm::valid_release_name(&release) {
+                return Err(format!("{release:?} is not a Helm release name"));
+            }
+            let mut argv = if name == "helm_rollback" {
+                vec!["rollback".to_string(), "-n".into(), ns, "--".into(), release.clone()]
+            } else {
+                vec!["uninstall".to_string(), "-n".into(), ns, "--".into(), release.clone()]
+            };
+            if name == "helm_rollback"
+                && let Some(r) = a.int("revision")
+            {
+                argv.push(r.to_string());
+            }
+            let out = helm::cli(k, &argv).await.map_err(e)?;
+            Ok(if out.trim().is_empty() { format!("{name} {release}: done") } else { out })
+        }
+        "exec" => {
+            let ns = ns_one(srv, a).await;
+            let pod = a.req("pod")?;
+            let command: Vec<String> =
+                a.0.get("command")
+                    .and_then(Value::as_array)
+                    .map(|v| v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .filter(|v: &Vec<String>| !v.is_empty())
+                    .ok_or("command must be a non-empty array of strings")?;
+            let secs = a.int("timeout_seconds").unwrap_or(60).clamp(1, 600) as u64;
+            exec(k, &ns, &pod, a.opt("container"), &command, Duration::from_secs(secs)).await
+        }
+        "read_pod_file" | "write_pod_file" => {
+            let f = files::FileQuery {
+                ns: ns_one(srv, a).await,
+                pod: a.req("pod")?,
+                container: a.opt("container"),
+                path: a.req("path")?,
+            };
+            f.check().map_err(api_err)?;
+            if name == "read_pod_file" {
+                let out = files::read_file(k, &f).await;
+                files::record(
+                    k,
+                    &f,
+                    false,
+                    out.as_ref().map(|_| "ok".to_string()).unwrap_or_else(|err| err.to_string()).as_str(),
+                );
+                let bytes = out.map_err(e)?;
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            } else {
+                let content = a.0.get("content").and_then(Value::as_str).ok_or("missing argument \"content\"")?;
+                let out = files::write_file(k, &f, content.as_bytes()).await;
+                files::record(
+                    k,
+                    &f,
+                    true,
+                    out.as_ref().map(|_| "ok".to_string()).unwrap_or_else(|err| err.to_string()).as_str(),
+                );
+                out.map_err(e)?;
+                Ok(format!("Wrote {} bytes to {}", content.len(), f.path))
+            }
+        }
+        other => Err(format!("unknown tool {other:?}")),
+    }
+}
+
+async fn action(k: &Kube, res: &Resource, body: &act::ActionBody) -> Out {
+    let out = act::run(k, res, body).await.map_err(api_err)?;
+    let msg = out["message"].as_str().unwrap_or("done").to_string();
+    Ok(if out["warn"] == true { format!("warning: {msg}") } else { msg })
+}
+
+/// Run `command` in a container without a terminal; stdout, then stderr, and the exit status.
+async fn exec(k: &Kube, ns: &str, pod: &str, container: Option<String>, command: &[String], limit: Duration) -> Out {
+    let api: Api<Pod> = Api::namespaced(k.client.clone(), ns);
+    let container = match container {
+        Some(c) => Some(c),
+        None => k.default_container(ns, pod).await.map_err(e)?,
+    };
+    let params = AttachParams {
+        container: container.clone(),
+        stdin: false,
+        stdout: true,
+        stderr: true,
+        tty: false,
+        ..Default::default()
+    };
+    let line = command.iter().map(|w| crate::explain::q(w)).collect::<Vec<_>>().join(" ");
+    let detail = format!(
+        "kubectl --context {} exec -n {ns} {pod}{} -- {line}",
+        k.context,
+        container.as_deref().map(|c| format!(" -c {c}")).unwrap_or_default()
+    );
+    let run = async {
+        let mut proc = api.exec(pod, command, &params).await.map_err(k8s::short_error)?;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut so = proc.stdout().ok_or("no output stream")?;
+        let mut se = proc.stderr().ok_or("no error stream")?;
+        let _ = tokio::join!(so.read_to_end(&mut out), se.read_to_end(&mut err));
+        let status = match proc.take_status() {
+            Some(s) => s.await,
+            None => None,
+        };
+        let _ = proc.join().await;
+        Ok::<_, String>((out, err, status))
+    };
+    let (out, err, status) = match tokio::time::timeout(limit, run).await {
+        Ok(r) => r?,
+        Err(_) => {
+            history::add(&k.context, history::Kind::Write, "exec", &format!("pods {ns}/{pod}"), &detail, "timed out");
+            return Err(format!("the command ran longer than {}s", limit.as_secs()));
+        }
+    };
+    let ok = status.as_ref().is_none_or(|s| s.status.as_deref() == Some("Success"));
+    let code = status
+        .as_ref()
+        .and_then(|s| s.details.as_ref())
+        .and_then(|d| d.causes.as_ref())
+        .and_then(|c| c.iter().find(|c| c.reason.as_deref() == Some("ExitCode")))
+        .and_then(|c| c.message.clone());
+    let result = if ok { "ok".to_string() } else { format!("exit {}", code.clone().unwrap_or_else(|| "?".into())) };
+    history::add(&k.context, history::Kind::Write, "exec", &format!("pods {ns}/{pod}"), &detail, &result);
+    let mut text = String::from_utf8_lossy(&out).into_owned();
+    if !err.is_empty() {
+        text.push_str(&format!("\n--- stderr ---\n{}", String::from_utf8_lossy(&err)));
+    }
+    if !ok {
+        let msg = status.and_then(|s| s.message).unwrap_or_default();
+        return Err(format!("exit {}: {msg}\n{text}", code.unwrap_or_else(|| "?".into())));
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::k8s::{Column, Row};
+
+    #[test]
+    fn tools_are_well_formed() {
+        let tools = all();
+        let mut names: Vec<&str> = tools.iter().map(|t| t.name).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), tools.len(), "unique names");
+        for t in &tools {
+            for r in t.required {
+                assert!(t.props.get(r).is_some(), "{}: required {r} is a property", t.name);
+            }
+        }
+        let ro = list(true);
+        assert!(ro.iter().all(|t| t["annotations"]["destructiveHint"] == false || t["name"] == "run_plugin"));
+        assert!(list(false).len() > ro.len());
+    }
+
+    #[test]
+    fn tables_read_like_kubectl() {
+        let col = |n: &str| Column { name: n.into(), priority: 0 };
+        let t = TableData {
+            columns: vec![col("NAME"), col("STATUS")],
+            rows: vec![
+                Row {
+                    name: "a".into(),
+                    namespace: Some("x".into()),
+                    cells: vec!["a".into(), "Running".into()],
+                    ..Default::default()
+                },
+                Row {
+                    name: "bbb".into(),
+                    namespace: Some("y".into()),
+                    cells: vec!["bbb".into(), "Pending".into()],
+                    ..Default::default()
+                },
+            ],
+        };
+        assert_eq!(
+            table_text(&t, 10),
+            "NAMESPACE   NAME   STATUS\nx           a      Running\ny           bbb    Pending"
+        );
+        assert!(table_text(&t, 1).ends_with("… 1 more rows (raise limit, or filter with a selector)"));
+        assert_eq!(table_text(&TableData { columns: vec![col("NAME")], rows: vec![] }, 5), "No resources found.");
+    }
+}

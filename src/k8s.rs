@@ -163,6 +163,20 @@ impl Kube {
         Ok(Self { client, context: ctx, cluster, user, default_ns, kubeconfig: Arc::new(kc) })
     }
 
+    /// A client for tests that never reaches a cluster.
+    #[cfg(test)]
+    pub fn offline() -> Result<Self> {
+        let config = kube::Config::new("http://127.0.0.1:9".parse()?);
+        Ok(Kube {
+            client: Client::try_from(config)?,
+            context: "test".into(),
+            cluster: "test".into(),
+            user: "test".into(),
+            default_ns: "default".into(),
+            kubeconfig: Arc::new(Kubeconfig::default()),
+        })
+    }
+
     pub fn contexts(&self) -> Vec<ContextInfo> {
         self.kubeconfig
             .contexts
@@ -484,6 +498,49 @@ impl Kube {
         };
         let results = join_all(sources.into_iter().map(|(p, c)| stream(p, c))).await;
         results.into_iter().collect()
+    }
+
+    /// The last `tail` lines for `spec`, without following: one request per
+    /// source, merged by timestamp and tagged as [`Kube::stream_logs`] tags them.
+    pub async fn fetch_logs(&self, spec: &LogSpec, tail: i64) -> Result<Vec<String>> {
+        let sources = self.log_sources(spec).await?;
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), &spec.ns);
+        let multi_pod = sources.iter().any(|(p, _)| *p != sources[0].0);
+        let tagged = sources.len() > 1;
+        let fetch = |pod: String, container: String| {
+            let api = api.clone();
+            async move {
+                let lp = LogParams {
+                    container: Some(container.clone()),
+                    previous: spec.previous,
+                    since_seconds: spec.since,
+                    tail_lines: Some(tail),
+                    timestamps: true,
+                    ..Default::default()
+                };
+                let tag = if multi_pod { format!("[{pod}/{container}] ") } else { format!("[{container}] ") };
+                match api.logs(&pod, &lp).await {
+                    Ok(text) => text
+                        .lines()
+                        .map(|l| {
+                            if !tagged {
+                                return l.to_string();
+                            }
+                            let (ts, msg) = l.split_once(' ').unwrap_or(("", l));
+                            format!("{ts} {tag}{msg}")
+                        })
+                        .collect(),
+                    Err(e) if tagged => vec![format!("{tag}-- {} --", short_error(e))],
+                    Err(e) => vec![format!("-- {} --", short_error(e))],
+                }
+            }
+        };
+        let mut lines = Vec::new();
+        for batch in join_all(sources.into_iter().map(|(p, c)| fetch(p, c))).await {
+            merge_log_lines(&mut lines, batch);
+        }
+        let skip = lines.len().saturating_sub(tail.max(0) as usize);
+        Ok(lines.split_off(skip))
     }
 
     /// Merge-patch any object.

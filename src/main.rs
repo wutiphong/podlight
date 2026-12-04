@@ -12,6 +12,7 @@ mod helm;
 mod history;
 mod k8s;
 mod manifests;
+mod mcp;
 mod metrics;
 mod prom;
 mod pulses;
@@ -44,6 +45,8 @@ USAGE:
     podlight doctor [OPTIONS]   scan for problems, print a report, and exit
     podlight cost [OPTIONS]     print a monthly cost estimate, and exit
     podlight web [OPTIONS]      serve the web UI on 127.0.0.1 (no terminal UI)
+    podlight mcp [OPTIONS]      serve MCP tools for AI agents on 127.0.0.1 (no terminal UI)
+    podlight mcp --stdio        serve MCP on stdin/stdout, for clients that start it
 
 OPTIONS:
     --context <name>       kubeconfig context to use
@@ -66,6 +69,9 @@ OPTIONS:
     --web                  also serve the web UI while the terminal UI runs
     --port <n>             web UI port on 127.0.0.1 (default 7777, or any free one)
     --no-open              web UI: print its URL instead of opening a browser
+    --mcp                  also serve MCP tools while the terminal UI runs
+    --mcp-port <n>         MCP port on 127.0.0.1 (default 7787; podlight mcp: --port too)
+    --stdio                podlight mcp: use stdin/stdout instead of HTTP
     -h, --help             show this help
     -V, --version          print the version
 
@@ -74,6 +80,12 @@ anything (no access, or the API server is unreachable), so it can gate CI.
 
 The web UI listens on 127.0.0.1 only and needs the token in the URL it prints.
 In the terminal UI, :web starts it and :web stop stops it.
+
+The MCP server gives AI agents (Claude Code, IDEs) podlight's features as
+tools. Over HTTP it listens on 127.0.0.1 and needs the bearer token it prints
+(kept in the state directory, or PODLIGHT_MCP_TOKEN). --readonly hides every
+tool that changes the cluster. In the terminal UI, :mcp starts it and shows
+each call, :mcp ro starts it read-only, and :mcp stop stops it.
 ";
 
 struct Args {
@@ -96,6 +108,12 @@ struct Args {
     with_web: bool,
     port: Option<u16>,
     no_open: bool,
+    /// `podlight mcp`: serve MCP without the TUI.
+    mcp: bool,
+    /// `--mcp`: serve MCP alongside the TUI.
+    with_mcp: bool,
+    mcp_port: Option<u16>,
+    stdio: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -117,15 +135,20 @@ fn parse_args() -> Result<Args> {
         with_web: false,
         port: None,
         no_open: false,
+        mcp: false,
+        with_mcp: false,
+        mcp_port: None,
+        stdio: false,
     };
     let mut it = std::env::args().skip(1).peekable();
     match it.peek().map(String::as_str) {
         Some("doctor") => a.doctor = true,
         Some("cost") => a.cost = true,
         Some("web") => a.web = true,
+        Some("mcp") => a.mcp = true,
         _ => {}
     }
-    if a.doctor || a.cost || a.web {
+    if a.doctor || a.cost || a.web || a.mcp {
         it.next();
     }
     let price = |name: &str, v: String| -> Result<f64> {
@@ -163,6 +186,12 @@ fn parse_args() -> Result<Args> {
             "--readonly" | "--read-only" => a.readonly = true,
             "--web" => a.with_web = true,
             "--no-open" => a.no_open = true,
+            "--mcp" => a.with_mcp = true,
+            "--stdio" => a.stdio = true,
+            "--mcp-port" => {
+                let v = val("--mcp-port")?;
+                a.mcp_port = Some(v.parse().map_err(|_| anyhow::anyhow!("--mcp-port takes a port number, not {v:?}"))?);
+            }
             "--port" => {
                 let v = val("--port")?;
                 a.port = Some(v.parse().map_err(|_| anyhow::anyhow!("--port takes a port number, not {v:?}"))?);
@@ -251,6 +280,37 @@ async fn main() -> Result<()> {
         weight: args.weight.unwrap_or(config.as_ref().map(|c| c.doctor.weight).unwrap_or_default()),
         namespace: namespace.clone(),
     };
+    let mcp_opts = |config: &Result<config::Config>, port: Option<u16>| mcp::Options {
+        port: port.unwrap_or(mcp::DEFAULT_PORT),
+        readonly: args.readonly,
+        prices: args.prices.clone(),
+        weight: args.weight.unwrap_or(config.as_ref().map(|c| c.doctor.weight).unwrap_or_default()),
+        namespace: namespace.clone(),
+    };
+    if args.mcp {
+        let opts = mcp_opts(&config, args.mcp_port.or(args.port));
+        if args.stdio {
+            // stdout carries the protocol: nothing else may print there.
+            return mcp::serve_stdio(kube, opts).await;
+        }
+        let running = mcp::start(kube, opts).await?;
+        println!("podlight MCP server: {} (context {})", running.url, running.context);
+        if running.readonly {
+            println!("Read-only: tools that change the cluster are hidden.");
+        }
+        println!("\nAdd it to Claude Code:\n  {}", running.claude_command());
+        println!("\nOther clients:\n{}", running.client_config());
+        println!(
+            "\nListening on 127.0.0.1 only. Calls go to {}. Press ctrl-c to stop.",
+            match mcp::log::file() {
+                Some(p) => p.display().to_string(),
+                None => "memory only".into(),
+            }
+        );
+        tokio::signal::ctrl_c().await?;
+        running.stop();
+        return Ok(());
+    }
     if args.web {
         let running = web::start(kube, web_opts(&config)).await?;
         println!("podlight web UI: {}", running.url);
@@ -271,6 +331,7 @@ async fn main() -> Result<()> {
 
     // The config (and its skin) was loaded above, before the first frame is drawn.
     let web = if args.with_web { Some(web::start(kube.clone(), web_opts(&config)).await) } else { None };
+    let mcp = if args.with_mcp { Some(mcp::start(kube.clone(), mcp_opts(&config, args.mcp_port)).await) } else { None };
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(kube, tx, namespace, &args.command);
@@ -283,6 +344,15 @@ async fn main() -> Result<()> {
     app.prices = args.prices;
     app.readonly = args.readonly;
     app.web_port = args.port.unwrap_or(web::DEFAULT_PORT);
+    app.mcp_port = args.mcp_port.unwrap_or(mcp::DEFAULT_PORT);
+    match mcp {
+        Some(Ok(running)) => {
+            app.flash(Level::Info, format!("MCP server: {} (:mcp shows its calls)", running.url));
+            app.set_mcp(running);
+        }
+        Some(Err(e)) => app.flash(Level::Error, format!("MCP server failed to start: {e:#}")),
+        None => {}
+    }
     match web {
         Some(Ok(running)) => {
             if !args.no_open {

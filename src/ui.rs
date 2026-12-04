@@ -219,6 +219,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             Source::History(_) => {
                 h.extend([("t", "all/read/write/command"), ("enter", "details"), ("/", "filter"), ("esc", "back")])
             }
+            Source::Mcp => {
+                h.extend([("enter", "call in full"), ("i", "connect"), ("c", "copy add-command"), ("esc", "back")])
+            }
             Source::PortForwards => {
                 h.extend([("enter", "open in browser"), ("b", "benchmark"), ("ctrl-d", "stop"), ("esc", "back")])
             }
@@ -511,6 +514,12 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::styled(" READ-ONLY ", Style::new().bg(Color::Red).fg(Color::White).bold()));
         spans.push(Span::raw(" "));
     }
+    if let Some(m) = &app.mcp {
+        let ro = if m.readonly { " ro" } else { "" };
+        let text = format!(" MCP{ro} {} ", crate::mcp::log::count());
+        spans.push(Span::styled(text, Style::new().bg(Color::Magenta).fg(Color::White).bold()));
+        spans.push(Span::raw(" "));
+    }
     for (i, v) in app.views.iter().enumerate() {
         let last = i + 1 == app.views.len();
         let style = if last {
@@ -562,6 +571,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("ctrl-k, :kubectl", "how this view gets its data: the API call and kubectl command"),
                 (":history [kind]", "what podlight read, wrote and ran (kind: read, write, command)"),
                 (":web [stop]", "open the web UI in the browser (127.0.0.1, token in the URL) / stop it"),
+                (":mcp [ro|stop]", "MCP server for AI agents (127.0.0.1, token), and its live call log / stop it"),
                 (":q, ctrl-c", "quit"),
                 ("/", "filter rows / search text"),
                 ("/!x  /-f x", "rows without x / fuzzy match on name"),

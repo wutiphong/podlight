@@ -30,14 +30,14 @@ pub const MAX_BYTES: usize = 64 << 20;
 
 #[derive(Deserialize)]
 pub struct FileQuery {
-    ns: String,
-    pod: String,
-    container: Option<String>,
-    path: String,
+    pub ns: String,
+    pub pod: String,
+    pub container: Option<String>,
+    pub path: String,
 }
 
 impl FileQuery {
-    fn check(&self) -> Result<(), ApiError> {
+    pub fn check(&self) -> Result<(), ApiError> {
         if self.ns.is_empty() || self.pod.is_empty() {
             return Err(bad("missing namespace or pod"));
         }
@@ -111,7 +111,7 @@ fn exec_error(e: kube::Error) -> anyhow::Error {
     anyhow!("{}", crate::k8s::short_error(e))
 }
 
-async fn read_file(kube: &Kube, f: &FileQuery) -> Result<Vec<u8>> {
+pub async fn read_file(kube: &Kube, f: &FileQuery) -> Result<Vec<u8>> {
     let api: Api<Pod> = Api::namespaced(kube.client.clone(), &f.ns);
     let mut proc = api.exec(&f.pod, ["cat", "--", &f.path], &params(f.container())).await.map_err(exec_error)?;
     let mut out = Vec::new();
@@ -129,7 +129,7 @@ async fn read_file(kube: &Kube, f: &FileQuery) -> Result<Vec<u8>> {
 /// Upload without relying on closing stdin, which can end the exec session
 /// before the last bytes reach the container: `head -c SIZE` exits once it has
 /// them all, and prints back the size written, which must match.
-async fn write_file(kube: &Kube, f: &FileQuery, data: &[u8]) -> Result<()> {
+pub async fn write_file(kube: &Kube, f: &FileQuery, data: &[u8]) -> Result<()> {
     let api: Api<Pod> = Api::namespaced(kube.client.clone(), &f.ns);
     let size = data.len().to_string();
     // The path and size are arguments ($1, $2), never part of the script.
@@ -172,7 +172,7 @@ async fn write_file(kube: &Kube, f: &FileQuery, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn record(kube: &Kube, f: &FileQuery, upload: bool, result: &str) {
+pub fn record(kube: &Kube, f: &FileQuery, upload: bool, result: &str) {
     if let Item::Cmd(cmd) = f.kubectl(&Cmds { context: &kube.context }, upload) {
         history::add(
             &kube.context,

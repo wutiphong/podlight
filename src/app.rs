@@ -111,6 +111,9 @@ pub enum Msg {
     Metrics(Result<Snapshot, String>),
     /// `:web` started the web UI server (or failed to).
     Web(Result<crate::web::Running, String>),
+    Mcp(Result<crate::mcp::Running, String>),
+    /// The MCP server answered a call: refresh its view.
+    McpCall,
     Bounds {
         id: u64,
         bounds: Bounds,
@@ -181,6 +184,8 @@ pub enum Source {
     Dir(std::path::PathBuf),
     /// The activity history, optionally of one kind.
     History(Option<history::Kind>),
+    /// The MCP server's call log.
+    Mcp,
     /// Pods that use a ConfigMap, Secret, PVC or ServiceAccount.
     UsedBy {
         ns: String,
@@ -263,6 +268,7 @@ impl TableView {
             Source::Contexts => "Contexts".into(),
             Source::PortForwards => "PortForwards".into(),
             Source::History(k) => format!("History({})", k.map(history::Kind::name).unwrap_or("all")),
+            Source::Mcp => "MCP calls".into(),
             Source::Doctor { namespace } => format!("Doctor({})", namespace.as_deref().unwrap_or("all")),
             Source::Cost { namespace, by_namespace } => {
                 let by = if *by_namespace { "by namespace" } else { "by workload" };
@@ -297,6 +303,7 @@ impl TableView {
             Source::Contexts => "contexts".into(),
             Source::PortForwards => "port-forwards".into(),
             Source::History(_) => "history".into(),
+            Source::Mcp => "mcp".into(),
             Source::Doctor { .. } => "doctor".into(),
             Source::Cost { .. } => "cost".into(),
             Source::Helm { .. } => "helm".into(),
@@ -845,6 +852,11 @@ pub struct App {
     pub web: Option<crate::web::Running>,
     /// Port `:web` asks for (`--port`).
     pub web_port: u16,
+    /// The MCP server, while it runs (`:mcp`).
+    pub mcp: Option<crate::mcp::Running>,
+    pub mcp_port: u16,
+    /// Forwards MCP calls as `Msg::McpCall` while the server runs.
+    mcp_watch: Option<tokio::task::AbortHandle>,
     /// What to ask once an interactive command (an editor) exits successfully.
     after_external: Option<(String, Action)>,
     /// Commands that opened views, oldest first, for `[` `]` `-` and up/down at `:`.
@@ -886,6 +898,9 @@ impl App {
             show_details: true,
             web: None,
             web_port: crate::web::DEFAULT_PORT,
+            mcp: None,
+            mcp_port: crate::mcp::DEFAULT_PORT,
+            mcp_watch: None,
             readonly: false,
             details_visible: false,
             details: None,
@@ -1138,6 +1153,15 @@ impl App {
             return;
         }
         if let Some(View::Table(t)) = self.views.get_mut(i)
+            && matches!(t.source, Source::Mcp)
+        {
+            let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+            t.data = crate::mcp::log::table();
+            t.loaded = true;
+            t.select_by_key(key);
+            return;
+        }
+        if let Some(View::Table(t)) = self.views.get_mut(i)
             && let Source::History(kind) = t.source
         {
             let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
@@ -1220,7 +1244,7 @@ impl App {
                 t.loaded = true;
                 t.select_by_key(Some((None, current_ctx)));
             }
-            Source::PortForwards | Source::History(_) => {}
+            Source::PortForwards | Source::History(_) | Source::Mcp => {}
             Source::Cost { namespace, .. } => {
                 t.inflight = true;
                 let (ns, prices, averaged) =
@@ -1436,6 +1460,19 @@ impl App {
                 self.web = Some(running);
             }
             Msg::Web(Err(e)) => self.flash(Level::Error, format!("Web UI failed to start: {e}")),
+            Msg::Mcp(Ok(running)) => {
+                let ro = if running.readonly { " read-only" } else { "" };
+                self.flash(Level::Info, format!("MCP server{ro}: {} (i: how to connect, :mcp stop)", running.url));
+                self.set_mcp(running);
+                self.open_mcp_view();
+            }
+            Msg::McpCall => {
+                let i = self.views.len() - 1;
+                if matches!(self.views.last(), Some(View::Table(t)) if matches!(t.source, Source::Mcp)) {
+                    self.load(i);
+                }
+            }
+            Msg::Mcp(Err(e)) => self.flash(Level::Error, format!("MCP server failed to start: {e}")),
             Msg::Table { id, mut result } => {
                 let res = self.views.iter().find_map(|v| match v {
                     View::Table(TableView { id: vid, source: Source::List(q), .. }) if *vid == id => {
@@ -1771,6 +1808,9 @@ impl App {
             cmd("Port-forwards: list and stop", "pf"),
             cmd("Web UI: open it in the browser", "web"),
             cmd("Web UI: stop its server", "web stop"),
+            cmd("MCP server: start it for AI agents, and show its calls", "mcp"),
+            cmd("MCP server: start it read-only", "mcp ro"),
+            cmd("MCP server: stop it", "mcp stop"),
             cmd("Help", "help"),
             cmd("Quit", "quit"),
         ]);
@@ -1930,6 +1970,13 @@ impl App {
                     }
                     Source::PortForwards if t.selected().is_some() => {
                         a.push((KeyCode::Char('d'), ctrl, "ctrl-d", "Stop this port-forward".into()));
+                    }
+                    Source::Mcp => {
+                        a.push(k('i', "i", "How to connect an agent (URL, token, config)"));
+                        a.push(k('c', "c", "Copy the claude mcp add command"));
+                        if t.selected().is_some() {
+                            a.push((KeyCode::Enter, none, "enter", "The call in full: arguments and answer".into()));
+                        }
                     }
                     Source::History(_) => {
                         a.push((KeyCode::Char('t'), none, "t", "Show all / reads / writes / commands".into()));
@@ -2234,6 +2281,22 @@ impl App {
                         }
                         items
                     }
+                    Source::Mcp => {
+                        let mut v = vec![note(match crate::mcp::log::file() {
+                            Some(p) => format!("Read from podlight's MCP call log, {}.", p.display()),
+                            None => "Kept in memory only (PODLIGHT_MCP_LOG=off).".into(),
+                        })];
+                        if let Some(m) = &self.mcp {
+                            v.push(note("Connect Claude Code:"));
+                            v.push(Item::Cmd(m.claude_command()));
+                            v.push(note("Or call it by hand:"));
+                            v.push(Item::Cmd(format!(
+                                "curl -s {} -H 'Authorization: Bearer {}' -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}'",
+                                m.url, m.token
+                            )));
+                        }
+                        v
+                    }
                     Source::History(_) => vec![note(match history::file() {
                         Some(p) => format!("Read from podlight's own history file, {}.", p.display()),
                         None => "Kept in memory only (PODLIGHT_HISTORY=off).".into(),
@@ -2464,6 +2527,10 @@ impl App {
             }
             "web" | "webui" => {
                 self.web_command(arg);
+                return false;
+            }
+            "mcp" => {
+                self.mcp_command(arg);
                 return false;
             }
             "kubectl" | "how" => {
@@ -2782,6 +2849,14 @@ impl App {
             KeyCode::Char('A') => toggle_sort(t, SortKey::Age),
             KeyCode::Char('C') => toggle_sort(t, SortKey::Cpu),
             KeyCode::Char('M') => toggle_sort(t, SortKey::Mem),
+            KeyCode::Char('i') if matches!(t.source, Source::Mcp) => self.mcp_info(),
+            KeyCode::Char('c') if matches!(t.source, Source::Mcp) => match &self.mcp {
+                Some(m) => {
+                    let cmd = m.claude_command();
+                    self.copy(cmd);
+                }
+                None => self.flash(Level::Warn, "The MCP server is not running (:mcp starts it)"),
+            },
             KeyCode::Char('t') if matches!(t.source, Source::History(_)) => {
                 if let Source::History(kind) = &mut t.source {
                     *kind = match kind {
@@ -2893,6 +2968,17 @@ impl App {
             Source::Contexts => {
                 if key.code == KeyCode::Enter {
                     self.switch_context(row.name);
+                }
+            }
+            Source::Mcp => {
+                if key.code == KeyCode::Enter {
+                    let index = row.name.rsplit('#').next().and_then(|i| i.parse::<usize>().ok());
+                    let call = index.and_then(|i| crate::mcp::log::calls().into_iter().nth(i));
+                    if let Some(c) = call {
+                        let title = format!("MCP {} {}", c.method, c.tool.clone().unwrap_or_default());
+                        let id = self.open_text(title, TextKind::Describe);
+                        self.on_msg(Msg::Text { id, result: Ok(crate::mcp::log::detail(&c)) });
+                    }
                 }
             }
             Source::History(_) => {
@@ -4137,6 +4223,91 @@ impl App {
                 self.spawn(async move { Msg::Web(crate::web::start(kube, opts).await.map_err(|e| format!("{e:#}"))) });
             }
         }
+    }
+
+    /// `:mcp` starts the MCP server (127.0.0.1, token) and shows its call log;
+    /// `:mcp ro` starts it read-only; `:mcp stop` stops it. It gets its own
+    /// connection to the current context, keeps read-only mode, and runs in the
+    /// background until stopped or podlight exits.
+    fn mcp_command(&mut self, arg: Option<&str>) {
+        match (arg, &self.mcp) {
+            (Some("stop" | "off"), Some(m)) => {
+                m.stop();
+                self.mcp = None;
+                if let Some(w) = self.mcp_watch.take() {
+                    w.abort();
+                }
+                self.flash(Level::Info, "MCP server stopped");
+            }
+            (Some("stop" | "off"), None) => self.flash(Level::Warn, "The MCP server is not running"),
+            (Some("info"), Some(_)) => self.mcp_info(),
+            (None | Some("log" | "calls" | "ro" | "readonly"), Some(_)) => self.open_mcp_view(),
+            (None | Some("ro" | "readonly"), None) => {
+                let opts = crate::mcp::Options {
+                    port: self.mcp_port,
+                    readonly: self.readonly || arg.is_some(),
+                    prices: self.prices.clone(),
+                    weight: self.doctor_weight,
+                    namespace: self.namespace.clone(),
+                };
+                let kube = self.kube.clone();
+                self.flash(Level::Info, "Starting the MCP server…");
+                self.spawn(async move { Msg::Mcp(crate::mcp::start(kube, opts).await.map_err(|e| format!("{e:#}"))) });
+            }
+            (Some("log" | "calls"), None) => self.open_mcp_view(),
+            (Some(other), _) => self.flash(Level::Error, format!("Usage: :mcp [ro|stop|log|info] (not {other:?})")),
+        }
+    }
+
+    /// Keep the running server, and refresh its view on each call.
+    pub fn set_mcp(&mut self, running: crate::mcp::Running) {
+        self.mcp = Some(running);
+        let tx = self.tx.clone();
+        let mut rx = crate::mcp::log::subscribe();
+        let task = tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                if tx.send(Msg::McpCall).is_err() {
+                    break;
+                }
+            }
+        });
+        if let Some(old) = self.mcp_watch.replace(task.abort_handle()) {
+            old.abort();
+        }
+    }
+
+    fn open_mcp_view(&mut self) {
+        if !matches!(self.views.last(), Some(View::Table(t)) if matches!(t.source, Source::Mcp)) {
+            self.views.truncate(1);
+            self.push_table(Source::Mcp);
+        }
+    }
+
+    /// How to connect an agent to the running MCP server.
+    fn mcp_info(&mut self) {
+        let Some(m) = &self.mcp else {
+            return self.flash(Level::Warn, "The MCP server is not running (:mcp starts it)");
+        };
+        let text = [
+            format!("podlight MCP server on {}", m.url),
+            format!("Context {}, {}", m.context, if m.readonly { "read-only" } else { "read and write" }),
+            format!("Started {}, {} calls answered", history::local_time(m.started), crate::mcp::log::count()),
+            String::new(),
+            "Claude Code (c in the MCP view copies it):".into(),
+            format!("  {}", m.claude_command()),
+            String::new(),
+            "Other clients (.mcp.json, Claude Desktop, IDEs):".into(),
+            m.client_config(),
+            String::new(),
+            "Clients that start the server themselves use stdio instead:".into(),
+            "  podlight mcp --stdio [--context NAME] [--readonly]".into(),
+            String::new(),
+            "The token is kept in the state directory (or PODLIGHT_MCP_TOKEN), so this setup".into(),
+            "keeps working after podlight restarts. :mcp stop stops the server.".into(),
+        ]
+        .join("\n");
+        let id = self.open_text("MCP server".into(), TextKind::Describe);
+        self.on_msg(Msg::Text { id, result: Ok(text) });
     }
 
     /// In read-only mode, refuse (with a message) anything that changes the cluster

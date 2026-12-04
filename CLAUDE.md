@@ -16,7 +16,7 @@ cargo test --locked
 
 - Run one test: `cargo test <substring>`, e.g. `cargo test doctor::tests::` or `cargo test weighting`. Tests are unit tests in `#[cfg(test)]` modules inside each `src/*.rs`, and none of them need a cluster.
 - Run the TUI: `cargo run --release -- [--context NAME] [-n NS | -A] [-c RESOURCE] [--readonly]`
-- Headless subcommands: `cargo run -- doctor [-o json]` (exits 1 when it finds errors) and `cargo run -- cost [--sample 5m] [--by-namespace]`.
+- Headless subcommands: `cargo run -- doctor [-o json]` (exits 1 when it finds errors), `cargo run -- cost [--sample 5m] [--by-namespace]`, `cargo run -- web` and `cargo run -- mcp [--stdio] [--readonly]`.
 - Features are checked by hand against a kind cluster. There is no automated end-to-end harness.
 - Releases: pushing a `vX.Y.Z` tag that matches `Cargo.toml` runs `.github/workflows/release.yml`, which builds four targets, publishes the GitHub Release, and generates the Homebrew formula with `packaging/homebrew/formula.sh` (README "Releasing").
 
@@ -44,6 +44,7 @@ cargo test --locked
 - `config`: the YAML config file with aliases, hotkeys, plugins, skin and columns.
 - `explain`: the `ctrl-k` "kubectl equivalent" for each view.
 - `history`: a JSON-lines activity log.
+- `mcp`: the MCP server for AI agents, hand-rolled JSON-RPC (no SDK) over Streamable HTTP on 127.0.0.1 (bearer token persisted in the state dir) or stdio. `mcp/tools.rs` defines every tool and calls the same `k8s`, feature and `web::*` functions (`act::run`, `files`, `local::kubectl_run`, `settings::run_plugin`) the web UI uses; a tool marked `write` is hidden and refused in read-only mode. `mcp/log.rs` keeps the call log (memory plus `mcp.jsonl`) that the TUI's `Source::Mcp` view shows, refreshed through `log::subscribe`. A new feature should get an MCP tool too.
 - `web`: the web UI. An axum server on 127.0.0.1, behind a token, Host and Origin guard. It serves a JSON API over the same `k8s` and feature modules, and the plain HTML/JS/CSS page in `src/web/` (embedded with `include_str!`, so there is no build step). It has its own `Kube` connection; `--readonly` refuses `/api/action`, `/api/helm/action`, `/api/term`, `/api/file*`, applying through `/api/local/run`, saving `/api/config` and plugins marked `dangerous` (`act::writable`). `web/term.rs` bridges a WebSocket to pod exec/attach (the page uses the vendored xterm.js in `src/web/vendor/`), `web/forward.rs` keeps the page's port-forwards, `web/helm.rs` and `web/relate.rs` serve Helm releases and an object's relations, `web/act.rs` runs every object action (with `act::kubectl` giving each one's kubectl command for its confirm), `web/files.rs` copies files through exec, and `web/live.rs` polls metrics-server into its own history (`Srv::live`) for the CPU/MEM columns and charts, and serves Prometheus charts. `web/access.rs` serves the RBAC views, `web/scan.rs` image scans, `web/local.rs` local manifests (it reads only `.yaml`/`.yml`/`.json` files), and `web/settings.rs` the config file (`Srv::settings`, read again on each `/api/config`: its columns apply to lists, its plugins run from the page). Long-lived streams watch `Srv::shutdown`, so stopping the server ends them.
 
 ## Conventions when adding a feature

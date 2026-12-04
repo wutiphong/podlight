@@ -15,15 +15,15 @@
 //! and port-forwards.
 
 mod access;
-mod act;
-mod files;
-mod forward;
+pub(crate) mod act;
+pub(crate) mod files;
+pub(crate) mod forward;
 mod helm;
 mod live;
-mod local;
+pub(crate) mod local;
 mod relate;
 mod scan;
-mod settings;
+pub(crate) mod settings;
 mod term;
 
 use std::{collections::HashMap, convert::Infallible, io::Read as _, sync::Arc};
@@ -98,13 +98,13 @@ impl Running {
     }
 }
 
-struct Conn {
+pub(crate) struct Conn {
     kube: Kube,
     resources: Vec<Resource>,
     server_version: String,
 }
 
-struct Srv {
+pub(crate) struct Srv {
     conn: RwLock<Conn>,
     token: String,
     port: u16,
@@ -218,7 +218,7 @@ fn router(srv: Arc<Srv>) -> Router {
 }
 
 /// 16 random bytes as hex.
-fn new_token() -> Result<String> {
+pub(crate) fn new_token() -> Result<String> {
     let mut b = [0u8; 16];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut b))
@@ -227,7 +227,7 @@ fn new_token() -> Result<String> {
 }
 
 /// Compare without stopping at the first difference.
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -336,7 +336,7 @@ async fn index() -> Html<&'static str> {
 }
 
 /// An error as a JSON response.
-struct ApiError(StatusCode, String);
+pub(crate) struct ApiError(pub StatusCode, pub String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -346,18 +346,23 @@ impl IntoResponse for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
+        // The API server's message, not kube's dump of its whole Status.
+        if let Some(kube::Error::Api(s)) = e.downcast_ref::<kube::Error>() {
+            let code = StatusCode::from_u16(s.code).unwrap_or(StatusCode::BAD_GATEWAY);
+            return ApiError(code, format!("{} ({})", s.message, s.reason));
+        }
         ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}"))
     }
 }
 
-fn bad(msg: impl Into<String>) -> ApiError {
+pub(crate) fn bad(msg: impl Into<String>) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, msg.into())
 }
 
 type ApiResult = Result<Json<Value>, ApiError>;
 
 /// A resource by its kubectl name (`deployments.apps`), else any name kubectl takes.
-fn find_resource(list: &[Resource], q: &str) -> Option<Resource> {
+pub(crate) fn find_resource(list: &[Resource], q: &str) -> Option<Resource> {
     list.iter().find(|r| r.kubectl_name() == q).or_else(|| list.iter().find(|r| r.matches(q))).cloned()
 }
 
