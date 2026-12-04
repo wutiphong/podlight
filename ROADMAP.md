@@ -65,7 +65,22 @@ All features below are tested on a kind cluster and pushed to `main`.
 
 Items come from comparing podlight with other Kubernetes tools, most worthwhile first.
 
-Every item so far is done: P1 items 1–8, P2 items 9–14 and P3 items 15–21 (see the table above). New ideas go in a table here.
+Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15–21 (see the table above). New ideas go in a table here.
+
+### Release: public repo and Homebrew
+
+Planned, not started. The release workflow (`release.yml`) and `packaging/homebrew/formula.sh` already exist; these are the steps around them, in order.
+
+| # | Feature | Priority | Status |
+|---|---|---|---|
+| 22 | Pre-public check: no secrets, kubeconfigs or internal hosts in history; ask GitHub Support to purge dangling commits from the rewrites if wanted | P1 | todo |
+| 23 | Make the repository public (Release assets must be downloadable before `brew` can fetch them); add description, topics and a screenshot or GIF to the README | P1 | todo |
+| 24 | Create the public tap repository `wutiphong/homebrew-tap` | P1 | todo |
+| 25 | Add a `TAP_GITHUB_TOKEN` secret (fine-grained, write access to the tap only) so the release workflow commits the formula | P2 | todo |
+| 26 | Release `v0.1.0`: tag matching `Cargo.toml`, check the GitHub Release and the generated `podlight.rb` | P1 | todo |
+| 27 | Verify `brew install wutiphong/tap/podlight` on macOS and Linux, and `brew audit --strict` on the formula | P1 | todo |
+| 28 | Publish to crates.io for `cargo install podlight` (the name is free) | P3 | todo |
+| 29 | Submit to homebrew-core for plain `brew install podlight` (needs a source-build formula and enough users) | P3 | todo |
 
 ## Known limitations
 
