@@ -68,6 +68,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Web | Web UI, phase 7: the config file in the page: aliases, hotkeys, plugins, skin colours, custom columns, and a Config page that edits it | Find a resource, Plugins…, Config | `7bff4e4` |
 | AI | MCP server for AI agents: 50 tools covering every feature (read-only hides writes), HTTP on 127.0.0.1 with a persistent token, or stdio; live call log view and history | `:mcp` `--mcp` `podlight mcp` | `8845e9c` |
 | AI | MCP config: `mcp.readonly`, `mcp.port`, and which tools are on (`mcp.tools` / `mcp.disable`: names, `prefix*`, `read`, `write`), checked for typos; `podlight mcp --list` | config `mcp:` | `833bfff` |
+| AI | MCP tools view: turn each tool on or off, all write tools off, MCP read-only; saved to the config's `mcp:` section and applied to the running server | `:mcp tools` `t` | `TBD` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap

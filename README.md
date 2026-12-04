@@ -198,6 +198,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - **Local manifests**: browse a directory, read a file, starter templates, diff against the cluster.
   - **Other**: podlight's history, port-forwards (start, list, stop) and the HTTP benchmark, plugins from the config file.
   - **Changes**: delete, scale, restart, rollback, set image, set resources, node cordon/uncordon/drain, CronJob trigger/suspend/resume, force finalize, replace an object's YAML (refused if it changed meanwhile), apply a manifest, Helm rollback and uninstall, exec a command, read and write a file in a pod, ServiceAccount kubeconfig, run a plugin. Write tools are marked destructive, so clients ask before calling them.
+- The **MCP tools view** (`:mcp tools`, or `t` in the MCP view) lists every tool with whether it is on and whether it reads or writes. `enter` (or `space`) turns the selected tool on or off, `W` turns every write tool off (or back on), `a` turns every tool on, and `r` turns MCP read-only on or off. Each change is saved to the `mcp:` section of the [config file](#config) (the rest of the file is kept as written) and applies to a running server at once: a turned-off tool is refused straight away, and agents see the new tool list when they list tools again (most do when they reconnect).
 - The **MCP view** (`:mcp`) lists every call live, newest first: time, client, method, tool, arguments, result and duration. `enter` shows a call in full (arguments and answer), `i` how to connect, `c` copies the `claude mcp add` command. The footer shows a magenta `MCP` badge with the call count while it runs.
 - Calls are kept in `~/.local/state/podlight/mcp.jsonl` (or under `$XDG_STATE_HOME`), readable only by you, and the view shows the last 2000. Set `PODLIGHT_MCP_LOG` to another path, or to `off` to keep them in memory only. What a tool reads or changes in the cluster also goes to the history, as from the terminal UI.
 - Security:
@@ -221,6 +222,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `ctrl-k` | how this view gets its data, as kubectl commands |
 | `:web` / `:web stop` | open the web UI in the browser (starting its server) / stop it |
 | `:mcp` / `:mcp ro` / `:mcp stop` | start the MCP server for AI agents (read-only) and show its calls / stop it |
+| `:mcp tools` | turn MCP tools on or off, and MCP read-only (saved in the config file) |
 | `:pods`, `:deploy kube-system`, `:svc all` | open a resource (with an optional namespace) |
 | `:overview [ns]` | home screen (`D` full doctor report, `$` full cost report, Enter describes a problem) |
 | `:ctx` / `:ctx NAME` | list or switch contexts |
@@ -385,7 +387,7 @@ mcp:                     # the MCP server for AI agents
   disable: [exec, "helm_*", decode_secret]   # turned off, even if tools lists them
 ```
 
-`podlight mcp --list` prints every MCP tool and whether it reads or writes. A name in `mcp.tools` or `mcp.disable` that matches no tool is an error, so a typo does not leave a tool on. The `mcp` section can only make the server stricter, so while the file has an error the MCP server does not start. The terminal UI reads the file again each time `:mcp` starts the server.
+`podlight mcp --list` prints every MCP tool and whether it reads or writes. A name in `mcp.tools` or `mcp.disable` that matches no tool is an error, so a typo does not leave a tool on. The `mcp` section can only make the server stricter, so while the file has an error the MCP server does not start. The terminal UI reads the file again each time `:mcp` starts the server, and `:mcp tools` edits this section for you (writing tools by name).
 
 In plugin arguments, podlight replaces these variables:
 - `$NAME`, `$NAMESPACE`, `$CONTEXT`, `$KIND`, `$RESOURCE`, `$POD` and `$CONTAINER`.

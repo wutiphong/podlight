@@ -219,9 +219,20 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             Source::History(_) => {
                 h.extend([("t", "all/read/write/command"), ("enter", "details"), ("/", "filter"), ("esc", "back")])
             }
-            Source::Mcp => {
-                h.extend([("enter", "call in full"), ("i", "connect"), ("c", "copy add-command"), ("esc", "back")])
-            }
+            Source::Mcp => h.extend([
+                ("enter", "call in full"),
+                ("t", "tools"),
+                ("i", "connect"),
+                ("c", "copy add-command"),
+                ("esc", "back"),
+            ]),
+            Source::McpTools => h.extend([
+                ("enter", "on/off"),
+                ("r", "read-only"),
+                ("W", "writes off/on"),
+                ("a", "all on"),
+                ("esc", "back"),
+            ]),
             Source::PortForwards => {
                 h.extend([("enter", "open in browser"), ("b", "benchmark"), ("ctrl-d", "stop"), ("esc", "back")])
             }
@@ -515,7 +526,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::raw(" "));
     }
     if let Some(m) = &app.mcp {
-        let ro = if m.readonly { " ro" } else { "" };
+        let ro = if m.readonly() { " ro" } else { "" };
         let text = format!(" MCP{ro} {} ", crate::mcp::log::count());
         spans.push(Span::styled(text, Style::new().bg(Color::Magenta).fg(Color::White).bold()));
         spans.push(Span::raw(" "));
@@ -572,6 +583,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":history [kind]", "what podlight read, wrote and ran (kind: read, write, command)"),
                 (":web [stop]", "open the web UI in the browser (127.0.0.1, token in the URL) / stop it"),
                 (":mcp [ro|stop]", "MCP server for AI agents (127.0.0.1, token), and its live call log / stop it"),
+                (":mcp tools", "turn MCP tools on or off, and MCP read-only (saved in the config file)"),
                 (":q, ctrl-c", "quit"),
                 ("/", "filter rows / search text"),
                 ("/!x  /-f x", "rows without x / fuzzy match on name"),

@@ -186,6 +186,8 @@ pub enum Source {
     History(Option<history::Kind>),
     /// The MCP server's call log.
     Mcp,
+    /// The MCP tools, to turn on and off in the config file.
+    McpTools,
     /// Pods that use a ConfigMap, Secret, PVC or ServiceAccount.
     UsedBy {
         ns: String,
@@ -269,6 +271,7 @@ impl TableView {
             Source::PortForwards => "PortForwards".into(),
             Source::History(k) => format!("History({})", k.map(history::Kind::name).unwrap_or("all")),
             Source::Mcp => "MCP calls".into(),
+            Source::McpTools => "MCP tools".into(),
             Source::Doctor { namespace } => format!("Doctor({})", namespace.as_deref().unwrap_or("all")),
             Source::Cost { namespace, by_namespace } => {
                 let by = if *by_namespace { "by namespace" } else { "by workload" };
@@ -304,6 +307,7 @@ impl TableView {
             Source::PortForwards => "port-forwards".into(),
             Source::History(_) => "history".into(),
             Source::Mcp => "mcp".into(),
+            Source::McpTools => "mcp-tools".into(),
             Source::Doctor { .. } => "doctor".into(),
             Source::Cost { .. } => "cost".into(),
             Source::Helm { .. } => "helm".into(),
@@ -1153,6 +1157,16 @@ impl App {
             });
             return;
         }
+        if matches!(self.views.get(i), Some(View::Table(t)) if matches!(t.source, Source::McpTools)) {
+            let data = self.mcp_tools_table();
+            if let Some(View::Table(t)) = self.views.get_mut(i) {
+                let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+                t.data = data;
+                t.loaded = true;
+                t.select_by_key(key);
+            }
+            return;
+        }
         if let Some(View::Table(t)) = self.views.get_mut(i)
             && matches!(t.source, Source::Mcp)
         {
@@ -1245,7 +1259,7 @@ impl App {
                 t.loaded = true;
                 t.select_by_key(Some((None, current_ctx)));
             }
-            Source::PortForwards | Source::History(_) | Source::Mcp => {}
+            Source::PortForwards | Source::History(_) | Source::Mcp | Source::McpTools => {}
             Source::Cost { namespace, .. } => {
                 t.inflight = true;
                 let (ns, prices, averaged) =
@@ -1462,7 +1476,7 @@ impl App {
             }
             Msg::Web(Err(e)) => self.flash(Level::Error, format!("Web UI failed to start: {e}")),
             Msg::Mcp(Ok(running)) => {
-                let ro = if running.readonly { " read-only" } else { "" };
+                let ro = if running.readonly() { " read-only" } else { "" };
                 self.flash(Level::Info, format!("MCP server{ro}: {} (i: how to connect, :mcp stop)", running.url));
                 self.set_mcp(running);
                 self.open_mcp_view();
@@ -1812,6 +1826,7 @@ impl App {
             cmd("MCP server: start it for AI agents, and show its calls", "mcp"),
             cmd("MCP server: start it read-only", "mcp ro"),
             cmd("MCP server: stop it", "mcp stop"),
+            cmd("MCP tools: turn tools on or off, and read-only (config file)", "mcp tools"),
             cmd("Help", "help"),
             cmd("Quit", "quit"),
         ]);
@@ -1972,7 +1987,16 @@ impl App {
                     Source::PortForwards if t.selected().is_some() => {
                         a.push((KeyCode::Char('d'), ctrl, "ctrl-d", "Stop this port-forward".into()));
                     }
+                    Source::McpTools => {
+                        if t.selected().is_some() {
+                            a.push((KeyCode::Enter, none, "enter", "Turn this tool on or off".into()));
+                        }
+                        a.push(k('r', "r", "Read-only on or off (mcp.readonly)"));
+                        a.push(k('W', "W", "Every write tool off, or back on"));
+                        a.push(k('a', "a", "Every tool on"));
+                    }
                     Source::Mcp => {
+                        a.push(k('t', "t", "Turn tools on or off, and read-only"));
                         a.push(k('i', "i", "How to connect an agent (URL, token, config)"));
                         a.push(k('c', "c", "Copy the claude mcp add command"));
                         if t.selected().is_some() {
@@ -2281,6 +2305,19 @@ impl App {
                             items.push(c.kubectl(&format!("apply -f {}", explain::q(&r.name))));
                         }
                         items
+                    }
+                    Source::McpTools => {
+                        let path = self.config_path.as_ref().map(|p| p.display().to_string());
+                        let mut v = vec![note(format!(
+                            "Read from and saved to the mcp section of podlight's config file, {}. No kubectl equivalent: these are podlight's own tools for AI agents.",
+                            path.as_deref().unwrap_or("(no path: set PODLIGHT_CONFIG or HOME)")
+                        ))];
+                        v.push(note("The section as it is now:"));
+                        let section = self.mcp_settings().ok().map(|c| crate::config::replace_mcp_section("", &c));
+                        v.push(Item::Cmd(section.filter(|s| !s.is_empty()).unwrap_or_else(|| "mcp: {}   # every tool on".into())));
+                        v.push(note("Every tool, and whether it reads or writes:"));
+                        v.push(Item::Cmd("podlight mcp --list".into()));
+                        v
                     }
                     Source::Mcp => {
                         let mut v = vec![note(match crate::mcp::log::file() {
@@ -2845,6 +2882,15 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => t.state.select(Some(0)),
             KeyCode::End | KeyCode::Char('G') => t.move_by(isize::MAX / 2),
             KeyCode::Char('/') => self.mode = Mode::Filter,
+            KeyCode::Enter | KeyCode::Char(' ') if matches!(t.source, Source::McpTools) => {
+                if let Some(name) = t.selected().map(|r| r.name.clone()) {
+                    self.mcp_toggle_tool(&name);
+                }
+            }
+            KeyCode::Char('r') if matches!(t.source, Source::McpTools) => self.mcp_toggle_readonly(),
+            KeyCode::Char('W') if matches!(t.source, Source::McpTools) => self.mcp_toggle_writes(),
+            KeyCode::Char('a') if matches!(t.source, Source::McpTools) => self.mcp_all_on(),
+            KeyCode::Char('t') if matches!(t.source, Source::Mcp) => self.push_table(Source::McpTools),
             KeyCode::Char('w') => t.wide = !t.wide,
             KeyCode::Char('N') => toggle_sort(t, SortKey::Name),
             KeyCode::Char('A') => toggle_sort(t, SortKey::Age),
@@ -2971,6 +3017,8 @@ impl App {
                     self.switch_context(row.name);
                 }
             }
+            // Its keys are handled with the table's own.
+            Source::McpTools => {}
             Source::Mcp => {
                 if key.code == KeyCode::Enter {
                     let index = row.name.rsplit('#').next().and_then(|i| i.parse::<usize>().ok());
@@ -4232,6 +4280,11 @@ impl App {
     /// background until stopped or podlight exits.
     fn mcp_command(&mut self, arg: Option<&str>) {
         match (arg, &self.mcp) {
+            (Some("tools"), _) => {
+                if !matches!(self.views.last(), Some(View::Table(t)) if matches!(t.source, Source::McpTools)) {
+                    self.push_table(Source::McpTools);
+                }
+            }
             (Some("stop" | "off"), Some(m)) => {
                 m.stop();
                 self.mcp = None;
@@ -4262,8 +4315,7 @@ impl App {
                     prices: self.prices.clone(),
                     weight: self.doctor_weight,
                     namespace: self.namespace.clone(),
-                    allow: vec![],
-                    disable: vec![],
+                    config: Default::default(),
                 }
                 .with_config(&cfg, self.mcp_port.is_some());
                 let kube = self.kube.clone();
@@ -4271,7 +4323,9 @@ impl App {
                 self.spawn(async move { Msg::Mcp(crate::mcp::start(kube, opts).await.map_err(|e| format!("{e:#}"))) });
             }
             (Some("log" | "calls"), None) => self.open_mcp_view(),
-            (Some(other), _) => self.flash(Level::Error, format!("Usage: :mcp [ro|stop|log|info] (not {other:?})")),
+            (Some(other), _) => {
+                self.flash(Level::Error, format!("Usage: :mcp [ro|stop|log|info|tools] (not {other:?})"))
+            }
         }
     }
 
@@ -4292,6 +4346,137 @@ impl App {
         }
     }
 
+    /// The config file's mcp section, read again.
+    fn mcp_settings(&self) -> Result<crate::config::McpConfig, String> {
+        Config::read(self.config_path.as_deref()).map(|c| c.mcp).map_err(|e| format!("{e:#}"))
+    }
+
+    /// Read-only whatever the config says: `--readonly`, or the server's `:mcp ro`.
+    fn mcp_forced_readonly(&self) -> bool {
+        self.readonly || self.mcp.as_ref().is_some_and(|m| m.forced_readonly())
+    }
+
+    /// Every MCP tool, whether the config leaves it on, and what it does.
+    fn mcp_tools_table(&mut self) -> TableData {
+        let cfg = match self.mcp_settings() {
+            Ok(c) => c,
+            Err(e) => {
+                self.flash(Level::Error, format!("The config file has an error, so nothing can be changed here: {e}"));
+                self.config.mcp.clone()
+            }
+        };
+        let on = crate::mcp::tools::enabled(&cfg.tools, &cfg.disable);
+        let readonly = cfg.readonly || self.mcp_forced_readonly();
+        let columns = ["STATUS", "TOOL", "ACCESS", "DESCRIPTION"]
+            .iter()
+            .map(|n| Column { name: n.to_string(), priority: 0 })
+            .collect();
+        let rows = crate::mcp::tools::catalog()
+            .into_iter()
+            .map(|(name, write, description)| {
+                let status = match (on.contains(name), write && readonly) {
+                    (false, _) => "off",
+                    (true, true) => "off: read-only",
+                    (true, false) => "on",
+                };
+                let first = description.split(". ").next().unwrap_or_default().trim_end_matches('.');
+                Row {
+                    name: name.to_string(),
+                    cells: vec![status.into(), name.into(), if write { "write" } else { "read" }.into(), first.into()],
+                    ..Default::default()
+                }
+            })
+            .collect();
+        TableData { columns, rows }
+    }
+
+    /// Save a changed mcp section, apply it to the running server, and redraw.
+    fn mcp_save(&mut self, c: crate::config::McpConfig, what: String) {
+        let Some(path) = self.config_path.clone() else {
+            return self.flash(Level::Error, "No config file path: set PODLIGHT_CONFIG or HOME");
+        };
+        match crate::config::save_mcp(&path, &c) {
+            Ok(cfg) => {
+                let live = match &self.mcp {
+                    Some(m) => {
+                        m.apply(&cfg.mcp);
+                        " The running server applies it now; agents see the new list when they list tools again."
+                    }
+                    None => "",
+                };
+                self.config = cfg;
+                self.flash(Level::Info, format!("{what}, saved to {}.{live}", path.display()));
+            }
+            Err(e) => self.flash(Level::Error, format!("{e:#}")),
+        }
+        let i = self.views.len() - 1;
+        self.load(i);
+    }
+
+    /// Change which tools are on; the config is rewritten by name.
+    fn mcp_set_tools(&mut self, change: impl FnOnce(&mut std::collections::BTreeSet<&'static str>), what: String) {
+        let c = match self.mcp_settings() {
+            Ok(c) => c,
+            Err(e) => return self.flash(Level::Error, format!("Not saved: the config file has an error: {e}")),
+        };
+        let mut on = crate::mcp::tools::enabled(&c.tools, &c.disable);
+        change(&mut on);
+        self.mcp_save(c.with_enabled(&on), what);
+    }
+
+    fn mcp_toggle_tool(&mut self, name: &str) {
+        let Some((tool, _, _)) = crate::mcp::tools::catalog().into_iter().find(|(n, _, _)| *n == name) else { return };
+        let was_on = self.mcp_settings().is_ok_and(|c| crate::mcp::tools::enabled(&c.tools, &c.disable).contains(tool));
+        let what = format!("{tool} {}", if was_on { "off" } else { "on" });
+        self.mcp_set_tools(
+            |on| {
+                if !on.remove(tool) {
+                    on.insert(tool);
+                }
+            },
+            what,
+        );
+    }
+
+    fn mcp_toggle_writes(&mut self) {
+        let writes: Vec<&'static str> =
+            crate::mcp::tools::catalog().into_iter().filter(|(_, w, _)| *w).map(|(n, _, _)| n).collect();
+        let any_on = self
+            .mcp_settings()
+            .is_ok_and(|c| writes.iter().any(|w| crate::mcp::tools::enabled(&c.tools, &c.disable).contains(w)));
+        let what = format!("Every write tool {}", if any_on { "off" } else { "on" });
+        self.mcp_set_tools(
+            |on| {
+                for w in &writes {
+                    if any_on {
+                        on.remove(w);
+                    } else {
+                        on.insert(w);
+                    }
+                }
+            },
+            what,
+        );
+    }
+
+    fn mcp_all_on(&mut self) {
+        let all = crate::mcp::tools::enabled(&[], &[]);
+        self.mcp_set_tools(|on| *on = all, "Every tool on".into());
+    }
+
+    fn mcp_toggle_readonly(&mut self) {
+        let c = match self.mcp_settings() {
+            Ok(c) => c,
+            Err(e) => return self.flash(Level::Error, format!("Not saved: the config file has an error: {e}")),
+        };
+        let readonly = !c.readonly;
+        let mut what = format!("MCP read-only {}", if readonly { "on" } else { "off" });
+        if !readonly && self.mcp_forced_readonly() {
+            what.push_str(" in the config (the server stays read-only: --readonly or :mcp ro)");
+        }
+        self.mcp_save(crate::config::McpConfig { readonly, ..c }, what);
+    }
+
     fn open_mcp_view(&mut self) {
         if !matches!(self.views.last(), Some(View::Table(t)) if matches!(t.source, Source::Mcp)) {
             self.views.truncate(1);
@@ -4306,7 +4491,7 @@ impl App {
         };
         let text = [
             format!("podlight MCP server on {}", m.url),
-            format!("Context {}, {}", m.context, if m.readonly { "read-only" } else { "read and write" }),
+            format!("Context {}, {}", m.context, if m.readonly() { "read-only" } else { "read and write" }),
             format!("Started {}, {} calls answered", history::local_time(m.started), crate::mcp::log::count()),
             {
                 let (shown, off) = m.tools();

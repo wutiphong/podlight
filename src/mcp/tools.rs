@@ -510,7 +510,7 @@ pub fn catalog() -> Vec<(&'static str, bool, &'static str)> {
 pub fn list(srv: &Srv) -> Vec<Value> {
     all()
         .into_iter()
-        .filter(|t| srv.enabled.contains(t.name) && !(srv.readonly && t.write))
+        .filter(|t| srv.is_enabled(t.name) && !(srv.readonly() && t.write))
         .map(|t| {
             json!({
                 "name": t.name,
@@ -652,10 +652,10 @@ pub async fn call(srv: &Srv, name: &str, args: &Value) -> Out {
     let Some(tool) = all().into_iter().find(|t| t.name == name) else {
         return Err(format!("unknown tool {name:?}"));
     };
-    if !srv.enabled.contains(tool.name) {
+    if !srv.is_enabled(tool.name) {
         return Err(format!("the tool {name} is turned off in podlight's config file (mcp.tools / mcp.disable)"));
     }
-    if tool.write && srv.readonly {
+    if tool.write && srv.readonly() {
         return Err(
             "read-only mode: podlight's MCP server refuses changes (--readonly, :mcp ro or mcp.readonly in the config)"
                 .into(),
@@ -678,7 +678,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 format!("user: {}", k.user),
                 format!("server version: {version}"),
                 format!("default namespace: {}", srv.namespace.clone().unwrap_or(k.default_ns.clone())),
-                format!("read-only: {}", srv.readonly),
+                format!("read-only: {}", srv.readonly()),
                 format!("resource kinds: {}", srv.resources.read().await.len()),
             ]
             .join("\n"))
@@ -1118,7 +1118,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                     .unwrap_or_default();
             let body = settings::PluginBody { name: a.req("name")?, vars };
             let (p, cmd) = settings::plugin_command(&cfg, &body, &k.context).map_err(api_err)?;
-            if p.dangerous && srv.readonly {
+            if p.dangerous && srv.readonly() {
                 return Err(format!("{} is marked dangerous: refused in read-only mode", p.name));
             }
             let out = settings::run_plugin(&p, &cmd, &k.context).await.map_err(api_err)?;

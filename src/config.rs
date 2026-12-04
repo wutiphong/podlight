@@ -328,10 +328,133 @@ fn key_matches((code, mods): (KeyCode, KeyModifiers), key: &KeyEvent) -> bool {
     pressed == code && relevant == mods
 }
 
+impl McpConfig {
+    /// The same settings with the tools given as on, written as the shorter
+    /// of `tools` (those on) and `disable` (those off), by name.
+    pub fn with_enabled(&self, on: &std::collections::BTreeSet<&'static str>) -> Self {
+        let all: Vec<&str> = crate::mcp::tools::catalog().into_iter().map(|(n, _, _)| n).collect();
+        let off: Vec<String> = all.iter().filter(|n| !on.contains(**n)).map(|n| n.to_string()).collect();
+        let on: Vec<String> = all.iter().filter(|n| on.contains(**n)).map(|n| n.to_string()).collect();
+        let (tools, disable) = if off.is_empty() {
+            (vec![], vec![])
+        } else if off.len() <= on.len() {
+            (vec![], off)
+        } else {
+            (on, vec![])
+        };
+        McpConfig { tools, disable, ..self.clone() }
+    }
+
+    /// The section as YAML, `None` when it sets nothing.
+    fn yaml(&self) -> Option<String> {
+        let list = |v: &[String]| v.iter().map(|s| yaml_scalar(s)).collect::<Vec<_>>().join(", ");
+        let mut lines = vec![];
+        if self.readonly {
+            lines.push("  readonly: true".to_string());
+        }
+        if let Some(p) = self.port {
+            lines.push(format!("  port: {p}"));
+        }
+        if !self.tools.is_empty() {
+            lines.push(format!("  tools: [{}]", list(&self.tools)));
+        }
+        if !self.disable.is_empty() {
+            lines.push(format!("  disable: [{}]", list(&self.disable)));
+        }
+        (!lines.is_empty()).then(|| format!("mcp:\n{}\n", lines.join("\n")))
+    }
+}
+
+/// A string as a YAML flow scalar, quoted when it has to be (`helm_*`).
+fn yaml_scalar(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        s.to_string()
+    } else {
+        format!("{s:?}")
+    }
+}
+
+/// The config text with its top-level `mcp:` section replaced (or added, or
+/// removed when `mcp` sets nothing). The rest of the file is kept as written;
+/// comments inside the old `mcp:` section are not.
+pub fn replace_mcp_section(text: &str, mcp: &McpConfig) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let top = |l: &str| !l.is_empty() && !l.starts_with([' ', '\t']);
+    let start = lines.iter().position(|l| *l == "mcp:" || l.starts_with("mcp:") && !l.starts_with("mcp:-"));
+    let block = mcp.yaml().unwrap_or_default();
+    let mut out = String::new();
+    match start {
+        Some(s) => {
+            let end = lines[s + 1..].iter().position(|l| top(l)).map(|e| s + 1 + e).unwrap_or(lines.len());
+            for l in &lines[..s] {
+                out.push_str(l);
+                out.push('\n');
+            }
+            out.push_str(&block);
+            for l in &lines[end..] {
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
+        None => {
+            out.push_str(text);
+            if !text.is_empty() && !text.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&block);
+        }
+    }
+    out
+}
+
+/// Write the `mcp:` section into the config file at `path`, after checking
+/// the whole file still reads. Returns the config as now written.
+pub fn save_mcp(path: &std::path::Path, mcp: &McpConfig) -> Result<Config> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let new = replace_mcp_section(&text, mcp);
+    let cfg = Config::parse(&new).with_context(|| format!("not saved: {} would not read", path.display()))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    std::fs::write(path, new).with_context(|| format!("writing {}", path.display()))?;
+    Ok(cfg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::k8s::{Column, Row};
+
+    #[test]
+    fn rewrites_only_the_mcp_section() {
+        let text = "# mine\naliases:\n  dp: deployments\nmcp:\n  readonly: true # keep me?\n  disable: [exec]\n\n# skin next\nskin:\n  accent: cyan\n";
+        let mut c = Config::parse(text).unwrap().mcp;
+        let mut on = crate::mcp::tools::enabled(&c.tools, &c.disable);
+        on.insert("exec");
+        on.remove("delete");
+        on.remove("helm_uninstall");
+        c = c.with_enabled(&on);
+        assert_eq!(c.disable, ["delete", "helm_uninstall"]);
+        let out = replace_mcp_section(text, &c);
+        assert_eq!(
+            out,
+            "# mine\naliases:\n  dp: deployments\nmcp:\n  readonly: true\n  disable: [delete, helm_uninstall]\n# skin next\nskin:\n  accent: cyan\n"
+        );
+        assert_eq!(Config::parse(&out).unwrap().aliases["dp"], "deployments");
+        // Everything on and nothing else set: the section goes away.
+        let all = crate::mcp::tools::enabled(&[], &[]);
+        let gone = replace_mcp_section(&out, &McpConfig::default().with_enabled(&all));
+        assert!(!gone.contains("mcp:") && gone.contains("skin:"));
+        // Added to a file without one; few tools on is written as tools.
+        let few: std::collections::BTreeSet<&str> = ["logs", "describe"].into();
+        let added = replace_mcp_section("aliases: {}", &McpConfig::default().with_enabled(&few));
+        assert_eq!(added, "aliases: {}\nmcp:\n  tools: [describe, logs]\n");
+        assert_eq!(yaml_scalar("helm_*"), "\"helm_*\"");
+    }
 
     const SAMPLE: &str = r##"
 aliases:

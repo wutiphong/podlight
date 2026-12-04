@@ -23,6 +23,9 @@
 pub mod log;
 pub(crate) mod tools;
 
+use std::collections::BTreeSet;
+
+use crate::config::McpConfig;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -75,22 +78,30 @@ pub struct Options {
     pub weight: Weighting,
     /// Namespace tools use when one is needed and none is given.
     pub namespace: Option<String>,
-    /// Tool patterns from the config file (`mcp.tools`, `mcp.disable`).
-    pub allow: Vec<String>,
-    pub disable: Vec<String>,
+    /// The config file's `mcp` section: more read-only, fewer tools.
+    pub config: McpConfig,
 }
 
 impl Options {
-    /// Take the config file's `mcp` section: it can only make the server
-    /// stricter (read-only, fewer tools). A port given on the command line wins.
-    pub fn with_config(mut self, c: &crate::config::McpConfig, port_given: bool) -> Self {
-        self.readonly |= c.readonly;
+    /// Take the config file's `mcp` section. A port given on the command line wins.
+    pub fn with_config(mut self, c: &McpConfig, port_given: bool) -> Self {
         if !port_given && let Some(p) = c.port {
             self.port = p;
         }
-        self.allow = c.tools.clone();
-        self.disable = c.disable.clone();
+        self.config = c.clone();
         self
+    }
+}
+
+/// What the config file allows; it can change while the server runs.
+struct Policy {
+    readonly: bool,
+    enabled: BTreeSet<&'static str>,
+}
+
+impl Policy {
+    fn of(c: &McpConfig) -> Self {
+        Policy { readonly: c.readonly, enabled: tools::enabled(&c.tools, &c.disable) }
     }
 }
 
@@ -98,12 +109,12 @@ impl Options {
 pub(crate) struct Srv {
     pub kube: RwLock<Kube>,
     pub resources: RwLock<Vec<Resource>>,
-    pub readonly: bool,
+    /// Read-only whatever the config says: `--readonly`, `:mcp ro`.
+    forced_readonly: bool,
+    policy: std::sync::RwLock<Policy>,
     pub prices: Prices,
     pub weight: Weighting,
     pub namespace: Option<String>,
-    /// Tools the config leaves on.
-    pub enabled: std::collections::BTreeSet<&'static str>,
     pub forwards: web::forward::Forwards,
     /// Session id → client name, from `initialize`.
     sessions: Mutex<HashMap<String, String>>,
@@ -115,14 +126,27 @@ impl Srv {
         Arc::new(Srv {
             kube: RwLock::new(kube),
             resources: RwLock::new(resources),
-            readonly: opts.readonly,
+            forced_readonly: opts.readonly,
+            policy: std::sync::RwLock::new(Policy::of(&opts.config)),
             prices: opts.prices.clone(),
             weight: opts.weight,
             namespace: opts.namespace.clone(),
-            enabled: tools::enabled(&opts.allow, &opts.disable),
             forwards: Default::default(),
             sessions: Mutex::default(),
         })
+    }
+
+    pub fn readonly(&self) -> bool {
+        self.forced_readonly || self.policy.read().is_ok_and(|p| p.readonly)
+    }
+
+    /// Whether the config leaves this tool on.
+    pub fn is_enabled(&self, tool: &str) -> bool {
+        self.policy.read().is_ok_and(|p| p.enabled.contains(tool))
+    }
+
+    fn enabled_count(&self) -> usize {
+        self.policy.read().map(|p| p.enabled.len()).unwrap_or_default()
     }
 
     /// How many tools a client sees.
@@ -140,7 +164,6 @@ pub struct Running {
     /// The endpoint, e.g. `http://127.0.0.1:7787/mcp`.
     pub url: String,
     pub token: String,
-    pub readonly: bool,
     pub context: String,
     pub started: DateTime<Utc>,
     task: tokio::task::AbortHandle,
@@ -151,7 +174,25 @@ impl Running {
     /// Stop serving, and stop the port-forwards started through it.
     /// Tools a client sees, and the tools the config turned off.
     pub fn tools(&self) -> (usize, usize) {
-        (self.srv.tool_count(), tools::catalog().len() - self.srv.enabled.len())
+        (self.srv.tool_count(), tools::catalog().len() - self.srv.enabled_count())
+    }
+
+    pub fn readonly(&self) -> bool {
+        self.srv.readonly()
+    }
+
+    /// Read-only whatever the config says (`--readonly`, `:mcp ro`).
+    pub fn forced_readonly(&self) -> bool {
+        self.srv.forced_readonly
+    }
+
+    /// Apply a changed config `mcp` section now. Clients see the new tool
+    /// list when they list tools again (most do when they reconnect); a
+    /// turned-off tool is refused at once.
+    pub fn apply(&self, c: &McpConfig) {
+        if let Ok(mut p) = self.srv.policy.write() {
+            *p = Policy::of(c);
+        }
     }
 
     pub fn stop(&self) {
@@ -229,7 +270,6 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
     Ok(Running {
         url: format!("http://127.0.0.1:{port}/mcp"),
         token,
-        readonly: opts.readonly,
         context,
         started: Utc::now(),
         task: task.abort_handle(),
@@ -444,17 +484,16 @@ mod tests {
             prices: Prices::from_env(),
             weight: Weighting::default(),
             namespace: Some("default".into()),
-            allow: vec![],
-            disable: vec!["get".into(), "helm_*".into()],
+            config: McpConfig { disable: vec!["get".into(), "helm_*".into()], ..Default::default() },
         };
         Some(Arc::new(Srv {
             kube: RwLock::new(kube),
             resources: RwLock::new(k8s::builtin_resources()),
-            readonly: opts.readonly,
+            forced_readonly: opts.readonly,
+            policy: std::sync::RwLock::new(Policy::of(&opts.config)),
             prices: opts.prices,
             weight: opts.weight,
             namespace: opts.namespace,
-            enabled: tools::enabled(&opts.allow, &opts.disable),
             forwards: Default::default(),
             sessions: Mutex::default(),
         }))

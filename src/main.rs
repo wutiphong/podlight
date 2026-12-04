@@ -303,8 +303,7 @@ async fn main() -> Result<()> {
             prices: args.prices.clone(),
             weight: args.weight.unwrap_or(c.doctor.weight),
             namespace: namespace.clone(),
-            allow: vec![],
-            disable: vec![],
+            config: Default::default(),
         }
         .with_config(&c.mcp, port.is_some()))
     };
@@ -316,7 +315,7 @@ async fn main() -> Result<()> {
         }
         let running = mcp::start(kube, opts).await?;
         println!("podlight MCP server: {} (context {})", running.url, running.context);
-        if running.readonly {
+        if running.readonly() {
             println!("Read-only: tools that change the cluster are hidden.");
         }
         let (shown, off) = running.tools();
