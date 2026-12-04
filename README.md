@@ -155,9 +155,13 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - The same cluster in a browser: `podlight web` serves it on its own, `podlight --web` serves it while the terminal UI runs, and `:web` starts it from the terminal UI (`:web stop` stops it). It opens your browser unless you pass `--no-open`.
 - It serves `http://127.0.0.1:7777` (another free port if 7777 is taken, or `--port N`).
 - What the page covers so far:
+  - It opens on the **Overview**: health grade and weakest kinds, nodes, pods, cluster CPU/MEM, every node's usage, monthly and idle cost, and the problems to fix (click one to open its object).
+  - **Pulses**: health per kind every 5 seconds, with fault trend lines and cluster CPU/MEM.
   - A sidebar with workload kinds, tools and every resource the cluster serves (CRDs included). Pick a context and namespace at the top.
   - Sortable, filterable tables with live refresh. Click a row for its YAML, describe, events and logs. Logs stream and merge several pods by time, with container, since, previous, timestamps and filter options.
   - Restart, scale and delete, each confirmed first.
+  - A pod's **Terminal** tab opens a shell, attaches to the main process, or adds an ephemeral **debug** container (busybox, or `PODLIGHT_DEBUG_IMAGE`, asked first) sharing the target's processes. It runs in the page through the API's exec/attach WebSocket, so kubectl is not needed. It is refused in `--readonly`.
+  - **Port-forward** on a pod or service takes `LOCAL:REMOTE` pairs (`:REMOTE` picks a free local port; empty uses the `podlight.io/port-forwards` annotation, else the first port). The Port-forwards page lists them with their errors, opens them, runs the HTTP benchmark, and stops them. They work in `--readonly`, as in the terminal UI.
   - Events, doctor (grade, score, findings that open their object), cost (per workload or namespace) and history.
   - `ctrl-k` shows the kubectl command behind the view, as in the terminal.
   - The rest of the terminal UI's features are planned (see [ROADMAP.md](ROADMAP.md)).
@@ -167,6 +171,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - `--readonly` refuses changes here too, and the page hides the action buttons.
 - Reads from the page go to the history tagged `web:`. Writes are recorded like any other.
 - The web UI keeps its own connection: switching context on the page does not switch the terminal UI.
+- Stopping it (`:web stop`, or ctrl-c for `podlight web`) also ends its log streams, terminals and port-forwards.
 
 **Reports** (also available as CLI subcommands)
 - **Doctor** scans for problems and risky configuration and grades the cluster from A to F: `:doctor [ns|all]`, or `podlight doctor`. See [Doctor](#doctor).
@@ -375,3 +380,5 @@ What is done, what is planned and known limitations: [ROADMAP.md](ROADMAP.md).
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+The web UI embeds [xterm.js](https://github.com/xtermjs/xterm.js) and its fit addon (MIT, see `src/web/vendor/LICENSE-xterm`).

@@ -44,7 +44,7 @@ cargo test --locked
 - `config`: the YAML config file with aliases, hotkeys, plugins, skin and columns.
 - `explain`: the `ctrl-k` "kubectl equivalent" for each view.
 - `history`: a JSON-lines activity log.
-- `web`: the web UI. An axum server on 127.0.0.1, behind a token, Host and Origin guard. It serves a JSON API over the same `k8s` and feature modules, and the plain HTML/JS/CSS page in `src/web/` (embedded with `include_str!`, so there is no build step). It has its own `Kube` connection; `--readonly` refuses `/api/action`.
+- `web`: the web UI. An axum server on 127.0.0.1, behind a token, Host and Origin guard. It serves a JSON API over the same `k8s` and feature modules, and the plain HTML/JS/CSS page in `src/web/` (embedded with `include_str!`, so there is no build step). It has its own `Kube` connection; `--readonly` refuses `/api/action` and `/api/term`. `web/term.rs` bridges a WebSocket to pod exec/attach (the page uses the vendored xterm.js in `src/web/vendor/`), and `web/forward.rs` keeps the page's port-forwards. Long-lived streams watch `Srv::shutdown`, so stopping the server ends them.
 
 ## Conventions when adding a feature
 

@@ -282,3 +282,39 @@ dialog::backdrop { background: rgba(0, 0, 0, .35); }
 .keys dt { font-family: var(--mono); font-size: 12px; }
 .keys dd { margin: 0; color: var(--muted); }
 .help h4 { margin: 14px 0 6px; }
+
+/* overview & pulses */
+.card.wide { min-width: 320px; flex: 1; }
+.card.full { width: 100%; }
+.card .row { display: flex; align-items: baseline; gap: 10px; margin: 4px 0; }
+.card .grade { font-size: 26px; font-weight: 800; padding: 0 10px; border-radius: 6px; color: #fff; }
+.card .grade.ok { background: var(--ok); }
+.card .grade.warn { background: var(--warn); }
+.card .grade.bad { background: var(--bad); }
+.bad-text { color: var(--bad); font-weight: 600; }
+.warn-text { color: var(--warn); font-weight: 600; }
+.ok-text { color: var(--ok); }
+.uline { display: grid; grid-template-columns: 110px 1fr max-content; gap: 10px; align-items: center; margin: 4px 0; }
+.uline .k { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meter { display: block; height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; min-width: 80px; }
+.meter .fill { display: block; height: 100%; background: var(--accent); }
+.meter .fill.ok { background: var(--ok); }
+.meter .fill.warn { background: var(--warn); }
+.meter .fill.bad { background: var(--bad); }
+.nodeline { display: grid; grid-template-columns: minmax(160px, 260px) 1fr 1fr; gap: 16px; align-items: center; }
+.nodeline .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.card.pulse { width: 230px; cursor: pointer; }
+.card.pulse.bad { border-color: var(--bad); }
+svg.spark { width: 100%; height: 32px; display: block; margin-top: 6px; }
+svg.spark polyline { fill: none; stroke-width: 1.5; stroke: var(--accent); }
+svg.spark.bad polyline { stroke: var(--bad); }
+svg.spark.ok polyline { stroke: var(--ok); }
+
+/* terminal and dialogs */
+.term { flex: 1; min-height: 0; background: #0b0f14; padding: 6px; }
+.term .xterm { height: 100%; }
+pre.text.bench { max-height: 260px; border-radius: 6px; flex: none; }
+.form { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.form input[type=number] { width: 90px; }
+a { color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }

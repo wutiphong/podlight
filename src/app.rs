@@ -34,7 +34,7 @@ use crate::{
 
 const MAX_LOG_LINES: usize = 10_000;
 /// Image for ephemeral debug containers, unless PODLIGHT_DEBUG_IMAGE says otherwise.
-const DEBUG_IMAGE: &str = "busybox:1.37";
+pub(crate) const DEBUG_IMAGE: &str = "busybox:1.37";
 const FLASH_TTL: Duration = Duration::from_secs(5);
 
 /// Results delivered from background tasks to the UI loop.

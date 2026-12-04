@@ -8,14 +8,21 @@
 //! loopback address (against DNS rebinding), and requests that change anything
 //! must come from the page itself (Origin check). `--readonly` refuses every
 //! write, as in the TUI. Writes reach the activity history through
-//! `history::AuditLayer` like any other request.
+//! `history::AuditLayer` like any other request; terminals and port-forwards
+//! are recorded where they start.
+//!
+//! Stopping the server (`:web stop`) also ends its log streams, terminals
+//! and port-forwards.
+
+mod forward;
+mod term;
 
 use std::{collections::HashMap, convert::Infallible, io::Read as _, sync::Arc};
 
 use anyhow::{Context as _, Result, anyhow};
 use axum::{
     Json, Router,
-    extract::{Query, Request, State},
+    extract::{Query, Request, State, WebSocketUpgrade},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{
@@ -27,7 +34,7 @@ use axum::{
 use futures::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 
 use crate::{
     cost::{self, Prices},
@@ -36,12 +43,22 @@ use crate::{
     explain::{self, Item},
     history,
     k8s::{self, Kube, ListQuery, LogSpec, LogTarget, Resource, TableData},
+    metrics::{self, PodScope},
+    pulses,
 };
 
 const INDEX: &str = include_str!("web/index.html");
 const APP_JS: &str = include_str!("web/app.js");
 const STYLE: &str = include_str!("web/style.css");
 const FAVICON: &str = include_str!("web/favicon.svg");
+// xterm.js (MIT, see web/vendor/LICENSE-xterm), for terminals in the page.
+const XTERM_JS: &str = include_str!("web/vendor/xterm.js");
+const XTERM_CSS: &str = include_str!("web/vendor/xterm.css");
+const XTERM_FIT: &str = include_str!("web/vendor/addon-fit.js");
+
+/// Files served without the token: they hold no cluster data.
+const STATIC: [&str; 6] =
+    ["/app.js", "/style.css", "/favicon.svg", "/vendor/xterm.js", "/vendor/xterm.css", "/vendor/addon-fit.js"];
 
 /// Port tried first; if it is taken, any free port.
 pub const DEFAULT_PORT: u16 = 7777;
@@ -60,10 +77,14 @@ pub struct Running {
     /// The URL to open, with the access token.
     pub url: String,
     task: tokio::task::AbortHandle,
+    srv: Arc<Srv>,
 }
 
 impl Running {
+    /// Stop serving, and end open log streams, terminals and port-forwards.
     pub fn stop(&self) {
+        let _ = self.srv.shutdown.send(true);
+        self.srv.forwards.stop_all();
         self.task.abort();
     }
 }
@@ -82,6 +103,9 @@ struct Srv {
     prices: Prices,
     weight: Weighting,
     namespace: Option<String>,
+    /// Set to true when the server stops; long-lived streams watch it.
+    shutdown: watch::Sender<bool>,
+    forwards: forward::Forwards,
 }
 
 type S = State<Arc<Srv>>;
@@ -108,12 +132,14 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
         prices: opts.prices,
         weight: opts.weight,
         namespace: opts.namespace,
+        shutdown: watch::channel(false).0,
+        forwards: forward::Forwards::default(),
     });
-    let app = router(srv);
+    let app = router(srv.clone());
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    Ok(Running { url: format!("http://127.0.0.1:{port}/?token={token}"), task: task.abort_handle() })
+    Ok(Running { url: format!("http://127.0.0.1:{port}/?token={token}"), task: task.abort_handle(), srv })
 }
 
 fn router(srv: Arc<Srv>) -> Router {
@@ -122,6 +148,15 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS) }))
         .route("/style.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE) }))
         .route("/favicon.svg", get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], FAVICON) }))
+        .route(
+            "/vendor/xterm.js",
+            get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], XTERM_JS) }),
+        )
+        .route("/vendor/xterm.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], XTERM_CSS) }))
+        .route(
+            "/vendor/addon-fit.js",
+            get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], XTERM_FIT) }),
+        )
         .route("/api/info", get(info))
         .route("/api/context", post(switch_context))
         .route("/api/resources", get(resources))
@@ -135,6 +170,13 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/history", get(history_list))
         .route("/api/explain", get(explain_view))
         .route("/api/action", post(action))
+        .route("/api/overview", get(overview))
+        .route("/api/pulses", get(pulses_sample))
+        .route("/api/term", get(terminal))
+        .route("/api/forwards", get(forwards_list))
+        .route("/api/forward", post(forward_start))
+        .route("/api/forward/stop", post(forward_stop))
+        .route("/api/bench", post(bench_run))
         .layer(middleware::from_fn_with_state(srv.clone(), guard))
         .with_state(srv)
 }
@@ -189,7 +231,7 @@ fn access(method: &Method, path: &str, query: Option<&str>, headers: &HeaderMap,
     if !host_ok(host, port) {
         return Access::BadHost;
     }
-    if matches!(path, "/app.js" | "/style.css" | "/favicon.svg") {
+    if STATIC.contains(&path) {
         return Access::Allow;
     }
     if path == "/" {
@@ -201,9 +243,11 @@ fn access(method: &Method, path: &str, query: Option<&str>, headers: &HeaderMap,
     if !cookie_ok(headers, token, port) {
         return Access::NoToken;
     }
-    if method != Method::GET {
-        // Only the page itself may change things: a request from another site
-        // carries that site's Origin (and, being SameSite=Strict, no cookie).
+    if method != Method::GET || path == "/api/term" {
+        // Only the page itself may change things or open a terminal: a request
+        // from another site carries that site's Origin (and, being
+        // SameSite=Strict, no cookie). WebSockets are GETs, so the terminal
+        // is checked by path.
         let origin = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok());
         if origin != Some(format!("http://{host}").as_str()) {
             return Access::BadOrigin;
@@ -237,10 +281,12 @@ async fn guard(State(srv): S, req: Request, next: Next) -> Response {
             .into_response(),
     };
     let h = resp.headers_mut();
+    // Styles allow 'unsafe-inline' because xterm.js injects its own <style>;
+    // scripts stay 'self' only, and the page never inserts HTML from data.
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
         ),
     );
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -505,14 +551,18 @@ async fn logs(
     let items = explain::logs(&explain::Cmds { context: &kube.context }, &spec);
     note_read(&kube.context, &spec.title(), &items);
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+    let mut stop = srv.shutdown.subscribe();
     let task = tokio::spawn(async move {
         let send = |lines: Vec<String>| {
             let ev = Event::default().event("lines").data(serde_json::to_string(&lines).unwrap_or_default());
             tx.send(ev).is_ok()
         };
-        let end = match kube.stream_logs(&spec, send).await {
-            Ok(()) => Event::default().event("end").data(""),
-            Err(e) => Event::default().event("failed").data(format!("{e:#}")),
+        let end = tokio::select! {
+            r = kube.stream_logs(&spec, send) => match r {
+                Ok(()) => Event::default().event("end").data(""),
+                Err(e) => Event::default().event("failed").data(format!("{e:#}")),
+            },
+            _ = stop.changed() => Event::default().event("failed").data("the web UI stopped"),
         };
         let _ = tx.send(end);
     });
@@ -592,6 +642,33 @@ async fn explain_view(State(srv): S, Query(t): Query<Target>, Query(raw): Query<
         }
         "events" => ("events".into(), explain::events(&cmds, &t.event_query())),
         "doctor" => ("doctor".into(), explain::scans(&cmds, ns.as_deref(), "Doctor")),
+        "overview" => ("overview".into(), explain::scans(&cmds, ns.as_deref(), "Overview")),
+        "pulses" => ("pulses".into(), explain::scans(&cmds, ns.as_deref(), "Pulses")),
+        "forwards" => {
+            let mut items = vec![explain::note(
+                "podlight listens on 127.0.0.1 and opens a port-forward stream to the pod for each connection, as kubectl does:",
+            )];
+            items.extend(srv.forwards.kubectl(&cmds));
+            ("port-forwards".into(), items)
+        }
+        "term" => {
+            let q = term::TermQuery {
+                mode: raw.get("mode").cloned().unwrap_or_else(|| "shell".into()),
+                ns: ns.clone().unwrap_or_default(),
+                pod: t.name.clone().unwrap_or_default(),
+                container: t.container.clone(),
+                image: raw.get("image").cloned(),
+            };
+            let target = q.container.clone().filter(|c| !c.is_empty());
+            let note = match q.mode.as_str() {
+                "debug" => {
+                    "An ephemeral container is added to the pod, then attached to, over the API's attach WebSocket:"
+                }
+                "attach" => "The page attaches to the container's main process over the API's attach WebSocket:",
+                _ => "The page runs a shell over the API's exec WebSocket:",
+            };
+            (format!("terminal {}", q.pod), vec![explain::note(note), q.kubectl(&cmds, target.as_deref())])
+        }
         "cost" => ("cost".into(), explain::scans(&cmds, ns.as_deref(), "Cost")),
         "history" => (
             "history".into(),
@@ -664,6 +741,205 @@ async fn action(State(srv): S, Json(b): Json<ActionBody>) -> ApiResult {
     Ok(Json(json!({ "message": done })))
 }
 
+/// Overview: health, cluster usage, nodes, cost and the problems, in one call.
+async fn overview(State(srv): S, Query(t): Query<Target>) -> ApiResult {
+    let kube = srv.conn.read().await.kube.clone();
+    let ns = ns_param(&t.ns);
+    let (mut report, cost, snap) = tokio::join!(
+        doctor::run(&kube, ns.as_deref()),
+        cost::run(&kube, ns.as_deref(), srv.prices.clone(), None),
+        metrics::fetch(&kube, &PodScope::None),
+    );
+    report.weigh(t.weight.as_deref().and_then(Weighting::parse).unwrap_or(srv.weight));
+    if !t.quiet.unwrap_or(false) {
+        let items = explain::scans(&explain::Cmds { context: &kube.context }, ns.as_deref(), "Overview");
+        note_read(&kube.context, "overview", &items);
+    }
+    let count = |s: doctor::Severity| report.count(s);
+    let kind = |k: &str| report.kinds.iter().find(|x| x.kind == k);
+    let mut weakest: Vec<_> = report.kinds.iter().filter(|k| k.objects > 0 && k.score < 100.0).collect();
+    weakest.sort_by(|a, b| a.score.total_cmp(&b.score));
+    let usage = |used: f64, total: f64, fmt: fn(f64) -> String| json!({ "used": fmt(used), "total": fmt(total), "pct": metrics::pct(used, total) });
+    let (nodes, cluster) = match &snap {
+        Ok(snap) => {
+            let mut names: Vec<&String> = snap.node_alloc.keys().collect();
+            names.sort();
+            let nodes: Vec<Value> = names
+                .into_iter()
+                .map(|n| {
+                    let alloc = snap.node_alloc[n];
+                    let used = snap.nodes.get(n).copied().unwrap_or_default();
+                    json!({
+                        "name": n,
+                        "cpu": usage(used.cpu, alloc.cpu, metrics::fmt_cpu),
+                        "mem": usage(used.mem, alloc.mem, metrics::fmt_mem),
+                    })
+                })
+                .collect();
+            let (u, a) = (snap.cluster_usage(), snap.cluster_alloc());
+            (
+                nodes,
+                json!({ "cpu": usage(u.cpu, a.cpu, metrics::fmt_cpu), "mem": usage(u.mem, a.mem, metrics::fmt_mem) }),
+            )
+        }
+        Err(e) => (Vec::new(), json!({ "error": format!("metrics-server: {e:#}") })),
+    };
+    let mut problems = report.clone();
+    problems.findings.retain(|f| f.severity >= doctor::Severity::Warn);
+    let money = |v: f64| cost.prices.fmt(v);
+    Ok(Json(json!({
+        "health": {
+            "grade": report.grade,
+            "score": report.score,
+            "weighting": report.weighting,
+            "errors": count(doctor::Severity::Error),
+            "warnings": count(doctor::Severity::Warn),
+            "weakest": weakest.iter().take(4).map(|k| json!({"kind": k.kind, "score": k.score, "error": k.error, "warn": k.warn})).collect::<Vec<_>>(),
+        },
+        "cluster": {
+            "nodes": kind("Node").map_or(0, |k| k.objects),
+            "not_ready": report.findings.iter().filter(|f| f.kind == "Node" && f.check == "not-ready").count(),
+            "pods": kind("Pod").map_or(0, |k| k.objects),
+            "failing_pods": kind("Pod").map_or(0, |k| k.error),
+            "usage": cluster,
+        },
+        "nodes": nodes,
+        "cost": {
+            "total": money(cost.total.monthly),
+            "idle": cost.total.idle_monthly.map(money),
+            "basis": cost.usage_basis,
+        },
+        "problems": table_json(&problems.to_table()),
+    })))
+}
+
+/// One pulses sample: per kind, how many objects are healthy, and cluster usage.
+async fn pulses_sample(State(srv): S, Query(t): Query<Target>) -> ApiResult {
+    let kube = srv.conn.read().await.kube.clone();
+    let ns = ns_param(&t.ns);
+    let (sample, snap) = tokio::join!(pulses::sample(&kube, ns.as_deref()), metrics::fetch(&kube, &PodScope::None));
+    if !t.quiet.unwrap_or(false) {
+        let items = explain::scans(&explain::Cmds { context: &kube.context }, ns.as_deref(), "Pulses");
+        note_read(&kube.context, "pulses", &items);
+    }
+    let kinds: Vec<Value> = pulses::KINDS
+        .iter()
+        .zip(sample.counts)
+        .map(|((title, res, _), c)| {
+            json!({ "title": title, "res": res, "ok": c.as_ref().map(|c| c.ok), "total": c.as_ref().map(|c| c.total) })
+        })
+        .collect();
+    let usage = snap.ok().map(|s| {
+        let (u, a) = (s.cluster_usage(), s.cluster_alloc());
+        json!({ "cpu": metrics::pct(u.cpu, a.cpu), "mem": metrics::pct(u.mem, a.mem) })
+    });
+    Ok(Json(json!({ "kinds": kinds, "usage": usage, "at": chrono::Utc::now() })))
+}
+
+/// A terminal over a WebSocket: shell, attach or debug. Refused in read-only mode.
+async fn terminal(State(srv): S, Query(q): Query<term::TermQuery>, ws: WebSocketUpgrade) -> Response {
+    if srv.readonly {
+        return ApiError(StatusCode::FORBIDDEN, "read-only mode: shells are disabled (--readonly)".into())
+            .into_response();
+    }
+    if let Err(e) = q.check() {
+        return bad(e.to_string()).into_response();
+    }
+    let kube = srv.conn.read().await.kube.clone();
+    let stop = srv.shutdown.subscribe();
+    ws.on_upgrade(move |socket| term::run(kube, q, socket, stop))
+}
+
+async fn forwards_list(State(srv): S) -> Json<Value> {
+    Json(json!(srv.forwards.infos()))
+}
+
+#[derive(Deserialize)]
+struct ForwardBody {
+    res: String,
+    ns: String,
+    name: String,
+    /// `LOCAL:REMOTE` pairs; empty = the annotation or the first port.
+    #[serde(default)]
+    ports: String,
+}
+
+/// Port-forwarding works in read-only mode, as in the terminal UI: it reads.
+async fn forward_start(State(srv): S, Json(b): Json<ForwardBody>) -> ApiResult {
+    let c = srv.conn.read().await;
+    let res = find_resource(&c.resources, &b.res).ok_or_else(|| bad(format!("unknown resource {:?}", b.res)))?;
+    let started = srv.forwards.start(&c.kube, &res.kind, &b.ns, &b.name, &b.ports).await?;
+    let cmds = explain::Cmds { context: &c.kube.context };
+    for f in &started {
+        let kind = if res.kind == "Service" { "svc" } else { "pod" };
+        let cmd = cmds.kubectl(&format!(
+            "port-forward -n {} {kind}/{} {}:{}",
+            explain::q(&b.ns),
+            explain::q(&b.name),
+            f.local,
+            f.remote
+        ));
+        if let Item::Cmd(cmd) = cmd {
+            history::add(
+                &c.kube.context,
+                history::Kind::Command,
+                "port-forward",
+                &format!("web: {}", f.target),
+                &cmd,
+                "ok",
+            );
+        }
+    }
+    Ok(Json(json!(started)))
+}
+
+#[derive(Deserialize)]
+struct IdBody {
+    id: u64,
+}
+
+async fn forward_stop(State(srv): S, Json(b): Json<IdBody>) -> ApiResult {
+    let what = srv.forwards.stop(b.id).ok_or_else(|| bad("no such port-forward"))?;
+    Ok(Json(json!({ "message": format!("Stopped {what}") })))
+}
+
+#[derive(Deserialize)]
+struct BenchBody {
+    id: u64,
+    #[serde(default)]
+    requests: Option<usize>,
+    #[serde(default)]
+    concurrency: Option<usize>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// HTTP benchmark through a port-forward, as `b` in the terminal UI's `:pf`.
+async fn bench_run(State(srv): S, Json(b): Json<BenchBody>) -> ApiResult {
+    let port = srv.forwards.local_port(b.id).ok_or_else(|| bad("no such port-forward"))?;
+    let mut words = Vec::new();
+    if let Some(n) = b.requests {
+        words.push(format!("requests={n}"));
+    }
+    if let Some(c) = b.concurrency {
+        words.push(format!("concurrency={c}"));
+    }
+    if let Some(m) = b.method.filter(|m| !m.is_empty()) {
+        words.push(format!("method={m}"));
+    }
+    if let Some(p) = b.path.filter(|p| !p.is_empty()) {
+        if p.contains(char::is_whitespace) {
+            return Err(bad("the path cannot contain spaces"));
+        }
+        words.push(format!("path={p}"));
+    }
+    let spec = crate::bench::Spec::parse(port, &words.join(" ")).map_err(|e| bad(e.to_string()))?;
+    let outcome = crate::bench::run(spec.clone()).await;
+    Ok(Json(json!({ "report": crate::bench::report(&spec, &outcome) })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,6 +994,10 @@ mod tests {
         let evil = ("origin", "http://evil.test");
         assert_eq!(check(Method::POST, "/api/action", None, &[host, cookie, evil]), Access::BadOrigin);
         assert_eq!(check(Method::POST, "/api/action", None, &[host, cookie, origin]), Access::Allow);
+        // A terminal is a GET (a WebSocket), but needs the page's origin too.
+        assert_eq!(check(Method::GET, "/api/term", None, &[host, cookie]), Access::BadOrigin);
+        assert_eq!(check(Method::GET, "/api/term", None, &[host, cookie, origin]), Access::Allow);
+        assert_eq!(check(Method::GET, "/vendor/xterm.js", None, &[host]), Access::Allow);
     }
 
     #[test]

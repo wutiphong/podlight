@@ -11,11 +11,15 @@ const FAVORITES = [
   'secrets', 'persistentvolumeclaims', 'nodes', 'namespaces',
 ];
 const TOOLS = [
+  ['overview', 'Overview'],
+  ['pulses', 'Pulses'],
   ['events', 'Events'],
   ['doctor', 'Doctor'],
   ['cost', 'Cost'],
   ['history', 'History'],
+  ['forwards', 'Port-forwards'],
 ];
+const PULSE_HISTORY = 120; // samples kept for the trend lines (10 minutes at 5s)
 const RESTARTABLE = ['Deployment', 'StatefulSet', 'DaemonSet'];
 const SCALABLE = ['Deployment', 'StatefulSet', 'ReplicaSet', 'ReplicationController'];
 const WITH_LOGS = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Job', 'Service', 'ReplicationController'];
@@ -37,6 +41,8 @@ const state = {
   seq: 0, // the newest load; older answers are dropped
   inflight: false,
   logs: null, // {source, lines, ended}
+  term: null, // {ws, xterm, observer}
+  pulses: [], // pulses samples, oldest first
 };
 
 // ---------- helpers ----------
@@ -171,7 +177,7 @@ async function boot() {
   renderHeader();
   await Promise.all([loadResources(), loadNamespaces()]);
   bindUI();
-  navigate(fromHash.view || { type: 'res', res: 'pods' }, false);
+  navigate(fromHash.view || { type: 'tool', tool: 'overview' }, false);
 }
 
 function renderHeader() {
@@ -251,6 +257,7 @@ function navigate(view, closeDrawer = true) {
       view = { type: 'res', res: r.name };
     }
   }
+  if (!state.view || state.view.type !== view.type || state.view.tool !== view.tool) state.pulses = [];
   state.view = view;
   state.table = null;
   state.sort = null;
@@ -344,11 +351,29 @@ async function load(quiet) {
       const out = await api('/api/cost', { ns: nsParam(), by_namespace: state.extra.byNs });
       table = out.table;
       summary.push(...costSummary(out));
+    } else if (v.tool === 'overview') {
+      const out = await api('/api/overview', { ns: nsParam(), weight: state.extra.weight });
+      table = out.problems;
+      summary.push(...overviewSummary(out));
+    } else if (v.tool === 'pulses') {
+      const out = await api('/api/pulses', { ns: nsParam(), quiet: state.pulses.length > 0 });
+      state.pulses.push(out);
+      if (state.pulses.length > PULSE_HISTORY) state.pulses.shift();
+      table = null;
+      summary.push(...pulsesSummary());
+    } else if (v.tool === 'forwards') {
+      table = forwardsTable(await api('/api/forwards'));
     }
     if (!current()) return;
     state.table = table;
     if (!quiet || summary.length) $('summary').replaceChildren(...summary);
-    renderTable();
+    if (table) {
+      renderTable();
+    } else {
+      $('grid').hidden = true;
+      $('count').textContent = '';
+      $('empty').textContent = '';
+    }
   } catch (e) {
     if (current()) {
       if (!quiet) {
@@ -406,7 +431,7 @@ function renderExtra() {
     x.append(seg([['', 'All'], ['true', 'Warnings']], state.extra.warnings, (val) => { state.extra.warnings = val; }));
   } else if (v.tool === 'history') {
     x.append(seg([['', 'All'], ['read', 'Reads'], ['write', 'Writes'], ['command', 'Commands']], state.extra.kind, (val) => { state.extra.kind = val; }));
-  } else if (v.tool === 'doctor') {
+  } else if (v.tool === 'doctor' || v.tool === 'overview') {
     x.append(seg([['', 'By kind'], ['objects', 'By object']], state.extra.weight, (val) => { state.extra.weight = val; }));
   } else if (v.tool === 'cost') {
     x.append(seg([['', 'Workloads'], ['true', 'Namespaces']], state.extra.byNs, (val) => { state.extra.byNs = val; }));
@@ -442,7 +467,8 @@ function visibleRows(t) {
 
 function rowClass(t, r) {
   const v = state.view;
-  if (v.type === 'tool' && (v.tool === 'doctor' || v.tool === 'history' || v.tool === 'cost')) return '';
+  if (v.type === 'tool' && v.tool === 'forwards') return r.cells[6] && r.cells[6] !== '0' ? 'warn' : '';
+  if (v.type === 'tool' && v.tool !== 'events') return '';
   if (v.type === 'tool' && v.tool === 'events') {
     const i = t.columns.findIndex((c) => c.name === 'TYPE');
     return r.cells[i] === 'Warning' ? 'warn' : '';
@@ -530,7 +556,9 @@ function openRow(r) {
     const [kind, name] = (cell('OBJECT') || '').split('/');
     const res = resourceOfKind(kind);
     if (res && name) openDetail({ res: res.name, ns: r.namespace || nsParam(), name });
-  } else if (v.tool === 'doctor') {
+  } else if (v.tool === 'forwards') {
+    forwardDialog(r.forward);
+  } else if (v.tool === 'doctor' || v.tool === 'overview') {
     const res = resourceOfKind(cell('KIND'));
     if (res) openDetail({ res: res.name, ns: r.namespace || '', name: r.name });
   } else if (v.tool === 'cost') {
@@ -562,7 +590,9 @@ function openDetail(d) {
   if (!res) return;
   stopLogs();
   state.drawer = { ...d, kind: res.kind, tab: state.drawer && state.drawer.res === d.res ? state.drawer.tab : 'yaml' };
+  stopTerm();
   if (state.drawer.tab === 'logs' && !WITH_LOGS.includes(res.kind)) state.drawer.tab = 'yaml';
+  if (state.drawer.tab === 'terminal' && (res.kind !== 'Pod' || state.info.readonly)) state.drawer.tab = 'yaml';
   $('drawer').hidden = false;
   $('dkind').textContent = `${res.kind}${d.ns ? ` · ${d.ns}` : ''}`;
   $('dname').textContent = d.name;
@@ -573,6 +603,7 @@ function openDetail(d) {
 
 function closeDetail() {
   stopLogs();
+  stopTerm();
   state.drawer = null;
   $('drawer').hidden = true;
 }
@@ -580,8 +611,11 @@ function closeDetail() {
 function renderActions(res) {
   const a = $('dactions');
   a.replaceChildren();
-  if (state.info.readonly) return;
   const d = state.drawer;
+  if (res.kind === 'Pod' || res.kind === 'Service') {
+    a.append(el('button', { class: 'ghost small', text: 'Port-forward', onclick: () => startForwardDialog(d) }));
+  }
+  if (state.info.readonly) return;
   const what = `${res.kind} ${d.ns ? `${d.ns}/` : ''}${d.name}`;
   const act = async (body, ok) => {
     try {
@@ -635,11 +669,13 @@ async function scaleDialog(what, act) {
 function renderTabs(res) {
   const tabs = [['yaml', 'YAML'], ['describe', 'Describe'], ['events', 'Events']];
   if (WITH_LOGS.includes(res.kind)) tabs.push(['logs', 'Logs']);
+  if (res.kind === 'Pod' && !state.info.readonly) tabs.push(['terminal', 'Terminal']);
   $('dtabs').replaceChildren(...tabs.map(([t, label]) => el('button', {
     class: state.drawer.tab === t ? 'on' : '',
     text: label,
     onclick: () => {
       stopLogs();
+      stopTerm();
       state.drawer.tab = t;
       renderTabs(res);
       showTab();
@@ -663,6 +699,8 @@ async function showTab() {
       eventsPane(body, t);
     } else if (d.tab === 'logs') {
       await logsPane(body, d);
+    } else if (d.tab === 'terminal') {
+      await termPane(body, d);
     }
   } catch (e) {
     if (state.drawer === d) body.replaceChildren(el('div', { class: 'err', text: e.message }));
@@ -794,13 +832,297 @@ async function logsPane(body, d) {
   render();
 }
 
+// ---------- overview & pulses ----------
+
+function bar(pct) {
+  const v = pct == null ? 0 : Math.max(0, Math.min(100, pct));
+  const cls = pct == null ? '' : v >= 90 ? 'bad' : v >= 75 ? 'warn' : 'ok';
+  const fill = el('span', { class: `fill ${cls}` });
+  fill.style.width = `${v}%`;
+  return el('span', { class: 'meter' }, fill);
+}
+
+function usageLine(label, u) {
+  if (!u) return null;
+  return el('div', { class: 'uline' }, el('span', { class: 'k', text: label }), bar(u.pct),
+    el('span', { class: 'muted small', text: `${u.used} / ${u.total}${u.pct == null ? '' : ` · ${Math.round(u.pct)}%`}` }));
+}
+
+function overviewSummary(o) {
+  const h = o.health;
+  const c = o.cluster;
+  const gradeClass = h.grade === 'A' || h.grade === 'B' ? 'ok' : h.grade === 'C' ? 'warn' : 'bad';
+  const health = el('div', { class: 'card wide' },
+    el('div', { class: 'k', text: `Health · ${state.ns === 'all' ? 'all namespaces' : state.ns}` }),
+    el('div', { class: 'row' },
+      el('span', { class: `grade ${gradeClass}`, text: h.grade }),
+      el('span', { class: 'v', text: `${Math.round(h.score)}%` }),
+      el('span', { class: 'bad-text', text: `${h.errors} errors` }),
+      el('span', { class: 'warn-text', text: `${h.warnings} warnings` })),
+    ...(h.weakest.length ? h.weakest.map((k) => el('div', { class: 'uline' },
+      el('span', { class: 'k', text: k.kind }), bar(k.score),
+      el('span', { class: 'muted small', text: `${Math.round(k.score)}% · ${k.error}E ${k.warn}W` })))
+      : [el('div', { class: 'ok-text', text: 'every kind scores 100%' })]));
+  const cluster = el('div', { class: 'card wide' },
+    el('div', { class: 'k', text: `Cluster · ${state.info.context}` }),
+    el('div', { class: 'row' },
+      el('span', { class: 'v', text: c.nodes }), el('span', { class: 'muted', text: 'nodes' }),
+      c.not_ready ? el('span', { class: 'bad-text', text: `${c.not_ready} not ready` }) : el('span', { class: 'ok-text', text: 'all ready' })),
+    el('div', { class: 'row' },
+      el('span', { class: 'v', text: c.pods }), el('span', { class: 'muted', text: 'pods' }),
+      c.failing_pods ? el('span', { class: 'bad-text', text: `${c.failing_pods} failing` }) : el('span', { class: 'ok-text', text: 'none failing' })),
+    c.usage.error ? el('div', { class: 'muted small', text: c.usage.error }) : null,
+    usageLine('CPU', c.usage.cpu), usageLine('MEM', c.usage.mem));
+  const cost = el('div', { class: 'card' },
+    el('div', { class: 'k', text: 'Cost / month' }),
+    el('div', { class: 'v', text: o.cost.total }),
+    el('div', { class: 'muted small', text: o.cost.idle ? `${o.cost.idle} requested but idle` : '' }),
+    el('div', { class: 'muted small', text: o.cost.basis }),
+    el('button', { class: 'ghost small', text: 'Cost report', onclick: () => navigate({ type: 'tool', tool: 'cost' }) }));
+  const out = [health, cluster, cost];
+  if (o.nodes.length) {
+    out.push(el('div', { class: 'card full' }, el('div', { class: 'k', text: 'Nodes' }),
+      ...o.nodes.map((n) => el('div', { class: 'nodeline' },
+        el('span', { class: 'name', text: n.name }), usageLine('CPU', n.cpu), usageLine('MEM', n.mem)))));
+  }
+  out.push(el('div', { class: 'note', text: 'Problems (errors and warnings from the doctor scan); click one to open its object.' }));
+  return out;
+}
+
+// A sparkline of numbers, as an SVG built from DOM nodes.
+function spark(values, cls) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const w = 160;
+  const h = 32;
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+  svg.setAttribute('class', `spark ${cls}`);
+  if (values.length > 1) {
+    const max = Math.max(1, ...values);
+    // Right-aligned: the newest sample at the right edge, 30 samples wide at least.
+    const span = Math.max(values.length - 1, 29);
+    const x0 = (span - (values.length - 1)) / span;
+    const pts = values.map((v, i) => `${(x0 + i / span) * w},${h - 2 - (v / max) * (h - 4)}`);
+    const line = document.createElementNS(NS, 'polyline');
+    line.setAttribute('points', pts.join(' '));
+    svg.append(line);
+  }
+  return svg;
+}
+
+function pulsesSummary() {
+  const samples = state.pulses;
+  const last = samples[samples.length - 1];
+  const out = last.kinds.map((k, i) => {
+    const trend = samples.map((s) => (s.kinds[i].total == null ? 0 : s.kinds[i].total - s.kinds[i].ok));
+    if (k.total == null) {
+      return el('div', { class: 'card pulse' }, el('div', { class: 'k', text: k.title }), el('div', { class: 'muted', text: 'not allowed' }));
+    }
+    const faults = k.total - k.ok;
+    const cls = faults ? 'bad' : 'ok';
+    const r = state.resources.find((x) => x.plural === k.res);
+    return el('div', { class: `card pulse ${cls}`, title: 'Open the list', onclick: () => r && navigate({ type: 'res', res: r.name }) },
+      el('div', { class: 'k', text: k.title }),
+      el('div', { class: 'row' }, el('span', { class: 'v', text: `${k.ok}/${k.total}` }),
+        el('span', { class: faults ? 'bad-text' : 'ok-text', text: faults ? `${faults} ${k.title === 'Events' ? 'recent warnings' : 'faulty'}` : 'all healthy' })),
+      spark(trend, cls));
+  });
+  if (last.usage) {
+    const cpu = samples.map((s) => (s.usage ? s.usage.cpu || 0 : 0));
+    const mem = samples.map((s) => (s.usage ? s.usage.mem || 0 : 0));
+    out.push(el('div', { class: 'card pulse' }, el('div', { class: 'k', text: 'Cluster CPU' }),
+      el('div', { class: 'v', text: `${Math.round(last.usage.cpu ?? 0)}%` }), spark(cpu.map((v) => v), 'cpu')));
+    out.push(el('div', { class: 'card pulse' }, el('div', { class: 'k', text: 'Cluster MEM' }),
+      el('div', { class: 'v', text: `${Math.round(last.usage.mem ?? 0)}%` }), spark(mem, 'cpu')));
+  }
+  out.push(el('div', { class: 'note', text: `Sampled every 5s · ${samples.length} samples · trend lines show faults (CPU/MEM: percent used)` }));
+  return out;
+}
+
+// ---------- port-forwards ----------
+
+function forwardsTable(list) {
+  const columns = ['TARGET', 'NAMESPACE', 'POD', 'LOCAL', 'REMOTE', 'STARTED', 'ERRORS'].map((name) => ({ name, priority: 0 }));
+  const rows = list.map((f) => ({
+    name: String(f.id),
+    namespace: f.ns,
+    forward: f,
+    cells: [f.target, f.ns, f.pod, `127.0.0.1:${f.local}`, String(f.remote), new Date(f.started).toLocaleTimeString(), String(f.errors.length)],
+  }));
+  return { columns, rows };
+}
+
+function forwardLink(f) {
+  // Built from numbers only.
+  return el('a', { href: `http://127.0.0.1:${Number(f.local)}/`, target: '_blank', rel: 'noopener noreferrer', text: `http://127.0.0.1:${Number(f.local)}/` });
+}
+
+function startForwardDialog(d) {
+  const input = el('input', { type: 'text', placeholder: '8080:80, :9090 (empty: annotation or first port)', size: '42' });
+  modal(`Port-forward ${d.kind} ${d.ns}/${d.name}`, el('div', {},
+    el('p', { text: 'Ports as LOCAL:REMOTE; :REMOTE picks a free local port. Empty uses the podlight.io/port-forwards annotation, else the first port.' }),
+    el('p', {}, input)), [
+    { label: 'Cancel' },
+    {
+      label: 'Forward',
+      primary: true,
+      run: async () => {
+        try {
+          const started = await post('/api/forward', { res: d.res, ns: d.ns, name: d.name, ports: input.value });
+          setTimeout(() => modal('Port-forward started', el('div', {}, ...started.map((f) =>
+            el('p', {}, `${f.target} :${f.remote} → `, forwardLink(f))),
+          el('p', { class: 'muted', text: 'It runs until you stop it on the Port-forwards page, or the web UI stops.' }))), 0);
+          if (state.view.tool === 'forwards') load(true);
+        } catch (e) {
+          toast(e.message, 'error');
+          return false;
+        }
+        return true;
+      },
+    },
+  ]);
+}
+
+function forwardDialog(f) {
+  const n = el('input', { type: 'number', min: '1', value: '200' });
+  const c = el('input', { type: 'number', min: '1', value: '10' });
+  const m = el('select', {}, ...['GET', 'HEAD', 'POST'].map((x) => el('option', { value: x, text: x })));
+  const p = el('input', { type: 'text', value: '/', size: '24' });
+  const out = el('pre', { class: 'text bench', hidden: true });
+  const body = el('div', {},
+    el('p', {}, `${f.target} (pod ${f.pod}) :${f.remote} → `, forwardLink(f)),
+    f.errors.length ? el('pre', { class: 'text bench', text: f.errors.join('\n') }) : null,
+    el('h4', { text: 'HTTP benchmark' }),
+    el('div', { class: 'form' }, el('label', {}, 'requests ', n), el('label', {}, 'concurrency ', c), el('label', {}, 'method ', m), el('label', {}, 'path ', p)),
+    out);
+  modal(`Port-forward ${f.target}`, body, [
+    {
+      label: 'Stop',
+      class: 'danger',
+      run: async () => {
+        try {
+          toast((await post('/api/forward/stop', { id: f.id })).message, 'ok');
+          load(true);
+        } catch (e) {
+          toast(e.message, 'error');
+        }
+      },
+    },
+    {
+      label: 'Run benchmark',
+      run: async () => {
+        out.hidden = false;
+        out.textContent = 'Running…';
+        try {
+          const r = await post('/api/bench', { id: f.id, requests: Number(n.value), concurrency: Number(c.value), method: m.value, path: p.value });
+          out.textContent = r.report;
+        } catch (e) {
+          out.textContent = e.message;
+        }
+        return false;
+      },
+    },
+    { label: 'Close', primary: true },
+  ]);
+}
+
+// ---------- terminal ----------
+
+function stopTerm() {
+  const t = state.term;
+  if (!t) return;
+  state.term = null;
+  if (t.observer) t.observer.disconnect();
+  if (t.ws && t.ws.readyState <= 1) t.ws.close();
+  if (t.xterm) t.xterm.dispose();
+}
+
+async function termPane(body, d) {
+  let containers = [];
+  try {
+    const pod = await api('/api/object', { res: d.res, ns: d.ns, name: d.name, view: 'json', quiet: true });
+    containers = (pod.spec?.containers || []).map((c) => c.name);
+  } catch { /* the server picks the default container */ }
+  if (state.drawer !== d) return;
+  const o = d.termOpts || (d.termOpts = { mode: 'shell', container: '', image: '' });
+  const sel = el('select', { onchange: (e) => { o.container = e.target.value; } },
+    el('option', { value: '', text: 'default container' }),
+    ...containers.map((c) => el('option', { value: c, text: c, selected: c === o.container })));
+  const image = el('input', { type: 'text', placeholder: 'debug image (busybox:1.37)', value: o.image, size: '22' });
+  image.addEventListener('input', () => { o.image = image.value; });
+  image.hidden = o.mode !== 'debug';
+  const modes = el('span', { class: 'seg' }, ...[['shell', 'Shell'], ['attach', 'Attach'], ['debug', 'Debug']].map(([m, label]) =>
+    el('button', { class: o.mode === m ? 'on' : '', text: label, onclick: (e) => {
+      o.mode = m;
+      modes.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b === e.target));
+      image.hidden = m !== 'debug';
+    } })));
+  const status = el('span', { class: 'muted small' });
+  const screen = el('div', { class: 'term' });
+  const connect = el('button', { class: 'small', text: 'Connect', onclick: () => {
+    if (o.mode === 'debug') {
+      confirmAction(`Add an ephemeral debug container (${o.image || 'busybox:1.37'}) to ${d.name}? It stays in the pod until the pod is replaced.`, 'Add and attach', () => open());
+    } else {
+      open();
+    }
+  } });
+  const disconnect = el('button', { class: 'ghost small', text: 'Disconnect', hidden: true, onclick: () => stopTerm() });
+  body.replaceChildren(el('div', { class: 'tools' }, modes, sel, image, connect, disconnect, el('span', { class: 'spacer' }), status), screen);
+  if (typeof Terminal === 'undefined') {
+    screen.append(el('div', { class: 'err', text: 'The terminal library did not load.' }));
+    connect.disabled = true;
+    return;
+  }
+
+  function open() {
+    stopTerm();
+    screen.replaceChildren();
+    const xterm = new Terminal({ cursorBlink: true, fontSize: 13, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', theme: { background: '#0b0f14' }, scrollback: 5000 });
+    const fit = new FitAddon.FitAddon();
+    xterm.loadAddon(fit);
+    xterm.open(screen);
+    fit.fit();
+    const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/term?${qs({ mode: o.mode, ns: d.ns, pod: d.name, container: o.container, image: o.mode === 'debug' ? o.image : '' })}`;
+    const ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    const t = { ws, xterm, observer: null };
+    state.term = t;
+    const sendSize = () => { if (ws.readyState === 1) ws.send(JSON.stringify({ t: 'resize', cols: xterm.cols, rows: xterm.rows })); };
+    t.observer = new ResizeObserver(() => { try { fit.fit(); } catch { /* hidden */ } });
+    t.observer.observe(screen);
+    xterm.onResize(sendSize);
+    xterm.onData((data) => { if (ws.readyState === 1) ws.send(JSON.stringify({ t: 'in', d: data })); });
+    status.textContent = 'connecting…';
+    connect.hidden = true;
+    disconnect.hidden = false;
+    ws.onopen = () => { status.textContent = `${o.mode} · connected`; sendSize(); xterm.focus(); };
+    ws.onmessage = (e) => {
+      if (typeof e.data === 'string') {
+        const m = JSON.parse(e.data);
+        xterm.write(`\r\n\x1b[2m-- ${m.msg} --\x1b[0m\r\n`);
+        if (m.t !== 'info') status.textContent = m.msg;
+      } else {
+        xterm.write(new Uint8Array(e.data));
+      }
+    };
+    ws.onclose = () => {
+      if (status.textContent.endsWith('connected') || status.textContent === 'connecting…') status.textContent = 'closed';
+      connect.hidden = false;
+      disconnect.hidden = true;
+    };
+  }
+}
+
 // ---------- explain (ctrl-k) ----------
 
 async function explain() {
   const v = state.view;
   const d = state.drawer;
   let params;
-  if (d && d.tab !== 'events') {
+  if (d && d.tab === 'terminal') {
+    const o = d.termOpts || {};
+    params = { what: 'term', ns: d.ns, name: d.name, mode: o.mode || 'shell', container: o.container, image: o.image };
+  } else if (d && d.tab !== 'events') {
     params = { what: d.tab, res: d.res, ns: d.ns, name: d.name, ...(d.tab === 'logs' && d.logOpts ? d.logOpts : {}) };
     delete params.ts; delete params.follow; delete params.wrap; delete params.grep;
   } else if (d) {
@@ -834,7 +1156,7 @@ function help() {
     ['r', 'refresh'],
     ['w', 'wide: every column the API server offers'],
     ['ctrl-k', 'how this view gets its data: the kubectl command'],
-    ['g then p / d / s / e', 'go to pods / deployments / services / events'],
+    ['g then o / p / d / s / e / f', 'go to overview / pods / deployments / services / events / port-forwards'],
     ['?', 'this help'],
   ];
   const body = el('div', { class: 'help' },
@@ -844,7 +1166,11 @@ function help() {
     el('h4', { text: 'Views' }),
     el('dl', { class: 'keys' },
       el('dt', { text: 'Resources' }), el('dd', { text: 'any kind the cluster serves, CRDs included; click a row for YAML, describe, events and logs' }),
+      el('dt', { text: 'Overview' }), el('dd', { text: 'health grade, cluster usage, nodes, cost and the problems to fix (the home page)' }),
+      el('dt', { text: 'Pulses' }), el('dd', { text: 'live health per kind with fault trends, every 5 seconds' }),
       el('dt', { text: 'Actions' }), el('dd', { text: 'restart, scale and delete in the panel (hidden in read-only mode)' }),
+      el('dt', { text: 'Terminal' }), el('dd', { text: 'a pod\'s Terminal tab: shell, attach, or an ephemeral debug container (not in read-only mode)' }),
+      el('dt', { text: 'Port-forwards' }), el('dd', { text: 'Port-forward on a pod or service; the Port-forwards page opens, benchmarks and stops them' }),
       el('dt', { text: 'Events' }), el('dd', { text: 'newest first; Warnings shows warnings only' }),
       el('dt', { text: 'Doctor' }), el('dd', { text: 'health scan with a grade; click a finding to open its object' }),
       el('dt', { text: 'Cost' }), el('dd', { text: 'monthly estimate per workload or namespace' }),
@@ -871,6 +1197,7 @@ function bindUI() {
   $('dclose').addEventListener('click', closeDetail);
   $('ns').addEventListener('change', (e) => {
     state.ns = e.target.value;
+    state.pulses = [];
     writeHash();
     closeDetail();
     load(false);
@@ -922,6 +1249,8 @@ function bindUI() {
       const to = { p: 'pods', d: 'deployments.apps', s: 'services', n: 'nodes' }[e.key];
       if (to) navigate({ type: 'res', res: to });
       else if (e.key === 'e') navigate({ type: 'tool', tool: 'events' });
+      else if (e.key === 'o') navigate({ type: 'tool', tool: 'overview' });
+      else if (e.key === 'f') navigate({ type: 'tool', tool: 'forwards' });
       return;
     }
     switch (e.key) {
@@ -938,7 +1267,7 @@ function bindUI() {
   });
   state.timer = setInterval(() => {
     const v = state.view;
-    const cheap = v && (v.type === 'res' || v.tool === 'events' || v.tool === 'history');
+    const cheap = v && (v.type === 'res' || ['events', 'history', 'pulses', 'forwards'].includes(v.tool));
     if ($('auto').checked && cheap && !document.hidden) load(true);
   }, REFRESH_MS);
 }

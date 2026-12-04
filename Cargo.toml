@@ -8,7 +8,7 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1.0.105"
-axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "query", "json"] }
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "query", "json", "ws"] }
 base64 = "0.22"
 chrono = { version = "0.4.45", features = ["serde"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
