@@ -143,7 +143,30 @@ impl Report {
             Weighting::Kinds => self.kind_score,
             Weighting::Objects => self.object_score,
         };
-        self.grade = grade(self.score);
+        self.grade = self.graded();
+    }
+
+    /// True when every kind failed to list (no access, API server unreachable),
+    /// so the score of 100 means nothing.
+    pub fn scanned_nothing(&self) -> bool {
+        self.kinds.is_empty() && !self.skipped.is_empty()
+    }
+
+    fn graded(&self) -> char {
+        if self.scanned_nothing() { '?' } else { grade(self.score) }
+    }
+
+    /// Exit status for `podlight doctor`: 1 when it found errors, 2 when it
+    /// could not read the cluster at all, else 0. CI gates on this, so a scan
+    /// that saw nothing must not pass.
+    pub fn exit_code(&self) -> i32 {
+        if self.count(Severity::Error) > 0 {
+            1
+        } else if self.scanned_nothing() {
+            2
+        } else {
+            0
+        }
     }
 
     pub fn count(&self, s: Severity) -> usize {
@@ -273,12 +296,12 @@ impl Scan {
                 .then_with(|| a.namespace.cmp(&b.namespace))
                 .then_with(|| a.name.cmp(&b.name))
         });
-        Report {
+        let mut report = Report {
             context,
             namespace,
             generated: Utc::now(),
             score: kind_score,
-            grade: grade(kind_score),
+            grade: 'A',
             weighting: Weighting::Kinds,
             kind_score,
             object_score,
@@ -286,7 +309,9 @@ impl Scan {
             findings: self.findings,
             skipped: self.skipped,
             hidden_system: self.hidden,
-        }
+        };
+        report.grade = report.graded();
+        report
     }
 }
 
@@ -942,6 +967,22 @@ mod tests {
         assert_eq!(r.kinds[0].score, 62.5);
         assert_eq!(r.grade, 'D');
         assert_eq!(r.findings[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn nothing_scanned_does_not_pass() {
+        let mut s = Scan::default();
+        let _: Option<Vec<()>> = s.list("Pod", Err("Unauthorized".into()));
+        let r = s.finish("ctx".into(), None);
+        assert!(r.scanned_nothing());
+        assert_eq!((r.grade, r.exit_code()), ('?', 2));
+
+        // Some kinds skipped, the rest scanned: graded on what was seen.
+        let mut s = Scan::default();
+        let _: Option<Vec<()>> = s.list("Secret", Err("forbidden".into()));
+        s.record("Pod", None, "a".into(), vec![]);
+        let r = s.finish("ctx".into(), None);
+        assert_eq!((r.grade, r.exit_code()), ('A', 0));
     }
 
     #[test]

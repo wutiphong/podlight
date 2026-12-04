@@ -63,7 +63,8 @@ OPTIONS:
     --currency <s>         currency symbol (default $, or PODLIGHT_CURRENCY)
     -h, --help             show this help
 
-doctor exits with status 1 when it finds errors, so it can gate CI.
+doctor exits with status 1 when it finds errors, and 2 when it could not list
+anything (no access, or the API server is unreachable), so it can gate CI.
 ";
 
 struct Args {
@@ -176,7 +177,13 @@ async fn main() -> Result<()> {
             use std::io::IsTerminal;
             print!("{}", doctor::render_text(&report, std::io::stdout().is_terminal()));
         }
-        std::process::exit(if report.count(doctor::Severity::Error) > 0 { 1 } else { 0 });
+        if report.scanned_nothing() {
+            eprintln!("podlight doctor: could not list anything in the cluster; failing");
+        } else if !report.skipped.is_empty() {
+            let kinds: Vec<&str> = report.skipped.iter().map(|(k, _)| k.as_str()).collect();
+            eprintln!("podlight doctor: not scanned (see report): {}", kinds.join(", "));
+        }
+        std::process::exit(report.exit_code());
     }
     if args.cost {
         let averaged = match args.sample {

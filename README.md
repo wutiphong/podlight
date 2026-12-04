@@ -234,7 +234,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 
 ## Doctor
 
-`podlight doctor` checks the current namespace (`-n NS`, `-A` for all) plus the nodes. It prints a report and exits with status 1 if it found any error, so it can gate a CI pipeline. Use `-o json` for machine-readable output.
+`podlight doctor` checks the current namespace (`-n NS`, `-A` for all) plus the nodes. It prints a report and exits with status 1 if it found any error, or 2 if it could not list anything (no access, or the API server is unreachable), so it can gate a CI pipeline. Kinds it may not list are named in the report and on stderr. Use `-o json` for machine-readable output.
 
 ```
 podlight doctor -n prod
