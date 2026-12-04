@@ -76,3 +76,7 @@ Every item so far is done: P1 items 1–8, P2 items 9–14 and P3 items 15–21 
 - [x] `r` means two things: restart on workloads, drain on nodes. Fixed: drain moved to `n`; `r` on a node only points there (`f83a9bc`)
 - [x] Describe still calls `kubectl`, so kubectl must be installed. Fixed: a built-in describe is used when kubectl is not installed (`PODLIGHT_DESCRIBE` picks either) (`149ff15`)
 - [ ] Helm rollback / uninstall call the `helm` CLI and have only been tested against a stub, not real helm.
+- [x] Helm: the release list trusted the name and namespace inside the release payload, which anyone able to create a Secret controls, passed the name to `helm` where it could be read as a flag, and gunzipped it with no size limit. Fixed: identity comes from the storage Secret, `--` precedes positional arguments, and decoding stops at 32 MiB (`c82cb10`)
+- [x] API paths did not escape object names, so deleting a Role named `ns-admin?` deleted `ns-admin`. Fixed: names and namespaces are percent-encoded (`ee008b0`)
+- [x] A confirm or input prompt opened during a context switch ran against the new cluster once the switch landed. Fixed: the switch cancels it, and late prompts from tasks of the old connection are dropped (`835ec66`)
+- [x] `podlight doctor` graded A and exited 0 when it could not list anything (expired token, API server down). Fixed: it grades `?` and exits 2 (`8875e81`)
