@@ -2,6 +2,9 @@
 name = "podlight"
 version = "0.1.0"
 edition = "2024"
+description = "A terminal UI for Kubernetes"
+repository = "https://github.com/wutiphong/podlight"
+license = "MIT"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -20,3 +23,7 @@ serde_yaml = "0.9.34"
 tokio = { version = "1.54.1", features = ["full"] }
 tower-layer = "0.3.3"
 tower-service = "0.3.3"
+
+[profile.release]
+strip = true
+lto = "thin"

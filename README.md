@@ -2,6 +2,14 @@
 
 A terminal UI for Kubernetes, written in Rust (ratatui + kube-rs).
 
+## Install
+
+```
+brew install wutiphong/tap/podlight
+```
+
+Or build from source with `cargo install --git https://github.com/wutiphong/podlight`, or run from a clone:
+
 ```
 cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c RESOURCE] [--readonly]
 ```
@@ -318,6 +326,12 @@ In plugin arguments, podlight replaces these variables:
 
 Hotkeys and plugin keys take precedence over the built-in keys, and plugins are listed in the `ctrl-p` palette.
 
+## Releasing
+
+1. Set `version` in `Cargo.toml`, commit, and push a matching tag: `git tag v0.1.0 && git push origin v0.1.0`.
+2. `.github/workflows/release.yml` builds macOS and Linux binaries (arm64 and x86_64), publishes a GitHub Release with them, and attaches `podlight.rb`, the Homebrew formula written by `packaging/homebrew/formula.sh`.
+3. If the repository has a `TAP_GITHUB_TOKEN` secret (a token that can push to `wutiphong/homebrew-tap`), the workflow commits the formula to the tap. Otherwise copy `podlight.rb` from the release into the tap's `Formula/` folder.
+
 ## Roadmap
 
 What is done, what is planned and known limitations: [ROADMAP.md](ROADMAP.md).
@@ -336,3 +350,7 @@ What is done, what is planned and known limitations: [ROADMAP.md](ROADMAP.md).
 - `src/helm.rs`: reads Helm releases from their storage Secrets, runs `helm` for rollback and uninstall
 - `src/doctor.rs`: health checks, scoring, and the text report
 - `src/main.rs`: arguments, event loop, and suspending the terminal for shell and edit
+
+## License
+
+MIT, see [LICENSE](LICENSE).

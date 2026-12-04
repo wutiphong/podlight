@@ -18,6 +18,7 @@ cargo test --locked
 - Run the TUI: `cargo run --release -- [--context NAME] [-n NS | -A] [-c RESOURCE] [--readonly]`
 - Headless subcommands: `cargo run -- doctor [-o json]` (exits 1 when it finds errors) and `cargo run -- cost [--sample 5m] [--by-namespace]`.
 - Features are checked by hand against a kind cluster. There is no automated end-to-end harness.
+- Releases: pushing a `vX.Y.Z` tag that matches `Cargo.toml` runs `.github/workflows/release.yml`, which builds four targets, publishes the GitHub Release, and generates the Homebrew formula with `packaging/homebrew/formula.sh` (README "Releasing").
 
 ## Architecture
 

@@ -62,6 +62,7 @@ OPTIONS:
     --mem-price <n>        cost per GiB-hour (default 0.004237, or PODLIGHT_MEM_PRICE)
     --currency <s>         currency symbol (default $, or PODLIGHT_CURRENCY)
     -h, --help             show this help
+    -V, --version          print the version
 
 doctor exits with status 1 when it finds errors, and 2 when it could not list
 anything (no access, or the API server is unreachable), so it can gate CI.
@@ -152,6 +153,10 @@ fn parse_args() -> Result<Args> {
             },
             "-h" | "--help" => {
                 print!("{USAGE}");
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("podlight {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             other => bail!("unknown argument {other:?}\n\n{USAGE}"),
