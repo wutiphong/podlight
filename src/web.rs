@@ -38,7 +38,7 @@ use axum::{
         Html, IntoResponse, Redirect, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use futures::Stream;
 use serde::Deserialize;
@@ -207,6 +207,7 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/prom", get(live::prom_charts))
         .route("/api/rbac", get(access::table))
         .route("/api/config", get(settings::get).put(settings::save))
+        .route("/api/config/mcp", put(settings::save_mcp))
         .route("/api/plugin", post(settings::run))
         .route("/api/vulns", get(scan::scan))
         .route("/api/local/dir", get(local::dir))
@@ -801,6 +802,10 @@ async fn explain_view(
                     "${{EDITOR:-vi}} {}",
                     crate::config::path().map(|p| explain::q(&p.display().to_string())).unwrap_or_default()
                 )),
+                explain::note(
+                    "The MCP server card writes only the file's mcp: section; running MCP servers read it again within 2 seconds. Every tool:",
+                ),
+                explain::Item::Cmd("podlight mcp --list".into()),
             ],
         ),
         "local" => (

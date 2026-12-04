@@ -93,6 +93,11 @@ fn describe(cfg: &Config, error: Option<String>) -> Value {
             "disable": cfg.mcp.disable,
             "enabled": crate::mcp::tools::enabled(&cfg.mcp.tools, &cfg.mcp.disable),
             "total": crate::mcp::tools::catalog().len(),
+            "catalog": crate::mcp::tools::catalog().into_iter().map(|(name, write, description)| json!({
+                "name": name,
+                "write": write,
+                "description": description.split(". ").next().unwrap_or_default().trim_end_matches('.'),
+            })).collect::<Vec<_>>(),
         },
     })
 }
@@ -117,6 +122,34 @@ pub async fn save(State(srv): S, Json(b): Json<SaveBody>) -> ApiResult {
         std::fs::create_dir_all(dir).map_err(|e| bad(format!("{}: {e}", dir.display())))?;
     }
     std::fs::write(&path, &b.text).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+    let (cfg, error) = srv.settings.reload();
+    Ok(Json(describe(&cfg, error)))
+}
+
+#[derive(Deserialize)]
+pub struct McpBody {
+    readonly: bool,
+    /// The tools to leave on, by name; the rest are turned off.
+    on: Vec<String>,
+}
+
+/// PUT /api/config/mcp: turn MCP tools on or off, and MCP read-only, in the
+/// file's `mcp:` section only (the rest of the file is kept as written).
+/// Running MCP servers pick it up from the file.
+pub async fn save_mcp(State(srv): S, Json(b): Json<McpBody>) -> ApiResult {
+    writable(srv.readonly)?;
+    let path = Settings::path().ok_or_else(|| bad("no config path: set PODLIGHT_CONFIG or HOME"))?;
+    let catalog = crate::mcp::tools::catalog();
+    let mut on = std::collections::BTreeSet::new();
+    for name in &b.on {
+        let (tool, _, _) =
+            catalog.iter().find(|(n, _, _)| n == name).ok_or_else(|| bad(format!("no MCP tool {name:?}")))?;
+        on.insert(*tool);
+    }
+    // Start from the file as it is now, so its port is kept.
+    let current = Config::read(Some(&path)).map_err(|e| bad(format!("not saved: {e:#}")))?.mcp;
+    let mcp = config::McpConfig { readonly: b.readonly, ..current }.with_enabled(&on);
+    config::save_mcp(&path, &mcp).map_err(|e| bad(format!("{e:#}")))?;
     let (cfg, error) = srv.settings.reload();
     Ok(Json(describe(&cfg, error)))
 }

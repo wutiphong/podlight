@@ -3,7 +3,7 @@
 //!
 //! Two transports:
 //! - HTTP (MCP "streamable HTTP", answering each request with one JSON
-//!   reply) on 127.0.0.1, started from the terminal UI with `:mcp`, with
+//!   reply, plus a `GET` event stream for `tools/list_changed`) on 127.0.0.1, started from the terminal UI with `:mcp`, with
 //!   `--mcp`, or headless with `podlight mcp`. It runs in the background
 //!   until `:mcp stop` or the process exits, so the terminal UI stays usable.
 //! - stdio (`podlight mcp --stdio`), for clients that start the server
@@ -80,6 +80,9 @@ pub struct Options {
     pub namespace: Option<String>,
     /// The config file's `mcp` section: more read-only, fewer tools.
     pub config: McpConfig,
+    /// The config file, watched so a change to its `mcp` section applies
+    /// while the server runs (from `:mcp tools`, the web UI or an editor).
+    pub config_path: Option<PathBuf>,
 }
 
 impl Options {
@@ -94,6 +97,7 @@ impl Options {
 }
 
 /// What the config file allows; it can change while the server runs.
+#[derive(PartialEq)]
 struct Policy {
     readonly: bool,
     enabled: BTreeSet<&'static str>,
@@ -118,6 +122,10 @@ pub(crate) struct Srv {
     pub forwards: web::forward::Forwards,
     /// Session id → client name, from `initialize`.
     sessions: Mutex<HashMap<String, String>>,
+    /// Bumped when the tools a client sees change, for `tools/list_changed`.
+    tools_changed: tokio::sync::watch::Sender<u64>,
+    /// Set when the server stops, to end its event streams and watcher.
+    shutdown: tokio::sync::watch::Sender<bool>,
 }
 
 impl Srv {
@@ -133,7 +141,76 @@ impl Srv {
             namespace: opts.namespace.clone(),
             forwards: Default::default(),
             sessions: Mutex::default(),
+            tools_changed: tokio::sync::watch::channel(0).0,
+            shutdown: tokio::sync::watch::channel(false).0,
         })
+    }
+
+    /// Apply a config `mcp` section. When the tools a client sees change,
+    /// tell the clients (`notifications/tools/list_changed`) and log it.
+    fn set_policy(&self, c: &McpConfig) {
+        let before = tools::list(self);
+        let Ok(mut p) = self.policy.write() else { return };
+        let new = Policy::of(c);
+        if *p == new {
+            return;
+        }
+        *p = new;
+        drop(p);
+        let after = tools::list(self);
+        if before != after {
+            self.tools_changed.send_modify(|n| *n += 1);
+            log::record(log::Call {
+                at: Utc::now(),
+                transport: "server".into(),
+                client: "every client".into(),
+                method: "notifications/tools/list_changed".into(),
+                tool: None,
+                args: Value::Null,
+                ok: true,
+                output: format!("{} tools now{}", after.len(), if self.readonly() { ", read-only" } else { "" }),
+                ms: 0,
+            });
+        }
+    }
+
+    /// Re-read the config file every 2 seconds while the server runs, and
+    /// apply its `mcp` section when the file changes. A file with an error
+    /// keeps the last good settings (and says so in the call log).
+    fn watch_config(self: &Arc<Self>, path: Option<PathBuf>) {
+        let Some(path) = path else { return };
+        let srv = Arc::downgrade(self);
+        let mut stop = self.shutdown.subscribe();
+        tokio::spawn(async move {
+            let modified = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            let mut seen = modified(&path);
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                    _ = stop.changed() => return,
+                }
+                let now = modified(&path);
+                if now == seen {
+                    continue;
+                }
+                seen = now;
+                let Some(srv) = srv.upgrade() else { return };
+                match crate::config::Config::read(Some(&path)) {
+                    Ok(c) => srv.set_policy(&c.mcp),
+                    Err(e) => log::record(log::Call {
+                        at: Utc::now(),
+                        transport: "server".into(),
+                        client: "config file".into(),
+                        method: "config".into(),
+                        tool: None,
+                        args: Value::Null,
+                        ok: false,
+                        output: format!("{e:#}; the last good mcp settings stay"),
+                        ms: 0,
+                    }),
+                }
+            }
+        });
     }
 
     pub fn readonly(&self) -> bool {
@@ -190,13 +267,12 @@ impl Running {
     /// list when they list tools again (most do when they reconnect); a
     /// turned-off tool is refused at once.
     pub fn apply(&self, c: &McpConfig) {
-        if let Ok(mut p) = self.srv.policy.write() {
-            *p = Policy::of(c);
-        }
+        self.srv.set_policy(c);
     }
 
     pub fn stop(&self) {
         self.srv.forwards.stop_all();
+        self.srv.shutdown.send_replace(true);
         self.task.abort();
     }
 
@@ -259,6 +335,7 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
     let token = token()?;
     let context = kube.context.clone();
     let srv = Srv::new(kube, &opts).await;
+    srv.watch_config(opts.config_path.clone());
     let guard = Guard { token: token.clone(), port };
     let app = Router::new()
         .route("/mcp", post(http_post).get(http_get).delete(http_delete))
@@ -333,9 +410,42 @@ async fn http_post(State(srv): State<Arc<Srv>>, headers: HeaderMap, body: Bytes)
     resp
 }
 
-/// No server-to-client stream: every reply comes back on its POST.
-async fn http_get() -> Response {
-    (StatusCode::METHOD_NOT_ALLOWED, "this server answers on the POST; it opens no event stream").into_response()
+/// The server-to-client event stream: replies still come back on their POST;
+/// this carries `notifications/tools/list_changed` when the config changes
+/// which tools are on, and a comment every 25 seconds to keep it open.
+async fn http_get(State(srv): State<Arc<Srv>>, headers: HeaderMap) -> Response {
+    let wants_events =
+        headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("text/event-stream"));
+    if !wants_events {
+        return (StatusCode::NOT_ACCEPTABLE, "GET opens an event stream: send Accept: text/event-stream")
+            .into_response();
+    }
+    let changed = srv.tools_changed.subscribe();
+    let stop = srv.shutdown.subscribe();
+    let stream = futures::stream::unfold((changed, stop, true), |(mut changed, mut stop, first)| async move {
+        if first {
+            // Tell the client the stream is open.
+            return Some((Ok::<_, std::convert::Infallible>(Bytes::from(": podlight\n\n")), (changed, stop, false)));
+        }
+        if *stop.borrow() {
+            return None;
+        }
+        let event = tokio::select! {
+            r = changed.changed() => {
+                r.ok()?;
+                let n = json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" });
+                format!("event: message\ndata: {n}\n\n")
+            }
+            _ = stop.changed() => return None,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(25)) => ": keep-alive\n\n".to_string(),
+        };
+        Some((Ok(Bytes::from(event)), (changed, stop, false)))
+    });
+    let mut resp = axum::body::Body::from_stream(stream).into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp
 }
 
 async fn http_delete(State(srv): State<Arc<Srv>>, headers: HeaderMap) -> StatusCode {
@@ -350,10 +460,26 @@ async fn http_delete(State(srv): State<Arc<Srv>>, headers: HeaderMap) -> StatusC
 /// Serve MCP on stdin/stdout until stdin closes. Nothing else may print to stdout.
 pub async fn serve_stdio(kube: Kube, opts: Options) -> Result<()> {
     let srv = Srv::new(kube, &opts).await;
+    srv.watch_config(opts.config_path.clone());
     let session = web::new_token()?;
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
-    while let Some(line) = lines.next_line().await? {
+    let mut changed = srv.tools_changed.subscribe();
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => match line? {
+                Some(l) => l,
+                None => break,
+            },
+            r = changed.changed() => {
+                if r.is_ok() {
+                    let n = json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" });
+                    stdout.write_all(format!("{n}\n").as_bytes()).await?;
+                    stdout.flush().await?;
+                }
+                continue;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -377,6 +503,7 @@ pub async fn serve_stdio(kube: Kube, opts: Options) -> Result<()> {
         }
     }
     srv.forwards.stop_all();
+    srv.shutdown.send_replace(true);
     Ok(())
 }
 
@@ -428,7 +555,7 @@ async fn handle(srv: &Arc<Srv>, msg: Value, transport: &str, session: Option<&st
             entry.output = format!("protocol {version}");
             Ok(json!({
                 "protocolVersion": version,
-                "capabilities": { "tools": { "listChanged": false } },
+                "capabilities": { "tools": { "listChanged": true } },
                 "serverInfo": { "name": "podlight", "title": "podlight (Kubernetes)", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": INSTRUCTIONS,
             }))
@@ -485,6 +612,7 @@ mod tests {
             weight: Weighting::default(),
             namespace: Some("default".into()),
             config: McpConfig { disable: vec!["get".into(), "helm_*".into()], ..Default::default() },
+            config_path: None,
         };
         Some(Arc::new(Srv {
             kube: RwLock::new(kube),
@@ -496,6 +624,8 @@ mod tests {
             namespace: opts.namespace,
             forwards: Default::default(),
             sessions: Mutex::default(),
+            tools_changed: tokio::sync::watch::channel(0).0,
+            shutdown: tokio::sync::watch::channel(false).0,
         }))
     }
 
@@ -541,6 +671,17 @@ mod tests {
         let r = handle(&s, call, "test", Some(&session)).await.reply.unwrap();
         assert_eq!(r["result"]["isError"], true);
         assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("read-only"));
+
+        // Changing which tools are on tells the clients once; the same settings again do not.
+        let changed = s.tools_changed.subscribe();
+        s.set_policy(&McpConfig { disable: vec!["logs".into()], ..Default::default() });
+        assert!(changed.has_changed().unwrap());
+        assert!(!s.is_enabled("logs") && s.is_enabled("get"));
+        let before = *s.tools_changed.borrow();
+        s.set_policy(&McpConfig { disable: vec!["logs".into()], ..Default::default() });
+        // A write tool turned off while read-only hides it anyway: no change a client sees.
+        s.set_policy(&McpConfig { disable: vec!["logs".into(), "delete".into()], ..Default::default() });
+        assert_eq!(*s.tools_changed.borrow(), before);
 
         let bad = handle(&s, json!({"jsonrpc": "2.0", "id": 4, "method": "nope"}), "test", None).await;
         assert_eq!(bad.reply.unwrap()["error"]["code"], -32601);

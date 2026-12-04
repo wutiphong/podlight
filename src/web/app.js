@@ -1541,6 +1541,56 @@ function pluginsDialog(res, d) {
   el('p', { class: 'muted', text: 'Plugins run on this machine without a terminal; ones that need one belong in the terminal UI.' })));
 }
 
+// The Config page's MCP server card: turn each tool on or off, and MCP
+// read-only. Saved to the file's mcp: section only; running MCP servers
+// (here, in a terminal or headless) read it again within 2 seconds.
+function mcpCard(m) {
+  const ro = state.info.readonly;
+  const on = new Set(m.enabled || []);
+  const catalog = m.catalog || [];
+  const save = async (readonly, names, what) => {
+    try {
+      state.config = await post('/api/config/mcp', { readonly, on: [...names] }, 'PUT');
+      toast(`${what}: saved to the config file`, 'ok');
+      load(false);
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  };
+  const writes = catalog.filter((t) => t.write).map((t) => t.name);
+  const anyWriteOn = writes.some((n) => on.has(n));
+  const status = (t) => (!on.has(t.name) ? 'off' : t.write && m.readonly ? 'off: read-only' : 'on');
+  const rows = catalog.map((t) => el('tr', {},
+    el('td', {}, el('input', { type: 'checkbox', checked: on.has(t.name), disabled: ro, title: `Turn ${t.name} on or off`,
+      onchange: (e) => {
+        const next = new Set(on);
+        if (e.target.checked) next.add(t.name); else next.delete(t.name);
+        save(m.readonly, next, `${t.name} ${e.target.checked ? 'on' : 'off'}`);
+      } })),
+    el('td', { text: t.name }),
+    el('td', { text: t.write ? 'write' : 'read' }),
+    el('td', { class: status(t) === 'on' ? '' : 'muted', text: status(t) }),
+    el('td', { text: t.description })));
+  const tools = ro ? '' : el('div', { class: 'tools' },
+    el('label', { class: 'chk' }, el('input', { type: 'checkbox', checked: !!m.readonly,
+      onchange: (e) => save(e.target.checked, on, `MCP read-only ${e.target.checked ? 'on' : 'off'}`) }), 'Read-only (mcp.readonly)'),
+    el('button', { class: 'small', text: anyWriteOn ? 'Write tools off' : 'Write tools on', onclick: () => {
+      const next = new Set(on);
+      writes.forEach((n) => (anyWriteOn ? next.delete(n) : next.add(n)));
+      save(m.readonly, next, `Every write tool ${anyWriteOn ? 'off' : 'on'}`);
+    } }),
+    el('button', { class: 'small', text: 'All on', onclick: () => save(m.readonly, catalog.map((t) => t.name), 'Every tool on') }));
+  return el('div', { class: 'card wide' }, el('h4', { text: 'MCP server tools (podlight mcp, :mcp)' }),
+    el('p', { text: `${m.readonly ? 'Read-only: write tools are hidden' : 'Read-only only with --readonly or :mcp ro'}; port ${m.port || 7787}. ${on.size} of ${m.total || 0} tools on.` }),
+    el('p', { class: 'muted', text: ro
+      ? 'Read-only mode: the tools can be seen here, not changed.'
+      : 'Changes are saved to the mcp: section of the config file. A running MCP server applies them within 2 seconds and tells its clients the tool list changed.' }),
+    tools,
+    el('div', { class: 'tablewrap' }, el('table', {},
+      el('thead', {}, el('tr', {}, ...['ON', 'TOOL', 'ACCESS', 'STATUS', 'DESCRIPTION'].map((h) => el('th', { text: h })))),
+      el('tbody', {}, ...rows))));
+}
+
 // The Config page: what the file sets, and the file to edit.
 function configPage() {
   const c = state.config;
@@ -1558,12 +1608,7 @@ function configPage() {
   const skin = el('div', { class: 'card wide' }, el('h4', { text: 'Skin' }), Object.keys(c.skin || {}).length
     ? el('p', {}, ...Object.entries(c.skin).map(([k, v]) => el('span', { class: 'swatch' }, el('i', { style: `background:${v}` }), `${k} ${v}`)))
     : el('p', { class: 'muted', text: 'the page\'s own colors' }));
-  const m = c.mcp || {};
-  const mcp = el('div', { class: 'card wide' }, el('h4', { text: 'MCP server (podlight mcp, :mcp)' }),
-    el('p', { text: `${m.readonly ? 'Always read-only' : 'Read-only only with --readonly'}, port ${m.port || 7787}. `
-      + `${(m.enabled || []).length} of ${m.total || 0} tools on`
-      + `${(m.tools || []).length ? `; only ${m.tools.join(', ')}` : ''}${(m.disable || []).length ? `; off: ${m.disable.join(', ')}` : ''}.` }),
-    el('p', { class: 'muted', text: (m.enabled || []).join(', ') }));
+  const mcp = mcpCard(c.mcp || {});
   const area = el('textarea', { class: 'editor', spellcheck: 'false' });
   area.value = c.text || '';
   const save = el('button', { class: 'small', text: 'Save', onclick: async () => {

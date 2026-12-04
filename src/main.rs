@@ -304,6 +304,7 @@ async fn main() -> Result<()> {
             weight: args.weight.unwrap_or(c.doctor.weight),
             namespace: namespace.clone(),
             config: Default::default(),
+            config_path: config_path.clone(),
         }
         .with_config(&c.mcp, port.is_some()))
     };

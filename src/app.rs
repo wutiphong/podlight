@@ -4316,6 +4316,7 @@ impl App {
                     weight: self.doctor_weight,
                     namespace: self.namespace.clone(),
                     config: Default::default(),
+                    config_path: self.config_path.clone(),
                 }
                 .with_config(&cfg, self.mcp_port.is_some());
                 let kube = self.kube.clone();
