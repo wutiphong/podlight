@@ -318,3 +318,14 @@ pre.text.bench { max-height: 260px; border-radius: 6px; flex: none; }
 .form input[type=number] { width: 90px; }
 a { color: var(--accent); }
 button:disabled { opacity: .5; cursor: default; }
+
+/* relations and helm in the drawer */
+.relations { overflow: auto; padding: 4px 14px 14px; }
+.relations h4 { margin: 14px 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.relations p { margin: 0 0 6px; }
+.relations a { color: var(--accent); }
+.relations .tablewrap { max-height: 240px; }
+pre.text.xray { flex: none; border-radius: 6px; max-height: none; }
+td.acts { white-space: nowrap; }
+td.acts button { margin-right: 4px; }
+#dbody > .note { padding: 8px 14px 0; }

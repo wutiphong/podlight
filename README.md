@@ -162,6 +162,8 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - Restart, scale and delete, each confirmed first.
   - A pod's **Terminal** tab opens a shell, attaches to the main process, or adds an ephemeral **debug** container (busybox, or `PODLIGHT_DEBUG_IMAGE`, asked first) sharing the target's processes. It runs in the page through the API's exec/attach WebSocket, so kubectl is not needed. It is refused in `--readonly`.
   - **Port-forward** on a pod or service takes `LOCAL:REMOTE` pairs (`:REMOTE` picks a free local port; empty uses the `podlight.io/port-forwards` annotation, else the first port). The Port-forwards page lists them with their errors, opens them, runs the HTTP benchmark, and stops them. They work in `--readonly`, as in the terminal UI.
+  - Every object's **Relations** tab shows its owner (click to walk up the chain), the pods that use a ConfigMap, Secret, PersistentVolumeClaim or ServiceAccount, and the xray tree of a workload, service or pod.
+  - **Helm releases**, read from helm's storage Secrets (no helm binary needed): each release's revision history, and any revision's values and rendered manifest. Roll back (to the previous revision, or to any revision in the history) and uninstall run `helm`, are confirmed first, and are refused in `--readonly`.
   - Events, doctor (grade, score, findings that open their object), cost (per workload or namespace) and history.
   - `ctrl-k` shows the kubectl command behind the view, as in the terminal.
   - The rest of the terminal UI's features are planned (see [ROADMAP.md](ROADMAP.md)).

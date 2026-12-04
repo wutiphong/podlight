@@ -230,6 +230,62 @@ pub fn rbac(c: &Cmds, r: &rbac::Query) -> Vec<Item> {
     }
 }
 
+/// The Helm release list.
+pub fn helm_list(c: &Cmds, ns: Option<&str>) -> Vec<Item> {
+    vec![
+        note("Releases are read from helm's storage Secrets; no helm binary is needed:"),
+        c.helm(&format!("list -a{}", ns_flag(true, ns))),
+        c.kubectl(&format!("get secrets -l owner=helm{}", ns_flag(true, ns))),
+    ]
+}
+
+/// One release's revisions.
+pub fn helm_history(c: &Cmds, ns: &str, name: &str) -> Vec<Item> {
+    vec![
+        c.helm(&format!("history {} -n {}", q(name), q(ns))),
+        c.kubectl(&format!("get secrets -n {} -l owner=helm,name={}", q(ns), q(name))),
+    ]
+}
+
+/// A revision's user-supplied values, or its rendered manifest.
+pub fn helm_text(c: &Cmds, ns: &str, name: &str, revision: i64, manifest: bool) -> Vec<Item> {
+    let sub = if manifest { "manifest" } else { "values --all" };
+    vec![
+        note("Decoded from the release's Secret (helm's own storage):"),
+        c.helm(&format!("get {sub} {} -n {} --revision {revision}", q(name), q(ns))),
+        c.kubectl(&format!("get secret sh.helm.release.v1.{name}.v{revision} -n {} -o yaml", q(ns))),
+    ]
+}
+
+/// An object's relations: its owner, the pods that use it, its xray tree.
+pub fn relations(c: &Cmds, res: &Resource, ns: Option<&str>, name: &str, used_by: bool, xray: bool) -> Vec<Item> {
+    let nsf = ns_flag(res.namespaced, ns);
+    let mut out = vec![
+        note("Owner: the controller in metadata.ownerReferences:"),
+        c.kubectl(&format!(
+            "get {} {}{nsf} -o jsonpath={}",
+            res.kubectl_name(),
+            q(name),
+            q("{.metadata.ownerReferences}")
+        )),
+    ];
+    if used_by {
+        out.push(note(format!(
+            "Used by: podlight reads every pod in the namespace and keeps those whose spec references {} {name}:",
+            res.kind
+        )));
+        out.push(c.kubectl(&format!("get pods{} -o yaml", ns_flag(true, ns))));
+    }
+    if xray {
+        out.push(note("Xray: podlight joins these lists by owner references, selectors and pod spec references:"));
+        out.push(c.kubectl(&format!(
+            "get deployments,replicasets,statefulsets,daemonsets,jobs,cronjobs,pods,services,ingresses{} -o yaml",
+            ns_flag(true, ns)
+        )));
+    }
+    out
+}
+
 /// Lists behind the doctor, cost, pulses and overview views.
 pub fn scans(c: &Cmds, ns: Option<&str>, what: &str) -> Vec<Item> {
     let nsf = ns_flag(true, ns);

@@ -15,6 +15,8 @@
 //! and port-forwards.
 
 mod forward;
+mod helm;
+mod relate;
 mod term;
 
 use std::{collections::HashMap, convert::Infallible, io::Read as _, sync::Arc};
@@ -177,6 +179,11 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/forward", post(forward_start))
         .route("/api/forward/stop", post(forward_stop))
         .route("/api/bench", post(bench_run))
+        .route("/api/helm", get(helm::list))
+        .route("/api/helm/history", get(helm::history))
+        .route("/api/helm/text", get(helm::text))
+        .route("/api/helm/action", post(helm::action))
+        .route("/api/relations", get(relate::relations))
         .layer(middleware::from_fn_with_state(srv.clone(), guard))
         .with_state(srv)
 }
@@ -610,7 +617,12 @@ async fn history_list(Query(t): Query<Target>) -> Json<Value> {
 }
 
 /// ctrl-k on the page: the API request and kubectl command behind a view.
-async fn explain_view(State(srv): S, Query(t): Query<Target>, Query(raw): Query<HashMap<String, String>>) -> ApiResult {
+async fn explain_view(
+    State(srv): S,
+    Query(t): Query<Target>,
+    Query(hq): Query<helm::HelmQuery>,
+    Query(raw): Query<HashMap<String, String>>,
+) -> ApiResult {
     let c = srv.conn.read().await;
     let cmds = explain::Cmds { context: &c.kube.context };
     let ns = ns_param(&t.ns);
@@ -668,6 +680,14 @@ async fn explain_view(State(srv): S, Query(t): Query<Target>, Query(raw): Query<
                 _ => "The page runs a shell over the API's exec WebSocket:",
             };
             (format!("terminal {}", q.pod), vec![explain::note(note), q.kubectl(&cmds, target.as_deref())])
+        }
+        "helm" => helm::explain(&cmds, raw.get("view").map(String::as_str).unwrap_or("list"), &hq)?,
+        "relations" => {
+            let res = t.resource(&c.resources)?;
+            let name = t.name()?;
+            let (used_by, xray) = relate::kinds(&res.kind);
+            let ns = ns.as_deref().filter(|_| res.namespaced);
+            (format!("relations of {} {name}", res.kind), explain::relations(&cmds, &res, ns, name, used_by, xray))
         }
         "cost" => ("cost".into(), explain::scans(&cmds, ns.as_deref(), "Cost")),
         "history" => (

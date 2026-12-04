@@ -61,6 +61,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Metrics | Prometheus history charts (CPU, memory, network) over a chosen range, auto-detected or PODLIGHT_PROMETHEUS_URL | `H` | `19c19e2` |
 | Web | Web UI, phase 1: local server (127.0.0.1, token), any resource with YAML/describe/events/logs, restart/scale/delete, events, doctor, cost, history, kubectl explain | `podlight web` `--web` `:web` | `d4db9d8` |
 | Web | Web UI, phase 2: overview home page, pulses, terminals (shell, attach, ephemeral debug) over WebSocket with xterm.js, port-forwards with open and HTTP benchmark | Overview, Pulses, Terminal tab, Port-forwards | `51c0571` |
+| Web | Web UI, phase 3: Helm releases (history, values, manifest, rollback, uninstall) and relations (owner, used-by, xray) | Helm releases, Relations tab | `TBD` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -71,12 +72,10 @@ Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15�
 
 ### Web UI: the rest of the terminal UI
 
-Phases 1 and 2 are done (see the table above): items 30–32 moved there. Each later phase brings a group of terminal UI features to the page, with its `explain` entry and the read-only check.
+Phases 1–3 are done (see the table above): items 30–34 moved there. Each later phase brings a group of terminal UI features to the page, with its `explain` entry and the read-only check.
 
 | # | Feature | Priority | Status |
 |---|---|---|---|
-| 33 | Helm releases: history, values, manifest, rollback, uninstall | P2 | todo |
-| 34 | Relations: owner, used-by, xray tree | P2 | todo |
 | 35 | Remaining actions: edit YAML in the page, rollback, set image, resize, cordon/drain, CronJob trigger/suspend, force finalize, ServiceAccount kubeconfig, decode secrets, copy files | P2 | todo |
 | 36 | Metrics: live CPU/MEM columns, cluster charts, Prometheus history charts | P2 | todo |
 | 37 | RBAC views and who-can, image vulnerability scan, local manifests and templates | P3 | todo |

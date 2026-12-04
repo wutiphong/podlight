@@ -220,6 +220,9 @@ fn ingress_backends(ing: &Value) -> Vec<String> {
     out
 }
 
+/// The terminal UI's key hint in the xray tree; the web UI drops it.
+pub const ROLLBACK_HINT: &str = " (u on a ReplicaSet rolls back)";
+
 /// Kinds `xray` can start from.
 pub fn xrayable(kind: &str) -> bool {
     matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" | "CronJob" | "Service" | "Pod")
@@ -273,8 +276,7 @@ pub async fn xray(kube: &Kube, ns: &str, kind: &str, target: &str) -> Result<Str
                 all.extend(ps);
             }
             if old > 0 {
-                children
-                    .push(Node::leaf(format!("{old} older ReplicaSets scaled to 0 (u on a ReplicaSet rolls back)")));
+                children.push(Node::leaf(format!("{old} older ReplicaSets scaled to 0{ROLLBACK_HINT}")));
             }
             let st = &d["status"];
             let label = format!(

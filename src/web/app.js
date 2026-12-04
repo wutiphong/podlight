@@ -18,6 +18,7 @@ const TOOLS = [
   ['cost', 'Cost'],
   ['history', 'History'],
   ['forwards', 'Port-forwards'],
+  ['helm', 'Helm releases'],
 ];
 const PULSE_HISTORY = 120; // samples kept for the trend lines (10 minutes at 5s)
 const RESTARTABLE = ['Deployment', 'StatefulSet', 'DaemonSet'];
@@ -363,6 +364,8 @@ async function load(quiet) {
       summary.push(...pulsesSummary());
     } else if (v.tool === 'forwards') {
       table = forwardsTable(await api('/api/forwards'));
+    } else if (v.tool === 'helm') {
+      table = await api('/api/helm', { ns: nsParam(), quiet });
     }
     if (!current()) return;
     state.table = table;
@@ -558,6 +561,8 @@ function openRow(r) {
     if (res && name) openDetail({ res: res.name, ns: r.namespace || nsParam(), name });
   } else if (v.tool === 'forwards') {
     forwardDialog(r.forward);
+  } else if (v.tool === 'helm') {
+    openHelm({ ns: r.namespace, name: r.name, revision: Number(cell('REVISION')) });
   } else if (v.tool === 'doctor' || v.tool === 'overview') {
     const res = resourceOfKind(cell('KIND'));
     if (res) openDetail({ res: res.name, ns: r.namespace || '', name: r.name });
@@ -589,7 +594,8 @@ function openDetail(d) {
   const res = resource(d.res);
   if (!res) return;
   stopLogs();
-  state.drawer = { ...d, kind: res.kind, tab: state.drawer && state.drawer.res === d.res ? state.drawer.tab : 'yaml' };
+  const keep = state.drawer && !state.drawer.helm && state.drawer.res === d.res ? state.drawer.tab : 'yaml';
+  state.drawer = { ...d, kind: res.kind, tab: d.tab || keep };
   stopTerm();
   if (state.drawer.tab === 'logs' && !WITH_LOGS.includes(res.kind)) state.drawer.tab = 'yaml';
   if (state.drawer.tab === 'terminal' && (res.kind !== 'Pod' || state.info.readonly)) state.drawer.tab = 'yaml';
@@ -667,7 +673,7 @@ async function scaleDialog(what, act) {
 }
 
 function renderTabs(res) {
-  const tabs = [['yaml', 'YAML'], ['describe', 'Describe'], ['events', 'Events']];
+  const tabs = [['yaml', 'YAML'], ['describe', 'Describe'], ['events', 'Events'], ['relations', 'Relations']];
   if (WITH_LOGS.includes(res.kind)) tabs.push(['logs', 'Logs']);
   if (res.kind === 'Pod' && !state.info.readonly) tabs.push(['terminal', 'Terminal']);
   $('dtabs').replaceChildren(...tabs.map(([t, label]) => el('button', {
@@ -701,6 +707,10 @@ async function showTab() {
       await logsPane(body, d);
     } else if (d.tab === 'terminal') {
       await termPane(body, d);
+    } else if (d.tab === 'relations') {
+      const out = await api('/api/relations', params);
+      if (state.drawer !== d) return;
+      relationsPane(body, out);
     }
   } catch (e) {
     if (state.drawer === d) body.replaceChildren(el('div', { class: 'err', text: e.message }));
@@ -748,6 +758,141 @@ function eventsPane(body, t) {
     el('tbody', {}, ...t.rows.map((r) => el('tr', { class: r.cells.includes('Warning') ? 'warn' : '' },
       ...r.cells.map((v, i) => el('td', { class: t.columns[i].name === 'MESSAGE' ? 'wrap' : '', text: v }))))));
   body.replaceChildren(el('div', { class: 'tablewrap' }, table));
+}
+
+// ---------- relations ----------
+
+// Owner, used-by and xray, each only when the kind has it.
+function relationsPane(body, out) {
+  const d = state.drawer;
+  const parts = [];
+  const open = (kind, name) => {
+    const res = resourceOfKind(kind);
+    if (res) openDetail({ res: res.name, ns: d.ns, name, tab: 'relations' });
+    else toast(`Unknown kind ${kind}`, 'error');
+  };
+  parts.push(el('h4', { text: 'Owner' }));
+  parts.push(out.owner
+    ? el('p', {}, el('a', { href: '#', text: `${out.owner.kind}/${out.owner.name}`, onclick: (e) => { e.preventDefault(); open(out.owner.kind, out.owner.name); } }))
+    : el('p', { class: 'muted', text: `${d.kind} ${d.name} has no owner.` }));
+  if (out.used_by) {
+    parts.push(el('h4', { text: 'Used by' }));
+    const t = out.used_by;
+    if (t.error) parts.push(el('div', { class: 'err', text: t.error }));
+    else if (!t.rows.length) parts.push(el('p', { class: 'muted', text: `No pod in ${d.ns} uses ${d.kind} ${d.name}.` }));
+    else {
+      parts.push(el('div', { class: 'tablewrap' }, el('table', {},
+        el('thead', {}, el('tr', {}, ...t.columns.map((c) => el('th', { text: c.name })))),
+        el('tbody', {}, ...t.rows.map((r) => el('tr', { class: 'click', onclick: () => open('Pod', r.name) },
+          ...r.cells.map((v, i) => el('td', { class: i === 2 ? 'wrap' : '', text: v }))))))));
+    }
+  }
+  if (out.xray) {
+    parts.push(el('h4', { text: 'Xray' }));
+    parts.push(out.xray.error
+      ? el('div', { class: 'err', text: out.xray.error })
+      : el('pre', { class: 'text xray', text: out.xray.text }));
+  }
+  body.replaceChildren(el('div', { class: 'relations' }, ...parts));
+}
+
+// ---------- helm ----------
+
+function openHelm(h) {
+  stopLogs();
+  stopTerm();
+  state.drawer = { helm: true, ns: h.ns, name: h.name, revision: h.revision, latest: h.revision, tab: 'history' };
+  $('drawer').hidden = false;
+  $('dkind').textContent = `Helm release · ${h.ns}`;
+  $('dname').textContent = h.name;
+  renderHelmActions();
+  renderHelmTabs();
+  showHelmTab();
+}
+
+async function helmAction(body, ok) {
+  try {
+    const out = await post('/api/helm/action', body);
+    toast(out.message || ok, 'ok');
+    load(true);
+    return true;
+  } catch (e) {
+    toast(e.message, 'error');
+    return false;
+  }
+}
+
+function helmRollback(d, revision) {
+  confirmAction(`Roll back release ${d.name} in ${d.ns} to revision ${revision}? This runs helm rollback.`, 'Roll back', async () => {
+    if (await helmAction({ verb: 'rollback', ns: d.ns, name: d.name, revision }) && state.drawer === d) showHelmTab();
+  });
+}
+
+function renderHelmActions() {
+  const a = $('dactions');
+  a.replaceChildren();
+  const d = state.drawer;
+  if (state.info.readonly) return;
+  if (d.latest > 1) {
+    a.append(el('button', { class: 'ghost small', text: 'Roll back', onclick: () => helmRollback(d, d.latest - 1) }));
+  }
+  a.append(el('button', { class: 'danger small', text: 'Uninstall', onclick: () =>
+    confirmAction(`Uninstall release ${d.name} from ${d.ns}? This deletes everything it installed.`, 'Uninstall', async () => {
+      if (await helmAction({ verb: 'uninstall', ns: d.ns, name: d.name })) closeDetail();
+    }) }));
+}
+
+function renderHelmTabs() {
+  const d = state.drawer;
+  const tabs = [['history', 'History'], ['values', 'Values'], ['manifest', 'Manifest']];
+  $('dtabs').replaceChildren(...tabs.map(([t, label]) => el('button', {
+    class: d.tab === t ? 'on' : '',
+    text: label,
+    onclick: () => { d.tab = t; renderHelmTabs(); showHelmTab(); },
+  })));
+}
+
+async function showHelmTab() {
+  const d = state.drawer;
+  const body = $('dbody');
+  body.replaceChildren(el('div', { class: 'loading', text: 'Loading…' }));
+  try {
+    if (d.tab === 'history') {
+      const t = await api('/api/helm/history', { ns: d.ns, name: d.name });
+      if (state.drawer !== d) return;
+      helmHistoryPane(body, d, t);
+    } else {
+      const out = await api('/api/helm/text', { ns: d.ns, name: d.name, revision: d.revision, part: d.tab });
+      if (state.drawer !== d) return;
+      textPane(body, out.text);
+      body.prepend(el('div', { class: 'note', text: `Revision ${d.revision}${d.revision === d.latest ? ' (latest)' : ''}. Pick another in History.` }));
+    }
+  } catch (e) {
+    if (state.drawer === d) body.replaceChildren(el('div', { class: 'err', text: e.message }));
+  }
+}
+
+function helmHistoryPane(body, d, t) {
+  const revs = t.rows.map((r) => Number(r.name));
+  if (revs.length) {
+    d.latest = Math.max(...revs);
+    renderHelmActions();
+  }
+  const pick = (rev, tab) => { d.revision = rev; d.tab = tab; renderHelmTabs(); showHelmTab(); };
+  const rows = t.rows.map((r) => {
+    const rev = Number(r.name);
+    const buttons = el('td', { class: 'acts' },
+      el('button', { class: 'ghost small', text: 'Values', onclick: (e) => { e.stopPropagation(); pick(rev, 'values'); } }),
+      el('button', { class: 'ghost small', text: 'Manifest', onclick: (e) => { e.stopPropagation(); pick(rev, 'manifest'); } }));
+    if (!state.info.readonly && rev !== d.latest) {
+      buttons.append(el('button', { class: 'ghost small', text: 'Roll back here', onclick: (e) => { e.stopPropagation(); helmRollback(d, rev); } }));
+    }
+    return el('tr', { class: `click ${rev === d.revision ? 'sel' : ''}`, onclick: () => pick(rev, 'values') },
+      buttons, ...r.cells.map((v, i) => el('td', { class: t.columns[i].name === 'DESCRIPTION' ? 'wrap' : '', text: v })));
+  });
+  body.replaceChildren(el('div', { class: 'tablewrap' }, el('table', { class: 'helmrevs' },
+    el('thead', {}, el('tr', {}, el('th'), ...t.columns.map((c) => el('th', { text: c.name })))),
+    el('tbody', {}, ...rows))));
 }
 
 // ---------- logs ----------
@@ -1119,7 +1264,11 @@ async function explain() {
   const v = state.view;
   const d = state.drawer;
   let params;
-  if (d && d.tab === 'terminal') {
+  if (d && d.helm) {
+    params = d.tab === 'history'
+      ? { what: 'helm', view: 'history', ns: d.ns, name: d.name }
+      : { what: 'helm', view: 'text', ns: d.ns, name: d.name, revision: d.revision, part: d.tab };
+  } else if (d && d.tab === 'terminal') {
     const o = d.termOpts || {};
     params = { what: 'term', ns: d.ns, name: d.name, mode: o.mode || 'shell', container: o.container, image: o.image };
   } else if (d && d.tab !== 'events') {
@@ -1156,7 +1305,7 @@ function help() {
     ['r', 'refresh'],
     ['w', 'wide: every column the API server offers'],
     ['ctrl-k', 'how this view gets its data: the kubectl command'],
-    ['g then o / p / d / s / e / f', 'go to overview / pods / deployments / services / events / port-forwards'],
+    ['g then o / p / d / s / e / f / h', 'go to overview / pods / deployments / services / events / port-forwards / helm'],
     ['?', 'this help'],
   ];
   const body = el('div', { class: 'help' },
@@ -1171,6 +1320,8 @@ function help() {
       el('dt', { text: 'Actions' }), el('dd', { text: 'restart, scale and delete in the panel (hidden in read-only mode)' }),
       el('dt', { text: 'Terminal' }), el('dd', { text: 'a pod\'s Terminal tab: shell, attach, or an ephemeral debug container (not in read-only mode)' }),
       el('dt', { text: 'Port-forwards' }), el('dd', { text: 'Port-forward on a pod or service; the Port-forwards page opens, benchmarks and stops them' }),
+      el('dt', { text: 'Relations' }), el('dd', { text: 'an object\'s Relations tab: its owner, the pods that use a config, secret, claim or service account, and the xray tree of a workload' }),
+      el('dt', { text: 'Helm releases' }), el('dd', { text: 'releases read from helm\'s storage Secrets: history, values, manifest; rollback and uninstall run helm (not in read-only mode)' }),
       el('dt', { text: 'Events' }), el('dd', { text: 'newest first; Warnings shows warnings only' }),
       el('dt', { text: 'Doctor' }), el('dd', { text: 'health scan with a grade; click a finding to open its object' }),
       el('dt', { text: 'Cost' }), el('dd', { text: 'monthly estimate per workload or namespace' }),
@@ -1251,6 +1402,7 @@ function bindUI() {
       else if (e.key === 'e') navigate({ type: 'tool', tool: 'events' });
       else if (e.key === 'o') navigate({ type: 'tool', tool: 'overview' });
       else if (e.key === 'f') navigate({ type: 'tool', tool: 'forwards' });
+      else if (e.key === 'h') navigate({ type: 'tool', tool: 'helm' });
       return;
     }
     switch (e.key) {

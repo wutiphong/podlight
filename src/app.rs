@@ -1293,13 +1293,7 @@ impl App {
     fn open_helm_text(&mut self, ns: String, name: String, revision: i64, manifest: bool) {
         let what = if manifest { "Manifest" } else { "Values" };
         let id = self.open_text(format!("{what} {ns}/{name} (revision {revision})"), TextKind::Yaml);
-        let sub = if manifest { "manifest" } else { "values --all" };
-        let c = self.cmds();
-        let how = vec![
-            note("Decoded from the release's Secret (helm's own storage):"),
-            c.helm(&format!("get {sub} {} -n {} --revision {revision}", explain::q(&name), explain::q(&ns))),
-            c.kubectl(&format!("get secret sh.helm.release.v1.{name}.v{revision} -n {} -o yaml", explain::q(&ns))),
-        ];
+        let how = explain::helm_text(&self.cmds(), &ns, &name, revision, manifest);
         self.set_how(id, how);
         let k = self.kube.clone();
         self.spawn(async move {
@@ -2228,15 +2222,8 @@ impl App {
                     }
                     Source::Doctor { namespace } => explain::scans(&c, namespace.as_deref(), "The doctor report"),
                     Source::Cost { namespace, .. } => explain::scans(&c, namespace.as_deref(), "Cost"),
-                    Source::Helm { namespace } => vec![
-                        note("Releases are read from helm's storage Secrets; no helm binary is needed:"),
-                        c.helm(&format!("list{}", explain::ns_flag(true, namespace.as_deref()))),
-                        c.kubectl(&format!("get secrets -l owner=helm{}", explain::ns_flag(true, namespace.as_deref()))),
-                    ],
-                    Source::HelmHistory { ns, name } => vec![
-                        c.helm(&format!("history {} -n {}", explain::q(name), explain::q(ns))),
-                        c.kubectl(&format!("get secrets -n {} -l owner=helm,name={}", explain::q(ns), explain::q(name))),
-                    ],
+                    Source::Helm { namespace } => explain::helm_list(&c, namespace.as_deref()),
+                    Source::HelmHistory { ns, name } => explain::helm_history(&c, ns, name),
                     Source::Events(q) => explain::events(&c, q),
                     Source::Rbac(q) => explain::rbac(&c, q),
                     Source::Dir(path) => {
