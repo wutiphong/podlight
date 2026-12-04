@@ -1,0 +1,212 @@
+//! The config file in the page: its aliases, hotkeys, skin colours and custom
+//! columns apply to the page as they do to the terminal UI, its plugins run
+//! from an object's panel, and the Config page shows and edits the file.
+//!
+//! The file is read again whenever the page asks for it, so edits made
+//! elsewhere show up on reload. Saving and running a plugin marked
+//! `dangerous` are refused in read-only mode: a saved plugin could change
+//! the cluster.
+
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+
+use axum::{Json, extract::State, http::StatusCode};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{ApiError, ApiResult, S, act::writable, bad};
+use crate::{
+    config::{self, Config},
+    explain::{Item, note, q},
+    history,
+    k8s::{Resource, TableData},
+};
+
+/// How long a plugin may run from the page.
+const PLUGIN_TIMEOUT: Duration = Duration::from_secs(60);
+/// How much of a plugin's output the page gets.
+const MAX_OUTPUT: usize = 1 << 20;
+
+/// The config as last read, and the error if it did not parse.
+pub struct Settings {
+    state: std::sync::Mutex<(Arc<Config>, Option<String>)>,
+}
+
+impl Settings {
+    pub fn new() -> Self {
+        let s = Settings { state: std::sync::Mutex::new((Arc::default(), None)) };
+        s.reload();
+        s
+    }
+
+    fn path() -> Option<PathBuf> {
+        config::path()
+    }
+
+    /// Read the file again; a broken file keeps the empty config and reports why.
+    pub fn reload(&self) -> (Arc<Config>, Option<String>) {
+        let next = match Config::read(Self::path().as_deref()) {
+            Ok(c) => (Arc::new(c), None),
+            Err(e) => (Arc::default(), Some(format!("{e:#}"))),
+        };
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
+        next
+    }
+
+    pub fn config(&self) -> Arc<Config> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0.clone()
+    }
+
+    /// The config's custom columns for this resource's list.
+    pub fn apply_columns(&self, res: &Resource, data: &mut TableData) {
+        self.config().apply_columns(res, data);
+    }
+}
+
+fn describe(cfg: &Config, error: Option<String>) -> Value {
+    let path = Settings::path();
+    let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+    let plugins: Vec<Value> = cfg
+        .plugins
+        .iter()
+        .map(|p| {
+            json!({
+                "name": p.name, "key": p.key, "scopes": p.scopes, "command": p.command, "args": p.args,
+                "confirm": p.confirm, "background": p.background, "dangerous": p.dangerous,
+            })
+        })
+        .collect();
+    let skin: serde_json::Map<String, Value> = cfg.skin_css().into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+    json!({
+        "path": path.map(|p| p.display().to_string()),
+        "exists": text.is_some(),
+        "text": text.unwrap_or_default(),
+        "error": error,
+        "aliases": cfg.aliases,
+        "hotkeys": cfg.hotkeys,
+        "plugins": plugins,
+        "columns": cfg.columns,
+        "skin": skin,
+    })
+}
+
+/// GET /api/config: read the file again and describe it.
+pub async fn get(State(srv): S) -> ApiResult {
+    let (cfg, error) = srv.settings.reload();
+    Ok(Json(describe(&cfg, error)))
+}
+
+#[derive(Deserialize)]
+pub struct SaveBody {
+    text: String,
+}
+
+/// PUT /api/config: check the new text, then write it.
+pub async fn save(State(srv): S, Json(b): Json<SaveBody>) -> ApiResult {
+    writable(srv.readonly)?;
+    Config::parse(&b.text).map_err(|e| bad(format!("not saved: {e:#}")))?;
+    let path = Settings::path().ok_or_else(|| bad("no config path: set PODLIGHT_CONFIG or HOME"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| bad(format!("{}: {e}", dir.display())))?;
+    }
+    std::fs::write(&path, &b.text).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+    let (cfg, error) = srv.settings.reload();
+    Ok(Json(describe(&cfg, error)))
+}
+
+#[derive(Deserialize)]
+pub struct PluginBody {
+    name: String,
+    /// `$NAME`, `$NAMESPACE`, the row's columns...; `CONTEXT` is always the server's.
+    #[serde(default)]
+    vars: HashMap<String, String>,
+}
+
+fn plugin_command(cfg: &Config, b: &PluginBody, context: &str) -> Result<(config::Plugin, Vec<String>), ApiError> {
+    let p = cfg.plugins.iter().find(|p| p.name == b.name).ok_or_else(|| bad(format!("no plugin {:?}", b.name)))?;
+    let mut vars: Vec<(&str, &str)> =
+        b.vars.iter().filter(|(k, _)| k.as_str() != "CONTEXT").map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    vars.push(("CONTEXT", context));
+    // Every documented variable is filled, if only with "", so `$NAMESPACE` is never read as `$NAME`.
+    for k in ["NAME", "NAMESPACE", "KIND", "RESOURCE", "POD", "CONTAINER"] {
+        if !b.vars.contains_key(k) {
+            vars.push((k, ""));
+        }
+    }
+    Ok((p.clone(), p.command_line(&vars)))
+}
+
+pub fn explain(cfg: &Config, name: &str, vars: HashMap<String, String>, context: &str) -> Vec<Item> {
+    match plugin_command(cfg, &PluginBody { name: name.into(), vars }, context) {
+        Ok((p, cmd)) => vec![
+            note(format!("Plugin {:?} from the config file runs on this machine:", p.name)),
+            Item::Cmd(cmd.iter().map(|w| q(w)).collect::<Vec<_>>().join(" ")),
+        ],
+        Err(e) => vec![note(e.1)],
+    }
+}
+
+/// POST /api/plugin: run a config plugin without a terminal and return its output.
+pub async fn run(State(srv): S, Json(b): Json<PluginBody>) -> ApiResult {
+    let context = srv.conn.read().await.kube.context.clone();
+    let (p, cmd) = plugin_command(&srv.settings.config(), &b, &context)?;
+    if p.dangerous {
+        writable(srv.readonly)?;
+    }
+    let child = tokio::process::Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let line = cmd.iter().map(|w| q(w)).collect::<Vec<_>>().join(" ");
+    let out = match tokio::time::timeout(PLUGIN_TIMEOUT, child).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(ApiError(StatusCode::BAD_GATEWAY, format!("{}: {e}", cmd[0]))),
+        Err(_) => {
+            history::add(&context, history::Kind::Command, "plugin", &p.name, &line, "timed out");
+            return Err(ApiError(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!(
+                    "{} ran longer than {}s; plugins that need a terminal run in the terminal UI",
+                    p.name,
+                    PLUGIN_TIMEOUT.as_secs()
+                ),
+            ));
+        }
+    };
+    let result = if out.status.success() { "ok".to_string() } else { out.status.to_string() };
+    history::add(&context, history::Kind::Command, "plugin", &p.name, &line, &result);
+    let text = |b: &[u8]| String::from_utf8_lossy(&b[..b.len().min(MAX_OUTPUT)]).to_string();
+    Ok(Json(json!({
+        "ok": out.status.success(),
+        "status": out.status.code(),
+        "stdout": text(&out.stdout),
+        "stderr": text(&out.stderr),
+        "command": line,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fills_plugin_vars_but_not_context() {
+        let cfg = Config::parse(
+            "plugins:\n  - name: echo\n    key: ctrl-e\n    scopes: [pods]\n    command: echo\n    args: [$NAMESPACE/$NAME, $CONTEXT]\n",
+        )
+        .unwrap();
+        let vars = HashMap::from([
+            ("NAME".to_string(), "web-1".to_string()),
+            ("NAMESPACE".to_string(), "default".to_string()),
+            ("CONTEXT".to_string(), "evil".to_string()),
+        ]);
+        let (_, cmd) = plugin_command(&cfg, &PluginBody { name: "echo".into(), vars }, "kind-test").ok().unwrap();
+        assert_eq!(cmd, ["echo", "default/web-1", "kind-test"]);
+        let (_, cmd) =
+            plugin_command(&cfg, &PluginBody { name: "echo".into(), vars: HashMap::new() }, "x").ok().unwrap();
+        assert_eq!(cmd, ["echo", "/", "x"], "missing variables are empty");
+        assert!(plugin_command(&cfg, &PluginBody { name: "nope".into(), vars: HashMap::new() }, "x").is_err());
+    }
+}

@@ -373,3 +373,17 @@ tr.click { cursor: pointer; }
 .sev.warn { color: var(--warn); font-weight: 600; }
 dialog .wide { min-width: min(820px, 90vw); max-height: 60vh; overflow: auto; }
 input.path { width: 260px; }
+
+/* config file: skin colours over the page's, and the Config page */
+kbd { color: var(--skin-key, var(--muted)); }
+thead th { color: var(--skin-label, var(--muted)); }
+tbody tr.sel { box-shadow: inset 3px 0 var(--skin-mark, var(--accent)); }
+.cards.config { width: 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 12px; overflow: auto; max-height: calc(100vh - 130px); padding-bottom: 16px; }
+.cards.config .card { min-width: 0; }
+.cards.config .card:last-child { grid-column: 1 / -1; }
+.cards.config h4 { margin: 2px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.cards.config .tablewrap { padding: 0; }
+.cards.config textarea.editor { min-height: 320px; width: 100%; }
+.swatch { display: inline-flex; align-items: center; gap: 6px; margin-right: 14px; font-family: var(--mono); font-size: 12px; }
+.swatch i { width: 14px; height: 14px; border-radius: 3px; border: 1px solid var(--line); display: inline-block; }
+pre.output { font: 12px/1.5 var(--mono); background: var(--code); color: var(--code-text); padding: 8px 10px; border-radius: 6px; max-height: 50vh; overflow: auto; white-space: pre-wrap; }

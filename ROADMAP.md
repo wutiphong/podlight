@@ -65,6 +65,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Web | Web UI, phase 4: edit YAML in the page, rollout undo, set image, resources, cordon/uncordon/drain, CronJob trigger/suspend/resume, force finalize, ServiceAccount kubeconfig, decoded secrets, file download/upload; confirms show the kubectl command | More…, Edit, Decoded, Files tabs | `644671a` |
 | Web | Web UI, phase 5: live CPU/MEM columns on pods and nodes, Metrics tab charts with requests/limits, cluster charts, Prometheus history charts | Metrics, History tabs, Cluster metrics | `e0e3fdb` |
 | Web | Web UI, phase 6: RBAC rules, subjects, policies and who-can; image vulnerability scans; local manifests (browse, diff, apply) and templates | Rules/Subjects/Policies, Vulns tabs, Who can, Manifests | `6f4bcb6` |
+| Web | Web UI, phase 7: the config file in the page: aliases, hotkeys, plugins, skin colours, custom columns, and a Config page that edits it | Find a resource, Plugins…, Config | `TBD` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -75,11 +76,7 @@ Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15�
 
 ### Web UI: the rest of the terminal UI
 
-Phases 1–6 are done (see the table above): items 30–37 moved there. Each later phase brings a group of terminal UI features to the page, with its `explain` entry and the read-only check.
-
-| # | Feature | Priority | Status |
-|---|---|---|---|
-| 38 | Config file in the page: aliases, plugins, skin colours, custom columns | P3 | todo |
+Done: phases 1–7 (items 30–38) are in the table above, and the page now covers the terminal UI's features.
 
 ### Release: public repo and Homebrew
 

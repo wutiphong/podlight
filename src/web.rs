@@ -23,6 +23,7 @@ mod live;
 mod local;
 mod relate;
 mod scan;
+mod settings;
 mod term;
 
 use std::{collections::HashMap, convert::Infallible, io::Read as _, sync::Arc};
@@ -115,6 +116,8 @@ struct Srv {
     shutdown: watch::Sender<bool>,
     forwards: forward::Forwards,
     live: live::Live,
+    /// The config file: aliases, hotkeys, plugins, skin and columns.
+    settings: settings::Settings,
 }
 
 type S = State<Arc<Srv>>;
@@ -144,6 +147,7 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
         shutdown: watch::channel(false).0,
         forwards: forward::Forwards::default(),
         live: live::Live::default(),
+        settings: settings::Settings::new(),
     });
     tokio::spawn(live::poll(srv.clone(), srv.shutdown.subscribe()));
     let app = router(srv.clone());
@@ -202,6 +206,8 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/metrics", get(live::chart))
         .route("/api/prom", get(live::prom_charts))
         .route("/api/rbac", get(access::table))
+        .route("/api/config", get(settings::get).put(settings::save))
+        .route("/api/plugin", post(settings::run))
         .route("/api/vulns", get(scan::scan))
         .route("/api/local/dir", get(local::dir))
         .route("/api/local/file", get(local::file))
@@ -364,6 +370,7 @@ fn resource_json(r: &Resource) -> Value {
         "version": r.version,
         "namespaced": r.namespaced,
         "short": r.short_names,
+        "singular": r.singular,
         "verbs": r.verbs,
     })
 }
@@ -528,6 +535,7 @@ async fn list(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let q = t.list_query(&c.resources)?;
     let mut table = c.kube.list_table(&q).await?;
     srv.live.add_columns(&c.kube, &q.resource.kind, q.namespace.as_deref(), &mut table).await;
+    srv.settings.apply_columns(&q.resource, &mut table);
     if !t.quiet.unwrap_or(false) {
         let cols: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
         let items = explain::list(&explain::Cmds { context: &c.kube.context }, &q, &cols);
@@ -775,6 +783,21 @@ async fn explain_view(
                 scan::explain(&crate::containers::images(&obj, &res.kind)),
             )
         }
+        "plugin" => {
+            let name = raw.get("name").cloned().unwrap_or_default();
+            let vars = raw.iter().filter_map(|(k, v)| Some((k.strip_prefix("var.")?.to_string(), v.clone()))).collect();
+            (format!("plugin {name}"), settings::explain(&srv.settings.config(), &name, vars, &c.kube.context))
+        }
+        "config" => (
+            "config file".into(),
+            vec![
+                explain::note("The page reads the same config file as the terminal UI:"),
+                explain::Item::Cmd(format!(
+                    "${{EDITOR:-vi}} {}",
+                    crate::config::path().map(|p| explain::q(&p.display().to_string())).unwrap_or_default()
+                )),
+            ],
+        ),
         "local" => (
             "local manifests".into(),
             local::explain(

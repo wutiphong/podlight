@@ -95,15 +95,20 @@ pub fn path() -> Option<PathBuf> {
 impl Config {
     /// Load the config file; a missing file is an empty config. Sets the skin.
     pub fn load(path: Option<PathBuf>) -> Result<Self> {
+        let cfg = Self::read(path.as_deref())?;
+        let _ = SKIN.set(cfg.skin()?);
+        Ok(cfg)
+    }
+
+    /// Read and check the config file without setting the skin; a missing file is an empty config.
+    pub fn read(path: Option<&std::path::Path>) -> Result<Self> {
         let Some(path) = path else { return Ok(Self::default()) };
-        let text = match std::fs::read_to_string(&path) {
+        let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        let cfg = Self::parse(&text).with_context(|| format!("in {}", path.display()))?;
-        let _ = SKIN.set(cfg.skin()?);
-        Ok(cfg)
+        Self::parse(&text).with_context(|| format!("in {}", path.display()))
     }
 
     pub fn parse(text: &str) -> Result<Self> {
@@ -119,6 +124,15 @@ impl Config {
         }
         cfg.skin()?;
         Ok(cfg)
+    }
+
+    /// The colors the config sets, as CSS colors for the web UI (unset ones are left out).
+    pub fn skin_css(&self) -> Vec<(&'static str, String)> {
+        let s = &self.skin;
+        [("accent", &s.accent), ("key", &s.key), ("label", &s.label), ("mark", &s.mark)]
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, css_color(Color::from_str(v.as_deref()?).ok()?))))
+            .collect()
     }
 
     fn skin(&self) -> Result<Skin> {
@@ -202,6 +216,64 @@ impl Plugin {
         };
         std::iter::once(self.command.clone()).chain(self.args.iter().map(|a| fill(a))).collect()
     }
+}
+
+/// A terminal color as CSS: the xterm palette for named and indexed colors.
+pub fn css_color(c: Color) -> String {
+    const BASE: [(u8, u8, u8); 16] = [
+        (0, 0, 0),
+        (205, 0, 0),
+        (0, 205, 0),
+        (205, 205, 0),
+        (0, 0, 238),
+        (205, 0, 205),
+        (0, 205, 205),
+        (229, 229, 229),
+        (127, 127, 127),
+        (255, 0, 0),
+        (0, 255, 0),
+        (255, 255, 0),
+        (92, 92, 255),
+        (255, 0, 255),
+        (0, 255, 255),
+        (255, 255, 255),
+    ];
+    let index = |i: u8| -> (u8, u8, u8) {
+        match i {
+            0..=15 => BASE[i as usize],
+            16..=231 => {
+                let i = i - 16;
+                let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+                (level(i / 36), level(i / 6 % 6), level(i % 6))
+            }
+            _ => {
+                let g = 8 + (i - 232) * 10;
+                (g, g, g)
+            }
+        }
+    };
+    let (r, g, b) = match c {
+        Color::Rgb(r, g, b) => (r, g, b),
+        Color::Indexed(i) => index(i),
+        Color::Black => index(0),
+        Color::Red => index(1),
+        Color::Green => index(2),
+        Color::Yellow => index(3),
+        Color::Blue => index(4),
+        Color::Magenta => index(5),
+        Color::Cyan => index(6),
+        Color::Gray => index(7),
+        Color::DarkGray => index(8),
+        Color::LightRed => index(9),
+        Color::LightGreen => index(10),
+        Color::LightYellow => index(11),
+        Color::LightBlue => index(12),
+        Color::LightMagenta => index(13),
+        Color::LightCyan => index(14),
+        Color::White => index(15),
+        Color::Reset => return "inherit".into(),
+    };
+    format!("#{r:02x}{g:02x}{b:02x}")
 }
 
 /// `ctrl-x`, `alt-x`, `f5`, or a single character (`1`, `D`).

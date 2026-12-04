@@ -22,6 +22,7 @@ const TOOLS = [
   ['metrics', 'Cluster metrics'],
   ['whocan', 'Who can'],
   ['local', 'Manifests'],
+  ['config', 'Config'],
 ];
 const RBAC_TABS = { Role: 'Rules', ClusterRole: 'Rules', RoleBinding: 'Subjects', ClusterRoleBinding: 'Subjects', ServiceAccount: 'Policies' };
 const PROM_KINDS = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Job', 'Namespace', 'Node'];
@@ -87,9 +88,9 @@ async function api(path, params = {}) {
   return body;
 }
 
-async function post(path, body) {
+async function post(path, body, method = 'POST') {
   const r = await fetch(path, {
-    method: 'POST',
+    method,
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -196,7 +197,7 @@ async function boot() {
   const fromHash = parseHash();
   state.ns = fromHash.ns || state.info.namespace || 'all';
   renderHeader();
-  await Promise.all([loadResources(), loadNamespaces()]);
+  await Promise.all([loadResources(), loadNamespaces(), loadConfig()]);
   bindUI();
   navigate(fromHash.view || { type: 'tool', tool: 'overview' }, false);
 }
@@ -386,6 +387,10 @@ async function load(quiet) {
       table = forwardsTable(await api('/api/forwards'));
     } else if (v.tool === 'helm') {
       table = await api('/api/helm', { ns: nsParam(), quiet });
+    } else if (v.tool === 'config') {
+      table = null;
+      await loadConfig();
+      summary.push(configPage());
     } else if (v.tool === 'whocan') {
       const x = state.extra;
       if (!x.verb || !x.resource) {
@@ -689,6 +694,8 @@ function renderActions(res) {
   if (res.kind === 'Pod' || res.kind === 'Service') {
     a.append(el('button', { class: 'ghost small', text: 'Port-forward', onclick: () => startForwardDialog(d) }));
   }
+  const plugins = pluginsFor(res).filter((p) => !(p.dangerous && state.info.readonly));
+  if (plugins.length) a.append(el('button', { class: 'ghost small', text: 'Plugins…', onclick: () => pluginsDialog(res, d) }));
   if (state.info.readonly) return;
   const what = `${res.kind} ${d.ns ? `${d.ns}/` : ''}${d.name}`;
   if (RESTARTABLE.includes(res.kind)) {
@@ -1376,6 +1383,209 @@ async function newFromTemplate() {
   ]);
 }
 
+// ---------- config file: aliases, hotkeys, plugins, skin, columns ----------
+
+state.config = { aliases: {}, hotkeys: {}, plugins: [], columns: {}, skin: {} };
+
+async function loadConfig() {
+  try {
+    state.config = await api('/api/config');
+  } catch (e) {
+    state.config = { aliases: {}, hotkeys: {}, plugins: [], columns: {}, skin: {}, error: e.message };
+  }
+  applySkin(state.config.skin || {});
+}
+
+// The skin's colors over the page's: accent, key hints, column labels, the selected row.
+function applySkin(skin) {
+  const root = document.documentElement.style;
+  for (const k of ['accent', 'key', 'label', 'mark']) root.removeProperty(`--skin-${k}`);
+  root.removeProperty('--accent');
+  root.removeProperty('--accent-soft');
+  if (skin.accent) {
+    root.setProperty('--accent', skin.accent);
+    root.setProperty('--accent-soft', `color-mix(in srgb, ${skin.accent} 18%, var(--panel))`);
+  }
+  for (const k of ['key', 'label', 'mark']) if (skin[k]) root.setProperty(`--skin-${k}`, skin[k]);
+}
+
+const NS_ALL = ['all', '-A', '*'];
+
+// A command as typed after `:` in the terminal: an alias, a tool, or a resource with a namespace.
+function runCommand(input) {
+  const first = input.trim().split(/\s+/)[0];
+  const target = state.config.aliases[first];
+  const line = target ? `${target}${input.trim().slice(first.length)}` : input.trim();
+  const [cmd, arg, ...rest] = line.split(/\s+/);
+  const setNs = (ns) => {
+    if (!ns) return;
+    state.ns = NS_ALL.includes(ns) ? 'all' : ns;
+    $('ns').value = state.ns;
+  };
+  const tools = {
+    overview: 'overview', home: 'overview', o: 'overview', pulses: 'pulses', pulse: 'pulses',
+    events: 'events', event: 'events', ev: 'events', warnings: 'events', warn: 'events',
+    doctor: 'doctor', dr: 'doctor', cost: 'cost', costs: 'cost', history: 'history', hist: 'history', audit: 'history',
+    pf: 'forwards', forwards: 'forwards', 'port-forwards': 'forwards', helm: 'helm', releases: 'helm', hr: 'helm',
+    top: 'metrics', 'who-can': 'whocan', whocan: 'whocan', can: 'whocan', dir: 'local', config: 'config',
+  };
+  if (tools[cmd]) {
+    const tool = tools[cmd];
+    state.extra = {};
+    if (tool === 'events' && cmd.startsWith('warn')) state.extra.warnings = 'true';
+    if (tool === 'whocan') {
+      state.extra.verb = arg || '';
+      state.extra.resource = rest[0] || '';
+      setNs(rest[1]);
+    } else if (tool === 'local') {
+      if (arg) state.extra.dir = arg;
+    } else setNs(arg);
+    navigate({ type: 'tool', tool });
+    return true;
+  }
+  const lc = cmd.toLowerCase();
+  const res = state.resources.find((r) => r.name === lc || r.plural === lc || r.singular === lc
+    || r.kind.toLowerCase() === lc || r.short.includes(lc));
+  if (!res) {
+    toast(`Unknown command or resource ${cmd}`, 'error');
+    return false;
+  }
+  setNs(arg);
+  navigate({ type: 'res', res: res.name });
+  return true;
+}
+
+// `ctrl-x`, `alt-x`, `f5` or one character, against a key event.
+function keyMatches(spec, e) {
+  const lower = spec.toLowerCase();
+  let ctrl = false; let alt = false; let rest = spec;
+  if (lower.startsWith('ctrl-')) { ctrl = true; rest = spec.slice(5); } else if (lower.startsWith('alt-')) { alt = true; rest = spec.slice(4); }
+  if (ctrl !== e.ctrlKey || alt !== e.altKey || e.metaKey) return false;
+  if (/^f\d{1,2}$/i.test(rest)) return e.key.toLowerCase() === rest.toLowerCase();
+  if ([...rest].length !== 1) return false;
+  // ctrl and alt keys ignore case, as the terminal reports them.
+  return ctrl || alt ? e.key.toLowerCase() === rest.toLowerCase() : e.key === rest;
+}
+
+function configKey(e) {
+  const c = state.config;
+  const row = state.view && state.view.type === 'res' ? selectedRow() : null;
+  if (row) {
+    const res = resource(state.view.res);
+    const p = pluginsFor(res).find((x) => keyMatches(x.key, e));
+    if (p) {
+      runPlugin(p, res, { ns: row.namespace || '', name: row.name }, row);
+      return true;
+    }
+  }
+  const hot = Object.entries(c.hotkeys || {}).find(([k]) => keyMatches(k, e));
+  if (hot) {
+    runCommand(hot[1]);
+    return true;
+  }
+  return false;
+}
+
+function pluginsFor(res) {
+  if (!res) return [];
+  const names = [res.name, res.plural, res.singular, res.kind.toLowerCase(), ...res.short].filter(Boolean);
+  return (state.config.plugins || []).filter((p) => p.scopes.some((s) => s === 'all' || names.includes(s.toLowerCase())));
+}
+
+// The variables a plugin's args use: the row's columns, then the object's names.
+function pluginVars(res, obj, row) {
+  const vars = {};
+  const t = state.table;
+  if (row && t) t.columns.forEach((c, i) => { vars[c.name.replace(/[ -]/g, '_')] = row.cells[i] ?? ''; });
+  Object.assign(vars, {
+    NAME: obj.name, NAMESPACE: obj.ns || (state.ns !== 'all' ? state.ns : ''), KIND: res.kind, RESOURCE: res.plural,
+    POD: obj.name, CONTAINER: '',
+  });
+  return vars;
+}
+
+async function runPlugin(p, res, obj, row) {
+  if (p.dangerous && state.info.readonly) { toast(`${p.name} changes the cluster: refused in read-only mode`, 'error'); return; }
+  const vars = pluginVars(res, obj, row);
+  const go = async () => {
+    toast(`Running ${p.name}…`);
+    try {
+      const out = await post('/api/plugin', { name: p.name, vars });
+      const text = [out.stdout, out.stderr].filter((x) => x && x.trim()).join('\n') || '(no output)';
+      if (p.background && out.ok) {
+        toast(`${p.name}: ${text.split('\n').find((l) => l.trim()) || 'done'}`, 'ok');
+      } else {
+        const pre = el('pre', { class: 'output', text });
+        modal(`${p.name} ${out.ok ? '' : `(exit ${out.status})`}`, el('div', { class: 'wide' }, el('code', { class: 'cmdline', text: out.command }), pre));
+      }
+    } catch (e) {
+      toast(`${p.name}: ${e.message}`, 'error');
+    }
+  };
+  if (!p.confirm && !p.dangerous) return go();
+  let how = [];
+  try {
+    const ex = await api('/api/explain', { what: 'plugin', name: p.name, ...Object.fromEntries(Object.entries(vars).map(([k, v]) => [`var.${k}`, v])) });
+    how = ex.items.filter((i) => i.cmd).map((i) => el('code', { class: 'cmdline', text: i.cmd }));
+  } catch { /* only a hint */ }
+  modal(`Run ${p.name}?`, el('div', {}, ...how), [{ label: 'Cancel' }, { label: 'Run', class: p.dangerous ? 'danger' : '', primary: true, run: go }]);
+}
+
+function pluginsDialog(res, d) {
+  const row = selectedRow();
+  const same = row && row.name === d.name && (row.namespace || '') === (d.ns || '') ? row : null;
+  const list = pluginsFor(res).filter((p) => !(p.dangerous && state.info.readonly));
+  modal(`Plugins: ${res.kind} ${d.name}`, el('div', { class: 'more' }, ...list.map((p) => el('div', { class: 'moreitem' },
+    el('button', { class: p.dangerous ? 'danger small' : 'ghost small', text: p.name, onclick: () => { $('modal').close(); runPlugin(p, res, d, same); } }),
+    el('span', { class: 'muted' }, el('kbd', { text: p.key }), ` ${[p.command, ...p.args].join(' ')}`))),
+  el('p', { class: 'muted', text: 'Plugins run on this machine without a terminal; ones that need one belong in the terminal UI.' })));
+}
+
+// The Config page: what the file sets, and the file to edit.
+function configPage() {
+  const c = state.config;
+  const kv = (title, obj, keyLabel, valLabel) => {
+    const rows = Object.entries(obj || {}).sort(([a], [b]) => a.localeCompare(b));
+    return el('div', { class: 'card wide' }, el('h4', { text: title }), rows.length
+      ? simpleTable({ columns: [{ name: keyLabel }, { name: valLabel }], rows: rows.map(([k, v]) => ({ cells: [k, Array.isArray(v) ? v.join(', ') : v] })) }, null)
+      : el('p', { class: 'muted', text: 'none' }));
+  };
+  const plugins = el('div', { class: 'card wide' }, el('h4', { text: 'Plugins' }), (c.plugins || []).length
+    ? simpleTable({ columns: ['NAME', 'KEY', 'SCOPES', 'COMMAND', 'FLAGS'].map((name) => ({ name })),
+      rows: c.plugins.map((p) => ({ cells: [p.name, p.key, p.scopes.join(', '), [p.command, ...p.args].join(' '),
+        ['confirm', 'background', 'dangerous'].filter((f) => p[f]).join(', ')] })) }, null)
+    : el('p', { class: 'muted', text: 'none' }));
+  const skin = el('div', { class: 'card wide' }, el('h4', { text: 'Skin' }), Object.keys(c.skin || {}).length
+    ? el('p', {}, ...Object.entries(c.skin).map(([k, v]) => el('span', { class: 'swatch' }, el('i', { style: `background:${v}` }), `${k} ${v}`)))
+    : el('p', { class: 'muted', text: 'the page\'s own colors' }));
+  const area = el('textarea', { class: 'editor', spellcheck: 'false' });
+  area.value = c.text || '';
+  const save = el('button', { class: 'small', text: 'Save', onclick: async () => {
+    try {
+      state.config = await post('/api/config', { text: area.value }, 'PUT');
+      applySkin(state.config.skin || {});
+      toast('Saved the config file', 'ok');
+      load(false);
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  } });
+  const editor = el('div', { class: 'card wide' },
+    el('h4', { text: c.path ? `${c.path}${c.exists ? '' : ' (not created yet)'}` : 'No config path' }),
+    el('p', { class: 'muted', text: state.info.readonly
+      ? 'Read-only mode: the file can be read here, not saved.'
+      : 'Checked before saving (the same check as the terminal UI). The terminal UI reads it when it starts.' }),
+    area, state.info.readonly ? '' : el('div', { class: 'tools' }, save));
+  return el('div', { class: 'cards config' },
+    c.error ? el('div', { class: 'err', text: `The config file has an error, so none of it applies: ${c.error}` }) : '',
+    kv('Aliases (type them in Find a resource)', c.aliases, 'ALIAS', 'COMMAND'),
+    kv('Hotkeys', c.hotkeys, 'KEY', 'COMMAND'),
+    plugins,
+    kv('Columns', c.columns, 'RESOURCE', 'COLUMNS'),
+    skin,
+    editor);
+}
+
 // ---------- relations ----------
 
 // Owner, used-by and xray, each only when the kind has it.
@@ -1909,6 +2119,7 @@ async function explain() {
     params = { what: v.tool, ns: nsParam(), warnings: state.extra.warnings };
     if (v.tool === 'whocan') params = { what: 'rbac', view: 'who-can', verb: state.extra.verb, resource: state.extra.resource, ns: nsParam() };
     if (v.tool === 'local') params = { what: 'local', verb: 'apply', path: state.extra.dir };
+    if (v.tool === 'config') params = { what: 'config' };
   }
   try {
     const out = await api('/api/explain', params);
@@ -1952,6 +2163,7 @@ function help() {
       el('dt', { text: 'Port-forwards' }), el('dd', { text: 'Port-forward on a pod or service; the Port-forwards page opens, benchmarks and stops them' }),
       el('dt', { text: 'Relations' }), el('dd', { text: 'an object\'s Relations tab: its owner, the pods that use a config, secret, claim or service account, and the xray tree of a workload' }),
       el('dt', { text: 'Helm releases' }), el('dd', { text: 'releases read from helm\'s storage Secrets: history, values, manifest; rollback and uninstall run helm (not in read-only mode)' }),
+      el('dt', { text: 'Config' }), el('dd', { text: 'the config file: aliases (type one in Find a resource, Enter), hotkeys, plugins (Plugins… in the panel, or their key on a row), skin colours and columns; the Config page shows and edits it' }),
       el('dt', { text: 'RBAC' }), el('dd', { text: 'a role\'s Rules, a binding\'s Subjects, a ServiceAccount\'s Policies; Who can lists the subjects allowed a verb on a resource' }),
       el('dt', { text: 'Vulns' }), el('dd', { text: 'scan a workload\'s images with trivy or grype on this machine' }),
       el('dt', { text: 'Manifests' }), el('dd', { text: 'browse .yaml/.json files on this machine, diff or apply them with kubectl, or start from a template' }),
@@ -1971,8 +2183,12 @@ function bindUI() {
   $('resFilter').addEventListener('input', renderSide);
   $('resFilter').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
+      const text = $('resFilter').value.trim();
       const first = document.querySelector('.side li');
-      if (first) first.click();
+      // An alias or a command with arguments runs as in the terminal's `:`; else the first match.
+      if (text && (state.config.aliases[text.split(/\s+/)[0]] || /\s/.test(text) || !first)) {
+        if (runCommand(text)) { $('resFilter').value = ''; renderSide(); }
+      } else if (first) first.click();
     }
   });
   $('filter').addEventListener('input', renderTable);
@@ -2029,7 +2245,10 @@ function bindUI() {
       else if ($('filter').value) { $('filter').value = ''; renderTable(); }
       return;
     }
-    if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (typing) return;
+    // Hotkeys and plugin keys from the config come before the built-in keys, as in the terminal.
+    if (!goPrefix && configKey(e)) { e.preventDefault(); return; }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (goPrefix) {
       goPrefix = false;
       const to = { p: 'pods', d: 'deployments.apps', s: 'services', n: 'nodes' }[e.key];
