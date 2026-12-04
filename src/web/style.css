@@ -364,3 +364,12 @@ svg.chart .ref.request { stroke: var(--warn); }
 svg.chart .reflab { font-size: 10px; text-anchor: end; fill: var(--muted); }
 svg.chart .reflab.limit { fill: var(--bad); }
 svg.chart .reflab.request { fill: var(--warn); }
+
+/* rbac, vulns, manifests */
+input.short { width: 170px; }
+tr.click { cursor: pointer; }
+.sev { display: inline-block; margin-right: 10px; font-size: 12px; color: var(--muted); }
+.sev.bad { color: var(--bad); font-weight: 600; }
+.sev.warn { color: var(--warn); font-weight: 600; }
+dialog .wide { min-width: min(820px, 90vw); max-height: 60vh; overflow: auto; }
+input.path { width: 260px; }

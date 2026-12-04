@@ -167,6 +167,9 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - **Port-forward** on a pod or service takes `LOCAL:REMOTE` pairs (`:REMOTE` picks a free local port; empty uses the `podlight.io/port-forwards` annotation, else the first port). The Port-forwards page lists them with their errors, opens them, runs the HTTP benchmark, and stops them. They work in `--readonly`, as in the terminal UI.
   - Pod and node tables get live **CPU/MEM** columns from metrics-server (nodes also %CPU/%MEM), sortable. A pod or node's **Metrics** tab charts its last 15 minutes against its requests and limits (or the node's allocatable), and **Cluster metrics** charts the whole cluster. The web UI keeps this history itself while it runs, polling nodes every 5 seconds and pods only for the namespaces the page is showing.
   - The **History** tab charts CPU, memory and network from Prometheus for a pod, workload, namespace or node over 30m to 7d, as `H` does in the terminal (found through the service proxy, or `PODLIGHT_PROMETHEUS_URL`); `ctrl-k` shows the PromQL.
+  - **RBAC**: a Role's or ClusterRole's **Rules** tab, a binding's **Subjects** (click the role for its rules, a subject for its policies), and a ServiceAccount's **Policies**, everything it is granted binding by binding. **Who can** lists the subjects allowed a verb on a resource in the namespace, as `:who-can`.
+  - A workload's **Vulns** tab scans its images with trivy or grype on this machine (`PODLIGHT_SCANNER` picks one), worst first, as `V`.
+  - **Manifests** browses the `.yaml`/`.yml`/`.json` files of a directory on this machine (only manifest files are read), shows their objects, and diffs or applies them with kubectl, as `:dir`. **New from template…** opens a starter manifest to edit in the page, diff and apply, as `:new`; nothing is written to disk.
   - Every object's **Relations** tab shows its owner (click to walk up the chain), the pods that use a ConfigMap, Secret, PersistentVolumeClaim or ServiceAccount, and the xray tree of a workload, service or pod.
   - **Helm releases**, read from helm's storage Secrets (no helm binary needed): each release's revision history, and any revision's values and rendered manifest. Roll back (to the previous revision, or to any revision in the history) and uninstall run `helm`, are confirmed first, and are refused in `--readonly`.
   - Events, doctor (grade, score, findings that open their object), cost (per workload or namespace) and history.
@@ -175,7 +178,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Security:
   - It listens on 127.0.0.1 only, and every request needs the random token in the URL podlight prints. The page trades the token for an HttpOnly, SameSite=Strict cookie.
   - Other host names are refused (against DNS rebinding), and changes must come from the page's own origin.
-  - `--readonly` refuses changes here too (actions, edits, Helm rollback and uninstall, terminals and file copies), and the page hides their buttons and tabs.
+  - `--readonly` refuses changes here too (actions, edits, Helm rollback and uninstall, applying manifests, terminals and file copies), and the page hides their buttons and tabs.
 - Reads from the page go to the history tagged `web:`. Writes are recorded like any other.
 - The web UI keeps its own connection: switching context on the page does not switch the terminal UI.
 - Stopping it (`:web stop`, or ctrl-c for `podlight web`) also ends its log streams, terminals and port-forwards.

@@ -14,12 +14,15 @@
 //! Stopping the server (`:web stop`) also ends its log streams, terminals
 //! and port-forwards.
 
+mod access;
 mod act;
 mod files;
 mod forward;
 mod helm;
 mod live;
+mod local;
 mod relate;
+mod scan;
 mod term;
 
 use std::{collections::HashMap, convert::Infallible, io::Read as _, sync::Arc};
@@ -198,6 +201,12 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/relations", get(relate::relations))
         .route("/api/metrics", get(live::chart))
         .route("/api/prom", get(live::prom_charts))
+        .route("/api/rbac", get(access::table))
+        .route("/api/vulns", get(scan::scan))
+        .route("/api/local/dir", get(local::dir))
+        .route("/api/local/file", get(local::file))
+        .route("/api/local/template", get(local::template))
+        .route("/api/local/run", post(local::run))
         .layer(middleware::from_fn_with_state(srv.clone(), guard))
         .with_state(srv)
 }
@@ -752,6 +761,28 @@ async fn explain_view(
                 live::explain_prom(&res.kind, ns.as_deref().unwrap_or_default(), name),
             )
         }
+        "rbac" => {
+            let rq: access::RbacQuery =
+                serde_json::from_value(json!(raw)).map_err(|e| bad(format!("bad RBAC query: {e}")))?;
+            access::explain(&cmds, &rq)?
+        }
+        "vulns" => {
+            let res = t.resource(&c.resources)?;
+            let name = t.name()?;
+            let obj = c.kube.get_json(&res, ns.as_deref().filter(|_| res.namespaced), name).await?;
+            (
+                format!("vulnerabilities of {} {name}", res.kind),
+                scan::explain(&crate::containers::images(&obj, &res.kind)),
+            )
+        }
+        "local" => (
+            "local manifests".into(),
+            local::explain(
+                &cmds,
+                raw.get("verb").map(String::as_str).unwrap_or("apply"),
+                raw.get("path").map(String::as_str),
+            ),
+        ),
         "helm" => helm::explain(&cmds, raw.get("view").map(String::as_str).unwrap_or("list"), &hq)?,
         "relations" => {
             let res = t.resource(&c.resources)?;

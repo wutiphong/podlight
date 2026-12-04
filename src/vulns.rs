@@ -54,7 +54,7 @@ pub struct Vuln {
 
 const SEVERITIES: [&str; 5] = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"];
 
-fn rank(sev: &str) -> usize {
+pub fn rank(sev: &str) -> usize {
     SEVERITIES.iter().position(|s| *s == sev).unwrap_or(SEVERITIES.len() - 1)
 }
 

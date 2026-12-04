@@ -20,7 +20,10 @@ const TOOLS = [
   ['forwards', 'Port-forwards'],
   ['helm', 'Helm releases'],
   ['metrics', 'Cluster metrics'],
+  ['whocan', 'Who can'],
+  ['local', 'Manifests'],
 ];
+const RBAC_TABS = { Role: 'Rules', ClusterRole: 'Rules', RoleBinding: 'Subjects', ClusterRoleBinding: 'Subjects', ServiceAccount: 'Policies' };
 const PROM_KINDS = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Job', 'Namespace', 'Node'];
 const PROM_RANGES = ['30m', '1h', '6h', '1d', '7d'];
 const PULSE_HISTORY = 120; // samples kept for the trend lines (10 minutes at 5s)
@@ -383,6 +386,21 @@ async function load(quiet) {
       table = forwardsTable(await api('/api/forwards'));
     } else if (v.tool === 'helm') {
       table = await api('/api/helm', { ns: nsParam(), quiet });
+    } else if (v.tool === 'whocan') {
+      const x = state.extra;
+      if (!x.verb || !x.resource) {
+        table = null;
+        summary.push(el('div', { class: 'note', text: 'Give a verb and a resource (pods, deployments.apps, pods/log, secrets…), then Check.' }));
+      } else {
+        const out = await api('/api/rbac', { view: 'who-can', verb: x.verb, resource: x.resource, ns: nsParam() });
+        table = out.table;
+        summary.push(el('div', { class: 'note', text: `${out.title}: subjects granted it by a Role or ClusterRole binding. Click one for everything it may do.` }));
+      }
+    } else if (v.tool === 'local') {
+      const out = await api('/api/local/dir', { path: state.extra.dir });
+      state.extra.dir = out.path;
+      table = out.table;
+      summary.push(el('div', { class: 'note', text: `${out.path} — manifests on this machine; click a file to view, diff or apply it.` }));
     } else if (v.tool === 'metrics') {
       const out = await api('/api/metrics', { kind: 'cluster', quiet });
       table = null;
@@ -451,6 +469,20 @@ function renderExtra() {
   const seg = (options, current, set) => el('span', { class: 'seg' }, ...options.map(([val, label]) =>
     el('button', { class: (current ?? '') === val ? 'on' : '', text: label, onclick: () => { set(val); renderExtra(); load(false); } })));
   if (v.type !== 'tool') return;
+  if (v.tool === 'whocan') {
+    const verb = el('input', { type: 'text', placeholder: 'verb, e.g. delete', value: state.extra.verb || '', class: 'short' });
+    const resource = el('input', { type: 'text', placeholder: 'resource, e.g. pods', value: state.extra.resource || '', class: 'short' });
+    const go = () => { state.extra.verb = verb.value.trim(); state.extra.resource = resource.value.trim(); load(false); };
+    for (const i of [verb, resource]) i.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+    x.append(verb, resource, el('button', { class: 'small', text: 'Check', onclick: go }));
+    return;
+  }
+  if (v.tool === 'local') {
+    const path = el('input', { type: 'text', placeholder: 'directory', value: state.extra.dir || '', class: 'path' });
+    path.addEventListener('keydown', (e) => { if (e.key === 'Enter') { state.extra.dir = path.value.trim(); load(false); } });
+    x.append(path, el('button', { class: 'small', text: 'New from template…', onclick: newFromTemplate }));
+    return;
+  }
   if (v.tool === 'events') {
     x.append(seg([['', 'All'], ['true', 'Warnings']], state.extra.warnings, (val) => { state.extra.warnings = val; }));
   } else if (v.tool === 'history') {
@@ -589,6 +621,10 @@ function openRow(r) {
     if (res && name) openDetail({ res: res.name, ns: r.namespace || nsParam(), name });
   } else if (v.tool === 'forwards') {
     forwardDialog(r.forward);
+  } else if (v.tool === 'whocan') {
+    openSubject(cell('KIND'), r.name, r.namespace);
+  } else if (v.tool === 'local') {
+    if (cell('OBJECTS') === 'dir') { state.extra.dir = r.name; load(false); } else openLocal({ path: r.name });
   } else if (v.tool === 'helm') {
     openHelm({ ns: r.namespace, name: r.name, revision: Number(cell('REVISION')) });
   } else if (v.tool === 'doctor' || v.tool === 'overview') {
@@ -628,7 +664,8 @@ function openDetail(d) {
   if (state.drawer.tab === 'logs' && !WITH_LOGS.includes(res.kind)) state.drawer.tab = 'yaml';
   const tabOk = { terminal: res.kind === 'Pod' && !state.info.readonly, files: res.kind === 'Pod' && !state.info.readonly,
     decoded: res.kind === 'Secret', edit: res.verbs.includes('update') && !state.info.readonly,
-    metrics: res.kind === 'Pod' || res.kind === 'Node', prom: PROM_KINDS.includes(res.kind) };
+    metrics: res.kind === 'Pod' || res.kind === 'Node', prom: PROM_KINDS.includes(res.kind),
+    rbac: !!RBAC_TABS[res.kind], vulns: EDITABLE.includes(res.kind) };
   if (state.drawer.tab in tabOk && !tabOk[state.drawer.tab]) state.drawer.tab = 'yaml';
   $('drawer').hidden = false;
   $('dkind').textContent = `${res.kind}${d.ns ? ` · ${d.ns}` : ''}`;
@@ -835,6 +872,8 @@ function renderTabs(res) {
   if (res.kind === 'Pod' && !state.info.readonly) tabs.push(['terminal', 'Terminal']);
   if (res.kind === 'Pod' && !state.info.readonly) tabs.push(['files', 'Files']);
   if (res.kind === 'Secret') tabs.push(['decoded', 'Decoded']);
+  if (RBAC_TABS[res.kind]) tabs.push(['rbac', RBAC_TABS[res.kind]]);
+  if (EDITABLE.includes(res.kind)) tabs.push(['vulns', 'Vulns']);
   if (res.kind === 'Pod' || res.kind === 'Node') tabs.push(['metrics', 'Metrics']);
   if (PROM_KINDS.includes(res.kind)) tabs.push(['prom', 'History']);
   if (res.verbs.includes('update') && !state.info.readonly) tabs.push(['edit', 'Edit']);
@@ -875,6 +914,10 @@ async function showTab() {
       textPane(body, out.text);
     } else if (d.tab === 'edit') {
       await editPane(body, d);
+    } else if (d.tab === 'rbac') {
+      await rbacPane(body, d);
+    } else if (d.tab === 'vulns') {
+      vulnsPane(body, d);
     } else if (d.tab === 'metrics') {
       await metricsPane(body, d);
     } else if (d.tab === 'prom') {
@@ -1145,6 +1188,192 @@ async function promPane(body, d) {
     el('div', { class: 'tools' }, seg, el('span', { class: 'muted', text: `${out.endpoint}, step ${out.step}s` })),
     el('div', { class: 'charts' }, ...charts, el('p', { class: 'muted', text: 'ctrl-k shows the PromQL behind each chart.' })),
   );
+}
+
+// ---------- rbac ----------
+
+function rbacParams(d) {
+  const view = { Role: 'rules', ClusterRole: 'rules', RoleBinding: 'binding', ClusterRoleBinding: 'binding', ServiceAccount: 'policies' }[d.kind];
+  return { view, kind: d.kind, ns: d.ns, name: d.name };
+}
+
+function simpleTable(t, onRow) {
+  return el('div', { class: 'tablewrap' }, el('table', {},
+    el('thead', {}, el('tr', {}, ...t.columns.map((c) => el('th', { text: c.name })))),
+    el('tbody', {}, ...t.rows.map((r) => el('tr', { class: onRow ? 'click' : '', onclick: onRow ? () => onRow(r) : null },
+      ...r.cells.map((v) => el('td', { text: v })))))));
+}
+
+// A role's rules, a binding's role and subjects, a ServiceAccount's policies.
+async function rbacPane(body, d) {
+  const out = await api('/api/rbac', rbacParams(d));
+  if (state.drawer !== d) return;
+  const t = out.table;
+  const col = (r, name) => r.cells[t.columns.findIndex((c) => c.name === name)];
+  const onRow = {
+    binding: (r) => (r.cells[0] === 'role' ? openRole(col(r, 'KIND'), r.name, r.namespace) : openSubject(col(r, 'KIND'), r.name, r.namespace)),
+    policies: (r) => { const [kind, name] = (col(r, 'ROLE') || '').split('/'); openRole(kind, name, r.namespace); },
+    rules: null,
+  }[rbacParams(d).view];
+  const hint = { binding: 'Click the role for its rules, a subject for everything it may do.', policies: 'Each row is a role bound to this ServiceAccount; click it for its rules.', rules: '' }[rbacParams(d).view];
+  body.replaceChildren(el('div', { class: 'relations' },
+    t.rows.length ? simpleTable(t, onRow) : el('p', { class: 'muted', text: 'Nothing.' }),
+    hint ? el('p', { class: 'muted', text: hint }) : ''));
+}
+
+function openRole(kind, name, ns) {
+  const res = resourceOfKind(kind);
+  if (res) openDetail({ res: res.name, ns: kind === 'Role' ? ns || '' : '', name, tab: 'rbac' });
+}
+
+// A subject: a ServiceAccount opens in the panel; users and groups have no object, so a dialog.
+async function openSubject(kind, name, ns) {
+  if (kind === 'ServiceAccount') {
+    const res = resourceOfKind('ServiceAccount');
+    if (res) openDetail({ res: res.name, ns: ns || '', name, tab: 'rbac' });
+    return;
+  }
+  try {
+    const out = await api('/api/rbac', { view: 'policies', kind, name });
+    modal(`What ${kind} ${name} may do`, el('div', { class: 'wide' }, simpleTable(out.table, null)));
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+// ---------- vulnerabilities ----------
+
+const SEVERITY_CLASS = { CRITICAL: 'bad', HIGH: 'bad', MEDIUM: 'warn', LOW: '', UNKNOWN: '' };
+
+function vulnsPane(body, d) {
+  const start = async () => {
+    body.replaceChildren(el('div', { class: 'loading', text: 'Scanning (the scanner may pull each image and its database first; this can take minutes)…' }));
+    try {
+      const out = await api('/api/vulns', { res: d.res, ns: d.ns, name: d.name });
+      if (state.drawer !== d || d.tab !== 'vulns') return;
+      body.replaceChildren(el('div', { class: 'relations' }, el('p', { class: 'muted', text: `Scanned with ${out.scanner}.` }),
+        ...out.images.flatMap((i) => imageVulns(i))));
+    } catch (e) {
+      if (state.drawer === d) body.replaceChildren(el('div', { class: 'err', text: e.message }));
+    }
+  };
+  body.replaceChildren(el('div', { class: 'relations' },
+    el('p', { class: 'muted', text: 'Scans the images of this object with trivy or grype on this machine (PODLIGHT_SCANNER picks one).' }),
+    el('button', { class: 'small', text: 'Scan images', onclick: start })));
+}
+
+function imageVulns(i) {
+  const head = el('h4', { text: i.image });
+  if (i.error) return [head, el('div', { class: 'err', text: i.error })];
+  const counts = {};
+  for (const v of i.vulns) counts[v.severity] = (counts[v.severity] || 0) + 1;
+  const summary = el('p', {}, ...['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN'].map((sv) =>
+    el('span', { class: `sev ${counts[sv] ? SEVERITY_CLASS[sv] : ''}`, text: `${sv} ${counts[sv] || 0}` })));
+  if (!i.vulns.length) return [head, summary];
+  const table = el('div', { class: 'tablewrap' }, el('table', {},
+    el('thead', {}, el('tr', {}, ...['SEVERITY', 'ID', 'PACKAGE', 'INSTALLED', 'FIXED', 'TITLE'].map((c) => el('th', { text: c })))),
+    el('tbody', {}, ...i.vulns.map((v) => el('tr', { class: SEVERITY_CLASS[v.severity] === 'bad' ? 'bad' : '' },
+      el('td', { text: v.severity }), el('td', { text: v.id }), el('td', { text: v.package }), el('td', { text: v.installed }),
+      el('td', { text: v.fixed || '-' }), el('td', { class: 'wrap', text: v.title }))))));
+  return [head, summary, table];
+}
+
+// ---------- local manifests ----------
+
+// A manifest file ({path}) or a template being written ({text, kind}).
+function openLocal(m) {
+  stopLogs();
+  stopTerm();
+  state.drawer = { local: true, path: m.path, text: m.text, tab: m.path ? 'yaml' : 'edit' };
+  $('drawer').hidden = false;
+  $('dkind').textContent = m.path ? 'Local manifest' : `New ${m.kind}`;
+  $('dname').textContent = m.path ? m.path.split('/').pop() : 'from template';
+  renderLocal();
+}
+
+function renderLocal() {
+  const d = state.drawer;
+  const tabs = d.path ? [['yaml', 'YAML'], ['diff', 'Diff']] : [['edit', 'Edit'], ['diff', 'Diff']];
+  $('dtabs').replaceChildren(...tabs.map(([t, label]) => el('button', {
+    class: d.tab === t ? 'on' : '', text: label, onclick: () => { d.tab = t; renderLocal(); } })));
+  const a = $('dactions');
+  a.replaceChildren();
+  if (!state.info.readonly) a.append(el('button', { class: 'danger small', text: 'Apply', onclick: () => localApply(d) }));
+  showLocalTab(d);
+}
+
+function localBody(d) {
+  return d.path ? { path: d.path } : { text: d.text };
+}
+
+async function showLocalTab(d) {
+  const body = $('dbody');
+  body.replaceChildren(el('div', { class: 'loading', text: d.tab === 'diff' ? 'kubectl diff…' : 'Loading…' }));
+  try {
+    if (d.tab === 'yaml') {
+      const out = await api('/api/local/file', { path: d.path });
+      if (state.drawer !== d) return;
+      textPane(body, out.text);
+      body.prepend(el('div', { class: 'note', text: `${out.path}: ${out.objects.join(', ') || 'no objects'}` }));
+    } else if (d.tab === 'edit') {
+      const area = el('textarea', { class: 'editor', spellcheck: 'false' });
+      area.value = d.text;
+      area.addEventListener('input', () => { d.text = area.value; });
+      body.replaceChildren(el('div', { class: 'tools' }, el('span', { class: 'muted', text: 'Edit, then Diff to compare with the cluster, or Apply. Nothing is saved to disk.' })), area);
+    } else {
+      const out = await post('/api/local/run', { verb: 'diff', ...localBody(d) });
+      if (state.drawer !== d) return;
+      textPane(body, out.output);
+    }
+  } catch (e) {
+    if (state.drawer === d) body.replaceChildren(el('div', { class: 'err', text: e.message }));
+  }
+}
+
+async function localApply(d) {
+  let how = [];
+  try {
+    const out = await api('/api/explain', { what: 'local', verb: 'apply', path: d.path });
+    how = out.items.filter((i) => i.cmd).map((i) => el('code', { class: 'cmdline', text: i.cmd }));
+  } catch { /* only a hint */ }
+  const what = d.path || 'this manifest';
+  modal('Apply', el('div', {}, el('p', { text: `Apply ${what} to ${state.info.context}?` }), ...how), [
+    { label: 'Cancel' },
+    {
+      label: 'Apply',
+      class: 'danger',
+      run: async () => {
+        try {
+          const out = await post('/api/local/run', { verb: 'apply', ...localBody(d) });
+          toast(out.output.trim().split('\n').join('; ') || 'Applied', 'ok');
+        } catch (e) {
+          toast(e.message, 'error');
+        }
+      },
+    },
+  ]);
+}
+
+async function newFromTemplate() {
+  let kinds = [];
+  try { kinds = (await api('/api/local/template')).kinds; } catch (e) { toast(e.message, 'error'); return; }
+  const sel = el('select', {}, ...kinds.map((k) => el('option', { value: k, text: k })));
+  modal('New from template', el('p', {}, 'Kind: ', sel), [
+    { label: 'Cancel' },
+    {
+      label: 'Open',
+      primary: true,
+      run: async () => {
+        try {
+          const ns = nsParam() || state.info.default_namespace || 'default';
+          const out = await api('/api/local/template', { kind: sel.value, ns });
+          openLocal({ text: out.text, kind: sel.value });
+        } catch (e) {
+          toast(e.message, 'error');
+        }
+      },
+    },
+  ]);
 }
 
 // ---------- relations ----------
@@ -1654,7 +1883,11 @@ async function explain() {
   const v = state.view;
   const d = state.drawer;
   let params;
-  if (d && d.helm) {
+  if (d && d.local) {
+    params = { what: 'local', verb: d.tab === 'diff' ? 'diff' : 'apply', path: d.path };
+  } else if (d && d.tab === 'rbac') {
+    params = { what: 'rbac', ...rbacParams(d) };
+  } else if (d && d.helm) {
     params = d.tab === 'history'
       ? { what: 'helm', view: 'history', ns: d.ns, name: d.name }
       : { what: 'helm', view: 'text', ns: d.ns, name: d.name, revision: d.revision, part: d.tab };
@@ -1674,6 +1907,8 @@ async function explain() {
     if (r && r.namespace) params.ns = r.namespace;
   } else {
     params = { what: v.tool, ns: nsParam(), warnings: state.extra.warnings };
+    if (v.tool === 'whocan') params = { what: 'rbac', view: 'who-can', verb: state.extra.verb, resource: state.extra.resource, ns: nsParam() };
+    if (v.tool === 'local') params = { what: 'local', verb: 'apply', path: state.extra.dir };
   }
   try {
     const out = await api('/api/explain', params);
@@ -1717,6 +1952,9 @@ function help() {
       el('dt', { text: 'Port-forwards' }), el('dd', { text: 'Port-forward on a pod or service; the Port-forwards page opens, benchmarks and stops them' }),
       el('dt', { text: 'Relations' }), el('dd', { text: 'an object\'s Relations tab: its owner, the pods that use a config, secret, claim or service account, and the xray tree of a workload' }),
       el('dt', { text: 'Helm releases' }), el('dd', { text: 'releases read from helm\'s storage Secrets: history, values, manifest; rollback and uninstall run helm (not in read-only mode)' }),
+      el('dt', { text: 'RBAC' }), el('dd', { text: 'a role\'s Rules, a binding\'s Subjects, a ServiceAccount\'s Policies; Who can lists the subjects allowed a verb on a resource' }),
+      el('dt', { text: 'Vulns' }), el('dd', { text: 'scan a workload\'s images with trivy or grype on this machine' }),
+      el('dt', { text: 'Manifests' }), el('dd', { text: 'browse .yaml/.json files on this machine, diff or apply them with kubectl, or start from a template' }),
       el('dt', { text: 'Metrics' }), el('dd', { text: 'live CPU/MEM columns on pods and nodes; a pod or node\'s Metrics tab charts the last 15 minutes with requests, limits or allocatable; Cluster metrics charts the whole cluster' }),
       el('dt', { text: 'History' }), el('dd', { text: 'Prometheus charts (CPU, memory, network) of a pod, workload, namespace or node over 30m to 7d' }),
       el('dt', { text: 'Events' }), el('dd', { text: 'newest first; Warnings shows warnings only' }),
