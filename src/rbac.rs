@@ -4,7 +4,7 @@
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 
-use crate::k8s::{Column, Kube, Row, TableData};
+use crate::k8s::{Column, Kube, Row, TableData, url_escape};
 
 const RBAC: &str = "/apis/rbac.authorization.k8s.io/v1";
 
@@ -66,7 +66,8 @@ async fn items(kube: &Kube, path: &str) -> Result<Vec<Value>> {
 }
 
 fn role_path(kind: &str, ns: Option<&str>, name: &str) -> String {
-    match (kind, ns) {
+    let (ns, name) = (ns.map(url_escape), url_escape(name));
+    match (kind, ns.as_deref()) {
         ("Role", Some(ns)) => format!("{RBAC}/namespaces/{ns}/roles/{name}"),
         _ => format!("{RBAC}/clusterroles/{name}"),
     }
@@ -76,6 +77,7 @@ pub async fn run(kube: &Kube, q: &Query) -> Result<TableData> {
     match q {
         Query::Rules { kind, ns, name } => Ok(rules_table(&get(kube, &role_path(kind, ns.as_deref(), name)).await?)),
         Query::Binding { kind, ns, name } => {
+            let (ns, name) = (ns.as_deref().map(url_escape), url_escape(name));
             let path = match (kind.as_str(), ns) {
                 ("RoleBinding", Some(ns)) => format!("{RBAC}/namespaces/{ns}/rolebindings/{name}"),
                 _ => format!("{RBAC}/clusterrolebindings/{name}"),

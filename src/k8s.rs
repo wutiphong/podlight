@@ -61,13 +61,16 @@ impl Resource {
             format!("/apis/{}/{}", self.group, self.version)
         };
         match ns {
-            Some(ns) if self.namespaced => format!("{prefix}/namespaces/{ns}/{}", self.plural),
+            Some(ns) if self.namespaced => format!("{prefix}/namespaces/{}/{}", url_escape(ns), self.plural),
             _ => format!("{prefix}/{}", self.plural),
         }
     }
 
+    /// The object's API path. The name is escaped: RBAC objects may be named
+    /// with `?` or `#`, which would otherwise end the path, so a request for
+    /// `ns-admin?` would reach `ns-admin`.
     pub fn object_path(&self, ns: Option<&str>, name: &str) -> String {
-        format!("{}/{}", self.base_path(ns), name)
+        format!("{}/{}", self.base_path(ns), url_escape(name))
     }
 
     /// Name as kubectl understands it, e.g. `deployments.apps`.
@@ -1274,6 +1277,24 @@ pub fn container_rows(pod: &Value) -> TableData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escapes_names_in_paths() {
+        let roles = Resource::new("roles", "Role", "rbac.authorization.k8s.io", "v1", true, &[]);
+        // `?` would start the query string, so the API server would see `ns-admin`.
+        assert_eq!(
+            roles.object_path(Some("team"), "ns-admin?"),
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/team/roles/ns-admin%3F"
+        );
+        assert_eq!(
+            roles.object_path(Some("team"), "a#b"),
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/team/roles/a%23b"
+        );
+        assert_eq!(
+            roles.object_path(Some("team"), "web-1.x"),
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/team/roles/web-1.x"
+        );
+    }
 
     #[test]
     fn parses_port_pairs() {
