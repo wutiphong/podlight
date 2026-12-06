@@ -18,6 +18,7 @@ mod prom;
 mod pulses;
 mod rbac;
 mod relations;
+mod theme;
 mod ui;
 mod vulns;
 mod web;

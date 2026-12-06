@@ -225,6 +225,7 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/rbac", get(access::table))
         .route("/api/config", get(settings::get).put(settings::save))
         .route("/api/config/mcp", put(settings::save_mcp))
+        .route("/api/config/theme", put(settings::save_theme))
         .route("/api/plugin", post(settings::run))
         .route("/api/vulns", get(scan::scan))
         .route("/api/local/dir", get(local::dir))

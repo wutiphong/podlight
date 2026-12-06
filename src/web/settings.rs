@@ -19,6 +19,7 @@ use crate::{
     explain::{Item, note, q},
     history,
     k8s::{Resource, TableData},
+    theme,
 };
 
 /// How long a plugin may run from the page.
@@ -75,7 +76,26 @@ fn describe(cfg: &Config, error: Option<String>) -> Value {
             })
         })
         .collect();
-    let skin: serde_json::Map<String, Value> = cfg.skin_css().into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+    // The skin's own colors, for the card that lists them.
+    let skin: serde_json::Map<String, Value> =
+        [("accent", &cfg.skin.accent), ("key", &cfg.skin.key), ("label", &cfg.skin.label), ("mark", &cfg.skin.mark)]
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let c = <ratatui::style::Color as std::str::FromStr>::from_str(v.as_deref()?).ok()?;
+                Some((k.to_string(), config::css_color(c).into()))
+            })
+            .collect();
+    // Every theme as CSS variables with this config's skin over it, so the
+    // page can preview one without asking again.
+    let css = |t: &theme::Theme| -> Value {
+        let p = cfg.palette_of(t).unwrap_or(t.palette);
+        theme::css(t.kind, &p).into_iter().map(|(k, v)| (k.to_string(), Value::from(v))).collect()
+    };
+    let current = cfg.palette().map(|(t, _)| t.name).unwrap_or("terminal");
+    let themes: Vec<Value> = theme::THEMES
+        .iter()
+        .map(|t| json!({ "name": t.name, "kind": t.kind.label(), "about": t.about, "css": css(t) }))
+        .collect();
     json!({
         "path": path.map(|p| p.display().to_string()),
         "exists": text.is_some(),
@@ -86,6 +106,8 @@ fn describe(cfg: &Config, error: Option<String>) -> Value {
         "plugins": plugins,
         "columns": cfg.columns,
         "skin": skin,
+        "theme": current,
+        "themes": themes,
         "mcp": {
             "readonly": cfg.mcp.readonly,
             "port": cfg.mcp.port,
@@ -122,6 +144,23 @@ pub async fn save(State(srv): S, Json(b): Json<SaveBody>) -> ApiResult {
         std::fs::create_dir_all(dir).map_err(|e| bad(format!("{}: {e}", dir.display())))?;
     }
     std::fs::write(&path, &b.text).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+    let (cfg, error) = srv.settings.reload();
+    Ok(Json(describe(&cfg, error)))
+}
+
+#[derive(Deserialize)]
+pub struct ThemeBody {
+    name: String,
+}
+
+/// PUT /api/config/theme: set the file's `theme:` line only. Allowed in
+/// read-only mode: it changes colors, not the cluster, and nothing else in
+/// the file.
+pub async fn save_theme(State(srv): S, Json(b): Json<ThemeBody>) -> ApiResult {
+    let t =
+        theme::find(&b.name).ok_or_else(|| bad(format!("unknown theme {:?} (one of: {})", b.name, theme::names())))?;
+    let path = Settings::path().ok_or_else(|| bad("no config path: set PODLIGHT_CONFIG or HOME"))?;
+    config::save_theme(&path, t.name).map_err(|e| bad(format!("{e:#}")))?;
     let (cfg, error) = srv.settings.reload();
     Ok(Json(describe(&cfg, error)))
 }

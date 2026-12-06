@@ -1,8 +1,8 @@
-//! The user's config file: command aliases, hotkeys, plugins, a skin and
-//! custom columns. Read from `$PODLIGHT_CONFIG`, else
+//! The user's config file: command aliases, hotkeys, plugins, a theme and
+//! skin, and custom columns. Read from `$PODLIGHT_CONFIG`, else
 //! `$XDG_CONFIG_HOME/podlight/config.yaml`, else `~/.config/podlight/config.yaml`.
 
-use std::{collections::HashMap, path::PathBuf, str::FromStr, sync::OnceLock};
+use std::{collections::HashMap, path::PathBuf, str::FromStr};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -19,6 +19,9 @@ pub struct Config {
     /// `key: command`, e.g. `ctrl-n: nodes` or `"1": pods`.
     pub hotkeys: HashMap<String, String>,
     pub plugins: Vec<Plugin>,
+    /// A built-in color theme by name ([`crate::theme::THEMES`]); default `terminal`.
+    pub theme: Option<String>,
+    /// Single colors over the theme's.
     pub skin: SkinConfig,
     /// `resource: [COLUMN, ...]`: the columns to show, in order.
     pub columns: HashMap<String, Vec<String>>,
@@ -76,28 +79,6 @@ pub struct SkinConfig {
     pub mark: Option<String>,
 }
 
-/// The colors the UI uses.
-#[derive(Clone, Copy, Debug)]
-pub struct Skin {
-    pub accent: Color,
-    pub key: Color,
-    pub label: Color,
-    pub mark: Color,
-}
-
-impl Default for Skin {
-    fn default() -> Self {
-        Skin { accent: Color::Cyan, key: Color::Magenta, label: Color::Yellow, mark: Color::LightMagenta }
-    }
-}
-
-static SKIN: OnceLock<Skin> = OnceLock::new();
-
-/// The active skin (the default until a config sets one).
-pub fn skin() -> Skin {
-    SKIN.get().copied().unwrap_or_default()
-}
-
 pub fn path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("PODLIGHT_CONFIG") {
         return Some(p.into());
@@ -109,10 +90,11 @@ pub fn path() -> Option<PathBuf> {
 }
 
 impl Config {
-    /// Load the config file; a missing file is an empty config. Sets the skin.
+    /// Load the config file; a missing file is an empty config. Sets the theme.
     pub fn load(path: Option<PathBuf>) -> Result<Self> {
         let cfg = Self::read(path.as_deref())?;
-        let _ = SKIN.set(cfg.skin()?);
+        let (theme, palette) = cfg.palette()?;
+        crate::theme::set(theme.name, palette);
         Ok(cfg)
     }
 
@@ -138,35 +120,38 @@ impl Config {
             }
             parse_key(&p.key).with_context(|| format!("key of plugin {:?}", p.name))?;
         }
-        cfg.skin()?;
+        cfg.palette()?;
         crate::mcp::tools::check_patterns(&cfg.mcp.tools).map_err(|e| anyhow!("mcp.tools: {e}"))?;
         crate::mcp::tools::check_patterns(&cfg.mcp.disable).map_err(|e| anyhow!("mcp.disable: {e}"))?;
         Ok(cfg)
     }
 
-    /// The colors the config sets, as CSS colors for the web UI (unset ones are left out).
-    pub fn skin_css(&self) -> Vec<(&'static str, String)> {
-        let s = &self.skin;
-        [("accent", &s.accent), ("key", &s.key), ("label", &s.label), ("mark", &s.mark)]
-            .into_iter()
-            .filter_map(|(k, v)| Some((k, css_color(Color::from_str(v.as_deref()?).ok()?))))
-            .collect()
+    /// The configured theme and its palette with the skin's colors over it.
+    pub fn palette(&self) -> Result<(&'static crate::theme::Theme, crate::theme::Palette)> {
+        let name = self.theme.as_deref().unwrap_or("terminal");
+        let theme = crate::theme::find(name)
+            .ok_or_else(|| anyhow!("unknown theme {name:?} (one of: {})", crate::theme::names()))?;
+        Ok((theme, self.palette_of(theme)?))
     }
 
-    fn skin(&self) -> Result<Skin> {
-        let d = Skin::default();
-        let color = |v: &Option<String>, def: Color| -> Result<Color> {
-            match v {
-                Some(c) => Color::from_str(c).map_err(|_| anyhow!("unknown color {c:?}")),
-                None => Ok(def),
+    /// A theme's palette with this config's skin colors over it.
+    pub fn palette_of(&self, theme: &crate::theme::Theme) -> Result<crate::theme::Palette> {
+        let mut p = theme.palette;
+        let s = &self.skin;
+        let accent_was = p.accent;
+        for (v, role) in
+            [(&s.accent, &mut p.accent), (&s.key, &mut p.key), (&s.label, &mut p.label), (&s.mark, &mut p.mark)]
+        {
+            if let Some(c) = v {
+                *role = Color::from_str(c).map_err(|_| anyhow!("unknown color {c:?}"))?;
             }
-        };
-        Ok(Skin {
-            accent: color(&self.skin.accent, d.accent)?,
-            key: color(&self.skin.key, d.key)?,
-            label: color(&self.skin.label, d.label)?,
-            mark: color(&self.skin.mark, d.mark)?,
-        })
+        }
+        // Healthy rows have always been drawn in the accent: a skin accent
+        // keeps doing that where the theme draws them in its accent too.
+        if p.healthy == accent_was {
+            p.healthy = p.accent;
+        }
+        Ok(p)
     }
 
     /// Expand an alias at the start of a command line, keeping any further words.
@@ -410,6 +395,45 @@ pub fn replace_mcp_section(text: &str, mcp: &McpConfig) -> String {
     out
 }
 
+/// `text` with its top-level `theme:` line set to `name` (added at the end
+/// when there is none); everything else is kept as written.
+pub fn replace_theme_line(text: &str, name: &str) -> String {
+    let line = format!("theme: {name}");
+    let mut found = false;
+    let mut out: Vec<String> = text
+        .lines()
+        .map(|l| {
+            if !found && (l == "theme:" || l.starts_with("theme:") && !l.starts_with([' ', '\t'])) {
+                found = true;
+                line.clone()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        out.push(line);
+    }
+    out.join("\n") + "\n"
+}
+
+/// Write `theme: NAME` into the config file at `path`, after checking the
+/// whole file still reads. Returns the config as now written.
+pub fn save_theme(path: &std::path::Path, name: &str) -> Result<Config> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let new = replace_theme_line(&text, name);
+    let cfg = Config::parse(&new).with_context(|| format!("not saved: {} would not read", path.display()))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    std::fs::write(path, new).with_context(|| format!("writing {}", path.display()))?;
+    Ok(cfg)
+}
+
 /// Write the `mcp:` section into the config file at `path`, after checking
 /// the whole file still reads. Returns the config as now written.
 pub fn save_mcp(path: &std::path::Path, mcp: &McpConfig) -> Result<Config> {
@@ -430,6 +454,32 @@ pub fn save_mcp(path: &std::path::Path, mcp: &McpConfig) -> Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn themes_with_skin_over_them() {
+        let c = Config::parse("theme: nord\nskin: {accent: red}\n").unwrap();
+        let (theme, p) = c.palette().unwrap();
+        assert_eq!(theme.name, "nord");
+        assert_eq!(p.accent, Color::Red, "the skin wins");
+        assert_eq!(p.healthy, Color::Red, "healthy rows follow a skin accent, as before themes");
+        let mono = Config::parse("theme: mono\nskin: {accent: red}\n").unwrap().palette().unwrap().1;
+        assert_eq!(mono.healthy, Color::Reset, "mono keeps healthy rows plain");
+        assert_eq!(p.ok, crate::theme::find("nord").unwrap().palette.ok, "the rest is the theme's");
+        let err = Config::parse("theme: neon").unwrap_err().to_string();
+        assert!(err.contains("unknown theme") && err.contains("dracula"), "{err}");
+    }
+
+    #[test]
+    fn theme_line_is_replaced_in_place() {
+        let text = "# mine\naliases:\n  dp: deployments\ntheme: nord # old\nskin:\n  accent: red\n";
+        assert_eq!(
+            replace_theme_line(text, "dracula"),
+            "# mine\naliases:\n  dp: deployments\ntheme: dracula\nskin:\n  accent: red\n"
+        );
+        assert_eq!(replace_theme_line("", "mono"), "theme: mono\n");
+        // A nested `theme:` (some plugin's arg) is not the top-level key.
+        assert_eq!(replace_theme_line("x:\n  theme: a\n", "mono"), "x:\n  theme: a\ntheme: mono\n");
+    }
 
     #[test]
     fn plugin_values_stay_single_arguments() {
@@ -517,7 +567,8 @@ columns:
         let p = c.plugin(&KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL), None, "containers").unwrap();
         let line = p.command_line(&[("NAME", "web"), ("NAMESPACE", "apps"), ("IMAGE", "nginx")]);
         assert_eq!(line, ["dive", "nginx", "apps/web"]);
-        assert_eq!(c.skin().unwrap().accent, Color::Rgb(0xff, 0x88, 0x00));
+        let (theme, p) = c.palette().unwrap();
+        assert_eq!((theme.name, p.accent, p.label), ("terminal", Color::Rgb(0xff, 0x88, 0x00), Color::Green));
         assert!(Config::parse("skin: {accent: notacolor}").is_err());
         assert!(Config::parse("hotkeys: {ctrl-xyz: pods}").is_err());
         assert!(Config::parse("typo: 1").is_err());

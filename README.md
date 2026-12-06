@@ -181,7 +181,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - **RBAC**: a Role's or ClusterRole's **Rules** tab, a binding's **Subjects** (click the role for its rules, a subject for its policies), and a ServiceAccount's **Policies**, everything it is granted binding by binding. **Who can** lists the subjects allowed a verb on a resource in the namespace, as `:who-can`.
   - A workload's **Vulns** tab scans its images with trivy or grype on this machine (`PODLIGHT_SCANNER` picks one), worst first, as `V`.
   - **Manifests** browses the `.yaml`/`.yml`/`.json` files of a directory on this machine (only manifest files, under the directory podlight started in or `$PODLIGHT_MANIFEST_ROOT`, and not in hidden directories such as `.docker`: credential files are JSON or YAML too), shows their objects, and diffs or applies them with kubectl, as `:dir`. **New from template…** opens a starter manifest to edit in the page, diff and apply, as `:new`; nothing is written to disk.
-  - The **config file** applies to the page too: type an alias in **Find a resource** and press Enter (`sys` → `pods kube-system`), hotkeys and plugin keys work on the page (before the built-in keys, as in the terminal), custom columns shape the lists, and the skin's accent, key, label and mark colours replace the page's. **Plugins…** in an object's panel runs a plugin on this machine without a terminal and shows its output (a minute at most; plugins that need a terminal belong in the terminal UI). The **Config** page lists what the file sets and edits it, checked before saving. The file is read again whenever the page loads it.
+  - The **config file** applies to the page too: type an alias in **Find a resource** and press Enter (`sys` → `pods kube-system`), hotkeys and plugin keys work on the page (before the built-in keys, as in the terminal), custom columns shape the lists, and the theme (with the skin's colours over it) colours the page; the **Config** page has a theme picker that shows a theme at once and saves it as `theme:`, also in read-only mode, since it changes no cluster (the `terminal` theme keeps the page's own light and dark). **Plugins…** in an object's panel runs a plugin on this machine without a terminal and shows its output (a minute at most; plugins that need a terminal belong in the terminal UI). The **Config** page lists what the file sets and edits it, checked before saving. The file is read again whenever the page loads it.
   - Every object's **Relations** tab shows its owner (click to walk up the chain), the pods that use a ConfigMap, Secret, PersistentVolumeClaim or ServiceAccount, and the xray tree of a workload, service or pod.
   - **Helm releases**, read from helm's storage Secrets (no helm binary needed): each release's revision history, and any revision's values and rendered manifest. Roll back (to the previous revision, or to any revision in the history) and uninstall run `helm`, are confirmed first, and are refused in `--readonly`.
   - Events, doctor (grade, score, findings that open their object), cost (per workload or namespace) and history.
@@ -237,6 +237,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `:pods`, `:deploy kube-system`, `:svc all` | open a resource (with an optional namespace) |
 | `:overview [ns]` | home screen (`D` full doctor report, `$` full cost report, Enter describes a problem) |
 | `:ctx` / `:ctx NAME` | list or switch contexts |
+| `:theme` / `:theme NAME` | color themes: `j/k` previews one, `enter` uses it and saves it as `theme:` in the config file, `esc` goes back to the one before |
 | `:pf` | list active port-forwards (`enter` opens in the browser, `b` benchmarks, `ctrl-d` stops one) |
 | `:events` / `:warnings` | events, newest first / warnings only |
 | `:who-can VERB RESOURCE` | subjects allowed to do it |
@@ -382,7 +383,8 @@ plugins:                 # a key runs a command against the selected row
     confirm: false       # ask first
     background: false    # true: run without the terminal, show its first line
     dangerous: false     # true: refused in --readonly
-skin:                    # color names or #rrggbb
+theme: nord              # a built-in theme, see Themes below (default: terminal)
+skin:                    # single colors over the theme's: names or #rrggbb
   accent: cyan
   key: magenta
   label: yellow
@@ -413,6 +415,20 @@ The command runs directly, not through a shell, and each variable becomes part o
 
 Hotkeys and plugin keys take precedence over the built-in keys, and plugins are listed in the `ctrl-p` palette.
 
+### Themes
+
+`:theme` lists the built-in themes; moving through them previews each one, `enter` keeps it and writes `theme: NAME` into the config file, and `esc` returns to the one you had. `:theme NAME` switches straight away. The web UI's **Config** page picks from the same list, and both read `theme:` when they start.
+
+| Theme | Kind |
+| --- | --- |
+| `terminal` | your terminal's 16 colors and background (default) |
+| `dracula`, `nord`, `gruvbox-dark`, `catppuccin-mocha`, `tokyo-night` | dark |
+| `solarized-light`, `catppuccin-latte`, `github-light` | light |
+| `high-contrast` | bright colors on black |
+| `mono` | black and white with one accent: status is told by its words, and healthy rows stay plain so problems stand out |
+
+Every theme but `terminal` and `mono` paints its own background in 24-bit color, so it looks the same whatever the terminal's palette (the terminal needs truecolor support, which most have). Their text keeps at least 4.5:1 contrast with the background, and status colors 3:1 (a test checks it); the Solarized and Catppuccin Latte accents are darkened a little to get there. `skin:` colors still apply over any theme.
+
 ## Releasing
 
 1. Set `version` in `Cargo.toml`, commit, and push a matching tag: `git tag v0.1.0 && git push origin v0.1.0`. A version with a suffix, such as `0.1.0-alpha.1`, is published as a pre-release; the tap still gets its formula, so `brew install` follows the newest tag either way.
@@ -434,7 +450,8 @@ What is done, what is planned and known limitations: [ROADMAP.md](ROADMAP.md).
 - `src/app.rs`: state, view stack, key handling, background tasks
 - `src/ui.rs`: rendering (header, tables, text views, popups)
 - `src/cost.rs`: cost model and the text report
-- `src/config.rs`: config file: aliases, hotkeys, plugins, skin, columns
+- `src/config.rs`: config file: aliases, hotkeys, plugins, theme and skin, columns
+- `src/theme.rs`: the built-in color themes, shared by the terminal UI and the web UI
 - `src/bench.rs`: HTTP benchmark through a port-forward
 - `src/clipboard.rs`: copy through OSC 52, plus pbcopy/wl-copy/xclip when local
 - `src/rbac.rs`: role rules, binding subjects, policies, who-can

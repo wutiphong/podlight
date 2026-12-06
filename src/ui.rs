@@ -21,19 +21,32 @@ use crate::{
     metrics::{MetricKey, Metrics, fmt_cpu, fmt_mem, pct},
 };
 
-// Colors come from the skin in the config file.
+// Colors come from the theme (config `theme:`, `:theme`) with the skin over it.
+fn pal() -> crate::theme::Palette {
+    crate::theme::current()
+}
 fn accent() -> Color {
-    crate::config::skin().accent
+    pal().accent
 }
 fn key_color() -> Color {
-    crate::config::skin().key
+    pal().key
 }
 fn label_color() -> Color {
-    crate::config::skin().label
+    pal().label
 }
 /// Rows marked for a bulk action.
 fn mark() -> Color {
-    crate::config::skin().mark
+    pal().mark
+}
+
+/// Clears a popup's area to the theme's background (`Clear` alone would
+/// leave the terminal's under a theme that paints its own).
+fn clear(f: &mut Frame, r: Rect) {
+    f.render_widget(Clear, r);
+    let p = pal();
+    if let Some(bg) = p.bg {
+        f.render_widget(Block::new().style(Style::new().bg(bg).fg(p.text)), r);
+    }
 }
 
 const LOGO_LETTERS: [[&str; 6]; 8] = [
@@ -52,6 +65,12 @@ const DETAILS_MIN_WIDTH: u16 = 120;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.details_visible = false;
+    // A theme with its own background paints the whole screen first; text
+    // drawn without a color then takes the theme's.
+    let p = pal();
+    if let Some(bg) = p.bg {
+        f.render_widget(Block::new().style(Style::new().bg(bg).fg(p.text)), f.area());
+    }
     let prompt = matches!(app.mode, Mode::Command(_) | Mode::Filter | Mode::Input { .. });
     let [header, prompt_area, main, footer] = Layout::vertical([
         Constraint::Length(8),
@@ -123,7 +142,7 @@ fn draw_resources(f: &mut Frame, form: &crate::app::ResForm) {
     let width = (name_w + 2 + 4 * (W + 1) + 4) as u16;
     let height = form.rows.len() as u16 + 11;
     let r = centered(f.area(), width.max(84), height);
-    f.render_widget(Clear, r);
+    clear(f, r);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -152,7 +171,7 @@ fn draw_resources(f: &mut Frame, form: &crate::app::ResForm) {
                 style = style.fg(accent()).bold();
             }
             if bad {
-                style = style.fg(Color::Red).bold();
+                style = style.fg(pal().error).bold();
             }
             if focused {
                 style = style.reversed();
@@ -165,9 +184,9 @@ fn draw_resources(f: &mut Frame, form: &crate::app::ResForm) {
     lines.push(Line::raw(""));
     let problems = form.problems();
     let (status, color) = match problems.first() {
-        Some(p) => (p.clone(), Color::Red),
+        Some(p) => (p.clone(), pal().error),
         None => match form.changed() {
-            0 => ("No changes yet".to_string(), Color::DarkGray),
+            0 => ("No changes yet".to_string(), pal().dim),
             n => (format!("{n} value{} changed", if n == 1 { "" } else { "s" }), accent()),
         },
     };
@@ -239,7 +258,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let logo_lines = (0..6)
         .map(|row| {
             let s: String = LOGO_LETTERS.iter().map(|l| l[row]).collect();
-            Line::styled(s, Style::new().fg(Color::LightYellow).bold())
+            Line::styled(s, Style::new().fg(pal().highlight).bold())
         })
         .collect::<Vec<_>>();
     f.render_widget(Paragraph::new(logo_lines), logo);
@@ -309,6 +328,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("c", "copy add-command"),
                 ("esc", "back"),
             ]),
+            Source::Themes => h.extend([("j/k", "preview"), ("enter", "use and save"), ("esc", "back")]),
             Source::McpTools => h.extend([
                 ("enter", "on/off"),
                 ("r", "read-only"),
@@ -383,7 +403,7 @@ fn draw_prompt(f: &mut Frame, app: &App, area: Rect) {
     let line = Line::from(vec![
         Span::styled(prefix.clone(), Style::new().fg(accent()).bold()),
         Span::raw(text.clone()),
-        Span::styled(hint.unwrap_or_default(), Style::new().fg(Color::DarkGray)),
+        Span::styled(hint.unwrap_or_default(), Style::new().fg(pal().dim)),
     ]);
     let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(accent()));
     f.render_widget(Paragraph::new(line).block(block), area);
@@ -398,30 +418,30 @@ fn status_color(cols: &[usize], t: &TableView, row: &crate::k8s::Row) -> Color {
         return severity_color(level);
     }
     if col("TYPE").is_some_and(|t| t == "Warning") {
-        return Color::Yellow;
+        return pal().warn;
     }
     let status = col("STATUS").or_else(|| col("STATE")).map(String::as_str).unwrap_or("");
     let (bad, pending) = (crate::app::BAD_STATUS, crate::app::PENDING_STATUS);
     if bad.iter().any(|b| status.contains(b)) {
-        return Color::Red;
+        return pal().error;
     }
     if pending.iter().any(|p| status.contains(p)) {
-        return Color::Yellow;
+        return pal().warn;
     }
     if ["Completed", "Succeeded", "Terminated"].contains(&status) {
-        return Color::DarkGray;
+        return pal().dim;
     }
     // A running pod with unready containers.
     if let Some((a, b)) = col("READY").and_then(|r| r.split_once('/'))
         && a != b
         && status == "Running"
     {
-        return Color::Yellow;
+        return pal().warn;
     }
     if col("READY").is_some_and(|r| r == "false") {
-        return Color::Yellow;
+        return pal().warn;
     }
-    accent()
+    pal().healthy
 }
 
 fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
@@ -429,13 +449,13 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
     let cols = t.visible_columns();
     let mut title = vec![
         Span::styled(format!(" {}", t.title()), Style::new().fg(accent()).bold()),
-        Span::styled(format!("[{}] ", vis.len()), Style::new().fg(Color::White).bold()),
+        Span::styled(format!("[{}] ", vis.len()), Style::new().fg(pal().bright).bold()),
     ];
     if !t.filter.is_empty() {
         title.push(Span::styled(format!("</{}> ", t.filter), Style::new().fg(label_color())));
     }
     if t.faults {
-        title.push(Span::styled("<faults> ", Style::new().fg(Color::Red).bold()));
+        title.push(Span::styled("<faults> ", Style::new().fg(pal().error).bold()));
     }
     if !t.marked.is_empty() {
         title.push(Span::styled(format!("({} marked) ", t.marked.len()), Style::new().fg(mark()).bold()));
@@ -448,7 +468,7 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
             SortKey::Cpu => "cpu",
             SortKey::Mem => "mem",
         };
-        title.push(Span::styled(format!("↕{k}{} ", if desc { "↓" } else { "↑" }), Style::new().fg(Color::Gray)));
+        title.push(Span::styled(format!("↕{k}{} ", if desc { "↓" } else { "↑" }), Style::new().fg(pal().muted)));
     }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -457,13 +477,13 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
 
     if let Some(err) = &t.error {
         let p = Paragraph::new(format!("Error: {err}"))
-            .style(Style::new().fg(Color::Red))
+            .style(Style::new().fg(pal().error))
             .wrap(Wrap { trim: true })
             .block(block);
         return f.render_widget(p, area);
     }
     if !t.loaded {
-        return f.render_widget(Paragraph::new(" Loading...").fg(Color::DarkGray).block(block), area);
+        return f.render_widget(Paragraph::new(" Loading...").fg(pal().dim).block(block), area);
     }
 
     let mut widths: Vec<usize> = cols.iter().map(|&i| t.data.columns[i].name.len()).collect();
@@ -474,7 +494,7 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
         }
     }
     let header = Row::new(cols.iter().map(|&i| Cell::from(t.data.columns[i].name.clone())))
-        .style(Style::new().fg(Color::White).bold());
+        .style(Style::new().fg(pal().bright).bold());
     let rows = vis.iter().map(|&r| {
         let row = &t.data.rows[r];
         let marked = t.marked.contains(&(row.namespace.clone(), row.name.clone()));
@@ -489,7 +509,7 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
         .header(header)
         .column_spacing(2)
         .block(block)
-        .row_highlight_style(Style::new().bg(accent()).fg(Color::Black).add_modifier(Modifier::BOLD));
+        .row_highlight_style(Style::new().bg(accent()).fg(pal().on_light).add_modifier(Modifier::BOLD));
     f.render_stateful_widget(table, area, &mut t.state);
 }
 
@@ -505,11 +525,11 @@ fn colorize(line: &str) -> Vec<Span<'static>> {
             return vec![
                 Span::raw(line[..indent].to_string()),
                 Span::styled(format!("{key}:"), Style::new().fg(accent())),
-                Span::styled(after.to_string(), Style::new().fg(Color::White)),
+                Span::styled(after.to_string(), Style::new().fg(pal().bright)),
             ];
         }
     }
-    vec![Span::styled(line.to_string(), Style::new().fg(Color::White))]
+    vec![Span::styled(line.to_string(), Style::new().fg(pal().bright))]
 }
 
 /// Highlight case-insensitive occurrences of `q` within spans.
@@ -518,7 +538,7 @@ fn highlight(spans: Vec<Span<'static>>, q: &str) -> Vec<Span<'static>> {
         return spans;
     }
     let q = q.to_ascii_lowercase();
-    let hl = Style::new().bg(Color::Yellow).fg(Color::Black);
+    let hl = Style::new().bg(pal().highlight).fg(pal().on_light);
     let mut out = Vec::new();
     for s in spans {
         let text = s.content.to_string();
@@ -558,7 +578,7 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
     }
     let mut title = vec![Span::styled(format!(" {} ", t.title), Style::new().fg(accent()).bold())];
     if !flags.is_empty() {
-        title.push(Span::styled(format!("[{}] ", flags.join(" ")), Style::new().fg(Color::Gray)));
+        title.push(Span::styled(format!("[{}] ", flags.join(" ")), Style::new().fg(pal().muted)));
     }
     if !t.search.is_empty() {
         title.push(Span::styled(format!("</{}> ", t.search), Style::new().fg(label_color())));
@@ -587,12 +607,12 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
         })
         .collect();
     if t.loading && t.lines.is_empty() {
-        lines.push(Line::styled("Loading...", Style::new().fg(Color::DarkGray)));
+        lines.push(Line::styled("Loading...", Style::new().fg(pal().dim)));
     }
     if let Some(end) = &t.ended
         && t.scroll + t.height >= t.lines.len()
     {
-        let color = if t.kind == TextKind::Logs && end == "stream closed" { Color::DarkGray } else { Color::Red };
+        let color = if t.kind == TextKind::Logs && end == "stream closed" { pal().dim } else { pal().error };
         lines.push(Line::styled(format!("-- {end} --"), Style::new().fg(color)));
     }
     let mut p = Paragraph::new(lines).block(block);
@@ -605,30 +625,30 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let mut spans = Vec::new();
     if app.readonly {
-        spans.push(Span::styled(" READ-ONLY ", Style::new().bg(Color::Red).fg(Color::White).bold()));
+        spans.push(Span::styled(" READ-ONLY ", Style::new().bg(pal().error).fg(pal().on_dark).bold()));
         spans.push(Span::raw(" "));
     }
     if let Some(m) = &app.mcp {
         let ro = if m.readonly() { " ro" } else { "" };
         let text = format!(" MCP{ro} {} ", crate::mcp::log::count());
-        spans.push(Span::styled(text, Style::new().bg(Color::Magenta).fg(Color::White).bold()));
+        spans.push(Span::styled(text, Style::new().bg(pal().key).fg(pal().on_dark).bold()));
         spans.push(Span::raw(" "));
     }
     for (i, v) in app.views.iter().enumerate() {
         let last = i + 1 == app.views.len();
         let style = if last {
-            Style::new().bg(Color::LightYellow).fg(Color::Black).bold()
+            Style::new().bg(pal().highlight).fg(pal().on_light).bold()
         } else {
-            Style::new().bg(Color::Blue).fg(Color::White)
+            Style::new().bg(pal().info).fg(pal().on_dark)
         };
         spans.push(Span::styled(format!(" <{}> ", v.crumb()), style));
         spans.push(Span::raw(" "));
     }
     if let Some(fl) = &app.flash {
         let color = match fl.level {
-            Level::Info => Color::Green,
-            Level::Warn => Color::Yellow,
-            Level::Error => Color::Red,
+            Level::Info => pal().ok,
+            Level::Warn => pal().warn,
+            Level::Error => pal().error,
         };
         spans.push(Span::styled(format!(" {}", fl.text), Style::new().fg(color).bold()));
     }
@@ -650,6 +670,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
             &[
                 (":<resource> [ns]", "open resource (e.g. :deploy, :po kube-system, :svc all)"),
                 (":ctx [name]", "list / switch contexts"),
+                (":theme [name]", "color themes: j/k previews, enter uses and saves"),
                 (":overview [ns]", "home: health grade, cost, nodes, problems (D/$ for full reports)"),
                 (":pulses [ns]", "live dashboard: health per kind, fault trends, cluster CPU/MEM"),
                 (":top", "cluster CPU/MEM charts (metrics-server)"),
@@ -778,7 +799,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
     let visible = height.saturating_sub(2);
     *scroll = (*scroll).min(content_h.saturating_sub(visible));
     let r = centered(area, width, height);
-    f.render_widget(Clear, r);
+    clear(f, r);
     let title = if content_h > visible {
         format!(" Help · j/k scroll ({}/{}) ", *scroll + visible, content_h)
     } else {
@@ -799,11 +820,11 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
 
 fn draw_confirm(f: &mut Frame, message: &str) {
     let r = centered(f.area(), (message.len() as u16 + 8).max(30), 5);
-    f.render_widget(Clear, r);
+    clear(f, r);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
-        .border_style(Style::new().fg(Color::Red))
+        .border_style(Style::new().fg(pal().error))
         .title(Line::from(" Confirm ").alignment(Alignment::Center).bold());
     let lines = vec![
         Line::from(message.to_string()).alignment(Alignment::Center),
@@ -821,9 +842,9 @@ fn draw_confirm(f: &mut Frame, message: &str) {
 
 fn usage_color(p: f64) -> Color {
     match p {
-        p if p >= 90.0 => Color::Red,
-        p if p >= 70.0 => Color::Yellow,
-        _ => Color::Green,
+        p if p >= 90.0 => pal().error,
+        p if p >= 70.0 => pal().warn,
+        _ => pal().ok,
     }
 }
 
@@ -845,7 +866,7 @@ fn gauge_line(label: &str, m: &Metrics, pick: fn(&crate::metrics::Usage) -> f64)
     let head = Span::styled(format!(" {label:<12}"), Style::new().fg(label_color()).bold());
     if !m.ready() {
         let text = if m.available.is_none() { "..." } else { "n/a (no metrics-server)" };
-        return Line::from(vec![head, Span::styled(text, Style::new().fg(Color::DarkGray))]);
+        return Line::from(vec![head, Span::styled(text, Style::new().fg(pal().dim))]);
     }
     let total = pick(&m.latest.cluster_alloc());
     let used = pick(&m.latest.cluster_usage());
@@ -876,7 +897,7 @@ fn draw_metrics(f: &mut Frame, m: &Metrics, v: &MetricsView, area: Rect) {
             (None, None) => "Waiting for metrics-server...".into(),
             _ => "No metrics for this object yet (metrics-server reports every ~15s).".into(),
         };
-        let color = if m.error.is_some() { Color::Red } else { Color::DarkGray };
+        let color = if m.error.is_some() { pal().error } else { pal().dim };
         return f.render_widget(Paragraph::new(msg).fg(color).wrap(Wrap { trim: true }), inner);
     }
     let samples = samples.unwrap();
@@ -889,14 +910,14 @@ fn draw_metrics(f: &mut Frame, m: &Metrics, v: &MetricsView, area: Rect) {
     };
     let b = v.bounds.unwrap_or_default();
     let cpu_refs = [
-        ("request", b.cpu_req, Color::Yellow),
-        ("limit", b.cpu_lim, Color::Red),
-        ("allocatable", alloc.map(|a| a.cpu), Color::Red),
+        ("request", b.cpu_req, pal().warn),
+        ("limit", b.cpu_lim, pal().error),
+        ("allocatable", alloc.map(|a| a.cpu), pal().error),
     ];
     let mem_refs = [
-        ("request", b.mem_req, Color::Yellow),
-        ("limit", b.mem_lim, Color::Red),
-        ("allocatable", alloc.map(|a| a.mem), Color::Red),
+        ("request", b.mem_req, pal().warn),
+        ("limit", b.mem_lim, pal().error),
+        ("allocatable", alloc.map(|a| a.mem), pal().error),
     ];
 
     let [top, bottom] = Layout::vertical([Constraint::Fill(1), Constraint::Fill(1)]).areas(inner);
@@ -905,8 +926,8 @@ fn draw_metrics(f: &mut Frame, m: &Metrics, v: &MetricsView, area: Rect) {
         samples.iter().map(|s| (-((now - s.at).num_milliseconds() as f64) / 1000.0, pick(&s.usage) / scale)).collect()
     };
     let mib = 1024.0 * 1024.0;
-    chart(f, top, "CPU", &points(|u| u.cpu, 1.0), &cpu_refs, 1.0, Color::Cyan, fmt_cpu);
-    chart(f, bottom, "MEM", &points(|u| u.mem, mib), &mem_refs, mib, Color::Magenta, fmt_mem);
+    chart(f, top, "CPU", &points(|u| u.cpu, 1.0), &cpu_refs, 1.0, pal().chart_cpu, fmt_cpu);
+    chart(f, bottom, "MEM", &points(|u| u.mem, mib), &mem_refs, mib, pal().chart_mem, fmt_mem);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -969,27 +990,25 @@ fn chart(
     // The title already carries the legend; the box would hide the newest points.
     let chart = Chart::new(datasets)
         .legend_position(None)
-        .block(
-            Block::new().borders(Borders::TOP).border_style(Style::new().fg(Color::DarkGray)).title(Line::from(title)),
-        )
-        .x_axis(Axis::default().bounds([-window, 0.0]).labels(x_labels).style(Style::new().fg(Color::Gray)))
-        .y_axis(Axis::default().bounds([0.0, y_max]).labels(y_labels).style(Style::new().fg(Color::Gray)));
+        .block(Block::new().borders(Borders::TOP).border_style(Style::new().fg(pal().dim)).title(Line::from(title)))
+        .x_axis(Axis::default().bounds([-window, 0.0]).labels(x_labels).style(Style::new().fg(pal().muted)))
+        .y_axis(Axis::default().bounds([0.0, y_max]).labels(y_labels).style(Style::new().fg(pal().muted)));
     f.render_widget(chart, area);
 }
 
 fn severity_color(s: Severity) -> Color {
     match s {
-        Severity::Error => Color::Red,
-        Severity::Warn => Color::Yellow,
-        Severity::Info => Color::DarkGray,
+        Severity::Error => pal().error,
+        Severity::Warn => pal().warn,
+        Severity::Info => pal().dim,
     }
 }
 
 fn grade_color(g: char) -> Color {
     match g {
-        'A' | 'B' => Color::Green,
-        'C' | 'D' => Color::Yellow,
-        _ => Color::Red,
+        'A' | 'B' => pal().ok,
+        'C' | 'D' => pal().warn,
+        _ => pal().error,
     }
 }
 
@@ -1006,7 +1025,7 @@ fn draw_doctor_summary(f: &mut Frame, r: &Report, min: Severity, area: Rect) {
         Span::styled(" Doctor ", Style::new().fg(accent()).bold()),
         Span::styled(
             format!("{scope} · scanned {} ", r.generated.with_timezone(&chrono::Local).format("%H:%M:%S")),
-            Style::new().fg(Color::Gray),
+            Style::new().fg(pal().muted),
         ),
     ]);
     let block = Block::bordered()
@@ -1022,13 +1041,13 @@ fn draw_doctor_summary(f: &mut Frame, r: &Report, min: Severity, area: Rect) {
         Severity::Error => "errors",
     };
     let mut lines = vec![Line::from(vec![
-        Span::styled(format!(" Grade {} ", r.grade), Style::new().fg(Color::Black).bg(grade_color(r.grade)).bold()),
+        Span::styled(format!(" Grade {} ", r.grade), Style::new().fg(pal().on_light).bg(grade_color(r.grade)).bold()),
         Span::styled(format!(" {:.0}% ", r.score), Style::new().fg(grade_color(r.grade)).bold()),
-        Span::styled(format!("{} (W)   ", r.weighting.label()), Style::new().fg(Color::Gray)),
-        Span::styled(format!("{} errors  ", r.count(Severity::Error)), Style::new().fg(Color::Red)),
-        Span::styled(format!("{} warnings  ", r.count(Severity::Warn)), Style::new().fg(Color::Yellow)),
-        Span::styled(format!("{} info", r.count(Severity::Info)), Style::new().fg(Color::DarkGray)),
-        Span::styled(format!("   showing: {shown} (v)"), Style::new().fg(Color::Gray)),
+        Span::styled(format!("{} (W)   ", r.weighting.label()), Style::new().fg(pal().muted)),
+        Span::styled(format!("{} errors  ", r.count(Severity::Error)), Style::new().fg(pal().error)),
+        Span::styled(format!("{} warnings  ", r.count(Severity::Warn)), Style::new().fg(pal().warn)),
+        Span::styled(format!("{} info", r.count(Severity::Info)), Style::new().fg(pal().dim)),
+        Span::styled(format!("   showing: {shown} (v)"), Style::new().fg(pal().muted)),
     ])];
 
     let half = (inner.width as usize / 2).max(40);
@@ -1042,8 +1061,8 @@ fn draw_doctor_summary(f: &mut Frame, r: &Report, min: Severity, area: Rect) {
         vec![
             Span::raw(text),
             Span::styled("█".repeat(filled), Style::new().fg(c)),
-            Span::styled("░".repeat(bar_w - filled), Style::new().fg(Color::DarkGray)),
-            Span::styled(counts, Style::new().fg(Color::Gray)),
+            Span::styled("░".repeat(bar_w - filled), Style::new().fg(pal().dim)),
+            Span::styled(counts, Style::new().fg(pal().muted)),
             Span::raw(" ".repeat(half.saturating_sub(used))),
         ]
     };
@@ -1056,14 +1075,14 @@ fn draw_doctor_summary(f: &mut Frame, r: &Report, min: Severity, area: Rect) {
     }
     if !r.skipped.is_empty() {
         let s = r.skipped.iter().map(|(k, why)| format!("{k}: {why}")).collect::<Vec<_>>().join("; ");
-        lines.push(Line::styled(format!(" skipped: {s}"), Style::new().fg(Color::Red)));
+        lines.push(Line::styled(format!(" skipped: {s}"), Style::new().fg(pal().error)));
     }
     if r.hidden_system > 0 {
         let msg = format!(
             " {} info and configuration findings in system namespaces hidden (:doctor kube-system shows them)",
             r.hidden_system
         );
-        lines.push(Line::styled(msg, Style::new().fg(Color::DarkGray)));
+        lines.push(Line::styled(msg, Style::new().fg(pal().dim)));
     }
     f.render_widget(Paragraph::new(lines), inner);
 }
@@ -1075,7 +1094,7 @@ fn draw_cost_summary(f: &mut Frame, r: &CostReport, by_ns: bool, area: Rect) {
         Span::styled(" Cost ", Style::new().fg(accent()).bold()),
         Span::styled(
             format!("{scope} · {} ", r.generated.with_timezone(&chrono::Local).format("%H:%M:%S")),
-            Style::new().fg(Color::Gray),
+            Style::new().fg(pal().muted),
         ),
     ]);
     let block = Block::bordered()
@@ -1084,24 +1103,24 @@ fn draw_cost_summary(f: &mut Frame, r: &CostReport, by_ns: bool, area: Rect) {
         .title(title.alignment(Alignment::Center));
     let label = |s: &str| Span::styled(s.to_string(), Style::new().fg(label_color()).bold());
     let money = |v: f64, c: Color| Span::styled(p.fmt(v), Style::new().fg(c).bold());
-    let mut first = vec![label(" Monthly estimate  "), money(r.total.monthly, Color::White), Span::raw("   ")];
+    let mut first = vec![label(" Monthly estimate  "), money(r.total.monthly, pal().bright), Span::raw("   ")];
     match r.total.idle_monthly {
         Some(idle) => {
             let share = if r.total.monthly > 0.0 { idle / r.total.monthly * 100.0 } else { 0.0 };
             first.extend([
                 label("idle "),
-                money(idle, if share >= 50.0 { Color::Red } else { Color::Yellow }),
-                Span::styled(format!(" ({share:.0}% requested but unused)   "), Style::new().fg(Color::Gray)),
+                money(idle, if share >= 50.0 { pal().error } else { pal().warn }),
+                Span::styled(format!(" ({share:.0}% requested but unused)   "), Style::new().fg(pal().muted)),
             ]);
         }
-        None => first.push(Span::styled("idle n/a (no metrics-server)   ", Style::new().fg(Color::DarkGray))),
+        None => first.push(Span::styled("idle n/a (no metrics-server)   ", Style::new().fg(pal().dim))),
     }
     first.extend([
         label("cluster capacity "),
-        money(r.cluster.capacity_monthly, Color::White),
+        money(r.cluster.capacity_monthly, pal().bright),
         Span::styled(
             format!(" ({} node{})", r.cluster.nodes, if r.cluster.nodes == 1 { "" } else { "s" }),
-            Style::new().fg(Color::Gray),
+            Style::new().fg(pal().muted),
         ),
     ]);
     let group = if by_ns { "namespace" } else { "workload" };
@@ -1113,7 +1132,7 @@ fn draw_cost_summary(f: &mut Frame, r: &CostReport, by_ns: bool, area: Rect) {
             crate::cost::HOURS_PER_MONTH,
             r.usage_basis
         ),
-        Style::new().fg(Color::DarkGray),
+        Style::new().fg(pal().dim),
     );
     f.render_widget(Paragraph::new(vec![Line::from(first), second]).block(block), area);
 }
@@ -1124,12 +1143,12 @@ fn draw_palette(f: &mut Frame, app: &App, query: &str, selected: usize, area: Re
     let w = area.width.saturating_sub(4).min(76);
     let list_h = (items.len() as u16).clamp(1, area.height.saturating_sub(5).max(3));
     let r = centered(area, w, list_h + 4);
-    f.render_widget(Clear, r);
+    clear(f, r);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(accent()))
         .title(Line::from(" Actions ").alignment(Alignment::Center).bold())
-        .title_bottom(Line::from(" ↑↓ move · enter run · esc close ").alignment(Alignment::Center).fg(Color::DarkGray));
+        .title_bottom(Line::from(" ↑↓ move · enter run · esc close ").alignment(Alignment::Center).fg(pal().dim));
     let inner = block.inner(r);
     f.render_widget(block, r);
     let [input, sep, list] =
@@ -1137,17 +1156,17 @@ fn draw_palette(f: &mut Frame, app: &App, query: &str, selected: usize, area: Re
     let input_line = Line::from(vec![
         Span::styled(" > ", Style::new().fg(accent()).bold()),
         Span::raw(query.to_string()),
-        Span::styled("█", Style::new().fg(Color::Gray)),
+        Span::styled("█", Style::new().fg(pal().muted)),
         if query.is_empty() {
-            Span::styled(" type to search actions and commands", Style::new().fg(Color::DarkGray))
+            Span::styled(" type to search actions and commands", Style::new().fg(pal().dim))
         } else {
             Span::raw("")
         },
     ]);
     f.render_widget(Paragraph::new(input_line), input);
-    f.render_widget(Paragraph::new("─".repeat(sep.width as usize)).fg(Color::DarkGray), sep);
+    f.render_widget(Paragraph::new("─".repeat(sep.width as usize)).fg(pal().dim), sep);
     if items.is_empty() {
-        return f.render_widget(Paragraph::new(" No matching action").fg(Color::DarkGray), list);
+        return f.render_widget(Paragraph::new(" No matching action").fg(pal().dim), list);
     }
     let height = list.height as usize;
     let first = selected.saturating_sub(height.saturating_sub(1));
@@ -1165,7 +1184,7 @@ fn draw_palette(f: &mut Frame, app: &App, query: &str, selected: usize, area: Re
                 Span::raw(format!(" {label}{}", " ".repeat(pad))),
                 Span::styled(keys, Style::new().fg(key_color()).bold()),
             ]);
-            if i == selected { line.style(Style::new().bg(accent()).fg(Color::Black).bold()) } else { line }
+            if i == selected { line.style(Style::new().bg(accent()).fg(pal().on_light).bold()) } else { line }
         })
         .collect();
     f.render_widget(Paragraph::new(lines), list);
@@ -1183,7 +1202,7 @@ fn draw_pulses(f: &mut Frame, m: &Metrics, p: &crate::app::PulsesView, area: Rec
     use crate::pulses::{KINDS, fault_trend};
     let scope = p.namespace.as_deref().unwrap_or("all namespaces");
     let Some(last) = p.history.back() else {
-        let msg = Paragraph::new(format!(" Sampling {scope}...")).fg(Color::DarkGray).block(card("Pulses"));
+        let msg = Paragraph::new(format!(" Sampling {scope}...")).fg(pal().dim).block(card("Pulses"));
         return f.render_widget(msg, area);
     };
     let cols = crate::app::PULSE_COLUMNS;
@@ -1205,9 +1224,9 @@ fn draw_pulses(f: &mut Frame, m: &Metrics, p: &crate::app::PulsesView, area: Rec
             let trend = fault_trend(&p.history, i);
             let max = trend.iter().cloned().fold(1.0, f64::max);
             let (faults, color) = match &count {
-                Some(c) if c.faults() > 0 => (c.faults(), Color::Red),
-                Some(_) => (0, Color::Green),
-                None => (0, Color::DarkGray),
+                Some(c) if c.faults() > 0 => (c.faults(), pal().error),
+                Some(_) => (0, pal().ok),
+                None => (0, pal().dim),
             };
             let label = match (*name == "Events", faults == 1) {
                 (true, true) => "warning (5m)",
@@ -1225,7 +1244,7 @@ fn draw_pulses(f: &mut Frame, m: &Metrics, p: &crate::app::PulsesView, area: Rec
                     Span::raw(" ok · "),
                     Span::styled(format!("{faults} {label}"), Style::new().fg(color)),
                 ]),
-                None => Line::styled(" not readable", Style::new().fg(Color::DarkGray)),
+                None => Line::styled(" not readable", Style::new().fg(pal().dim)),
             }];
             lines.push(Line::raw(""));
             let w = cell.width.saturating_sub(4) as usize;
@@ -1242,7 +1261,7 @@ fn draw_pulses(f: &mut Frame, m: &Metrics, p: &crate::app::PulsesView, area: Rec
 
 fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView, area: Rect) {
     let (Some(r), Some(c)) = (o.doctor.as_ref(), o.cost.as_ref()) else {
-        let p = Paragraph::new(" Scanning the cluster (health, cost)...").fg(Color::DarkGray).block(card("Overview"));
+        let p = Paragraph::new(" Scanning the cluster (health, cost)...").fg(pal().dim).block(card("Overview"));
         return f.render_widget(p, area);
     };
     let node_names: Vec<&String> = {
@@ -1255,7 +1274,7 @@ fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView
         Layout::vertical([Constraint::Length(7), Constraint::Length(nodes_h), Constraint::Fill(1)]).areas(area);
     let [health, cluster, cost] = Layout::horizontal([Constraint::Ratio(1, 3); 3]).areas(cards);
     let label = |s: &str| Span::styled(format!(" {s:<10}"), Style::new().fg(label_color()).bold());
-    let gray = |s: String| Span::styled(s, Style::new().fg(Color::Gray));
+    let gray = |s: String| Span::styled(s, Style::new().fg(pal().muted));
 
     // Health: grade, counts, weakest kinds.
     let count = |sev| r.findings.iter().filter(|x| x.severity == sev).count();
@@ -1263,11 +1282,11 @@ fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView
     weakest.sort_by(|a, b| a.score.total_cmp(&b.score));
     let mut lines = vec![
         Line::from(vec![
-            Span::styled(format!(" {} ", r.grade), Style::new().bg(grade_color(r.grade)).fg(Color::Black).bold()),
+            Span::styled(format!(" {} ", r.grade), Style::new().bg(grade_color(r.grade)).fg(pal().on_light).bold()),
             Span::styled(format!(" {:.0}%  ", r.score), Style::new().bold()),
-            Span::styled(format!("{} errors", count(Severity::Error)), Style::new().fg(Color::Red)),
+            Span::styled(format!("{} errors", count(Severity::Error)), Style::new().fg(pal().error)),
             Span::raw(" · "),
-            Span::styled(format!("{} warnings", count(Severity::Warn)), Style::new().fg(Color::Yellow)),
+            Span::styled(format!("{} warnings", count(Severity::Warn)), Style::new().fg(pal().warn)),
         ]),
         Line::raw(""),
     ];
@@ -1278,7 +1297,7 @@ fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView
         ]));
     }
     if weakest.is_empty() {
-        lines.push(Line::styled(" every kind scores 100%", Style::new().fg(Color::Green)));
+        lines.push(Line::styled(" every kind scores 100%", Style::new().fg(pal().ok)));
     }
     let scope = o.namespace.as_deref().unwrap_or("all namespaces");
     f.render_widget(Paragraph::new(lines).block(card(&format!("Health · {scope}"))), health);
@@ -1294,7 +1313,7 @@ fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView
             label("Nodes"),
             Span::raw(nodes.to_string()),
             if not_ready > 0 {
-                Span::styled(format!("  {not_ready} not ready"), Style::new().fg(Color::Red))
+                Span::styled(format!("  {not_ready} not ready"), Style::new().fg(pal().error))
             } else {
                 gray("  all ready".into())
             },
@@ -1303,7 +1322,7 @@ fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView
             label("Pods"),
             Span::raw(pods.to_string()),
             if bad_pods > 0 {
-                Span::styled(format!("  {bad_pods} failing"), Style::new().fg(Color::Red))
+                Span::styled(format!("  {bad_pods} failing"), Style::new().fg(pal().error))
             } else {
                 gray("  none failing".into())
             },
@@ -1323,7 +1342,7 @@ fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView
     lines.push(match c.total.idle_monthly {
         Some(idle) => {
             let share = if c.total.monthly > 0.0 { idle / c.total.monthly * 100.0 } else { 0.0 };
-            let color = if share >= 50.0 { Color::Red } else { Color::Yellow };
+            let color = if share >= 50.0 { pal().error } else { pal().warn };
             Line::from(vec![
                 label("Idle"),
                 Span::styled(p.fmt(idle), Style::new().fg(color).bold()),
@@ -1343,7 +1362,7 @@ fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView
     f.render_widget(Paragraph::new(lines).block(card("Cost")), cost);
 
     // Nodes.
-    let header = Row::new(["NODE", "CPU%", "MEM%", "ISSUES"]).style(Style::new().fg(Color::White).bold());
+    let header = Row::new(["NODE", "CPU%", "MEM%", "ISSUES"]).style(Style::new().fg(pal().bright).bold());
     let rows = node_names.iter().map(|n| {
         let (u, a) = (m.latest.nodes.get(*n), m.latest.node_alloc.get(*n));
         let p = |pick: fn(&crate::metrics::Usage) -> f64| {
@@ -1351,7 +1370,7 @@ fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView
         };
         let issues: Vec<&str> =
             r.findings.iter().filter(|x| x.kind == "Node" && x.name == **n).map(|x| x.check).collect();
-        let color = if issues.is_empty() { Color::White } else { Color::Yellow };
+        let color = if issues.is_empty() { pal().bright } else { pal().warn };
         let issues = if issues.is_empty() { "ok".to_string() } else { issues.join(", ") };
         Row::new([n.to_string(), p(|u| u.cpu), p(|u| u.mem), issues]).style(Style::new().fg(color))
     });
@@ -1367,11 +1386,11 @@ fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView
     let problems = o.problems();
     let block = card(&format!("Problems [{}]", problems.len()));
     if problems.is_empty() {
-        let p = Paragraph::new(" No errors or warnings. Nice.").fg(Color::Green).block(block);
+        let p = Paragraph::new(" No errors or warnings. Nice.").fg(pal().ok).block(block);
         return f.render_widget(p, problems_area);
     }
     let header = Row::new(["LEVEL", "KIND", "NAMESPACE", "NAME", "CHECK", "MESSAGE"])
-        .style(Style::new().fg(Color::White).bold());
+        .style(Style::new().fg(pal().bright).bold());
     let rows: Vec<Row> = problems
         .iter()
         .map(|x| {
@@ -1401,23 +1420,23 @@ fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView
         .header(header)
         .column_spacing(2)
         .block(block)
-        .row_highlight_style(Style::new().bg(accent()).fg(Color::Black).add_modifier(Modifier::BOLD));
+        .row_highlight_style(Style::new().bg(accent()).fg(pal().on_light).add_modifier(Modifier::BOLD));
     f.render_stateful_widget(table, problems_area, &mut o.state);
 }
 
 /// The pane beside a list: facts, usage, conditions, containers, findings and events
 /// for the selected object.
 fn draw_details(f: &mut Frame, d: Option<&DetailsPane>, m: &Metrics, report: Option<&Report>, area: Rect) {
-    let hint = || Line::from(" i hide ").fg(Color::DarkGray);
+    let hint = || Line::from(" i hide ").fg(pal().dim);
     let Some(d) = d else {
         return f.render_widget(card("Details").title_bottom(hint()), area);
     };
     let (kind, ns, name) = &d.key;
     let block = card(&format!("{kind} {name}")).title_bottom(hint());
     let data = match &d.data {
-        None => return f.render_widget(Paragraph::new(" Loading...").fg(Color::DarkGray).block(block), area),
+        None => return f.render_widget(Paragraph::new(" Loading...").fg(pal().dim).block(block), area),
         Some(Err(e)) => {
-            let p = Paragraph::new(format!(" {e}")).fg(Color::Red).wrap(Wrap { trim: true }).block(block);
+            let p = Paragraph::new(format!(" {e}")).fg(pal().error).wrap(Wrap { trim: true }).block(block);
             return f.render_widget(p, area);
         }
         Some(Ok(data)) => data,
@@ -1461,12 +1480,12 @@ fn draw_details(f: &mut Frame, d: Option<&DetailsPane>, m: &Metrics, report: Opt
         lines.push(Line::raw(""));
         lines.push(head("Containers"));
         for (c, ready, restarts, state) in &data.containers {
-            let color = if *ready { Color::Green } else { Color::Red };
+            let color = if *ready { pal().ok } else { pal().error };
             let restarts = if *restarts > 0 { format!("  {restarts} restarts") } else { String::new() };
             lines.push(Line::from(vec![
                 Span::styled(if *ready { " ● " } else { " ○ " }, Style::new().fg(color)),
                 Span::raw(c.clone()),
-                Span::styled(format!("  {state}{restarts}"), Style::new().fg(Color::Gray)),
+                Span::styled(format!("  {state}{restarts}"), Style::new().fg(pal().muted)),
             ]));
         }
     }
@@ -1479,12 +1498,12 @@ fn draw_details(f: &mut Frame, d: Option<&DetailsPane>, m: &Metrics, report: Opt
             // "True" is healthy for most conditions, but not for the node pressure ones.
             let bad_when_true = t.ends_with("Pressure") || t == "NetworkUnavailable";
             let ok = (status == "True") != bad_when_true;
-            let color = if ok { Color::Green } else { Color::Red };
+            let color = if ok { pal().ok } else { pal().error };
             let mut spans = vec![Span::styled(format!(" {t:<tw$} {status:<6}"), Style::new().fg(color))];
             // The reason only: messages are long and the describe view has them.
             let reason = why.split(':').next().unwrap_or_default();
             if !ok && !reason.is_empty() {
-                spans.push(Span::styled(reason.to_string(), Style::new().fg(Color::Gray)));
+                spans.push(Span::styled(reason.to_string(), Style::new().fg(pal().muted)));
             }
             lines.push(Line::from(spans));
         }
@@ -1493,10 +1512,10 @@ fn draw_details(f: &mut Frame, d: Option<&DetailsPane>, m: &Metrics, report: Opt
     lines.push(Line::raw(""));
     lines.push(head("Events"));
     if data.events.is_empty() {
-        lines.push(Line::styled(" none recently", Style::new().fg(Color::DarkGray)));
+        lines.push(Line::styled(" none recently", Style::new().fg(pal().dim)));
     }
     for (age, ty, reason, msg) in &data.events {
-        let color = if ty == "Warning" { Color::Yellow } else { Color::Gray };
+        let color = if ty == "Warning" { pal().warn } else { pal().muted };
         // About two lines per event; describe has the full text.
         let limit = (width * 2).saturating_sub(age.len() + reason.len() + 4);
         let msg = if msg.chars().count() > limit {
@@ -1505,7 +1524,7 @@ fn draw_details(f: &mut Frame, d: Option<&DetailsPane>, m: &Metrics, report: Opt
             msg.clone()
         };
         lines.push(Line::from(vec![
-            Span::styled(format!(" {age:>4} "), Style::new().fg(Color::DarkGray)),
+            Span::styled(format!(" {age:>4} "), Style::new().fg(pal().dim)),
             Span::styled(format!("{reason} "), Style::new().fg(color).bold()),
             Span::raw(msg),
         ]));

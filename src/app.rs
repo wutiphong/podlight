@@ -193,6 +193,8 @@ pub enum Source {
     Mcp,
     /// The MCP tools, to turn on and off in the config file.
     McpTools,
+    /// The built-in color themes; moving previews one, enter keeps it.
+    Themes,
     /// Pods that use a ConfigMap, Secret, PVC or ServiceAccount.
     UsedBy {
         ns: String,
@@ -293,6 +295,7 @@ impl TableView {
             Source::History(k) => format!("History({})", k.map(history::Kind::name).unwrap_or("all")),
             Source::Mcp => "MCP calls".into(),
             Source::McpTools => "MCP tools".into(),
+            Source::Themes => "Themes".into(),
             Source::Doctor { namespace } => format!("Doctor({})", namespace.as_deref().unwrap_or("all")),
             Source::Cost { namespace, by_namespace } => {
                 let by = if *by_namespace { "by namespace" } else { "by workload" };
@@ -329,6 +332,7 @@ impl TableView {
             Source::History(_) => "history".into(),
             Source::Mcp => "mcp".into(),
             Source::McpTools => "mcp-tools".into(),
+            Source::Themes => "themes".into(),
             Source::Doctor { .. } => "doctor".into(),
             Source::Cost { .. } => "cost".into(),
             Source::Helm { .. } => "helm".into(),
@@ -979,6 +983,8 @@ pub struct App {
     /// How far the help is scrolled (clamped when drawn).
     pub help_scroll: u16,
     pub config_path: Option<std::path::PathBuf>,
+    /// The theme in use when the themes view started previewing others.
+    theme_before: Option<&'static str>,
     /// The web UI server, when `--web` or `:web` started it.
     pub web: Option<crate::web::Running>,
     /// Port `:web` asks for (`--port`).
@@ -1047,6 +1053,7 @@ impl App {
             after_external: None,
             conn_gen: Arc::new(AtomicU64::new(0)),
             config_path: None,
+            theme_before: None,
             history: Vec::new(),
             hist_pos: 0,
             cmd_hist: None,
@@ -1391,6 +1398,27 @@ impl App {
                 t.data = TableData { columns, rows };
                 t.loaded = true;
                 t.select_by_key(Some((None, current_ctx)));
+            }
+            Source::Themes => {
+                let current = crate::theme::current_name();
+                let rows = crate::theme::THEMES
+                    .iter()
+                    .map(|th| Row {
+                        cells: vec![
+                            if th.name == current { format!("{}(*)", th.name) } else { th.name.to_string() },
+                            th.kind.label().to_string(),
+                            th.about.to_string(),
+                        ],
+                        name: th.name.to_string(),
+                        ..Default::default()
+                    })
+                    .collect();
+                let columns =
+                    ["NAME", "KIND", "ABOUT"].iter().map(|n| Column { name: n.to_string(), priority: 0 }).collect();
+                let key = t.selected().map(|r| (None, r.name.clone())).unwrap_or((None, current.to_string()));
+                t.data = TableData { columns, rows };
+                t.loaded = true;
+                t.select_by_key(Some(key));
             }
             Source::PortForwards | Source::History(_) | Source::Mcp | Source::McpTools => {}
             Source::Cost { namespace, .. } => {
@@ -1892,6 +1920,7 @@ impl App {
             && !matches!(
                 t.source,
                 Source::Contexts
+                    | Source::Themes
                     | Source::Doctor { .. }
                     | Source::Cost { .. }
                     | Source::Helm { .. }
@@ -1909,6 +1938,58 @@ impl App {
         let before = self.read_signature();
         self.on_key_inner(key);
         self.note_read(before);
+        self.preview_theme();
+    }
+
+    /// While the themes view is on top, show the selected theme; once it is
+    /// left without `enter`, go back to the theme it was opened with.
+    fn preview_theme(&mut self) {
+        let selected = match self.views.last() {
+            Some(View::Table(t)) if matches!(t.source, Source::Themes) => t.selected().map(|r| r.name.clone()),
+            _ => None,
+        };
+        match selected.as_deref().and_then(crate::theme::find) {
+            Some(th) => {
+                self.theme_before.get_or_insert(crate::theme::current_name());
+                if let Ok(p) = self.config.palette_of(th) {
+                    crate::theme::set(th.name, p);
+                }
+            }
+            None => {
+                if let Some(name) = self.theme_before.take()
+                    && let Some(th) = crate::theme::find(name)
+                    && let Ok(p) = self.config.palette_of(th)
+                {
+                    crate::theme::set(th.name, p);
+                }
+            }
+        }
+    }
+
+    /// Use a theme and save it as `theme:` in the config file.
+    fn use_theme(&mut self, name: &str) {
+        let Some(th) = crate::theme::find(name) else {
+            return self.flash(Level::Error, format!("No theme {name:?}; themes: {}", crate::theme::names()));
+        };
+        let p = self.config.palette_of(th).unwrap_or(th.palette);
+        crate::theme::set(th.name, p);
+        self.theme_before = None;
+        let saved = match &self.config_path {
+            Some(path) => match crate::config::save_theme(path, th.name) {
+                Ok(cfg) => {
+                    self.config = cfg;
+                    format!(", saved to {}", path.display())
+                }
+                Err(e) => format!(" for now; not saved: {e:#}"),
+            },
+            None => " for now (no config file path: set PODLIGHT_CONFIG or HOME)".into(),
+        };
+        self.flash(Level::Info, format!("Theme {}{saved}", th.name));
+        if let Some(i) =
+            self.views.iter().rposition(|v| matches!(v, View::Table(t) if matches!(t.source, Source::Themes)))
+        {
+            self.load(i);
+        }
     }
 
     fn on_key_inner(&mut self, key: KeyEvent) {
@@ -2028,6 +2109,7 @@ impl App {
             cmd("Helm releases in all namespaces", "helm all"),
             cmd("Cluster CPU/MEM charts", "top"),
             cmd("Contexts: list and switch", "ctx"),
+            cmd("Themes: preview and pick a color theme", "theme"),
             cmd("Port-forwards: list and stop", "pf"),
             cmd("Web UI: open it in the browser", "web"),
             cmd("Web UI: stop its server", "web stop"),
@@ -2191,6 +2273,9 @@ impl App {
                     }
                     Source::Contexts if t.selected().is_some() => {
                         a.push((KeyCode::Enter, none, "enter", format!("Switch to {sel}")));
+                    }
+                    Source::Themes if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", format!("Use the {sel} theme and save it")));
                     }
                     Source::PortForwards if t.selected().is_some() => {
                         a.push((KeyCode::Char('d'), ctrl, "ctrl-d", "Stop this port-forward".into()));
@@ -2514,6 +2599,13 @@ impl App {
                         }
                         items
                     }
+                    Source::Themes => {
+                        let path = self.config_path.as_ref().map(|p| p.display().to_string());
+                        vec![note(format!(
+                            "Themes are built into podlight; no request is sent and there is no kubectl equivalent. Enter saves the choice as `theme:` in {}.",
+                            path.as_deref().unwrap_or("the config file (no path: set PODLIGHT_CONFIG or HOME)")
+                        ))]
+                    }
                     Source::McpTools => {
                         let path = self.config_path.as_ref().map(|p| p.display().to_string());
                         let mut v = vec![note(format!(
@@ -2675,6 +2767,10 @@ impl App {
                 self.should_quit = true;
                 return false;
             }
+            "theme" | "themes" => match arg {
+                Some(name) => self.use_theme(name),
+                None => self.push_table(Source::Themes),
+            },
             "ctx" | "context" | "contexts" => match arg {
                 Some(name) => self.switch_context(name.to_string()),
                 None => {
@@ -3225,6 +3321,11 @@ impl App {
             Source::Contexts => {
                 if key.code == KeyCode::Enter {
                     self.switch_context(row.name);
+                }
+            }
+            Source::Themes => {
+                if key.code == KeyCode::Enter {
+                    self.use_theme(&row.name);
                 }
             }
             // Its keys are handled with the table's own.

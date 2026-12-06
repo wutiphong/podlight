@@ -1530,7 +1530,7 @@ async function newFromTemplate() {
   ]);
 }
 
-// ---------- config file: aliases, hotkeys, plugins, skin, columns ----------
+// ---------- config file: aliases, hotkeys, plugins, theme and skin, columns ----------
 
 state.config = { aliases: {}, hotkeys: {}, plugins: [], columns: {}, skin: {} };
 
@@ -1540,20 +1540,67 @@ async function loadConfig() {
   } catch (e) {
     state.config = { aliases: {}, hotkeys: {}, plugins: [], columns: {}, skin: {}, error: e.message };
   }
-  applySkin(state.config.skin || {});
+  applyTheme(state.config.theme);
 }
 
-// The skin's colors over the page's: accent, key hints, column labels, the selected row.
-function applySkin(skin) {
+// The page's CSS variables each theme color sets; `soft` ones also get a
+// tinted background.
+const THEME_VARS = {
+  bg: '--bg', panel: '--panel', line: '--line', text: '--text', muted: '--muted',
+  accent: '--accent', 'on-accent': '--on-accent', ok: '--ok', warn: '--warn', bad: '--bad',
+  key: '--skin-key', label: '--skin-label', mark: '--skin-mark',
+};
+const THEME_SOFT = ['accent', 'ok', 'warn', 'bad'];
+
+// A theme's colors (with the config's skin over them) over the page's. The
+// terminal theme sets only the skin's, keeping the page's light and dark.
+function applyTheme(name) {
   const root = document.documentElement.style;
-  for (const k of ['accent', 'key', 'label', 'mark']) root.removeProperty(`--skin-${k}`);
-  root.removeProperty('--accent');
-  root.removeProperty('--accent-soft');
-  if (skin.accent) {
-    root.setProperty('--accent', skin.accent);
-    root.setProperty('--accent-soft', `color-mix(in srgb, ${skin.accent} 18%, var(--panel))`);
+  for (const v of Object.values(THEME_VARS)) root.removeProperty(v);
+  for (const k of THEME_SOFT) root.removeProperty(`--${k}-soft`);
+  const theme = (state.config.themes || []).find((t) => t.name === name);
+  const css = theme ? theme.css : {};
+  for (const [k, v] of Object.entries(css)) if (THEME_VARS[k]) root.setProperty(THEME_VARS[k], v);
+  // The skin's accent applies under the terminal theme too.
+  const accent = css.accent || (state.config.skin || {}).accent;
+  if (accent) root.setProperty('--accent', accent);
+  for (const k of THEME_SOFT) {
+    const c = k === 'accent' ? accent : css[k];
+    if (c) root.setProperty(`--${k}-soft`, `color-mix(in srgb, ${c} 18%, var(--panel))`);
   }
-  for (const k of ['key', 'label', 'mark']) if (skin[k]) root.setProperty(`--skin-${k}`, skin[k]);
+  // Form controls and scrollbars follow the theme, not the system.
+  root.colorScheme = theme && theme.kind !== 'terminal' ? theme.kind : '';
+}
+
+// The theme picker: choosing one shows it at once and saves it as `theme:`
+// in the config file (allowed in read-only mode: it changes no cluster).
+function themeCard(c) {
+  const select = el('select', { onchange: async () => {
+    applyTheme(select.value);
+    try {
+      state.config = await post('/api/config/theme', { name: select.value }, 'PUT');
+      applyTheme(state.config.theme);
+      toast(`Theme ${state.config.theme}, saved to the config file`, 'ok');
+      load(false);
+    } catch (e) {
+      applyTheme(state.config.theme);
+      select.value = state.config.theme;
+      toast(e.message, 'error');
+    }
+  } });
+  const groups = {};
+  for (const t of c.themes || []) (groups[t.kind] ||= []).push(t);
+  for (const [kind, list] of Object.entries(groups)) {
+    select.append(el('optgroup', { label: kind }, ...list.map((t) => el('option', { value: t.name, text: `${t.name} · ${t.about}` }))));
+  }
+  select.value = c.theme || 'terminal';
+  const skin = Object.entries(c.skin || {});
+  return el('div', { class: 'card wide' }, el('h4', { text: 'Theme' }),
+    el('p', {}, select),
+    el('p', { class: 'muted', text: 'The same themes as :theme in the terminal UI; both read theme: from the config file. "terminal" keeps this page\'s own light and dark colors.' }),
+    skin.length
+      ? el('p', {}, el('span', { class: 'muted', text: 'Skin over it: ' }), ...skin.map(([k, v]) => el('span', { class: 'swatch' }, el('i', { style: `background:${v}` }), `${k} ${v}`)))
+      : '');
 }
 
 const NS_ALL = ['all', '-A', '*'];
@@ -1752,16 +1799,14 @@ function configPage() {
       rows: c.plugins.map((p) => ({ cells: [p.name, p.key, p.scopes.join(', '), [p.command, ...p.args].join(' '),
         ['confirm', 'background', 'dangerous'].filter((f) => p[f]).join(', ')] })) }, null)
     : el('p', { class: 'muted', text: 'none' }));
-  const skin = el('div', { class: 'card wide' }, el('h4', { text: 'Skin' }), Object.keys(c.skin || {}).length
-    ? el('p', {}, ...Object.entries(c.skin).map(([k, v]) => el('span', { class: 'swatch' }, el('i', { style: `background:${v}` }), `${k} ${v}`)))
-    : el('p', { class: 'muted', text: 'the page\'s own colors' }));
+  const skin = themeCard(c);
   const mcp = mcpCard(c.mcp || {});
   const area = el('textarea', { class: 'editor', spellcheck: 'false' });
   area.value = c.text || '';
   const save = el('button', { class: 'small', text: 'Save', onclick: async () => {
     try {
       state.config = await post('/api/config', { text: area.value }, 'PUT');
-      applySkin(state.config.skin || {});
+      applyTheme(state.config.theme);
       toast('Saved the config file', 'ok');
       load(false);
     } catch (e) {
