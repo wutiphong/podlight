@@ -10,6 +10,8 @@ brew install wutiphong/tap/podlight
 
 podlight is in alpha: things work and are checked against real clusters, but keys, the config file and the MCP tools may still change between releases.
 
+Each release archive carries a build attestation. To check that one was built by this repository's release workflow from the tagged source: `gh attestation verify podlight-vVERSION-TARGET.tar.gz --repo wutiphong/podlight`.
+
 Or build from source with `cargo install --git https://github.com/wutiphong/podlight`, or run from a clone:
 
 ```
@@ -409,6 +411,11 @@ Hotkeys and plugin keys take precedence over the built-in keys, and plugins are 
 1. Set `version` in `Cargo.toml`, commit, and push a matching tag: `git tag v0.1.0 && git push origin v0.1.0`. A version with a suffix, such as `0.1.0-alpha.1`, is published as a pre-release; the tap still gets its formula, so `brew install` follows the newest tag either way.
 2. `.github/workflows/release.yml` builds macOS and Linux binaries (arm64 and x86_64), publishes a GitHub Release with them, and attaches `podlight.rb`, the Homebrew formula written by `packaging/homebrew/formula.sh`.
 3. If the repository has a `TAP_GITHUB_TOKEN` secret (a token that can push to `wutiphong/homebrew-tap`), the workflow commits the formula to the tap. Otherwise copy `podlight.rb` from the release into the tap's `Formula/` folder.
+
+Security checks run on their own:
+- `.github/workflows/security.yml` runs `cargo audit` (RustSec advisories for every crate in `Cargo.lock`) and `zizmor` (workflow mistakes: injection, leaked credentials, cache poisoning, unpinned actions). It runs weekly, on changes to the dependencies or workflows, and before every release; a release publishes nothing if it fails.
+- Release builds use no cache shared with CI, and each archive gets a build attestation. Before the tap token is used, the release job checks every archive against its checksum and attestation, and that the formula points only at this release's archives with those checksums.
+- Actions are pinned to commit SHAs; Dependabot proposes updates monthly in one pull request, and security updates (Actions and crates) as soon as an advisory appears. Secret scanning with push protection is on for the repository.
 
 ## Roadmap
 

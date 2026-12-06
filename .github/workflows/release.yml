@@ -15,9 +15,22 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # cargo audit and zizmor (security.yml): no release with a known
+  # vulnerability in a dependency or a mistake in a workflow.
+  security:
+    uses: ./.github/workflows/security.yml
+
   build:
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    # Signs where each archive was built (Sigstore, through GitHub), so the
+    # release job and anyone downloading can check it came from this workflow.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      TARGET: ${{ matrix.target }}
     strategy:
       fail-fast: true
       matrix:
@@ -45,22 +58,24 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.target }}
-
+      # No build cache here: a cache is shared with CI runs, and a release
+      # must be built only from the tagged source.
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET"
 
       - name: Package
         shell: bash
         run: |
-          name=podlight-$GITHUB_REF_NAME-${{ matrix.target }}
+          name=podlight-$GITHUB_REF_NAME-$TARGET
           mkdir "$name"
-          cp target/${{ matrix.target }}/release/podlight README.md LICENSE "$name/"
+          cp "target/$TARGET/release/podlight" README.md LICENSE "$name/"
           # Flat archive: Homebrew finds the binary at the top level.
           tar -czf "$name.tar.gz" -C "$name" .
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: podlight-*.tar.gz
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -68,10 +83,11 @@ jobs:
           path: podlight-*.tar.gz*
 
   release:
-    needs: build
+    needs: [security, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      attestations: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,6 +109,23 @@ jobs:
           pre=()
           [[ $GITHUB_REF_NAME == *-* ]] && pre=(--prerelease)
           gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes "${pre[@]}"
+
+      # Last check before the token is used: each archive must match its
+      # checksum and carry this repository's build attestation, and the
+      # formula may only point at this release's archives with those sums.
+      - name: Verify the archives and the formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -c ./*.sha256
+          for f in ./*.tar.gz; do
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          done
+          prefix="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/"
+          bad=$(grep -oE 'url "[^"]*"' podlight.rb | grep -v "url \"$prefix" || true)
+          [ -z "$bad" ] || { echo "formula points elsewhere: $bad" >&2; exit 1; }
+          diff <(grep -oE 'sha256 "[0-9a-f]{64}"' podlight.rb | cut -d'"' -f2 | sort) <(cut -d' ' -f1 ./*.sha256 | sort)
 
       # Optional: with a TAP_GITHUB_TOKEN secret (a token that can push to
       # wutiphong/homebrew-tap), the formula is committed to the tap too.

@@ -1,0 +1,52 @@
+name: Security
+
+# Checks nobody has to remember to run:
+# - cargo audit: known vulnerabilities (RustSec) in the crates Cargo.lock pins.
+# - zizmor: mistakes in these workflows (injection, credentials left on disk,
+#   cache poisoning, broad permissions, actions not pinned to a commit).
+# Weekly, because advisories appear without any change here; on changes to
+# the dependencies or workflows; and before every release: release.yml calls
+# this workflow and publishes nothing if it fails.
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml, Cargo.lock, .github/**]
+  pull_request:
+    paths: [Cargo.toml, Cargo.lock, .github/**]
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
+      - name: Audit
+        run: cargo audit
+
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The read-only job token lets it also check that each pinned commit
+      # belongs to the action it claims to be, and for known-vulnerable actions.
+      - name: Scan the workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: pipx run zizmor==1.33.1 --format=github .github/
