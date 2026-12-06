@@ -1537,7 +1537,7 @@ impl App {
         let mut body = t.lines.join("\n");
         body.push('\n');
         let n = t.lines.len();
-        match dump_file(&t.title, ext, &body, false) {
+        match dump_file(&t.title, ext, &body) {
             Ok(path) => self.flash(Level::Info, format!("Saved {n} lines to {}", path.display())),
             Err(e) => self.flash(Level::Error, format!("Saving: {e}")),
         }
@@ -2668,7 +2668,7 @@ impl App {
                     self.flash(Level::Error, format!("No template for {kind:?} (try {kinds})"));
                     return false;
                 };
-                match dump_file(&format!("new-{kind}"), "yaml", &text, false) {
+                match dump_file(&format!("new-{kind}"), "yaml", &text) {
                     Ok(path) => self.edit_then_apply(path),
                     Err(e) => self.flash(Level::Error, format!("Writing the template: {e}")),
                 }
@@ -2993,7 +2993,7 @@ impl App {
         match key.code {
             KeyCode::Char('s') if ctrl => {
                 let (title, csv, n) = (t.title(), table_csv(t), t.visible().len());
-                match dump_file(&title, "csv", &csv, false) {
+                match dump_file(&title, "csv", &csv) {
                     Ok(path) => self.flash(Level::Info, format!("Saved {n} rows to {}", path.display())),
                     Err(e) => self.flash(Level::Error, format!("Saving: {e}")),
                 }
@@ -4175,15 +4175,13 @@ impl App {
                 let cluster = self.kube.cluster.clone();
                 self.spawn(async move {
                     match k.sa_kubeconfig(&ns, &name, hours).await {
-                        Ok(yaml) => {
-                            match dump_file(&format!("kubeconfig-{cluster}-{ns}-{name}"), "yaml", &yaml, true) {
-                                Ok(path) => Msg::Flash(
-                                    Level::Info,
-                                    format!("Wrote a kubeconfig for {ns}/{name}, valid {hours}h: {}", path.display()),
-                                ),
-                                Err(e) => Msg::Flash(Level::Error, format!("Writing the kubeconfig: {e}")),
-                            }
-                        }
+                        Ok(yaml) => match dump_file(&format!("kubeconfig-{cluster}-{ns}-{name}"), "yaml", &yaml) {
+                            Ok(path) => Msg::Flash(
+                                Level::Info,
+                                format!("Wrote a kubeconfig for {ns}/{name}, valid {hours}h: {}", path.display()),
+                            ),
+                            Err(e) => Msg::Flash(Level::Error, format!("Writing the kubeconfig: {e}")),
+                        },
                         Err(e) => Msg::Flash(Level::Error, format!("Token request failed: {e}")),
                     }
                 });
@@ -4707,25 +4705,30 @@ fn parse_copy(input: &str) -> Result<(String, String, bool), String> {
     }
 }
 
-/// Write `body` to `<dump dir>/<title>-<time>.<ext>` and return the path. The dump
-/// dir is `$PODLIGHT_DUMP_DIR`, else `<tmp>/podlight`. `private` files are 0600.
-fn dump_file(title: &str, ext: &str, body: &str, private: bool) -> std::io::Result<std::path::PathBuf> {
+/// Write `body` to `<dump dir>/<title>-<time>.<ext>` and return the path. The
+/// dump dir is `$PODLIGHT_DUMP_DIR`, else `saved` in the state directory
+/// (`~/.local/state/podlight/saved`), not the shared temp directory: saved
+/// views can hold decoded Secrets and tokens. The dir is made 0700 and every
+/// file 0600.
+fn dump_file(title: &str, ext: &str, body: &str) -> std::io::Result<std::path::PathBuf> {
     let dir = std::env::var_os("PODLIGHT_DUMP_DIR")
         .map(std::path::PathBuf::from)
+        .or_else(|| crate::mcp::log::state_dir().map(|d| d.join("saved")))
         .unwrap_or_else(|| std::env::temp_dir().join("podlight"));
     let stem: String =
         title.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
     let path = dir.join(format!("{stem}-{}.{ext}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-    std::fs::create_dir_all(&dir)?;
+    let mut mkdir = std::fs::DirBuilder::new();
+    mkdir.recursive(true);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::OpenOptionsExt;
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        mkdir.mode(0o700);
         opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    let _ = private;
+    mkdir.create(&dir)?;
     std::io::Write::write_all(&mut opts.open(&path)?, body.as_bytes())?;
     Ok(path)
 }

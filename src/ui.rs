@@ -741,7 +741,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("/ n N", "search, next, previous"),
                 ("f / w / t", "follow logs / wrap lines / timestamps"),
                 ("0 1-5", "logs: last 500 lines / 1m 5m 15m 30m 1h"),
-                ("ctrl-s", "save to a file ($PODLIGHT_DUMP_DIR)"),
+                ("ctrl-s", "save to a private file (~/.local/state/podlight/saved, or $PODLIGHT_DUMP_DIR)"),
             ],
         ),
     ];

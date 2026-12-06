@@ -280,6 +280,15 @@ fn access(method: &Method, path: &str, query: Option<&str>, headers: &HeaderMap,
     if !cookie_ok(headers, token, port) {
         return Access::NoToken;
     }
+    // Cookies are not kept apart by port, so a page served on another
+    // 127.0.0.1 port (a port-forwarded app, say) carries this one's cookie.
+    // Browsers say where a request comes from: the API answers only the page
+    // itself (same-origin) or one typed in the address bar (none). A client
+    // that sends no such header (curl) still needs the token.
+    let site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+    if path.starts_with("/api/") && site.is_some_and(|s| s != "same-origin" && s != "none") {
+        return Access::BadOrigin;
+    }
     if method != Method::GET || path == "/api/term" {
         // Only the page itself may change things or open a terminal: a request
         // from another site carries that site's Origin (and, being
@@ -1096,6 +1105,18 @@ mod tests {
         assert_eq!(check(Method::GET, "/api/term", None, &[host, cookie]), Access::BadOrigin);
         assert_eq!(check(Method::GET, "/api/term", None, &[host, cookie, origin]), Access::Allow);
         assert_eq!(check(Method::GET, "/vendor/xterm.js", None, &[host]), Access::Allow);
+        // A page on another 127.0.0.1 port sends the cookie too, but its
+        // requests are same-site, not same-origin.
+        let from_other_port = ("sec-fetch-site", "same-site");
+        assert_eq!(check(Method::GET, "/api/vulns", None, &[host, cookie, from_other_port]), Access::BadOrigin);
+        assert_eq!(
+            check(Method::GET, "/api/info", None, &[host, cookie, ("sec-fetch-site", "cross-site")]),
+            Access::BadOrigin
+        );
+        assert_eq!(
+            check(Method::GET, "/api/info", None, &[host, cookie, ("sec-fetch-site", "same-origin")]),
+            Access::Allow
+        );
     }
 
     #[test]

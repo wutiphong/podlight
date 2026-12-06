@@ -313,16 +313,22 @@ fn token() -> Result<String> {
     Ok(t)
 }
 
+/// Write a file only its owner can read, from its creation on (a chmod after
+/// writing leaves a moment when others can open it).
 fn write_private(path: &PathBuf, text: &str) -> Result<()> {
+    use std::io::Write as _;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        let mut mkdir = std::fs::DirBuilder::new();
+        mkdir.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut mkdir, 0o700);
+        mkdir.create(dir)?;
     }
-    std::fs::write(path, text)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(path)?.write_all(text.as_bytes())?;
     Ok(())
 }
 

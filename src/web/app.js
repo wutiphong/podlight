@@ -2127,7 +2127,12 @@ function forwardsTable(list) {
 
 function forwardLink(f) {
   // Built from numbers only.
-  return el('a', { href: `http://127.0.0.1:${Number(f.local)}/`, target: '_blank', rel: 'noopener noreferrer', text: `http://127.0.0.1:${Number(f.local)}/` });
+  // The other loopback name than the page's own: a browser sends this page's
+  // cookie (its token) to every port of the same host name, and the forwarded
+  // app must not get it.
+  const host = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost';
+  const url = `http://${host}:${Number(f.local)}/`;
+  return el('a', { href: url, target: '_blank', rel: 'noopener noreferrer', text: url });
 }
 
 function startForwardDialog(d) {
@@ -2365,7 +2370,7 @@ function help() {
       el('dt', { text: 'Config' }), el('dd', { text: 'the config file: aliases (type one in Find a resource, Enter), hotkeys, plugins (Plugins… in the panel, or their key on a row), skin colours and columns; the Config page shows and edits it' }),
       el('dt', { text: 'RBAC' }), el('dd', { text: 'a role\'s Rules, a binding\'s Subjects, a ServiceAccount\'s Policies; Who can lists the subjects allowed a verb on a resource' }),
       el('dt', { text: 'Vulns' }), el('dd', { text: 'scan a workload\'s images with trivy or grype on this machine' }),
-      el('dt', { text: 'Manifests' }), el('dd', { text: 'browse .yaml/.json files on this machine, diff or apply them with kubectl, or start from a template' }),
+      el('dt', { text: 'Manifests' }), el('dd', { text: 'browse .yaml/.json files under the directory podlight started in (not hidden ones), diff or apply them with kubectl, or start from a template' }),
       el('dt', { text: 'Metrics' }), el('dd', { text: 'live CPU/MEM columns on pods and nodes; a pod or node\'s Metrics tab charts the last 15 minutes with requests, limits or allocatable; Cluster metrics charts the whole cluster' }),
       el('dt', { text: 'History' }), el('dd', { text: 'Prometheus charts (CPU, memory, network) of a pod, workload, namespace or node over 30m to 7d' }),
       el('dt', { text: 'Events' }), el('dd', { text: 'newest first; Warnings shows warnings only' }),

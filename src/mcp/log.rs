@@ -3,6 +3,11 @@
 //! the TUI's MCP view and appended to `mcp.jsonl` in the state directory so
 //! it outlives the session (`PODLIGHT_MCP_LOG` sets the file, `off` keeps
 //! none).
+//!
+//! The file is private (0600) and kept short: it moves to `mcp.jsonl.1` past
+//! [`MAX_FILE`]. What goes to disk leaves out the answers that can hold
+//! secret values ([`secret_answer`]) and cuts long arguments (manifests,
+//! file contents); the view in memory keeps the answer's start.
 
 use std::{
     collections::VecDeque,
@@ -24,6 +29,11 @@ use crate::{
 const KEEP: usize = 2000;
 /// How much of a tool's answer is kept with its call.
 const PREVIEW: usize = 4000;
+/// Longest string argument kept in memory, and on disk.
+const ARG_MEMORY: usize = 4000;
+const ARG_DISK: usize = 300;
+/// The log file moves to `<file>.1` past this size.
+const MAX_FILE: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Call {
@@ -101,23 +111,71 @@ pub fn file() -> Option<PathBuf> {
     store().file.clone()
 }
 
-pub fn record(call: Call) {
+/// Whether a call's answer can hold secret values: decoded Secrets, a
+/// ServiceAccount token, a file or command output from a pod, or any read of
+/// Secrets. These answers are not written to the log file.
+pub fn secret_answer(call: &Call) -> bool {
+    let tool = call.tool.as_deref().unwrap_or_default();
+    let resource = call.args["resource"].as_str().unwrap_or_default().to_ascii_lowercase();
+    matches!(tool, "decode_secret" | "serviceaccount_kubeconfig" | "read_pod_file" | "exec")
+        || matches!(resource.as_str(), "secret" | "secrets")
+}
+
+/// String values longer than `max` are cut, with their length noted.
+fn cut_args(v: &Value, max: usize) -> Value {
+    match v {
+        Value::String(s) if s.len() > max => {
+            let mut end = max;
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            Value::String(format!("{}… ({} bytes in all)", &s[..end], s.len()))
+        }
+        Value::Array(a) => Value::Array(a.iter().map(|x| cut_args(x, max)).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), cut_args(x, max))).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The call as written to the log file.
+fn for_disk(call: &Call) -> Call {
+    let mut c = call.clone();
+    c.args = cut_args(&c.args, ARG_DISK);
+    if secret_answer(&c) && c.ok {
+        c.output = format!("(not kept on disk: it can hold secret values; {} bytes)", c.output.len());
+    }
+    c
+}
+
+fn append(path: &std::path::Path, line: &str) {
+    if let Some(dir) = path.parent() {
+        let mut mkdir = std::fs::DirBuilder::new();
+        mkdir.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut mkdir, 0o700);
+        let _ = mkdir.create(dir);
+    }
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_FILE) {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".1");
+        let _ = std::fs::rename(path, old);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    if let Ok(mut f) = opts.open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+pub fn record(mut call: Call) {
+    call.args = cut_args(&call.args, ARG_MEMORY);
     let mut s = store();
     if let Some(path) = &s.file
-        && let Ok(line) = serde_json::to_string(&call)
+        && let Ok(line) = serde_json::to_string(&for_disk(&call))
     {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            #[cfg(unix)]
-            {
-                // Arguments and answers name objects and may hold their data: keep it private.
-                use std::os::unix::fs::PermissionsExt;
-                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-            }
-            let _ = writeln!(f, "{line}");
-        }
+        append(path, &line);
     }
     s.calls.push_back(call);
     s.count += 1;
@@ -233,6 +291,32 @@ pub fn detail(c: &Call) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_secrets_and_long_args_off_disk() {
+        let call = |tool: &str, args: Value, output: &str| Call {
+            at: Utc::now(),
+            transport: "http".into(),
+            client: "c".into(),
+            method: "tools/call".into(),
+            tool: Some(tool.into()),
+            args,
+            ok: true,
+            output: output.into(),
+            ms: 1,
+        };
+        let secret = for_disk(&call("decode_secret", serde_json::json!({"name": "db"}), "password: hunter2"));
+        assert!(!secret.output.contains("hunter2"));
+        let get =
+            for_disk(&call("get", serde_json::json!({"resource": "Secrets", "name": "db"}), "data: aHVudGVyMg=="));
+        assert!(!get.output.contains("aHVudGVyMg"));
+        let pods = for_disk(&call("get", serde_json::json!({"resource": "pods"}), "kind: Pod"));
+        assert_eq!(pods.output, "kind: Pod");
+        let manifest = "x".repeat(10_000);
+        let apply = for_disk(&call("apply_manifest", serde_json::json!({"manifest": manifest}), "applied"));
+        let kept = apply.args["manifest"].as_str().unwrap();
+        assert!(kept.len() < 400 && kept.contains("10000 bytes in all"));
+    }
 
     #[test]
     fn previews_and_args() {

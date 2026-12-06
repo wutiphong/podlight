@@ -259,15 +259,15 @@ fn all() -> Vec<Tool> {
         // ----- local manifests -----
         t(
             "list_manifests",
-            "The .yaml/.yml/.json files of a directory on this machine and the objects in each.",
-            json!({ "path": str_p("Directory (default: where podlight runs)") }),
+            "The .yaml/.yml/.json files of a directory under the one podlight started in, and the objects in each.",
+            json!({ "path": str_p("Directory, relative to where podlight started or absolute under it (default: that directory). Hidden directories are not readable.") }),
             &[],
             false,
         ),
         t(
             "read_manifest",
-            "A local manifest file (.yaml, .yml or .json only).",
-            json!({ "path": str_p("File path") }),
+            "A local manifest file (.yaml, .yml or .json only) under the directory podlight started in.",
+            json!({ "path": str_p("File path, relative to where podlight started or absolute under it") }),
             &["path"],
             false,
         ),
@@ -1006,7 +1006,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "list_manifests" => {
             let dir = local::resolve(a.opt("path").as_deref()).map_err(api_err)?;
-            let t = manifests::list_dir(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+            let t = local::listing(&dir).map_err(api_err)?;
             Ok(format!("{}\n{}", dir.display(), table_text(&t, DEFAULT_ROWS)))
         }
         "read_manifest" => {

@@ -2,9 +2,12 @@
 //! browse a directory, read a manifest, diff or apply it with kubectl, and
 //! start from a template.
 //!
-//! Only manifest files (`.yaml`, `.yml`, `.json`) are read, so the page cannot
-//! read other files of this machine. Diff only reads; apply is refused in
-//! read-only mode.
+//! The page and the MCP tools reach only manifest files (`.yaml`, `.yml`,
+//! `.json`) under [`root`], the directory podlight started in (or
+//! `$PODLIGHT_MANIFEST_ROOT`), and never inside a hidden directory such as
+//! `.docker` or `.config`: credential files are JSON or YAML too, and an
+//! agent can be talked into asking for them. Diff only reads; apply is
+//! refused in read-only mode.
 
 use std::path::{Path, PathBuf};
 
@@ -29,17 +32,45 @@ fn is_manifest(p: &Path) -> bool {
     matches!(p.extension().and_then(|e| e.to_str()), Some("yaml" | "yml" | "json"))
 }
 
-/// An absolute, existing path; `None` = the directory podlight runs in.
+/// The directory manifests are read from: `$PODLIGHT_MANIFEST_ROOT`, else the
+/// one podlight started in. Fixed at first use.
+pub fn root() -> Result<&'static Path, ApiError> {
+    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let start =
+            std::env::var_os("PODLIGHT_MANIFEST_ROOT").map(PathBuf::from).or_else(|| std::env::current_dir().ok())?;
+        std::fs::canonicalize(start).ok()
+    })
+    .as_deref()
+    .ok_or_else(|| bad("no manifest directory: the start directory is gone"))
+}
+
+/// An absolute, existing path under [`root`]; `None` = the root.
 pub fn resolve(path: Option<&str>) -> Result<PathBuf, ApiError> {
+    within(root()?, path)
+}
+
+fn within(root: &Path, path: Option<&str>) -> Result<PathBuf, ApiError> {
     let p = match path.filter(|p| !p.trim().is_empty()) {
-        Some(p) => PathBuf::from(p.trim()),
-        None => std::env::current_dir().map_err(|e| bad(e.to_string()))?,
+        Some(p) => root.join(p.trim()),
+        None => root.to_path_buf(),
     };
-    std::fs::canonicalize(&p).map_err(|e| bad(format!("{}: {e}", p.display())))
+    let p = std::fs::canonicalize(&p).map_err(|e| bad(format!("{}: {e}", p.display())))?;
+    let Ok(rest) = p.strip_prefix(root) else {
+        return Err(bad(format!("{} is outside {}, where podlight reads manifests", p.display(), root.display())));
+    };
+    if rest.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
+        return Err(bad(format!("{} is in a hidden directory", p.display())));
+    }
+    Ok(p)
 }
 
 pub fn manifest_file(path: Option<&str>) -> Result<PathBuf, ApiError> {
-    let p = resolve(path)?;
+    file_within(root()?, path)
+}
+
+fn file_within(root: &Path, path: Option<&str>) -> Result<PathBuf, ApiError> {
+    let p = within(root, path)?;
     if !p.is_file() || !is_manifest(&p) {
         return Err(bad(format!("{} is not a .yaml, .yml or .json file", p.display())));
     }
@@ -56,8 +87,16 @@ pub async fn dir(Query(q): Query<DirQuery>) -> ApiResult {
     if !p.is_dir() {
         return Err(bad(format!("{} is not a directory", p.display())));
     }
-    let t = manifests::list_dir(&p).map_err(|e| bad(format!("{}: {e}", p.display())))?;
+    let t = listing(&p)?;
     Ok(Json(json!({ "path": p.display().to_string(), "table": table_json(&t) })))
+}
+
+/// The directory's table without the way up out of [`root`].
+pub fn listing(dir: &Path) -> Result<crate::k8s::TableData, ApiError> {
+    let mut t = manifests::list_dir(dir).map_err(|e| bad(format!("{}: {e}", dir.display())))?;
+    let root = root()?;
+    t.rows.retain(|r| Path::new(&r.name).starts_with(root));
+    Ok(t)
 }
 
 pub async fn file(Query(q): Query<DirQuery>) -> ApiResult {
@@ -163,16 +202,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_only_manifests() {
-        let dir = std::env::temp_dir().join(format!("podlight-local-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let yaml = dir.join("a.yaml");
-        let secret = dir.join("id_rsa");
-        std::fs::write(&yaml, "kind: ConfigMap\nmetadata:\n  name: x\n").unwrap();
-        std::fs::write(&secret, "key").unwrap();
-        assert!(manifest_file(Some(yaml.to_str().unwrap())).is_ok());
-        assert!(manifest_file(Some(secret.to_str().unwrap())).is_err());
-        assert!(manifest_file(Some(dir.to_str().unwrap())).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn reads_only_manifests_under_the_root() {
+        let base = std::env::temp_dir().join(format!("podlight-local-{}", std::process::id()));
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join(".docker")).unwrap();
+        std::fs::write(root.join("a.yaml"), "kind: ConfigMap\nmetadata:\n  name: x\n").unwrap();
+        std::fs::write(root.join("id_rsa"), "key").unwrap();
+        std::fs::write(root.join(".docker/config.json"), "{}").unwrap();
+        std::fs::write(base.join("outside.yaml"), "kind: ConfigMap\n").unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let file = |p: &str| file_within(&root, Some(p));
+        assert!(file("a.yaml").is_ok());
+        assert!(file(root.join("a.yaml").to_str().unwrap()).is_ok());
+        assert!(file("id_rsa").is_err(), "not a manifest");
+        assert!(file(".").is_err(), "a directory");
+        assert!(file(".docker/config.json").is_err(), "hidden directory");
+        assert!(file("../outside.yaml").is_err(), "outside the root");
+        assert!(file(base.join("outside.yaml").to_str().unwrap()).is_err(), "outside the root");
+        assert!(within(&root, None).is_ok());
+        assert!(within(&root, Some("..")).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
