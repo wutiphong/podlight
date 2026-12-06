@@ -2405,12 +2405,29 @@ impl App {
     }
 
     pub fn command_suggestion(&self, input: &str) -> Option<String> {
+        // `:theme <prefix>` completes a theme's name.
+        if let Some((cmd, prefix)) = input.split_once(' ')
+            && matches!(cmd, "theme" | "themes")
+            && !prefix.contains(' ')
+        {
+            return crate::theme::THEMES
+                .iter()
+                .map(|t| t.name)
+                .find(|n| n.starts_with(prefix) && *n != prefix)
+                .map(|n| format!("{cmd} {n}"));
+        }
         if input.is_empty() || input.contains(' ') {
             return None;
         }
         let builtins = [
             "ctx",
             "contexts",
+            "theme",
+            "themes",
+            "history",
+            "web",
+            "mcp",
+            "kubectl",
             "cost",
             "doctor",
             "events",

@@ -9,7 +9,7 @@ the theme's description in `:theme` says.
 The theme names belong to their authors and are used only to say where the
 colors come from. podlight is not affiliated with or endorsed by them.
 
-`terminal`, `high-contrast` and `mono` are podlight's own.
+`terminal`, `high-contrast`, `mono` and `green-screen` are podlight's own.
 
 | podlight theme | Source | Copyright | License |
 | --- | --- | --- | --- |

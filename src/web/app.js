@@ -24,6 +24,8 @@ const TOOLS = [
   ['local', 'Manifests'],
   ['config', 'Config'],
 ];
+// Other words that find a tool in Find a resource.
+const TOOL_WORDS = { config: 'theme themes skin aliases hotkeys plugins columns' };
 const RBAC_TABS = { Role: 'Rules', ClusterRole: 'Rules', RoleBinding: 'Subjects', ClusterRoleBinding: 'Subjects', ServiceAccount: 'Policies' };
 const PROM_KINDS = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Job', 'Namespace', 'Node'];
 const PROM_RANGES = ['30m', '1h', '6h', '1d', '7d'];
@@ -243,7 +245,7 @@ function renderSide() {
     el('span', { text: label }), hint ? el('span', { class: 'muted', text: hint }) : null);
   $('fav').replaceChildren(...FAVORITES.map(resource).filter((r) => r && match(r)).map((r) =>
     item(r.kind, r.short[0] || '', cur && cur.type === 'res' && cur.res === r.name, () => navigate({ type: 'res', res: r.name }))));
-  $('tools').replaceChildren(...TOOLS.filter(([, l]) => !q || l.toLowerCase().includes(q)).map(([t, l]) =>
+  $('tools').replaceChildren(...TOOLS.filter(([t, l]) => !q || `${l} ${TOOL_WORDS[t] || ''}`.toLowerCase().includes(q)).map(([t, l]) =>
     item(l, '', cur && cur.type === 'tool' && cur.tool === t, () => navigate({ type: 'tool', tool: t }))));
   const all = state.resources.filter(match);
   $('resCount').textContent = `(${all.length})`;
@@ -1622,7 +1624,20 @@ function runCommand(input) {
     doctor: 'doctor', dr: 'doctor', cost: 'cost', costs: 'cost', history: 'history', hist: 'history', audit: 'history',
     pf: 'forwards', forwards: 'forwards', 'port-forwards': 'forwards', helm: 'helm', releases: 'helm', hr: 'helm',
     top: 'metrics', 'who-can': 'whocan', whocan: 'whocan', can: 'whocan', dir: 'local', config: 'config',
+    theme: 'config', themes: 'config', settings: 'config',
   };
+  // `theme NAME` uses and saves a theme, as `:theme NAME` in the terminal;
+  // `theme` alone opens the Config page with its theme picker.
+  if ((cmd === 'theme' || cmd === 'themes') && arg) {
+    post('/api/config/theme', { name: arg }, 'PUT').then((c) => {
+      state.config = c;
+      applyTheme(c.theme);
+      toast(`Theme ${c.theme}, saved to the config file`, 'ok');
+      // The Config page's picker shows the theme just chosen.
+      if (state.view && state.view.tool === 'config') navigate({ type: 'tool', tool: 'config' });
+    }, (e) => toast(e.message, 'error'));
+    return true;
+  }
   if (tools[cmd]) {
     const tool = tools[cmd];
     state.extra = {};
@@ -2394,6 +2409,7 @@ function help() {
     ['ctrl-k', 'how this view gets its data: the kubectl command'],
     ['g then o / p / d / s / e / f / h', 'go to overview / pods / deployments / services / events / port-forwards / helm'],
     ['?', 'this help'],
+    ['theme [name]', 'in Find a resource: open the theme picker, or use and save a theme (e.g. theme nord)'],
   ];
   const body = el('div', { class: 'help' },
     el('p', { text: 'The web UI talks to the same API as the terminal UI, through a server on 127.0.0.1 that only answers requests carrying its token.' }),
@@ -2412,7 +2428,8 @@ function help() {
       el('dt', { text: 'Port-forwards' }), el('dd', { text: 'Port-forward on a pod or service; the Port-forwards page opens, benchmarks and stops them' }),
       el('dt', { text: 'Relations' }), el('dd', { text: 'an object\'s Relations tab: its owner, the pods that use a config, secret, claim or service account, and the xray tree of a workload' }),
       el('dt', { text: 'Helm releases' }), el('dd', { text: 'releases read from helm\'s storage Secrets: history, values, manifest; rollback and uninstall run helm (not in read-only mode)' }),
-      el('dt', { text: 'Config' }), el('dd', { text: 'the config file: aliases (type one in Find a resource, Enter), hotkeys, plugins (Plugins… in the panel, or their key on a row), skin colours and columns; the Config page shows and edits it' }),
+      el('dt', { text: 'Theme' }), el('dd', { text: 'the Config page\'s theme picker shows a theme at once and saves it as theme: in the config file (the terminal UI\'s :theme uses the same file); allowed in read-only mode' }),
+      el('dt', { text: 'Config' }), el('dd', { text: 'the config file: aliases (type one in Find a resource, Enter), hotkeys, plugins (Plugins… in the panel, or their key on a row), theme and skin colours, and columns; the Config page shows and edits it' }),
       el('dt', { text: 'RBAC' }), el('dd', { text: 'a role\'s Rules, a binding\'s Subjects, a ServiceAccount\'s Policies; Who can lists the subjects allowed a verb on a resource' }),
       el('dt', { text: 'Vulns' }), el('dd', { text: 'scan a workload\'s images with trivy or grype on this machine' }),
       el('dt', { text: 'Manifests' }), el('dd', { text: 'browse .yaml/.json files under the directory podlight started in (not hidden ones), diff or apply them with kubectl, or start from a template' }),
