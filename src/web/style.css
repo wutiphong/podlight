@@ -408,9 +408,33 @@ tbody tr.sel { box-shadow: inset 3px 0 var(--skin-mark, var(--accent)); }
 .cards.config { width: 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 12px; overflow: auto; max-height: calc(100vh - 130px); padding-bottom: 16px; }
 .cards.config .card { min-width: 0; }
 .cards.config .card:last-child { grid-column: 1 / -1; }
+.cards.config .card.theme { grid-column: 1 / -1; }
 .cards.config h4 { margin: 2px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
 .cards.config .tablewrap { padding: 0; }
 .cards.config textarea.editor { min-height: 320px; width: 100%; }
 .swatch { display: inline-flex; align-items: center; gap: 6px; margin-right: 14px; font-family: var(--mono); font-size: 12px; }
 .swatch i { width: 14px; height: 14px; border-radius: 3px; border: 1px solid var(--line); display: inline-block; }
 pre.output { font: 12px/1.5 var(--mono); background: var(--code); color: var(--code-text); padding: 8px 10px; border-radius: 6px; max-height: 50vh; overflow: auto; white-space: pre-wrap; }
+
+/* Theme samples on the Config page: each sets its theme's variables on itself. */
+.tsamples summary { cursor: pointer; color: var(--muted); margin: 6px 0; }
+.tsamples h5 { margin: 12px 0 6px; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
+.tsample-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+.tsample {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.tsample:hover, .tsample:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.tsample.on { outline: 2px solid var(--ok); outline-offset: 1px; }
+.tsample-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+.tsample table { margin-top: 0; }
+.tsample thead th { position: static; padding: 4px 6px; cursor: inherit; }
+.tsample tbody td { padding: 3px 6px; max-width: 140px; }
+.tsample-foot { display: flex; gap: 6px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
+.tsample-foot button { pointer-events: none; }
+

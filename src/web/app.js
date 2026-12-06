@@ -1553,6 +1553,48 @@ const THEME_VARS = {
   key: '--skin-key', label: '--skin-label', mark: '--skin-mark',
 };
 const THEME_SOFT = ['accent', 'ok', 'warn', 'bad'];
+const PAGE_VARS = ['--bg', '--panel', '--line', '--text', '--muted', '--accent', '--on-accent', '--ok', '--warn', '--bad',
+  '--accent-soft', '--ok-soft', '--warn-soft', '--bad-soft'];
+
+// The CSS variables that draw a theme, for a sample of it: the page's own
+// colors with the theme's (and the skin's) over them, as applyTheme sets them.
+function themeVars(theme) {
+  const vars = { ...(state.pageVars || {}) };
+  // Unset skin colors fall back to the page's, as on the page itself.
+  for (const k of ['key', 'label', 'mark']) vars[THEME_VARS[k]] = 'initial';
+  const css = theme.css || {};
+  for (const [k, v] of Object.entries(css)) if (THEME_VARS[k]) vars[THEME_VARS[k]] = v;
+  for (const k of THEME_SOFT) {
+    if (css[k]) vars[`--${k}-soft`] = `color-mix(in srgb, ${css[k]} 18%, ${css.panel || vars['--panel']})`;
+  }
+  return Object.entries(vars).map(([k, v]) => `${k}: ${v}`).join('; ');
+}
+
+// A small made-up page in a theme, built from the page's own classes (a
+// pods table with the selected, warning and failing rows, keys, badges and a
+// button), so it looks as the real pages will. Clicking it uses the theme.
+function themeSample(theme, current, use) {
+  const row = (cls, name, status, age) => el('tr', { class: cls }, el('td', { class: 'name', text: name }),
+    el('td', { class: 'st', text: status }), el('td', { text: age }));
+  return el('div', {
+    class: `tsample${theme.name === current ? ' on' : ''}`, style: themeVars(theme), title: theme.about,
+    role: 'button', tabindex: '0',
+    onclick: () => use(theme.name),
+    onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); use(theme.name); } },
+  },
+  el('div', { class: 'tsample-head' }, el('b', { text: theme.name }),
+    theme.name === current ? el('span', { class: 'badge ok', text: 'in use' }) : el('span', { class: 'muted', text: theme.kind })),
+  el('table', {},
+    el('thead', {}, el('tr', {}, el('th', { text: 'NAME' }), el('th', { text: 'STATUS' }), el('th', { text: 'AGE' }))),
+    el('tbody', {},
+      row('', 'web-7d9f-x2k', 'Running', '3d'),
+      row('sel', 'web-7d9f-q8n', 'Running', '3d'),
+      row('warn', 'api-5c4b-m1z', 'Pending', '2h'),
+      row('bad', 'pay-66f8-t7r', 'CrashLoopBackOff', '15m'))),
+  el('div', { class: 'tsample-foot' }, el('kbd', { text: 'l' }), el('span', { class: 'muted', text: 'logs' }),
+    el('span', { class: 'badge bad', text: '2 errors' }), el('span', { class: 'badge warn', text: '1 warn' }),
+    el('span', { class: 'badge ok', text: 'B' }), el('button', { class: 'small', tabindex: '-1', text: 'Restart' })));
+}
 
 // A theme's colors (with the config's skin over them) over the page's. The
 // terminal theme sets only the skin's, keeping the page's light and dark.
@@ -1560,6 +1602,10 @@ function applyTheme(name) {
   const root = document.documentElement.style;
   for (const v of Object.values(THEME_VARS)) root.removeProperty(v);
   for (const k of THEME_SOFT) root.removeProperty(`--${k}-soft`);
+  // The page's own colors (light or dark as the system is), which terminal
+  // themes keep: the theme samples start from these.
+  const computed = getComputedStyle(document.documentElement);
+  state.pageVars = Object.fromEntries(PAGE_VARS.map((v) => [v, computed.getPropertyValue(v).trim()]));
   const theme = (state.config.themes || []).find((t) => t.name === name);
   const css = theme ? theme.css : {};
   for (const [k, v] of Object.entries(css)) if (THEME_VARS[k]) root.setProperty(THEME_VARS[k], v);
@@ -1577,10 +1623,10 @@ function applyTheme(name) {
 // The theme picker: choosing one shows it at once and saves it as `theme:`
 // in the config file (allowed in read-only mode: it changes no cluster).
 function themeCard(c) {
-  const select = el('select', { onchange: async () => {
-    applyTheme(select.value);
+  const use = async (name) => {
+    applyTheme(name);
     try {
-      state.config = await post('/api/config/theme', { name: select.value }, 'PUT');
+      state.config = await post('/api/config/theme', { name }, 'PUT');
       applyTheme(state.config.theme);
       toast(`Theme ${state.config.theme}, saved to the config file`, 'ok');
       load(false);
@@ -1589,7 +1635,8 @@ function themeCard(c) {
       select.value = state.config.theme;
       toast(e.message, 'error');
     }
-  } });
+  };
+  const select = el('select', { onchange: () => use(select.value) });
   const groups = {};
   for (const t of c.themes || []) (groups[t.kind] ||= []).push(t);
   for (const [kind, list] of Object.entries(groups)) {
@@ -1597,13 +1644,17 @@ function themeCard(c) {
   }
   select.value = c.theme || 'terminal';
   const skin = Object.entries(c.skin || {});
-  return el('div', { class: 'card wide' }, el('h4', { text: 'Theme' }),
+  return el('div', { class: 'card wide theme' }, el('h4', { text: 'Theme' }),
     c.theme_problem ? el('p', { style: 'color: var(--bad)', text: c.theme_problem }) : null,
     el('p', {}, select),
     el('p', { class: 'muted', text: 'The same themes as :theme in the terminal UI; both read theme: from the config file. "terminal" keeps this page\'s own light and dark colors.' }),
     skin.length
       ? el('p', {}, el('span', { class: 'muted', text: 'Skin over it: ' }), ...skin.map(([k, v]) => el('span', { class: 'swatch' }, el('i', { style: `background:${v}` }), `${k} ${v}`)))
-      : '');
+      : '',
+    el('details', { class: 'tsamples', open: true }, el('summary', { text: `Samples of every theme (${(c.themes || []).length}); click one to use it` }),
+      ...Object.entries(groups).map(([kind, list]) => el('div', {},
+        el('h5', { text: kind }),
+        el('div', { class: 'tsample-grid' }, ...list.map((t) => themeSample(t, c.theme || 'terminal', use)))))));
 }
 
 const NS_ALL = ['all', '-A', '*'];
@@ -2429,7 +2480,7 @@ function help() {
       el('dt', { text: 'Port-forwards' }), el('dd', { text: 'Port-forward on a pod or service; the Port-forwards page opens, benchmarks and stops them' }),
       el('dt', { text: 'Relations' }), el('dd', { text: 'an object\'s Relations tab: its owner, the pods that use a config, secret, claim or service account, and the xray tree of a workload' }),
       el('dt', { text: 'Helm releases' }), el('dd', { text: 'releases read from helm\'s storage Secrets: history, values, manifest; rollback and uninstall run helm (not in read-only mode)' }),
-      el('dt', { text: 'Theme' }), el('dd', { text: 'the Config page\'s theme picker shows a theme at once and saves it as theme: in the config file (the terminal UI\'s :theme uses the same file); allowed in read-only mode' }),
+      el('dt', { text: 'Theme' }), el('dd', { text: 'the Config page\'s theme picker, and its samples of every theme (click one), shows a theme at once and saves it as theme: in the config file (the terminal UI\'s :theme uses the same file); allowed in read-only mode' }),
       el('dt', { text: 'Config' }), el('dd', { text: 'the config file: aliases (type one in Find a resource, Enter), hotkeys, plugins (Plugins… in the panel, or their key on a row), theme and skin colours, and columns; the Config page shows and edits it' }),
       el('dt', { text: 'RBAC' }), el('dd', { text: 'a role\'s Rules, a binding\'s Subjects, a ServiceAccount\'s Policies; Who can lists the subjects allowed a verb on a resource' }),
       el('dt', { text: 'Vulns' }), el('dd', { text: 'scan a workload\'s images with trivy or grype on this machine' }),

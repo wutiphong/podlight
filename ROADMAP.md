@@ -85,6 +85,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | UI | `amber-screen` theme: amber phosphor, brighter is more urgent, like green-screen | — | `aa1ae20` |
 | UI | `:theme` shows a sample screen beside the list (pods healthy, selected, warning, failing, completed and marked; a doctor list; CPU/MEM charts; footer badges; a search match), drawn by the real views' color rules in the theme under the cursor | — | `b0f136a` |
 | UI | Theme review fixes: the web page keeps its own colors under terminal/mono (no ANSI label/key/mark on the light page); the web UI and MCP server use `--config` like the TUI; `:theme NAME` on the Themes view keeps the cursor on NAME; `dim` held to 3:1 and fainter than `muted` in every theme; MCP badge color a skin can't change; new `:` completions after the old ones (`:h` stays helm); web ctrl-k notes the theme picker; MCP `list_themes`/`set_theme`; the theme line keeps CRLF, a comment and a quoted key; an unknown theme warns and falls back to terminal instead of dropping the whole config | — | `2e8c21a` |
+| UI | Web Config page: a sample of every theme (pods table with selected, warning and failing rows, keys, badges, a button) built from the page's own styles in that theme's colors; click one to use and save it | — | `TBD` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
