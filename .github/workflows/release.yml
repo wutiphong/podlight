@@ -68,7 +68,7 @@ jobs:
         run: |
           name=podlight-$GITHUB_REF_NAME-$TARGET
           mkdir "$name"
-          cp "target/$TARGET/release/podlight" README.md LICENSE "$name/"
+          cp "target/$TARGET/release/podlight" README.md LICENSE THIRD_PARTY_THEMES.md "$name/"
           # Flat archive: Homebrew finds the binary at the top level.
           tar -czf "$name.tar.gz" -C "$name" .
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"

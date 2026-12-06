@@ -61,6 +61,7 @@ class Podlight < Formula
 
   def install
     bin.install "podlight"
+    prefix.install "THIRD_PARTY_THEMES.md"
   end
 
   test do

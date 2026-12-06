@@ -422,12 +422,12 @@ Hotkeys and plugin keys take precedence over the built-in keys, and plugins are 
 | Theme | Kind |
 | --- | --- |
 | `terminal` | your terminal's 16 colors and background (default) |
-| `dracula`, `nord`, `gruvbox-dark`, `catppuccin-mocha`, `tokyo-night`, `one-dark`, `monokai`, `github-dark`, `solarized-dark`, `rose-pine`, `everforest-dark`, `kanagawa`, `night-owl`, `darcula` | dark |
-| `solarized-light`, `catppuccin-latte`, `github-light`, `one-light`, `gruvbox-light`, `rose-pine-dawn` | light |
+| `dracula`, `nord`, `gruvbox-dark`, `catppuccin-mocha`, `catppuccin-macchiato`, `catppuccin-frappe`, `tokyo-night`, `tokyo-night-storm`, `one-dark`, `monokai`, `github-dark`, `solarized-dark`, `rose-pine`, `everforest-dark`, `sonokai`, `kanagawa`, `night-owl`, `darcula`, `ayu-dark`, `ayu-mirage`, `nightfox`, `iceberg-dark`, `flexoki-dark`, `cobalt2`, `poimandres`, `oxocarbon` | dark |
+| `solarized-light`, `catppuccin-latte`, `github-light`, `one-light`, `gruvbox-light`, `rose-pine-dawn`, `ayu-light`, `dayfox`, `iceberg-light`, `flexoki-light` | light |
 | `high-contrast` | bright colors on black |
 | `mono` | black and white; its one accent (cyan) marks errors and the selection, and healthy rows stay plain so problems stand out |
 
-Every theme but `terminal` and `mono` paints its own background in 24-bit color, so it looks the same whatever the terminal's palette (the terminal needs truecolor support, which most have). Their text keeps at least 4.5:1 contrast with the background, and status colors 3:1 (a test checks it); the Solarized, Catppuccin Latte and Rosé Pine Dawn accents are darkened a little to get there. The colors come from each theme's own published palette. `skin:` colors still apply over any theme.
+Every theme but `terminal` and `mono` paints its own background in 24-bit color, so it looks the same whatever the terminal's palette (the terminal needs truecolor support, which most have). Their text keeps at least 4.5:1 contrast with the background, and status colors 3:1 (a test checks it); the Solarized, Catppuccin Latte, Rosé Pine Dawn, ayu light and Iceberg light accents are darkened a little to get there. The colors come from each theme's own published palette; [THIRD_PARTY_THEMES.md](THIRD_PARTY_THEMES.md) credits every one with its copyright and license (MIT, or Apache-2.0 for Darcula), and ships in the release archive. `skin:` colors still apply over any theme.
 
 ## Releasing
 

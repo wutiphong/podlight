@@ -138,6 +138,8 @@ const fn rgb_palette(
     }
 }
 
+/// The built-in themes. Every one taken from another project is credited, with
+/// its copyright and license, in `THIRD_PARTY_THEMES.md` (a test checks it).
 pub const THEMES: &[Theme] = &[
     Theme { name: "terminal", kind: Kind::Terminal, about: "your terminal's colors (default)", palette: TERMINAL },
     Theme {
@@ -351,6 +353,186 @@ pub const THEMES: &[Theme] = &[
         ),
     },
     Theme {
+        name: "ayu-dark",
+        kind: Kind::Dark,
+        about: "ayu dark",
+        palette: rgb_palette(
+            0x0d1017,
+            0x0b0e14,
+            0x1b1f29,
+            [0xbfbdb6, 0xfcf8ec, 0x5a6378, 0x5a6673],
+            [0xe6b450, 0xd2a6ff, 0xffb454, 0xff8f40],
+            [0xaad94c, 0xffb454, 0xf07178, 0x59c2ff],
+            [0xffb454, 0x95e6cb, 0xd2a6ff],
+            [0x0d1017, 0x0d1017],
+        ),
+    },
+    Theme {
+        name: "ayu-mirage",
+        kind: Kind::Dark,
+        about: "ayu mirage",
+        palette: rgb_palette(
+            0x1f2430,
+            0x181c26,
+            0x171b24,
+            [0xcccac2, 0xfefaec, 0x707a8c, 0x6e7c8f],
+            [0xffcc66, 0xdfbfff, 0xffcd66, 0xffa659],
+            [0xd5ff80, 0xffcd66, 0xf28779, 0x73d0ff],
+            [0xffcd66, 0x95e6cb, 0xdfbfff],
+            [0x1f2430, 0x1f2430],
+        ),
+    },
+    Theme {
+        name: "catppuccin-frappe",
+        kind: Kind::Dark,
+        about: "Catppuccin Frappé",
+        palette: rgb_palette(
+            0x303446,
+            0x292c3c,
+            0x414559,
+            [0xc6d0f5, 0xc6d0f5, 0xa5adce, 0x737994],
+            [0x8caaee, 0xca9ee6, 0xe5c890, 0xef9f76],
+            [0xa6d189, 0xe5c890, 0xe78284, 0x85c1dc],
+            [0xe5c890, 0x99d1db, 0xca9ee6],
+            [0x303446, 0x303446],
+        ),
+    },
+    Theme {
+        name: "catppuccin-macchiato",
+        kind: Kind::Dark,
+        about: "Catppuccin Macchiato",
+        palette: rgb_palette(
+            0x24273a,
+            0x1e2030,
+            0x363a4f,
+            [0xcad3f5, 0xcad3f5, 0xa5adcb, 0x6e738d],
+            [0x8aadf4, 0xc6a0f6, 0xeed49f, 0xf5a97f],
+            [0xa6da95, 0xeed49f, 0xed8796, 0x7dc4e4],
+            [0xeed49f, 0x91d7e3, 0xc6a0f6],
+            [0x24273a, 0x24273a],
+        ),
+    },
+    Theme {
+        name: "tokyo-night-storm",
+        kind: Kind::Dark,
+        about: "Tokyo Night Storm",
+        palette: rgb_palette(
+            0x24283b,
+            0x1f2335,
+            0x414868,
+            [0xc0caf5, 0xc0caf5, 0xa9b1d6, 0x565f89],
+            [0x7aa2f7, 0xbb9af7, 0xe0af68, 0xff9e64],
+            [0x9ece6a, 0xe0af68, 0xf7768e, 0x2ac3de],
+            [0xe0af68, 0x7dcfff, 0xbb9af7],
+            [0x24283b, 0x24283b],
+        ),
+    },
+    Theme {
+        name: "nightfox",
+        kind: Kind::Dark,
+        about: "Nightfox",
+        palette: rgb_palette(
+            0x192330,
+            0x131a24,
+            0x39506d,
+            [0xcdcecf, 0xd6d6d7, 0xaeafb0, 0x738091],
+            [0x719cd6, 0x9d79d6, 0xdbc074, 0xf4a261],
+            [0x81b29a, 0xdbc074, 0xc94f6d, 0x63cdcf],
+            [0xdbc074, 0x63cdcf, 0x9d79d6],
+            [0x192330, 0x192330],
+        ),
+    },
+    Theme {
+        name: "sonokai",
+        kind: Kind::Dark,
+        about: "Sonokai",
+        palette: rgb_palette(
+            0x2c2e34,
+            0x33353f,
+            0x414550,
+            [0xe2e2e3, 0xe2e2e3, 0x7f8490, 0x595f6f],
+            [0x76cce0, 0xb39df3, 0xe7c664, 0xf39660],
+            [0x9ed072, 0xe7c664, 0xfc5d7c, 0x76cce0],
+            [0xe7c664, 0x76cce0, 0xb39df3],
+            [0x2c2e34, 0x2c2e34],
+        ),
+    },
+    Theme {
+        name: "iceberg-dark",
+        kind: Kind::Dark,
+        about: "Iceberg dark",
+        palette: rgb_palette(
+            0x161821,
+            0x1e2132,
+            0x444b71,
+            [0xc6c8d1, 0xeff0f4, 0x6b7089, 0x444b71],
+            [0x84a0c6, 0xa093c7, 0xe2a478, 0x89b8c2],
+            [0xb4be82, 0xe2a478, 0xe27878, 0x89b8c2],
+            [0xe2a478, 0x89b8c2, 0xa093c7],
+            [0x161821, 0x161821],
+        ),
+    },
+    Theme {
+        name: "flexoki-dark",
+        kind: Kind::Dark,
+        about: "Flexoki dark",
+        palette: rgb_palette(
+            0x100f0f,
+            0x1c1b1a,
+            0x343331,
+            [0xcecdc3, 0xe6e4d9, 0x878580, 0x575653],
+            [0x4385be, 0x8b7ec8, 0xd0a215, 0xda702c],
+            [0x879a39, 0xd0a215, 0xd14d41, 0x3aa99f],
+            [0xd0a215, 0x3aa99f, 0x8b7ec8],
+            [0x100f0f, 0x100f0f],
+        ),
+    },
+    Theme {
+        name: "cobalt2",
+        kind: Kind::Dark,
+        about: "Cobalt2",
+        palette: rgb_palette(
+            0x193549,
+            0x15232d,
+            0x0d3a58,
+            [0xffffff, 0xffffff, 0xaaaaaa, 0x0050a4],
+            [0xffc600, 0xfb94ff, 0xffc600, 0xff9d00],
+            [0x3ad900, 0xffc600, 0xff628c, 0x80fcff],
+            [0xffc600, 0x80fcff, 0xfb94ff],
+            [0x193549, 0x193549],
+        ),
+    },
+    Theme {
+        name: "poimandres",
+        kind: Kind::Dark,
+        about: "Poimandres",
+        palette: rgb_palette(
+            0x1b1e28,
+            0x171922,
+            0x303340,
+            [0xa6accd, 0xe4f0fb, 0x767c9d, 0x506477],
+            [0x5de4c7, 0xfcc5e9, 0xfffac2, 0xadd7ff],
+            [0x5de4c7, 0xfffac2, 0xd0679d, 0x89ddff],
+            [0xfffac2, 0x89ddff, 0xfcc5e9],
+            [0x1b1e28, 0x1b1e28],
+        ),
+    },
+    Theme {
+        name: "oxocarbon",
+        kind: Kind::Dark,
+        about: "Oxocarbon",
+        palette: rgb_palette(
+            0x161616,
+            0x2a2a2a,
+            0x404040,
+            [0xd5d5d5, 0xf3f3f3, 0xa2a2a2, 0x5c5c5c],
+            [0x78a9ff, 0xbe95ff, 0x82cfff, 0xff7eb6],
+            [0x42be65, 0x82cfff, 0xee5396, 0x3ddbd9],
+            [0x82cfff, 0x3ddbd9, 0xbe95ff],
+            [0x161616, 0x161616],
+        ),
+    },
+    Theme {
         name: "solarized-light",
         kind: Kind::Light,
         about: "Solarized light, accents darkened for contrast",
@@ -438,6 +620,66 @@ pub const THEMES: &[Theme] = &[
             [0x286983, 0xc77c15, 0xb4637a, 0x56949f],
             [0xc77c15, 0x56949f, 0x907aa9],
             [0xfaf4ed, 0xfaf4ed],
+        ),
+    },
+    Theme {
+        name: "ayu-light",
+        kind: Kind::Light,
+        about: "ayu light, accents darkened for contrast",
+        palette: rgb_palette(
+            0xf8f9fa,
+            0xebeef0,
+            0xdcdfe2,
+            [0x5c6166, 0x020a12, 0x828e9f, 0xadaeb1],
+            [0xee6606, 0xa37acc, 0xbd8400, 0xea684f],
+            [0x759c00, 0xbd8400, 0xef6363, 0x1999db],
+            [0xbd8400, 0x3aa17f, 0xa37acc],
+            [0xf8f9fa, 0xf8f9fa],
+        ),
+    },
+    Theme {
+        name: "dayfox",
+        kind: Kind::Light,
+        about: "Dayfox",
+        palette: rgb_palette(
+            0xf6f2ee,
+            0xe4dcd4,
+            0xaab0ad,
+            [0x3d2b5a, 0x302b5d, 0x643f61, 0x837a72],
+            [0x2848a9, 0x6e33ce, 0xac5402, 0x955f61],
+            [0x396847, 0xac5402, 0xa5222f, 0x287980],
+            [0xac5402, 0x287980, 0x6e33ce],
+            [0xf6f2ee, 0xf6f2ee],
+        ),
+    },
+    Theme {
+        name: "iceberg-light",
+        kind: Kind::Light,
+        about: "Iceberg light, accents darkened for contrast",
+        palette: rgb_palette(
+            0xe8e9ec,
+            0xdcdfe7,
+            0x9fa7bd,
+            [0x33374c, 0x262a3f, 0x7f85a0, 0x9fa7bd],
+            [0x2d539e, 0x7759b4, 0xc17138, 0x3f83a6],
+            [0x668e3d, 0xc17138, 0xcc517a, 0x3f83a6],
+            [0xc17138, 0x3f83a6, 0x7759b4],
+            [0xe8e9ec, 0xe8e9ec],
+        ),
+    },
+    Theme {
+        name: "flexoki-light",
+        kind: Kind::Light,
+        about: "Flexoki light",
+        palette: rgb_palette(
+            0xfffcf0,
+            0xf2f0e5,
+            0xcecdc3,
+            [0x100f0f, 0x100f0f, 0x6f6e69, 0xb7b5ac],
+            [0x205ea6, 0x5e409d, 0xad8301, 0xbc5215],
+            [0x66800b, 0xad8301, 0xaf3029, 0x24837b],
+            [0xad8301, 0x24837b, 0x5e409d],
+            [0xfffcf0, 0xfffcf0],
         ),
     },
     Theme {
@@ -560,6 +802,16 @@ pub fn css(kind: Kind, p: &Palette) -> Vec<(&'static str, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_themes_are_credited() {
+        let credits = include_str!("../THIRD_PARTY_THEMES.md");
+        for t in THEMES.iter().filter(|t| !["terminal", "high-contrast", "mono"].contains(&t.name)) {
+            let row = credits.lines().find(|l| l.starts_with('|') && l.contains(&format!("`{}`", t.name)));
+            let row = row.unwrap_or_else(|| panic!("{} is not credited in THIRD_PARTY_THEMES.md", t.name));
+            assert!(row.contains("MIT") || row.contains("Apache-2.0"), "{} has no license in its row", t.name);
+        }
+    }
 
     #[test]
     fn themes_are_found_by_name() {
