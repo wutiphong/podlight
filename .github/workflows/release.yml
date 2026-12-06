@@ -18,7 +18,7 @@ jobs:
   # cargo audit and zizmor (security.yml): no release with a known
   # vulnerability in a dependency or a mistake in a workflow.
   security:
-    uses: ./.github/workflows/security.yml
+    uses: $/.github/workflows/security.yml
 
   build:
     name: build ${{ matrix.target }}
