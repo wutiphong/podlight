@@ -223,12 +223,15 @@ pub async fn containers_text(State(srv): S, axum::extract::Query(b): axum::extra
     }
     let ns = ns_param(&b.ns).filter(|_| res.namespaced);
     let obj = c.kube.get_json(&res, ns.as_deref(), &b.name).await?;
-    let text = if b.verb == "image" {
-        containers::images_text(&obj, &res.kind)
-    } else {
-        containers::resources_text(&obj, &res.kind)
-    };
-    Ok(Json(json!({ "text": text })))
+    if b.verb == "image" {
+        return Ok(Json(json!({ "text": containers::images_text(&obj, &res.kind) })));
+    }
+    // The resources form: a row per container, and the steps `+`/`-` move through.
+    Ok(Json(json!({
+        "text": containers::resources_text(&obj, &res.kind),
+        "rows": containers::resource_rows(&obj, &res.kind),
+        "steps": { "cpu": containers::CPU_STEPS, "mem": containers::MEM_STEPS },
+    })))
 }
 
 /// The page's edited YAML must still be this object: same kind, name and namespace.

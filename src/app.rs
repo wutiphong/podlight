@@ -110,6 +110,8 @@ pub enum Msg {
     },
     Metrics(Result<Snapshot, String>),
     /// `:web` started the web UI server (or failed to).
+    /// Open the CPU/memory form.
+    Resources(Box<ResForm>),
     Web(Result<crate::web::Running, String>),
     Mcp(Result<crate::mcp::Running, String>),
     /// The MCP server answered a call: refresh its view.
@@ -128,6 +130,7 @@ impl Msg {
         matches!(
             self,
             Msg::Prompt { .. }
+                | Msg::Resources(_)
                 | Msg::ConfirmExternal { .. }
                 | Msg::RunExternal(_)
                 | Msg::AutoForward { .. }
@@ -719,6 +722,104 @@ pub enum Mode {
         query: String,
         selected: usize,
     },
+    /// The CPU/memory form (`R`).
+    Resources(Box<ResForm>),
+}
+
+/// The CPU/memory form: one row per container, four fields each.
+pub struct ResForm {
+    /// `Deployment default/web`.
+    pub target: String,
+    pub kind: String,
+    pub rows: Vec<containers::ResRow>,
+    /// The values as loaded, to show what changed and to reset.
+    pub orig: Vec<containers::ResRow>,
+    pub row: usize,
+    /// 0 CPU request, 1 CPU limit, 2 memory request, 3 memory limit.
+    pub col: usize,
+    /// The field was just entered: typing replaces its value.
+    pub fresh: bool,
+    pub action: Action,
+}
+
+impl ResForm {
+    fn on_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let (rows, last) = (self.rows.len(), self.rows.len().saturating_sub(1));
+        let mut moved = true;
+        match key.code {
+            KeyCode::Up => self.row = self.row.saturating_sub(1),
+            KeyCode::Down => self.row = (self.row + 1).min(last),
+            KeyCode::Left => self.col = self.col.saturating_sub(1),
+            KeyCode::Right => self.col = (self.col + 1).min(3),
+            KeyCode::Tab => {
+                if self.col == 3 {
+                    self.col = 0;
+                    self.row = (self.row + 1) % rows.max(1);
+                } else {
+                    self.col += 1;
+                }
+            }
+            KeyCode::BackTab => {
+                if self.col == 0 {
+                    self.col = 3;
+                    self.row = (self.row + rows.max(1) - 1) % rows.max(1);
+                } else {
+                    self.col -= 1;
+                }
+            }
+            _ => moved = false,
+        }
+        if moved {
+            self.fresh = true;
+            return;
+        }
+        let (col, cpu) = (self.col, self.col < 2);
+        let Some(row) = self.rows.get_mut(self.row) else { return };
+        match key.code {
+            KeyCode::Char('r') if ctrl => {
+                self.rows = self.orig.clone();
+                self.fresh = true;
+                return;
+            }
+            KeyCode::Char('+' | ']') => *row.field_mut(col) = containers::step(row.fields()[col], cpu, true),
+            KeyCode::Char('-' | '[') => *row.field_mut(col) = containers::step(row.fields()[col], cpu, false),
+            KeyCode::Char('=') => {
+                let req = row.fields()[col & !1].clone();
+                *row.field_mut(col | 1) = req;
+            }
+            KeyCode::Delete => row.field_mut(col).clear(),
+            KeyCode::Backspace => {
+                if self.fresh {
+                    row.field_mut(col).clear();
+                } else {
+                    row.field_mut(col).pop();
+                }
+            }
+            KeyCode::Char(c) if !ctrl && (c.is_ascii_digit() || ".mkKMGTPEi".contains(c)) => {
+                let f = row.field_mut(col);
+                if self.fresh {
+                    f.clear();
+                }
+                f.push(c);
+            }
+            _ => return,
+        }
+        self.fresh = false;
+    }
+
+    /// Every problem, `container: what`.
+    pub fn problems(&self) -> Vec<String> {
+        self.rows.iter().flat_map(|r| r.problems().into_iter().map(move |p| format!("{}: {p}", r.name))).collect()
+    }
+
+    pub fn changed(&self) -> usize {
+        self.rows
+            .iter()
+            .zip(&self.orig)
+            .map(|(a, b)| a.fields().iter().zip(b.fields()).filter(|(x, y)| x.trim() != y.trim()).count())
+            .sum()
+    }
 }
 
 /// One entry of the command palette.
@@ -1542,6 +1643,11 @@ impl App {
             }
             Msg::PushList(q) => self.push_table(Source::List(q)),
             Msg::JumpTo { kind, ns, name } => self.jump_to(kind, ns, name),
+            Msg::Resources(form) => {
+                if !self.denied() && matches!(self.mode, Mode::Normal) {
+                    self.mode = Mode::Resources(form);
+                }
+            }
             Msg::Prompt { prompt, initial, action } => {
                 // Don't clobber something the user is typing or confirming.
                 if matches!(
@@ -1735,6 +1841,25 @@ impl App {
                 KeyCode::Char('y') | KeyCode::Enter => self.run_action(action),
                 KeyCode::Char('n') | KeyCode::Esc => {}
                 _ => self.mode = Mode::Confirm { message, action },
+            },
+            Mode::Resources(mut form) => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let problems = form.problems();
+                    if let Some(p) = problems.first() {
+                        self.flash(Level::Error, format!("Not applied: {p}"));
+                        self.mode = Mode::Resources(form);
+                    } else if form.changed() == 0 {
+                        self.flash(Level::Info, "Nothing changed");
+                    } else {
+                        let text = containers::rows_text(&form.rows);
+                        self.run_input(form.action, &text);
+                    }
+                }
+                _ => {
+                    form.on_key(key);
+                    self.mode = Mode::Resources(form);
+                }
             },
             Mode::Input { prompt, mut buf, action } => match key.code {
                 KeyCode::Esc => {}
@@ -3803,7 +3928,6 @@ impl App {
         });
     }
 
-    /// Prompt with the current images (`image`) or resources, prefilled for editing.
     /// Scan the object's images with trivy or grype, into a text view.
     fn scan_images(&mut self, res: Resource, ns: Option<String>, name: String) {
         let Some(scanner) = vulns::Scanner::find() else {
@@ -3837,17 +3961,27 @@ impl App {
             match k.get_json(&res, ns.as_deref(), &name).await {
                 Ok(obj) => {
                     let names = containers::container_names(&obj, &res.kind);
-                    let (prompt, initial) = if image {
-                        (
-                            format!("Image for {} {name} (container=image, ...)", res.kind),
-                            containers::images_text(&obj, &res.kind),
-                        )
-                    } else {
-                        (
-                            format!("Resources for {} {name} (request/limit, - = unset)", res.kind),
-                            containers::resources_text(&obj, &res.kind),
-                        )
-                    };
+                    if !image {
+                        let rows = containers::resource_rows(&obj, &res.kind);
+                        let target = match &ns {
+                            Some(ns) => format!("{} {ns}/{name}", res.kind),
+                            None => format!("{} {name}", res.kind),
+                        };
+                        let kind = res.kind.clone();
+                        let action = Action::EditContainers { res, ns, name, names, image };
+                        return Msg::Resources(Box::new(ResForm {
+                            target,
+                            kind,
+                            orig: rows.clone(),
+                            rows,
+                            row: 0,
+                            col: 0,
+                            fresh: true,
+                            action,
+                        }));
+                    }
+                    let prompt = format!("Image for {} {name} (container=image, ...)", res.kind);
+                    let initial = containers::images_text(&obj, &res.kind);
                     Msg::Prompt { prompt, initial, action: Action::EditContainers { res, ns, name, names, image } }
                 }
                 Err(e) => Msg::Flash(Level::Error, e.to_string()),

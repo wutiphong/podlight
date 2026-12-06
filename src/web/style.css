@@ -316,6 +316,14 @@ svg.spark.ok polyline { stroke: var(--ok); }
 pre.text.bench { max-height: 260px; border-radius: 6px; flex: none; }
 .form { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
 .form input[type=number] { width: 90px; }
+.resform td { padding: 4px 6px 4px 0; vertical-align: middle; }
+.resform th { text-align: left; padding: 0 6px 6px 0; font-weight: 600; color: var(--muted); font-size: 12px; }
+.resform .q { display: inline-flex; align-items: center; gap: 2px; }
+.resform .q input { width: 86px; font-family: var(--mono); }
+.resform .q button { padding: 2px 6px; }
+.resform .q input.changed { border-color: var(--accent); }
+.resform .q input.bad { border-color: var(--bad); color: var(--bad); }
+.resform .problems { color: var(--bad); min-height: 1.4em; }
 a { color: var(--accent); }
 button:disabled { opacity: .5; cursor: default; }
 

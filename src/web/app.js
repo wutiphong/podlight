@@ -815,23 +815,22 @@ async function scaleDialog(what) {
   ]);
 }
 
-// Set image / resources: the current values in the same form the terminal UI's prompt uses.
+// Set image: the current images in the same form the terminal UI's prompt
+// uses. Resources: a form, a row per container (resourcesDialog).
 async function containersDialog(d, verb, what) {
-  let text = '';
+  let out;
   try {
-    text = (await api('/api/containers', { verb, res: d.res, ns: d.ns, name: d.name })).text;
+    out = await api('/api/containers', { verb, res: d.res, ns: d.ns, name: d.name });
   } catch (e) {
     toast(e.message, 'error');
     return;
   }
-  const image = verb === 'image';
+  if (verb === 'resources' && out.rows) return resourcesDialog(d, what, out);
   const input = el('textarea', { class: 'mono', rows: '4', spellcheck: 'false' });
-  input.value = image ? text.split(', ').join('\n') : text.split('; ').join('\n');
+  input.value = out.text.split(', ').join('\n');
   const how = await verbCommands(d, verb);
-  modal(`${image ? 'Images' : 'Resources'}: ${what}`, el('div', {},
-    el('p', { class: 'muted', text: image
-      ? 'One container per line: name=image.'
-      : 'One container per line: name cpu=REQUEST/LIMIT mem=REQUEST/LIMIT, - leaves a value unset.' }),
+  modal(`Images: ${what}`, el('div', {},
+    el('p', { class: 'muted', text: 'One container per line: name=image.' }),
     input, ...how), [
     { label: 'Cancel' },
     {
@@ -839,10 +838,104 @@ async function containersDialog(d, verb, what) {
       primary: true,
       run: async () => {
         const lines = input.value.split('\n').map((l) => l.trim()).filter(Boolean);
-        return (await act(d, { verb, text: lines.join(image ? ', ' : '; ') })) !== null;
+        return (await act(d, { verb, text: lines.join(', ') })) !== null;
       },
     },
   ]);
+}
+
+// A Kubernetes quantity as a number (cores for CPU, bytes for memory), or null.
+const QTY_UNITS = { '': 1, m: 1e-3, k: 1e3, M: 1e6, G: 1e9, T: 1e12, P: 1e15, E: 1e18,
+  Ki: 2 ** 10, Mi: 2 ** 20, Gi: 2 ** 30, Ti: 2 ** 40, Pi: 2 ** 50, Ei: 2 ** 60 };
+function quantity(s) {
+  const m = /^(\d+\.?\d*|\.\d+)([A-Za-z]*)$/.exec((s || '').trim());
+  return m && m[2] in QTY_UNITS ? parseFloat(m[1]) * QTY_UNITS[m[2]] : null;
+}
+
+// CPU and memory: a field per request and limit, with common values to pick,
+// - / + to step, "= request" for the limit, and the problems shown as you type.
+function resourcesDialog(d, what, out) {
+  const fields = [['cpu_req', 'cpu'], ['cpu_lim', 'cpu'], ['mem_req', 'mem'], ['mem_lim', 'mem']];
+  const rows = out.rows.map((r) => ({ ...r }));
+  const lists = ['cpu', 'mem'].map((k) => el('datalist', { id: `steps-${k}` },
+    ...out.steps[k].map((v) => el('option', { value: v }))));
+  const problemsEl = el('div', { class: 'problems' });
+  const inputs = [];
+  const problems = () => {
+    const out = [];
+    for (const r of rows) {
+      for (const [f] of fields) {
+        if (r[f].trim() && quantity(r[f]) === null) out.push(`${r.name}: ${r[f]} is not a quantity (e.g. 250m, 1, 512Mi, 1Gi)`);
+      }
+      for (const [what, req, lim] of [['CPU', 'cpu_req', 'cpu_lim'], ['memory', 'mem_req', 'mem_lim']]) {
+        const a = quantity(r[req]); const b = quantity(r[lim]);
+        if (a !== null && b !== null && b < a) out.push(`${r.name}: ${what} limit ${r[lim]} is below its request ${r[req]}`);
+      }
+    }
+    return out;
+  };
+  const refresh = () => {
+    for (const { input, r, f, orig } of inputs) {
+      input.value = r[f];
+      input.classList.toggle('changed', r[f].trim() !== orig.trim());
+      input.classList.toggle('bad', !!r[f].trim() && quantity(r[f]) === null);
+    }
+    const p = problems();
+    problemsEl.textContent = p.join('; ');
+  };
+  const step = (r, f, kind, up) => {
+    const steps = out.steps[kind]; const vals = steps.map(quantity); const now = quantity(r[f]);
+    let i;
+    if (now === null) i = up ? 0 : steps.length - 1;
+    else if (up) { i = vals.findIndex((v) => v > now * 1.000001); if (i < 0) i = steps.length - 1; }
+    else { i = vals.map((v) => v < now * 0.999999).lastIndexOf(true); if (i < 0) i = 0; }
+    r[f] = steps[i];
+    refresh();
+  };
+  const field = (r, i, f, kind) => {
+    const input = el('input', { type: 'text', list: `steps-${kind}`, placeholder: 'not set', spellcheck: 'false',
+      oninput: (e) => { r[f] = e.target.value; refresh(); } });
+    inputs.push({ input, r, f, orig: out.rows[i][f] });
+    const kids = [
+      el('button', { class: 'ghost small', text: '−', title: 'Next smaller common value', onclick: () => step(r, f, kind, false) }),
+      input,
+      el('button', { class: 'ghost small', text: '+', title: 'Next larger common value', onclick: () => step(r, f, kind, true) }),
+    ];
+    if (f.endsWith('_lim')) {
+      const req = f.replace('_lim', '_req');
+      kids.push(el('button', { class: 'ghost small', text: '= req', title: 'Set the limit to the request', onclick: () => { r[f] = r[req]; refresh(); } }));
+    }
+    return el('td', {}, el('span', { class: 'q' }, ...kids));
+  };
+  const table = el('table', { class: 'resform' },
+    el('thead', {}, el('tr', {}, ...['Container', 'CPU request', 'CPU limit', 'Memory request', 'Memory limit'].map((h) => el('th', { text: h })))),
+    el('tbody', {}, ...rows.map((r, i) => el('tr', {}, el('td', { class: 'mono', text: r.name }),
+      ...fields.map(([f, kind]) => field(r, i, f, kind))))));
+  refresh();
+  verbCommands(d, 'resources').then((how) => {
+    modal(`CPU and memory: ${what}`, el('div', {},
+      el('p', { class: 'muted', text: 'CPU: 100m = 0.1 core, 1 = one core. Memory: 128Mi, 1Gi. Leave a field empty to unset it; pick a common value from its list, or step with − and +.' }),
+      table, ...lists, problemsEl,
+      el('p', { class: 'muted', text: d.res === 'pods' || what.startsWith('Pod')
+        ? 'A pod is resized in place, without a restart where the runtime allows it.'
+        : 'The pods are replaced with the new values, as a rolling update.' }),
+      ...how), [
+      { label: 'Cancel' },
+      {
+        label: 'Apply',
+        primary: true,
+        run: async () => {
+          const p = problems();
+          if (p.length) { toast(p[0], 'error'); return false; }
+          const changed = inputs.some(({ r, f, orig }) => r[f].trim() !== orig.trim());
+          if (!changed) { toast('Nothing changed', 'ok'); return true; }
+          const v = (x) => (x.trim() ? x.trim() : '-');
+          const text = rows.map((r) => `${r.name} cpu=${v(r.cpu_req)}/${v(r.cpu_lim)} mem=${v(r.mem_req)}/${v(r.mem_lim)}`).join('; ');
+          return (await act(d, { verb: 'resources', text })) !== null;
+        },
+      },
+    ]);
+  });
 }
 
 async function kubeconfigDialog(d, what) {

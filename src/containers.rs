@@ -124,6 +124,131 @@ pub fn parse_resources(input: &str, names: &[String]) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+/// One container's requests and limits, as the resources form edits them
+/// (`""` = unset).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct ResRow {
+    pub name: String,
+    pub cpu_req: String,
+    pub cpu_lim: String,
+    pub mem_req: String,
+    pub mem_lim: String,
+}
+
+impl ResRow {
+    /// The four values in form order: CPU request, CPU limit, memory request, memory limit.
+    pub fn fields(&self) -> [&String; 4] {
+        [&self.cpu_req, &self.cpu_lim, &self.mem_req, &self.mem_lim]
+    }
+
+    pub fn field_mut(&mut self, i: usize) -> &mut String {
+        match i {
+            0 => &mut self.cpu_req,
+            1 => &mut self.cpu_lim,
+            2 => &mut self.mem_req,
+            _ => &mut self.mem_lim,
+        }
+    }
+
+    /// What is wrong with this row, if anything: a value that is not a
+    /// quantity, or a limit below its request.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (i, v) in self.fields().into_iter().enumerate() {
+            if !v.is_empty() && !valid_quantity(v) {
+                out.push(format!("{}: {v:?} is not a quantity", FIELD_NAMES[i]));
+            }
+        }
+        for (what, req, lim) in [("CPU", &self.cpu_req, &self.cpu_lim), ("memory", &self.mem_req, &self.mem_lim)] {
+            if let (Some(r), Some(l)) = (quantity(req), quantity(lim))
+                && l < r
+            {
+                out.push(format!("{what} limit {lim} is below its request {req}"));
+            }
+        }
+        out
+    }
+}
+
+pub const FIELD_NAMES: [&str; 4] = ["CPU request", "CPU limit", "memory request", "memory limit"];
+
+/// The containers' current requests and limits, one row each.
+pub fn resource_rows(obj: &Value, kind: &str) -> Vec<ResRow> {
+    containers(obj, kind)
+        .iter()
+        .map(|c| {
+            let r = &c["resources"];
+            let get = |kind: &str, res: &str| r[kind][res].as_str().unwrap_or_default().to_string();
+            ResRow {
+                name: s(&c["name"]).to_string(),
+                cpu_req: get("requests", "cpu"),
+                cpu_lim: get("limits", "cpu"),
+                mem_req: get("requests", "memory"),
+                mem_lim: get("limits", "memory"),
+            }
+        })
+        .collect()
+}
+
+/// The rows in the text form `parse_resources` reads, so both paths check alike.
+pub fn rows_text(rows: &[ResRow]) -> String {
+    let v = |s: &String| if s.trim().is_empty() { "-".to_string() } else { s.trim().to_string() };
+    rows.iter()
+        .map(|r| format!("{} cpu={}/{} mem={}/{}", r.name, v(&r.cpu_req), v(&r.cpu_lim), v(&r.mem_req), v(&r.mem_lim)))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// A quantity as a number: cores for CPU, bytes for memory.
+pub fn quantity(q: &str) -> Option<f64> {
+    let q = q.trim();
+    if !valid_quantity(q) {
+        return None;
+    }
+    let num_end = q.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(q.len());
+    let (num, unit) = q.split_at(num_end);
+    let n: f64 = num.parse().ok()?;
+    let k = 1024f64;
+    let mult = match unit {
+        "" => 1.0,
+        "m" => 0.001,
+        "k" => 1e3,
+        "M" => 1e6,
+        "G" => 1e9,
+        "T" => 1e12,
+        "P" => 1e15,
+        "E" => 1e18,
+        "Ki" => k,
+        "Mi" => k * k,
+        "Gi" => k * k * k,
+        "Ti" => k.powi(4),
+        "Pi" => k.powi(5),
+        "Ei" => k.powi(6),
+        _ => return None,
+    };
+    Some(n * mult)
+}
+
+pub const CPU_STEPS: [&str; 11] = ["10m", "50m", "100m", "200m", "250m", "500m", "750m", "1", "2", "4", "8"];
+pub const MEM_STEPS: [&str; 11] =
+    ["32Mi", "64Mi", "128Mi", "256Mi", "512Mi", "768Mi", "1Gi", "2Gi", "4Gi", "8Gi", "16Gi"];
+
+/// The next common value above (`up`) or below the current one, for `+`/`-`.
+/// From unset, up starts at the smallest step and down at the largest.
+pub fn step(current: &str, cpu: bool, up: bool) -> String {
+    let steps: &[&str] = if cpu { &CPU_STEPS } else { &MEM_STEPS };
+    let vals: Vec<f64> = steps.iter().map(|s| quantity(s).unwrap_or_default()).collect();
+    let Some(now) = quantity(current) else {
+        return if up { steps[0] } else { steps[steps.len() - 1] }.to_string();
+    };
+    let pick = if up {
+        vals.iter().position(|v| *v > now * 1.000_001).unwrap_or(steps.len() - 1)
+    } else {
+        vals.iter().rposition(|v| *v < now * 0.999_999).unwrap_or(0)
+    };
+    steps[pick].to_string()
+}
+
 /// Every distinct image of the pod spec, init containers included.
 pub fn images(obj: &Value, kind: &str) -> Vec<String> {
     let spec = spec_path(kind).iter().fold(obj, |v, k| &v[*k]);
@@ -189,6 +314,45 @@ mod tests {
         assert!(parse_images("nginx:1.28", &names).is_err());
         assert!(parse_images("nope=x", &names).is_err());
         assert_eq!(parse_images("nginx:1.28", &["app".to_string()]).unwrap()[0]["name"], "app");
+    }
+
+    #[test]
+    fn resource_form_rows() {
+        let rows = resource_rows(&deploy(), "Deployment");
+        assert_eq!(rows[0].name, "app");
+        let text = rows_text(&rows);
+        let names = container_names(&deploy(), "Deployment");
+        assert!(parse_resources(&text, &names).is_ok(), "{text}");
+
+        let row = ResRow {
+            name: "a".into(),
+            cpu_req: "500m".into(),
+            cpu_lim: "250m".into(),
+            mem_req: "1Gi".into(),
+            mem_lim: "512Mi".into(),
+        };
+        let p = row.problems();
+        assert_eq!(p.len(), 2, "{p:?}");
+        let ok = ResRow { cpu_lim: "1".into(), mem_lim: "1024Mi".into(), ..row.clone() };
+        assert!(ok.problems().is_empty(), "{:?}", ok.problems());
+        let bad = ResRow { cpu_req: "lots".into(), ..ResRow::default() };
+        assert!(bad.problems()[0].contains("not a quantity"));
+        assert_eq!(
+            rows_text(&[ResRow { name: "a".into(), cpu_req: "100m".into(), ..ResRow::default() }]),
+            "a cpu=100m/- mem=-/-"
+        );
+
+        assert_eq!(quantity("1.5"), Some(1.5));
+        assert_eq!(quantity("250m"), Some(0.25));
+        assert_eq!(quantity("1Gi"), Some(1073741824.0));
+        assert_eq!(step("100m", true, true), "200m");
+        assert_eq!(step("100m", true, false), "50m");
+        assert_eq!(step("300m", true, true), "500m");
+        assert_eq!(step("", true, true), "10m");
+        assert_eq!(step("", false, false), "16Gi");
+        assert_eq!(step("1Gi", false, true), "2Gi");
+        assert_eq!(step("1024Mi", false, false), "768Mi");
+        assert_eq!(step("16Gi", false, true), "16Gi");
     }
 
     #[test]

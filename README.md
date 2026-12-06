@@ -82,7 +82,12 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Mark rows with `space`. Delete, restart, cordon and uncordon then act on every marked row at once.
 - Rollout restart deployments, statefulsets and daemonsets. Like `kubectl rollout restart`, it bumps an annotation on the pod template.
 - Roll back a deployment to its previous revision, or roll its owner back to a chosen ReplicaSet (`u`). Like `kubectl rollout undo`, it copies the older ReplicaSet's pod template into the deployment.
-- Set container images (`I`) and resize CPU/memory requests and limits (`R`) on pods, deployments, statefulsets, daemonsets, replicasets and cronjobs. The prompt starts with the current values, e.g. `app=nginx:1.27` or `app cpu=100m/500m mem=64Mi/-` (request/limit, `-` = unset). Workloads roll out the change. A pod is resized in place, without a restart, through the `resize` subresource (Kubernetes 1.35+).
+- Set container images (`I`) and resize CPU/memory requests and limits (`R`) on pods, deployments, statefulsets, daemonsets, replicasets and cronjobs. The image prompt starts with the current values, e.g. `app=nginx:1.27`. Workloads roll out the change. A pod is resized in place, without a restart, through the `resize` subresource (Kubernetes 1.35+).
+- `R` opens a form with a row per container and a field for its CPU request, CPU limit, memory request and memory limit, filled with the current values:
+  - arrows and `tab` move between fields, and typing replaces the value (`250m`, `1`, `512Mi`, `1Gi`; empty = unset)
+  - `+` and `-` step through common values (CPU 10m–8 cores, memory 32Mi–16Gi), and `=` sets a limit to its request
+  - `del` unsets a field and `ctrl-r` puts back the values it opened with
+  - changed values are highlighted, and a value that is not a quantity or a limit below its request is shown in red and stops `enter` from applying
 - Force finalize (`ctrl-x`, after a confirmation): remove the finalizers of an object stuck in deletion. podlight refuses if the object is not being deleted.
 - Kubeconfig for a ServiceAccount (`K`): writes a kubeconfig signed in with a token from the TokenRequest API, valid for the hours you type. The file is written to the dump dir with mode 0600, and the token is never shown on screen.
 - Scale deployments, statefulsets and replicasets through the `/scale` subresource. The prompt shows the current replica count.
@@ -161,7 +166,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - **Pulses**: health per kind every 5 seconds, with fault trend lines and cluster CPU/MEM.
   - A sidebar with workload kinds, tools and every resource the cluster serves (CRDs included). Pick a context and namespace at the top.
   - Sortable, filterable tables with live refresh. Click a row for its YAML, describe, events and logs. Logs stream and merge several pods by time, with container, since, previous, timestamps and filter options.
-  - Restart, scale and delete, each confirmed first. **More…** has the rest of the terminal UI's actions for the kind: roll back a Deployment (or its owner to a ReplicaSet), set images, CPU/memory requests and limits (a pod is resized in place), cordon, uncordon and drain a node, trigger, suspend and resume a CronJob, force-finalize an object stuck deleting, and download a kubeconfig for a ServiceAccount with a short-lived token. Every confirm shows the kubectl command that does the same.
+  - Restart, scale and delete, each confirmed first. **More…** has the rest of the terminal UI's actions for the kind: roll back a Deployment (or its owner to a ReplicaSet), set images, CPU/memory requests and limits in a form like the terminal UI's (a field each, common values to pick, − and + to step, **= req** for a limit, problems shown as you type; a pod is resized in place), cordon, uncordon and drain a node, trigger, suspend and resume a CronJob, force-finalize an object stuck deleting, and download a kubeconfig for a ServiceAccount with a short-lived token. Every confirm shows the kubectl command that does the same.
   - The **Edit** tab edits an object's YAML in the page and saves it whole; if the object changed since it was loaded, the save is refused (resourceVersion), so nothing is overwritten.
   - A Secret's **Decoded** tab shows its values base64-decoded (also in `--readonly`).
   - A pod's **Files** tab downloads a file from a container, or uploads one (up to 64 MiB), through the exec API, so kubectl is not needed. Uploads check the size that arrived.

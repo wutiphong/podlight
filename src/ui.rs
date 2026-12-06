@@ -110,6 +110,89 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if let Mode::Palette { query, selected } = &app.mode {
         draw_palette(f, app, query, *selected, main);
     }
+    if let Mode::Resources(form) = &app.mode {
+        draw_resources(f, form);
+    }
+}
+
+/// The CPU/memory form: a grid of containers × request/limit, with the
+/// focused field reversed, changed values in the accent colour and wrong ones red.
+fn draw_resources(f: &mut Frame, form: &crate::app::ResForm) {
+    const W: usize = 13;
+    let name_w = form.rows.iter().map(|r| r.name.chars().count()).max().unwrap_or(0).clamp(9, 24);
+    let width = (name_w + 2 + 4 * (W + 1) + 4) as u16;
+    let height = form.rows.len() as u16 + 11;
+    let r = centered(f.area(), width.max(84), height);
+    f.render_widget(Clear, r);
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(accent()))
+        .title(Line::from(format!(" CPU and memory: {} ", form.target)).alignment(Alignment::Center).bold());
+
+    let pad = |s: &str, w: usize| format!("{s:<w$}");
+    let mut lines = vec![Line::from(vec![
+        Span::styled(pad("CONTAINER", name_w + 2), Style::new().fg(label_color()).bold()),
+        Span::styled(pad("CPU REQUEST", W + 1), Style::new().fg(label_color()).bold()),
+        Span::styled(pad("CPU LIMIT", W + 1), Style::new().fg(label_color()).bold()),
+        Span::styled(pad("MEM REQUEST", W + 1), Style::new().fg(label_color()).bold()),
+        Span::styled(pad("MEM LIMIT", W), Style::new().fg(label_color()).bold()),
+    ])];
+    for (i, row) in form.rows.iter().enumerate() {
+        let orig = form.orig.get(i);
+        let mut spans = vec![Span::raw(pad(&row.name.chars().take(name_w).collect::<String>(), name_w + 2))];
+        for (c, v) in row.fields().into_iter().enumerate() {
+            let focused = i == form.row && c == form.col;
+            let changed = orig.is_some_and(|o| o.fields()[c].trim() != v.trim());
+            let bad = !v.is_empty() && crate::containers::quantity(v).is_none();
+            let text = if v.is_empty() && !focused { "-".to_string() } else { v.clone() };
+            let text = if focused && !form.fresh { format!("{text}▏") } else { text };
+            let mut style = if v.is_empty() { Style::new().dim() } else { Style::new() };
+            if changed {
+                style = style.fg(accent()).bold();
+            }
+            if bad {
+                style = style.fg(Color::Red).bold();
+            }
+            if focused {
+                style = style.reversed();
+            }
+            spans.push(Span::styled(pad(&format!(" {text}"), W), style));
+            spans.push(Span::raw(" "));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::raw(""));
+    let problems = form.problems();
+    let (status, color) = match problems.first() {
+        Some(p) => (p.clone(), Color::Red),
+        None => match form.changed() {
+            0 => ("No changes yet".to_string(), Color::DarkGray),
+            n => (format!("{n} value{} changed", if n == 1 { "" } else { "s" }), accent()),
+        },
+    };
+    lines.push(Line::styled(status, Style::new().fg(color)));
+    let applies = if form.kind == "Pod" {
+        "A pod is resized in place, without a restart where the runtime allows it."
+    } else {
+        "The pods are replaced with the new values, as a rolling update."
+    };
+    lines.push(Line::styled(applies, Style::new().dim()));
+    lines.push(Line::styled(
+        "CPU: 100m = 0.1 core, 1 = one core.  Memory: 128Mi, 1Gi.  Empty (-) = not set.",
+        Style::new().dim(),
+    ));
+    lines.push(Line::raw(""));
+    let key = |k: &str, what: &str| {
+        vec![Span::styled(format!("<{k}>"), Style::new().fg(key_color()).bold()), Span::raw(format!(" {what}  "))]
+    };
+    lines.push(Line::from(
+        [key("←↑↓→ tab", "move"), key("type", "value"), key("+ -", "step"), key("=", "limit = request")].concat(),
+    ));
+    lines.push(Line::from(
+        [key("del", "unset"), key("ctrl-r", "reset"), key("enter", "apply"), key("esc", "cancel")].concat(),
+    ));
+    f.render_widget(Paragraph::new(lines).block(block.padding(ratatui::widgets::Padding::horizontal(1))), r);
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
@@ -625,7 +708,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("s", "scale (deploy, sts, rs)"),
                 ("r", "rollout restart (deploy, sts, ds)"),
                 ("u", "roll back a deploy (or its owner, to a replicaset)"),
-                ("I / R", "set container image / resize cpu and memory"),
+                ("I / R", "set container image / CPU and memory form (requests and limits per container)"),
                 ("V", "scan the images for vulnerabilities (trivy or grype)"),
                 ("H", "Prometheus history charts (also namespaces and nodes)"),
                 ("t / s", "cronjob: run now / suspend or resume"),
