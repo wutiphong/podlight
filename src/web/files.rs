@@ -112,7 +112,7 @@ fn exec_error(e: kube::Error) -> anyhow::Error {
 }
 
 pub async fn read_file(kube: &Kube, f: &FileQuery) -> Result<Vec<u8>> {
-    let api: Api<Pod> = Api::namespaced(kube.client.clone(), &f.ns);
+    let api: Api<Pod> = Api::namespaced(kube.stream.clone(), &f.ns);
     let mut proc = api.exec(&f.pod, ["cat", "--", &f.path], &params(f.container())).await.map_err(exec_error)?;
     let mut out = Vec::new();
     let mut stdout = proc.stdout().ok_or_else(|| anyhow!("no output stream"))?;
@@ -130,7 +130,7 @@ pub async fn read_file(kube: &Kube, f: &FileQuery) -> Result<Vec<u8>> {
 /// before the last bytes reach the container: `head -c SIZE` exits once it has
 /// them all, and prints back the size written, which must match.
 pub async fn write_file(kube: &Kube, f: &FileQuery, data: &[u8]) -> Result<()> {
-    let api: Api<Pod> = Api::namespaced(kube.client.clone(), &f.ns);
+    let api: Api<Pod> = Api::namespaced(kube.stream.clone(), &f.ns);
     let size = data.len().to_string();
     // The path and size are arguments ($1, $2), never part of the script.
     let cmd = ["sh", "-c", "head -c \"$2\" > \"$1\" && wc -c < \"$1\"", "sh", &f.path, &size];

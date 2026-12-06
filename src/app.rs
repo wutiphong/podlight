@@ -1668,7 +1668,7 @@ impl App {
                 self.conn_gen.fetch_add(1, Ordering::SeqCst);
                 // A question asked about the old cluster must not be answered
                 // against the new one: its action names only namespace/name.
-                let pending = matches!(self.mode, Mode::Confirm { .. } | Mode::Input { .. });
+                let pending = matches!(self.mode, Mode::Confirm { .. } | Mode::Input { .. } | Mode::Resources(_));
                 if pending {
                     self.mode = Mode::Normal;
                 }

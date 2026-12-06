@@ -282,7 +282,7 @@ pub async fn patch(
     for key in spec_path(&res.kind).iter().rev() {
         body = json!({ *key: body });
     }
-    let mut path = res.object_path(ns, name);
+    let mut path = res.one_path(ns, name)?;
     if resize && res.kind == "Pod" {
         path.push_str("/resize");
     }

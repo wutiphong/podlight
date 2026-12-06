@@ -38,7 +38,9 @@ impl Scanner {
             Scanner::Trivy => &["image", "--quiet", "--format", "json", "--scanners", "vuln"],
             Scanner::Grype => &["-q", "-o", "json"],
         };
-        a.iter().map(|s| s.to_string()).chain([image.to_string()]).collect()
+        // `--` ends the options: the image comes from the cluster, and one named
+        // like `--output=~/.zshrc` must not become a flag of the scanner.
+        a.iter().map(|s| s.to_string()).chain(["--".to_string(), image.to_string()]).collect()
     }
 }
 

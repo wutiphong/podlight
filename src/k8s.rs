@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use futures::{AsyncBufReadExt, StreamExt, future::join_all};
 use k8s_openapi::{
@@ -73,6 +73,17 @@ impl Resource {
         format!("{}/{}", self.base_path(ns), url_escape(name))
     }
 
+    /// [`Self::object_path`] for a request on one object, refusing a name that
+    /// would not name one: an empty name leaves `.../pods/`, which the API
+    /// server serves as the collection, so a DELETE there removes every pod
+    /// in the namespace. `.` and `..` would move up the path.
+    pub fn one_path(&self, ns: Option<&str>, name: &str) -> Result<String> {
+        if name.trim().is_empty() || name == "." || name == ".." {
+            bail!("{name:?} is not a {} name", self.kind);
+        }
+        Ok(self.object_path(ns, name))
+    }
+
     /// Name as kubectl understands it, e.g. `deployments.apps`.
     pub fn kubectl_name(&self) -> String {
         if self.group.is_empty() { self.plural.clone() } else { format!("{}.{}", self.plural, self.group) }
@@ -127,10 +138,19 @@ pub struct ContextInfo {
     pub namespace: String,
 }
 
+/// How long an ordinary request may go without receiving anything.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// A connection to one kubeconfig context.
 #[derive(Clone)]
 pub struct Kube {
+    /// For ordinary requests: one that gets no bytes for [`READ_TIMEOUT`] fails,
+    /// so a dropped connection (VPN, load balancer) shows an error instead of
+    /// leaving a view loading forever.
     pub client: Client,
+    /// For connections that may stay quiet for long: followed logs, exec and
+    /// attach terminals, file copies and port-forwards. No read timeout.
+    pub stream: Client,
     pub context: String,
     pub cluster: String,
     pub user: String,
@@ -157,10 +177,16 @@ impl Kube {
             .with_context(|| format!("loading context {ctx}"))?;
         let default_ns = config.default_namespace.clone();
         // Every write request is recorded in the activity history.
-        let client = kube::client::ClientBuilder::try_from(config)?
-            .with_layer(&crate::history::AuditLayer { context: ctx.clone() })
-            .build();
-        Ok(Self { client, context: ctx, cluster, user, default_ns, kubeconfig: Arc::new(kc) })
+        let build = |config: Config| -> Result<Client> {
+            Ok(kube::client::ClientBuilder::try_from(config)?
+                .with_layer(&crate::history::AuditLayer { context: ctx.clone() })
+                .build())
+        };
+        let stream = build(config.clone())?;
+        let mut timed = config;
+        timed.read_timeout = Some(READ_TIMEOUT);
+        let client = build(timed)?;
+        Ok(Self { client, stream, context: ctx, cluster, user, default_ns, kubeconfig: Arc::new(kc) })
     }
 
     /// A client for tests that never reaches a cluster.
@@ -168,7 +194,8 @@ impl Kube {
     pub fn offline() -> Result<Self> {
         let config = kube::Config::new("http://127.0.0.1:9".parse()?);
         Ok(Kube {
-            client: Client::try_from(config)?,
+            client: Client::try_from(config.clone())?,
+            stream: Client::try_from(config)?,
             context: "test".into(),
             cluster: "test".into(),
             user: "test".into(),
@@ -251,7 +278,7 @@ impl Kube {
     }
 
     pub async fn get_json(&self, res: &Resource, ns: Option<&str>, name: &str) -> Result<Value> {
-        let text = self.get_text(&res.object_path(ns, name), "application/json").await?;
+        let text = self.get_text(&res.one_path(ns, name)?, "application/json").await?;
         Ok(serde_json::from_str(&text)?)
     }
 
@@ -267,7 +294,7 @@ impl Kube {
         let body = serde_json::json!({
             "kind": "DeleteOptions", "apiVersion": "v1", "propagationPolicy": "Background"
         });
-        let req = http::Request::delete(res.object_path(ns, name))
+        let req = http::Request::delete(res.one_path(ns, name)?)
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(serde_json::to_vec(&body)?)?;
         self.client.request_text(req).await?;
@@ -277,7 +304,7 @@ impl Kube {
     /// Set replicas through the `/scale` subresource.
     pub async fn scale(&self, res: &Resource, ns: Option<&str>, name: &str, replicas: i64) -> Result<()> {
         let body = serde_json::json!({ "spec": { "replicas": replicas } });
-        let req = http::Request::patch(format!("{}/scale", res.object_path(ns, name)))
+        let req = http::Request::patch(format!("{}/scale", res.one_path(ns, name)?))
             .header(http::header::CONTENT_TYPE, "application/merge-patch+json")
             .body(serde_json::to_vec(&body)?)?;
         self.client.request_text(req).await?;
@@ -353,7 +380,7 @@ impl Kube {
             std::net::TcpListener::bind(("127.0.0.1", local)).with_context(|| format!("binding 127.0.0.1:{local}"))?;
         std_listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(std_listener)?;
-        let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
+        let api: Api<Pod> = Api::namespaced(self.stream.clone(), ns);
         let pod = pod.to_string();
         let on_error = Arc::new(on_error);
         Ok(tokio::spawn(async move {
@@ -452,7 +479,7 @@ impl Kube {
     /// with its pod and container.
     pub async fn stream_logs(&self, spec: &LogSpec, on_lines: impl Fn(Vec<String>) -> bool) -> Result<()> {
         let sources = self.log_sources(spec).await?;
-        let api: Api<Pod> = Api::namespaced(self.client.clone(), &spec.ns);
+        let api: Api<Pod> = Api::namespaced(self.stream.clone(), &spec.ns);
         let multi_pod = sources.iter().any(|(p, _)| *p != sources[0].0);
         let tagged = sources.len() > 1;
         let stream = |pod: String, container: String| {
@@ -545,7 +572,7 @@ impl Kube {
 
     /// Merge-patch any object.
     async fn merge_patch(&self, res: &Resource, ns: Option<&str>, name: &str, body: Value) -> Result<()> {
-        let req = http::Request::patch(res.object_path(ns, name))
+        let req = http::Request::patch(res.one_path(ns, name)?)
             .header(http::header::CONTENT_TYPE, "application/merge-patch+json")
             .body(serde_json::to_vec(&body)?)?;
         self.client.request_text(req).await?;
@@ -610,7 +637,7 @@ impl Kube {
         }
         let patch = serde_json::json!([{ "op": "replace", "path": "/spec/template", "value": template }]);
         let res = Resource::new("deployments", "Deployment", "apps", "v1", true, &[]);
-        let req = http::Request::patch(res.object_path(Some(ns), &deploy))
+        let req = http::Request::patch(res.one_path(Some(ns), &deploy)?)
             .header(http::header::CONTENT_TYPE, "application/json-patch+json")
             .body(serde_json::to_vec(&patch)?)?;
         self.client.request_text(req).await?;
@@ -1351,6 +1378,16 @@ mod tests {
             roles.object_path(Some("team"), "web-1.x"),
             "/apis/rbac.authorization.k8s.io/v1/namespaces/team/roles/web-1.x"
         );
+    }
+
+    #[test]
+    fn refuses_names_that_reach_the_collection() {
+        let pods = Resource::new("pods", "Pod", "", "v1", true, &[]);
+        // `.../pods/` is the collection: a DELETE there removes every pod.
+        for name in ["", " ", ".", ".."] {
+            assert!(pods.one_path(Some("prod"), name).is_err(), "{name:?}");
+        }
+        assert_eq!(pods.one_path(Some("prod"), "web-1").unwrap(), "/api/v1/namespaces/prod/pods/web-1");
     }
 
     #[test]

@@ -31,6 +31,7 @@ cargo test --locked
 
 **Kubernetes access (`k8s.rs`).**
 - List views request the API server's `Table` representation (`Accept: application/json;as=Table;...`), so every kind, including CRDs found through discovery, gets kubectl's columns without per-kind code. Add per-kind logic only when the generic path cannot do the job.
+- `Kube` holds two clients built the same way. `client` has a 60s read timeout and is for ordinary requests. `stream` has none and is for connections that may stay quiet: followed logs, exec, attach, file copies and port-forwards. Write requests for one object take their path from `Resource::one_path`, which refuses an empty name (`.../pods/` is the collection, so a DELETE there removes every pod).
 - The client is built with a tower layer, `history::AuditLayer`, that records every request that is not a GET. Writes therefore appear in history whichever code path sent them, so don't add separate logging for them.
 - `kubectl` is needed only for edit, shell, attach, debug, copy, and apply/diff of local manifests. `helm` is needed only for rollback and uninstall. Everything else talks to the API directly: Helm releases are decoded from their storage Secrets (`helm.rs`), and when kubectl is missing, describe uses a built-in version (`describe.rs`, `PODLIGHT_DESCRIBE` picks which).
 

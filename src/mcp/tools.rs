@@ -1278,7 +1278,7 @@ async fn action(k: &Kube, res: &Resource, body: &act::ActionBody) -> Out {
 
 /// Run `command` in a container without a terminal; stdout, then stderr, and the exit status.
 async fn exec(k: &Kube, ns: &str, pod: &str, container: Option<String>, command: &[String], limit: Duration) -> Out {
-    let api: Api<Pod> = Api::namespaced(k.client.clone(), ns);
+    let api: Api<Pod> = Api::namespaced(k.stream.clone(), ns);
     let container = match container {
         Some(c) => Some(c),
         None => k.default_container(ns, pod).await.map_err(e)?,

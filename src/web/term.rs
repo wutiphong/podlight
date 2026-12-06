@@ -148,7 +148,7 @@ async fn add_debug_container(
 /// Run one terminal session until either side closes or the server stops.
 pub async fn run(kube: Kube, q: TermQuery, socket: WebSocket, mut shutdown: watch::Receiver<bool>) {
     let (mut tx, mut rx) = socket.split();
-    let api: Api<Pod> = Api::namespaced(kube.client.clone(), &q.ns);
+    let api: Api<Pod> = Api::namespaced(kube.stream.clone(), &q.ns);
     let cmds = explain::Cmds { context: &kube.context };
     let opened: Result<(AttachedProcess, String)> = async {
         let target = match q.container() {
