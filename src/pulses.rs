@@ -73,16 +73,39 @@ pub fn healthy(kind: &str, o: &Value, now: DateTime<Utc>) -> bool {
 pub async fn sample(kube: &Kube, ns: Option<&str>) -> Sample {
     let scope = ns.map(|n| format!("namespaces/{n}/")).unwrap_or_default();
     let now = Utc::now();
+    let get = |path: String| async move {
+        let req = http::Request::get(path).body(Vec::new()).ok()?;
+        serde_json::from_str::<Value>(&kube.client.request_text(req).await.ok()?).ok()
+    };
     let futs = KINDS.iter().map(|(title, _, path)| {
         let path = path.replace("{ns}", &scope);
         async move {
-            let req = http::Request::get(path).body(Vec::new()).ok()?;
-            let v: Value = serde_json::from_str(&kube.client.request_text(req).await.ok()?).ok()?;
+            if *title == "Events" {
+                return events(get, &path, now).await;
+            }
+            let v = get(path).await?;
             let items = v["items"].as_array()?;
             Some(Count { ok: items.iter().filter(|o| healthy(title, o, now)).count(), total: items.len() })
         }
     });
     Sample { counts: futures::future::join_all(futs).await }
+}
+
+/// Events are the longest list and only their warnings matter: count all of
+/// them from one item and the server's `remainingItemCount`, and download
+/// only the warnings.
+async fn events<F, Fut>(get: F, path: &str, now: DateTime<Utc>) -> Option<Count>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Option<Value>>,
+{
+    let (all, warnings) =
+        futures::join!(get(format!("{path}?limit=1")), get(format!("{path}?fieldSelector=type%3DWarning")));
+    let all = all?;
+    let total = all["items"].as_array().map_or(0, Vec::len)
+        + all["metadata"]["remainingItemCount"].as_u64().unwrap_or(0) as usize;
+    let faults = warnings?["items"].as_array()?.iter().filter(|o| !healthy("Events", o, now)).count();
+    Some(Count { ok: total.saturating_sub(faults), total: total.max(faults) })
 }
 
 /// Fault counts of one kind over the history, oldest first, for a sparkline.

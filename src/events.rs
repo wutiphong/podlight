@@ -99,10 +99,29 @@ pub fn table(items: &[Value], all_namespaces: bool) -> TableData {
 
 /// Warning events per pod in the last hour: (namespace, pod) → how many.
 pub async fn pod_warnings(kube: &Kube, ns: Option<&str>) -> Result<HashMap<(Option<String>, String), i64>> {
+    let key = ns.map(str::to_string);
+    if let Some((at, w)) = kube.pod_warnings.lock().unwrap().get(&key)
+        && at.elapsed() < WARN_TTL
+    {
+        return Ok(w.clone());
+    }
     let fields = ["type=Warning".to_string(), "involvedObject.kind=Pod".to_string()];
     let items = fetch(kube, ns, &fields).await?;
-    Ok(count_warnings(&items, Utc::now()))
+    let w = count_warnings(&items, Utc::now());
+    kube.pod_warnings.lock().unwrap().insert(key, (std::time::Instant::now(), w.clone()));
+    Ok(w)
 }
+
+/// Pod warning counts by namespace scope (None = all), shared by the clones
+/// of one [`Kube`].
+pub type WarnCache = std::sync::Arc<
+    std::sync::Mutex<HashMap<Option<String>, (std::time::Instant, HashMap<(Option<String>, String), i64>)>>,
+>;
+
+/// How long the pod list reuses its warning counts. They cover the last
+/// [`WARN_WINDOW_MINUTES`], so 30s late changes little, while listing every
+/// warning event of the cluster on each refresh of a pod list costs a lot.
+const WARN_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn count_warnings(items: &[Value], now: DateTime<Utc>) -> HashMap<(Option<String>, String), i64> {
     let since = now - Duration::minutes(WARN_WINDOW_MINUTES);

@@ -515,7 +515,11 @@ pub struct PulsesView {
     /// The selected card (an index into `pulses::KINDS`).
     pub selected: usize,
     inflight: bool,
+    /// When the last sample came back and how long it took: a slow sample (a
+    /// big cluster) waits several times as long before the next one.
     sampled_at: Option<Instant>,
+    started: Option<Instant>,
+    took: Duration,
 }
 
 /// The object the details pane is about: (kind, namespace, name).
@@ -1264,6 +1268,7 @@ impl App {
                 return;
             }
             p.inflight = true;
+            p.started = Some(Instant::now());
             let (id, ns, kube) = (p.id, p.namespace.clone(), self.kube.clone());
             self.spawn(async move { Msg::Pulse { id, sample: pulses::sample(&kube, ns.as_deref()).await } });
             return;
@@ -1713,17 +1718,23 @@ impl App {
                 self.after_external = None;
                 let cancelled = if pending { " (pending action cancelled)" } else { "" };
                 self.flash(Level::Info, format!("Switched to context {}{cancelled}", kube.context));
-                // The MCP server keeps its own connection (its use_context tool
-                // switches it), so say which cluster agents still see.
+                // The MCP server and the web UI keep their own connections
+                // (each switches its own), so say which cluster they still show.
+                let mut stays = Vec::new();
                 if let Some(m) = &self.mcp
                     && m.context != kube.context
                 {
+                    stays.push(format!("the MCP server stays on {}", m.context));
+                }
+                if let Some(c) = self.web.as_ref().and_then(|w| w.context())
+                    && c != kube.context
+                {
+                    stays.push(format!("the web UI stays on {c}"));
+                }
+                if !stays.is_empty() {
                     self.flash(
                         Level::Info,
-                        format!(
-                            "Switched to context {}{cancelled}; the MCP server stays on {}",
-                            kube.context, m.context
-                        ),
+                        format!("Switched to context {}{cancelled}; {}", kube.context, stays.join(", ")),
                     );
                 }
                 self.namespace = Some(kube.default_ns.clone());
@@ -1782,6 +1793,7 @@ impl App {
                 {
                     p.inflight = false;
                     p.sampled_at = Some(Instant::now());
+                    p.took = p.started.map(|s| s.elapsed()).unwrap_or_default();
                     p.history.push_back(sample);
                     while p.history.len() > pulses::HISTORY {
                         p.history.pop_front();
@@ -1870,7 +1882,7 @@ impl App {
             self.load(i);
         }
         if let Some(View::Pulses(p)) = self.views.get(i)
-            && p.sampled_at.is_some_and(|t| t.elapsed() >= PULSE_EVERY)
+            && p.sampled_at.is_some_and(|t| t.elapsed() >= PULSE_EVERY.max(p.took * POLL_LOAD_FACTOR))
         {
             self.load(i);
         }
@@ -2785,6 +2797,8 @@ impl App {
                     selected: 0,
                     inflight: false,
                     sampled_at: None,
+                    started: None,
+                    took: Duration::ZERO,
                 }));
             }
             "pf" | "portforward" | "portforwards" => {

@@ -215,6 +215,8 @@ pub struct Kube {
     /// Node allocatable, which changes rarely, kept between metrics polls
     /// ([`crate::metrics::fetch`]) so they need not list full Node objects.
     pub(crate) node_alloc: crate::metrics::AllocCache,
+    /// Warning counts for pod lists ([`crate::events::pod_warnings`]).
+    pub(crate) pod_warnings: crate::events::WarnCache,
 }
 
 impl Kube {
@@ -254,6 +256,7 @@ impl Kube {
             default_ns,
             kubeconfig: Arc::new(kc),
             node_alloc: Default::default(),
+            pod_warnings: Default::default(),
         })
     }
 
@@ -270,6 +273,7 @@ impl Kube {
             default_ns: "default".into(),
             kubeconfig: Arc::new(Kubeconfig::default()),
             node_alloc: Default::default(),
+            pod_warnings: Default::default(),
         })
     }
 

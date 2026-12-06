@@ -90,6 +90,12 @@ pub struct Running {
 }
 
 impl Running {
+    /// The context the page is on (it switches its own), or None while a
+    /// switch holds the connection.
+    pub fn context(&self) -> Option<String> {
+        self.srv.conn.try_read().ok().map(|c| c.kube.context.clone())
+    }
+
     /// Stop serving, and end open log streams, terminals and port-forwards.
     pub fn stop(&self) {
         let _ = self.srv.shutdown.send(true);

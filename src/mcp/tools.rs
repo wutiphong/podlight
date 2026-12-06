@@ -1303,15 +1303,36 @@ async fn exec(k: &Kube, ns: &str, pod: &str, container: Option<String>, command:
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut so = proc.stdout().ok_or("no output stream")?;
         let mut se = proc.stderr().ok_or("no error stream")?;
-        let _ = tokio::join!(so.read_to_end(&mut out), se.read_to_end(&mut err));
+        // At most OUTPUT_LIMIT of each stream: once one fills, stop reading
+        // both and close the session (dropping it ends the command), so a
+        // command that prints gigabytes cannot grow podlight's memory.
+        let cap = k8s::OUTPUT_LIMIT as u64;
+        let mut cut = false;
+        {
+            let (mut so, mut se) = ((&mut so).take(cap), (&mut se).take(cap));
+            let a = so.read_to_end(&mut out);
+            let b = se.read_to_end(&mut err);
+            tokio::pin!(a, b);
+            let (mut a_done, mut b_done) = (false, false);
+            while !(a_done && b_done) && !cut {
+                tokio::select! {
+                    r = &mut a, if !a_done => { a_done = true; cut |= r.unwrap_or(0) as u64 >= cap; }
+                    r = &mut b, if !b_done => { b_done = true; cut |= r.unwrap_or(0) as u64 >= cap; }
+                }
+            }
+        }
+        if cut {
+            proc.abort();
+            return Ok::<_, String>((out, err, None, true));
+        }
         let status = match proc.take_status() {
             Some(s) => s.await,
             None => None,
         };
         let _ = proc.join().await;
-        Ok::<_, String>((out, err, status))
+        Ok::<_, String>((out, err, status, false))
     };
-    let (out, err, status) = match tokio::time::timeout(limit, run).await {
+    let (out, err, status, cut) = match tokio::time::timeout(limit, run).await {
         Ok(r) => r?,
         Err(_) => {
             history::add(&k.context, history::Kind::Write, "exec", &format!("pods {ns}/{pod}"), &detail, "timed out");
@@ -1325,11 +1346,20 @@ async fn exec(k: &Kube, ns: &str, pod: &str, container: Option<String>, command:
         .and_then(|d| d.causes.as_ref())
         .and_then(|c| c.iter().find(|c| c.reason.as_deref() == Some("ExitCode")))
         .and_then(|c| c.message.clone());
-    let result = if ok { "ok".to_string() } else { format!("exit {}", code.clone().unwrap_or_else(|| "?".into())) };
+    let result = if cut {
+        "output cut".to_string()
+    } else if ok {
+        "ok".to_string()
+    } else {
+        format!("exit {}", code.clone().unwrap_or_else(|| "?".into()))
+    };
     history::add(&k.context, history::Kind::Write, "exec", &format!("pods {ns}/{pod}"), &detail, &result);
     let mut text = String::from_utf8_lossy(&out).into_owned();
     if !err.is_empty() {
         text.push_str(&format!("\n--- stderr ---\n{}", String::from_utf8_lossy(&err)));
+    }
+    if cut {
+        text.push_str(&format!("\n[output cut at {} MiB; the command was stopped]", k8s::OUTPUT_LIMIT >> 20));
     }
     if !ok {
         let msg = status.and_then(|s| s.message).unwrap_or_default();
