@@ -90,12 +90,12 @@ Planned, not started. The release workflow (`release.yml`) and `packaging/homebr
 
 | # | Feature | Priority | Status |
 |---|---|---|---|
-| 22 | Pre-public check: no secrets, kubeconfigs or internal hosts in history; ask GitHub Support to purge dangling commits from the rewrites if wanted | P1 | todo |
+| 22 | Pre-public check: no secrets, kubeconfigs or internal hosts in history; ask GitHub Support to purge dangling commits from the rewrites if wanted. Checked 2026-12-06: `main` is clean (no tokens, keys or kubeconfigs, noreply email only), but commits from before the email rewrite (personal email as author) can still be fetched from GitHub by SHA, and would be public with the repository | P1 | in progress |
 | 23 | Make the repository public (Release assets must be downloadable before `brew` can fetch them); add description, topics and a screenshot or GIF to the README | P1 | todo |
 | 24 | Create the public tap repository `wutiphong/homebrew-tap` | P1 | todo |
 | 25 | Add a `TAP_GITHUB_TOKEN` secret (fine-grained, write access to the tap only) so the release workflow commits the formula | P2 | todo |
-| 26 | Release `v0.1.0`: tag matching `Cargo.toml`, check the GitHub Release and the generated `podlight.rb` | P1 | todo |
-| 27 | Verify `brew install wutiphong/tap/podlight` on macOS and Linux, and `brew audit --strict` on the formula | P1 | todo |
+| 26 | First release as an alpha, `v0.1.0-alpha.1` (a pre-release on GitHub): tag matching `Cargo.toml`, check the GitHub Release and the generated `podlight.rb`; `v0.1.0` once the alpha has been used for a while | P1 | todo |
+| 27 | Verify `brew install wutiphong/tap/podlight` on macOS and Linux, and `brew audit --strict` on the formula. Checked locally 2026-12-06 from a workflow-style archive: install, `brew test` and `brew audit --strict` pass on macOS arm64 (the formula no longer repeats the version the URL gives), and the x86_64 macOS cross-build runs | P1 | in progress |
 | 28 | Publish to crates.io for `cargo install podlight` (the name is free) | P3 | todo |
 | 29 | Submit to homebrew-core for plain `brew install podlight` (needs a source-build formula and enough users) | P3 | todo |
 

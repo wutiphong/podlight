@@ -76,10 +76,14 @@ jobs:
       - name: Write the Homebrew formula
         run: packaging/homebrew/formula.sh "${GITHUB_REF_NAME#v}" dist > dist/podlight.rb
 
+      # A tag with a suffix (v0.1.0-alpha.1, v0.2.0-rc.1) is marked a pre-release.
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes
+        run: |
+          pre=()
+          [[ $GITHUB_REF_NAME == *-* ]] && pre=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes "${pre[@]}"
 
       # Optional: with a TAP_GITHUB_TOKEN secret (a token that can push to
       # wutiphong/homebrew-tap), the formula is committed to the tap too.

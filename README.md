@@ -8,6 +8,8 @@ A terminal UI for Kubernetes, written in Rust (ratatui + kube-rs).
 brew install wutiphong/tap/podlight
 ```
 
+podlight is in alpha: things work and are checked against real clusters, but keys, the config file and the MCP tools may still change between releases.
+
 Or build from source with `cargo install --git https://github.com/wutiphong/podlight`, or run from a clone:
 
 ```
@@ -404,7 +406,7 @@ Hotkeys and plugin keys take precedence over the built-in keys, and plugins are 
 
 ## Releasing
 
-1. Set `version` in `Cargo.toml`, commit, and push a matching tag: `git tag v0.1.0 && git push origin v0.1.0`.
+1. Set `version` in `Cargo.toml`, commit, and push a matching tag: `git tag v0.1.0 && git push origin v0.1.0`. A version with a suffix, such as `0.1.0-alpha.1`, is published as a pre-release; the tap still gets its formula, so `brew install` follows the newest tag either way.
 2. `.github/workflows/release.yml` builds macOS and Linux binaries (arm64 and x86_64), publishes a GitHub Release with them, and attaches `podlight.rb`, the Homebrew formula written by `packaging/homebrew/formula.sh`.
 3. If the repository has a `TAP_GITHUB_TOKEN` secret (a token that can push to `wutiphong/homebrew-tap`), the workflow commits the formula to the tap. Otherwise copy `podlight.rb` from the release into the tap's `Formula/` folder.
 

@@ -36,7 +36,6 @@ class Podlight < Formula
   desc "Terminal UI for Kubernetes"
   homepage "https://github.com/$repo"
   license "MIT"
-  version "$version"
 
   on_macos do
     on_arm do
