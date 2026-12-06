@@ -127,11 +127,22 @@ impl Config {
     }
 
     /// The configured theme and its palette with the skin's colors over it.
+    /// The theme the file names (`terminal` when it names none, or one this
+    /// version doesn't have: see `theme_problem`) with the skin over it.
     pub fn palette(&self) -> Result<(&'static crate::theme::Theme, crate::theme::Palette)> {
         let name = self.theme.as_deref().unwrap_or("terminal");
-        let theme = crate::theme::find(name)
-            .ok_or_else(|| anyhow!("unknown theme {name:?} (one of: {})", crate::theme::names()))?;
+        let theme = crate::theme::find(name).or_else(|| crate::theme::find("terminal")).expect("terminal is built in");
         Ok((theme, self.palette_of(theme)?))
+    }
+
+    /// A `theme:` this version doesn't have. Only a warning: the rest of the
+    /// file (aliases, hotkeys, plugins, mcp) still applies, as a typo or a
+    /// theme renamed in a later release shouldn't turn all of that off.
+    pub fn theme_problem(&self) -> Option<String> {
+        let name = self.theme.as_deref()?;
+        crate::theme::find(name).is_none().then(|| {
+            format!("Unknown theme {name:?} in the config file, using terminal (themes: {})", crate::theme::names())
+        })
     }
 
     /// A theme's palette with this config's skin colors over it.
@@ -396,25 +407,29 @@ pub fn replace_mcp_section(text: &str, mcp: &McpConfig) -> String {
 }
 
 /// `text` with its top-level `theme:` line set to `name` (added at the end
-/// when there is none); everything else is kept as written.
+/// when there is none); everything else is kept as written: the other lines,
+/// CRLF line endings, the key's quotes and a comment after the value.
 pub fn replace_theme_line(text: &str, name: &str) -> String {
-    let line = format!("theme: {name}");
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut found = false;
     let mut out: Vec<String> = text
         .lines()
         .map(|l| {
-            if !found && (l == "theme:" || l.starts_with("theme:") && !l.starts_with([' ', '\t'])) {
-                found = true;
-                line.clone()
-            } else {
-                l.to_string()
+            let key = ["theme:", "\"theme\":", "'theme':"].into_iter().find(|k| l.starts_with(k));
+            match key {
+                Some(k) if !found => {
+                    found = true;
+                    let comment = l[k.len()..].find(" #").map(|at| &l[k.len() + at..]).unwrap_or("");
+                    format!("{k} {name}{comment}")
+                }
+                _ => l.to_string(),
             }
         })
         .collect();
     if !found {
-        out.push(line);
+        out.push(format!("theme: {name}"));
     }
-    out.join("\n") + "\n"
+    out.join(eol) + eol
 }
 
 /// Write `theme: NAME` into the config file at `path`, after checking the
@@ -425,6 +440,9 @@ pub fn save_theme(path: &std::path::Path, name: &str) -> Result<Config> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
+    if crate::theme::find(name).is_none() {
+        bail!("unknown theme {name:?} (one of: {})", crate::theme::names());
+    }
     let new = replace_theme_line(&text, name);
     let cfg = Config::parse(&new).with_context(|| format!("not saved: {} would not read", path.display()))?;
     if let Some(dir) = path.parent() {
@@ -465,8 +483,14 @@ mod tests {
         let mono = Config::parse("theme: mono\nskin: {accent: red}\n").unwrap().palette().unwrap().1;
         assert_eq!(mono.healthy, Color::Reset, "mono keeps healthy rows plain");
         assert_eq!(p.ok, crate::theme::find("nord").unwrap().palette.ok, "the rest is the theme's");
-        let err = Config::parse("theme: neon").unwrap_err().to_string();
-        assert!(err.contains("unknown theme") && err.contains("dracula"), "{err}");
+        // An unknown theme falls back to terminal and only warns: the rest of
+        // the file still applies.
+        let cfg = Config::parse("theme: neon\naliases: {dp: deployments}\n").unwrap();
+        assert_eq!(cfg.palette().unwrap().0.name, "terminal");
+        assert_eq!(cfg.aliases.get("dp").map(String::as_str), Some("deployments"));
+        let warn = cfg.theme_problem().unwrap();
+        assert!(warn.contains("neon") && warn.contains("dracula"), "{warn}");
+        assert!(Config::parse("theme: nord").unwrap().theme_problem().is_none());
     }
 
     #[test]
@@ -474,8 +498,12 @@ mod tests {
         let text = "# mine\naliases:\n  dp: deployments\ntheme: nord # old\nskin:\n  accent: red\n";
         assert_eq!(
             replace_theme_line(text, "dracula"),
-            "# mine\naliases:\n  dp: deployments\ntheme: dracula\nskin:\n  accent: red\n"
+            "# mine\naliases:\n  dp: deployments\ntheme: dracula # old\nskin:\n  accent: red\n"
         );
+        // CRLF files stay CRLF, and a quoted key is the same key.
+        assert_eq!(replace_theme_line("a: 1\r\ntheme: nord\r\n", "mono"), "a: 1\r\ntheme: mono\r\n");
+        assert_eq!(replace_theme_line("\"theme\": nord\n", "mono"), "\"theme\": mono\n");
+        assert_eq!(replace_theme_line("'theme': nord\n", "mono"), "'theme': mono\n");
         assert_eq!(replace_theme_line("", "mono"), "theme: mono\n");
         // A nested `theme:` (some plugin's arg) is not the top-level key.
         assert_eq!(replace_theme_line("x:\n  theme: a\n", "mono"), "x:\n  theme: a\ntheme: mono\n");

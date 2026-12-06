@@ -638,7 +638,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     if let Some(m) = &app.mcp {
         let ro = if m.readonly() { " ro" } else { "" };
         let text = format!(" MCP{ro} {} ", crate::mcp::log::count());
-        spans.push(Span::styled(text, Style::new().bg(pal().key).fg(pal().on_dark).bold()));
+        spans.push(Span::styled(text, Style::new().bg(pal().badge).fg(pal().on_dark).bold()));
         spans.push(Span::raw(" "));
     }
     for (i, v) in app.views.iter().enumerate() {
@@ -728,7 +728,7 @@ fn draw_theme_preview(f: &mut Frame, area: Rect) {
         Line::from(vec![
             Span::styled(" READ-ONLY ", Style::new().bg(p.error).fg(p.on_dark).bold()),
             Span::raw(" "),
-            Span::styled(" MCP 3 ", Style::new().bg(p.key).fg(p.on_dark).bold()),
+            Span::styled(" MCP 3 ", Style::new().bg(p.badge).fg(p.on_dark).bold()),
             Span::raw(" "),
             Span::styled(" <deploy> ", Style::new().bg(p.info).fg(p.on_dark)),
             Span::raw(" "),

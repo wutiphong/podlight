@@ -1989,6 +1989,11 @@ impl App {
             self.views.iter().rposition(|v| matches!(v, View::Table(t) if matches!(t.source, Source::Themes)))
         {
             self.load(i);
+            // Keep the cursor on the theme in use, or the preview that follows
+            // this key would put back the row it was on.
+            if let Some(View::Table(t)) = self.views.get_mut(i) {
+                t.select_by_key(Some((None, th.name.to_string())));
+            }
         }
     }
 
@@ -2422,12 +2427,6 @@ impl App {
         let builtins = [
             "ctx",
             "contexts",
-            "theme",
-            "themes",
-            "history",
-            "web",
-            "mcp",
-            "kubectl",
             "cost",
             "doctor",
             "events",
@@ -2443,6 +2442,14 @@ impl App {
             "warnings",
             "help",
             "quit",
+            // Added later, so they come after the ones a prefix found before
+            // (`:h` stays helm, `:t` top, `:w` who-can).
+            "theme",
+            "themes",
+            "history",
+            "web",
+            "mcp",
+            "kubectl",
         ];
         builtins
             .iter()
@@ -4602,6 +4609,7 @@ impl App {
                     prices: self.prices.clone(),
                     weight: self.doctor_weight,
                     namespace: self.namespace.clone(),
+                    config_path: self.config_path.clone(),
                 };
                 let kube = self.kube.clone();
                 self.flash(Level::Info, "Starting the web UI…");

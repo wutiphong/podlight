@@ -1598,6 +1598,7 @@ function themeCard(c) {
   select.value = c.theme || 'terminal';
   const skin = Object.entries(c.skin || {});
   return el('div', { class: 'card wide' }, el('h4', { text: 'Theme' }),
+    c.theme_problem ? el('p', { style: 'color: var(--bad)', text: c.theme_problem }) : null,
     el('p', {}, select),
     el('p', { class: 'muted', text: 'The same themes as :theme in the terminal UI; both read theme: from the config file. "terminal" keeps this page\'s own light and dark colors.' }),
     skin.length

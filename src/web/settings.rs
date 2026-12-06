@@ -29,23 +29,25 @@ const MAX_OUTPUT: usize = 1 << 20;
 
 /// The config as last read, and the error if it did not parse.
 pub struct Settings {
+    /// The file: `--config` or the default, as the terminal UI reads.
+    path: Option<PathBuf>,
     state: std::sync::Mutex<(Arc<Config>, Option<String>)>,
 }
 
 impl Settings {
-    pub fn new() -> Self {
-        let s = Settings { state: std::sync::Mutex::new((Arc::default(), None)) };
+    pub fn new(path: Option<PathBuf>) -> Self {
+        let s = Settings { path, state: std::sync::Mutex::new((Arc::default(), None)) };
         s.reload();
         s
     }
 
-    fn path() -> Option<PathBuf> {
-        config::path()
+    pub fn path(&self) -> Option<PathBuf> {
+        self.path.clone()
     }
 
     /// Read the file again; a broken file keeps the empty config and reports why.
     pub fn reload(&self) -> (Arc<Config>, Option<String>) {
-        let next = match Config::read(Self::path().as_deref()) {
+        let next = match Config::read(self.path.as_deref()) {
             Ok(c) => (Arc::new(c), None),
             Err(e) => (Arc::default(), Some(format!("{e:#}"))),
         };
@@ -63,8 +65,7 @@ impl Settings {
     }
 }
 
-fn describe(cfg: &Config, error: Option<String>) -> Value {
-    let path = Settings::path();
+fn describe(path: Option<PathBuf>, cfg: &Config, error: Option<String>) -> Value {
     let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
     let plugins: Vec<Value> = cfg
         .plugins
@@ -88,6 +89,9 @@ fn describe(cfg: &Config, error: Option<String>) -> Value {
     // Every theme as CSS variables with this config's skin over it, so the
     // page can preview one without asking again.
     let css = |t: &theme::Theme| -> Value {
+        if t.kind == theme::Kind::Terminal {
+            return Value::Object(skin.clone());
+        }
         let p = cfg.palette_of(t).unwrap_or(t.palette);
         theme::css(t.kind, &p).into_iter().map(|(k, v)| (k.to_string(), Value::from(v))).collect()
     };
@@ -107,6 +111,7 @@ fn describe(cfg: &Config, error: Option<String>) -> Value {
         "columns": cfg.columns,
         "skin": skin,
         "theme": current,
+        "theme_problem": cfg.theme_problem(),
         "themes": themes,
         "mcp": {
             "readonly": cfg.mcp.readonly,
@@ -127,7 +132,7 @@ fn describe(cfg: &Config, error: Option<String>) -> Value {
 /// GET /api/config: read the file again and describe it.
 pub async fn get(State(srv): S) -> ApiResult {
     let (cfg, error) = srv.settings.reload();
-    Ok(Json(describe(&cfg, error)))
+    Ok(Json(describe(srv.settings.path(), &cfg, error)))
 }
 
 #[derive(Deserialize)]
@@ -139,13 +144,13 @@ pub struct SaveBody {
 pub async fn save(State(srv): S, Json(b): Json<SaveBody>) -> ApiResult {
     writable(srv.readonly)?;
     Config::parse(&b.text).map_err(|e| bad(format!("not saved: {e:#}")))?;
-    let path = Settings::path().ok_or_else(|| bad("no config path: set PODLIGHT_CONFIG or HOME"))?;
+    let path = srv.settings.path().ok_or_else(|| bad("no config path: set PODLIGHT_CONFIG or HOME"))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| bad(format!("{}: {e}", dir.display())))?;
     }
     std::fs::write(&path, &b.text).map_err(|e| bad(format!("{}: {e}", path.display())))?;
     let (cfg, error) = srv.settings.reload();
-    Ok(Json(describe(&cfg, error)))
+    Ok(Json(describe(srv.settings.path(), &cfg, error)))
 }
 
 #[derive(Deserialize)]
@@ -159,10 +164,10 @@ pub struct ThemeBody {
 pub async fn save_theme(State(srv): S, Json(b): Json<ThemeBody>) -> ApiResult {
     let t =
         theme::find(&b.name).ok_or_else(|| bad(format!("unknown theme {:?} (one of: {})", b.name, theme::names())))?;
-    let path = Settings::path().ok_or_else(|| bad("no config path: set PODLIGHT_CONFIG or HOME"))?;
+    let path = srv.settings.path().ok_or_else(|| bad("no config path: set PODLIGHT_CONFIG or HOME"))?;
     config::save_theme(&path, t.name).map_err(|e| bad(format!("{e:#}")))?;
     let (cfg, error) = srv.settings.reload();
-    Ok(Json(describe(&cfg, error)))
+    Ok(Json(describe(srv.settings.path(), &cfg, error)))
 }
 
 #[derive(Deserialize)]
@@ -177,7 +182,7 @@ pub struct McpBody {
 /// Running MCP servers pick it up from the file.
 pub async fn save_mcp(State(srv): S, Json(b): Json<McpBody>) -> ApiResult {
     writable(srv.readonly)?;
-    let path = Settings::path().ok_or_else(|| bad("no config path: set PODLIGHT_CONFIG or HOME"))?;
+    let path = srv.settings.path().ok_or_else(|| bad("no config path: set PODLIGHT_CONFIG or HOME"))?;
     let catalog = crate::mcp::tools::catalog();
     let mut on = std::collections::BTreeSet::new();
     for name in &b.on {
@@ -190,7 +195,7 @@ pub async fn save_mcp(State(srv): S, Json(b): Json<McpBody>) -> ApiResult {
     let mcp = config::McpConfig { readonly: b.readonly, ..current }.with_enabled(&on);
     config::save_mcp(&path, &mcp).map_err(|e| bad(format!("{e:#}")))?;
     let (cfg, error) = srv.settings.reload();
-    Ok(Json(describe(&cfg, error)))
+    Ok(Json(describe(srv.settings.path(), &cfg, error)))
 }
 
 #[derive(Deserialize)]

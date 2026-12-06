@@ -326,6 +326,16 @@ fn all() -> Vec<Tool> {
             false,
         ),
         t("list_plugins", "Plugins from the config file, with the kinds they apply to.", json!({}), &[], false),
+        t("list_themes", "podlight's built-in color themes, with the one the config file uses.", json!({}), &[], false),
+        // Writes only the config file's theme: line, no cluster, so it is not
+        // a write tool (the web UI allows it in read-only mode too).
+        t(
+            "set_theme",
+            "Use a color theme in podlight: writes theme: NAME into the config file (no cluster change). The web UI shows it on its next load, the terminal UI from its next start.",
+            json!({ "name": str_p("Theme name (see list_themes)") }),
+            &["name"],
+            false,
+        ),
         // ----- changes (write) -----
         t("delete", "Delete an object.", object(json!({})), &["resource", "name"], true),
         t(
@@ -1085,8 +1095,34 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let outcome = bench::run(spec.clone()).await;
             Ok(bench::report(&spec, &outcome))
         }
+        "list_themes" => {
+            let current = config::Config::read(srv.config_path.as_deref())
+                .ok()
+                .and_then(|c| c.palette().ok().map(|(t, _)| t.name))
+                .unwrap_or("terminal");
+            Ok(crate::theme::THEMES
+                .iter()
+                .map(|t| {
+                    let mark = if t.name == current { "  (in use)" } else { "" };
+                    format!("{}  {}  {}{mark}", t.name, t.kind.label(), t.about)
+                })
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        "set_theme" => {
+            let name = a.req("name")?;
+            let th = crate::theme::find(&name)
+                .ok_or_else(|| format!("no theme {name:?}; themes: {}", crate::theme::names()))?;
+            let path = srv.config_path.as_ref().ok_or("no config file path: set PODLIGHT_CONFIG or HOME")?;
+            config::save_theme(path, th.name).map_err(e)?;
+            Ok(format!(
+                "Theme {} saved to {}. The web UI shows it on its next load, the terminal UI from its next start.",
+                th.name,
+                path.display()
+            ))
+        }
         "list_plugins" => {
-            let cfg = config::Config::read(config::path().as_deref()).map_err(e)?;
+            let cfg = config::Config::read(srv.config_path.as_deref()).map_err(e)?;
             if cfg.plugins.is_empty() {
                 return Ok("No plugins in the config file.".into());
             }
@@ -1107,7 +1143,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 .join("\n"))
         }
         "run_plugin" => {
-            let cfg = config::Config::read(config::path().as_deref()).map_err(e)?;
+            let cfg = config::Config::read(srv.config_path.as_deref()).map_err(e)?;
             let vars: HashMap<String, String> =
                 a.0.get("vars")
                     .and_then(Value::as_object)

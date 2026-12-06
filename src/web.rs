@@ -79,6 +79,8 @@ pub struct Options {
     pub weight: Weighting,
     /// Namespace the page opens in; `None` = all namespaces.
     pub namespace: Option<String>,
+    /// The config file (`--config` or the default), the same one the TUI uses.
+    pub config_path: Option<std::path::PathBuf>,
 }
 
 /// A running server.
@@ -164,7 +166,7 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
         shutdown: watch::channel(false).0,
         forwards: forward::Forwards::default(),
         live: live::Live::default(),
-        settings: settings::Settings::new(),
+        settings: settings::Settings::new(opts.config_path),
     });
     tokio::spawn(live::poll(srv.clone(), srv.shutdown.subscribe()));
     let app = router(srv.clone());
@@ -827,8 +829,11 @@ async fn explain_view(
                 explain::note("The page reads the same config file as the terminal UI:"),
                 explain::Item::Cmd(format!(
                     "${{EDITOR:-vi}} {}",
-                    crate::config::path().map(|p| explain::q(&p.display().to_string())).unwrap_or_default()
+                    srv.settings.path().map(|p| explain::q(&p.display().to_string())).unwrap_or_default()
                 )),
+                explain::note(
+                    "The theme picker (and theme NAME in Find a resource) writes only the file's theme: line, also in read-only mode: no cluster changes. The terminal UI's :theme saves the same line.",
+                ),
                 explain::note(
                     "The MCP server card writes only the file's mcp: section; running MCP servers read it again within 2 seconds. Every tool:",
                 ),

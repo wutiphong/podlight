@@ -293,6 +293,7 @@ async fn main() -> Result<()> {
         prices: args.prices.clone(),
         weight: args.weight.unwrap_or(config.as_ref().map(|c| c.doctor.weight).unwrap_or_default()),
         namespace: namespace.clone(),
+        config_path: config_path.clone(),
     };
     // The config's mcp section can only make the server stricter, so a broken
     // file stops it from starting rather than being ignored.
@@ -368,7 +369,12 @@ async fn main() -> Result<()> {
     let mut app = App::new(kube, tx, namespace, &args.command);
     app.config_path = config_path;
     match config {
-        Ok(c) => app.config = c,
+        Ok(c) => {
+            if let Some(w) = c.theme_problem() {
+                app.flash(Level::Warn, w);
+            }
+            app.config = c;
+        }
         Err(e) => app.flash(Level::Error, format!("Config ignored: {e:#}")),
     }
     app.doctor_weight = args.weight.unwrap_or(app.config.doctor.weight);

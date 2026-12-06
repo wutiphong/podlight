@@ -119,6 +119,8 @@ pub(crate) struct Srv {
     pub prices: Prices,
     pub weight: Weighting,
     pub namespace: Option<String>,
+    /// The config file this server was started with (`--config` or the default).
+    pub config_path: Option<PathBuf>,
     pub forwards: web::forward::Forwards,
     /// Session id → client name, from `initialize`.
     sessions: Mutex<HashMap<String, String>>,
@@ -139,6 +141,7 @@ impl Srv {
             prices: opts.prices.clone(),
             weight: opts.weight,
             namespace: opts.namespace.clone(),
+            config_path: opts.config_path.clone(),
             forwards: Default::default(),
             sessions: Mutex::default(),
             tools_changed: tokio::sync::watch::channel(0).0,
@@ -628,6 +631,7 @@ mod tests {
             prices: opts.prices,
             weight: opts.weight,
             namespace: opts.namespace,
+            config_path: opts.config_path,
             forwards: Default::default(),
             sessions: Mutex::default(),
             tools_changed: tokio::sync::watch::channel(0).0,
