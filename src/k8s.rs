@@ -161,8 +161,10 @@ async fn output_capped_at(cmd: &[String], limit: usize) -> std::io::Result<std::
         .kill_on_drop(true)
         .spawn()?;
     let full = tokio::sync::Notify::new();
-    // Read up to the limit, then keep draining (so the child never blocks on
-    // a full pipe) while it is killed.
+    // Read up to the limit, then close the pipe: the child is killed, and
+    // anything it started that still writes there gets SIGPIPE instead of
+    // blocking or running on (draining it would never end for one that
+    // outlives the kill, like `yes` under `sh -c`).
     let read = |r: Option<Box<dyn AsyncRead + Unpin + Send>>| {
         let full = &full;
         async move {
@@ -171,7 +173,7 @@ async fn output_capped_at(cmd: &[String], limit: usize) -> std::io::Result<std::
             (&mut r).take(limit as u64).read_to_end(&mut buf).await?;
             if buf.len() >= limit {
                 full.notify_one();
-                tokio::io::copy(&mut r, &mut tokio::io::sink()).await?;
+                drop(r);
                 buf.extend_from_slice(b"\n[output cut]\n");
             }
             Ok(buf)
@@ -1445,13 +1447,17 @@ mod tests {
         let sh = |c: &str| vec!["sh".to_string(), "-c".to_string(), c.to_string()];
         let o = output_capped_at(&sh("echo hi; echo err >&2"), 1024).await.unwrap();
         assert_eq!((o.stdout.as_slice(), o.stderr.as_slice()), (&b"hi\n"[..], &b"err\n"[..]));
-        // Endless output: cut, and the child is killed instead of hanging.
-        let o = tokio::time::timeout(std::time::Duration::from_secs(10), output_capped_at(&sh("yes"), 4096))
-            .await
-            .expect("endless output must not hang")
-            .unwrap();
-        assert!(o.stdout.starts_with(b"y\ny\n") && String::from_utf8_lossy(&o.stdout).ends_with("[output cut]\n"));
-        assert!(!o.status.success());
+        // Endless output: cut, and the child is killed instead of hanging,
+        // also when the writer is a grandchild (`; true` keeps sh from exec'ing
+        // yes, as dash on Linux never does).
+        for script in ["yes", "yes; true"] {
+            let o = tokio::time::timeout(std::time::Duration::from_secs(10), output_capped_at(&sh(script), 4096))
+                .await
+                .expect("endless output must not hang")
+                .unwrap();
+            assert!(o.stdout.starts_with(b"y\ny\n") && String::from_utf8_lossy(&o.stdout).ends_with("[output cut]\n"));
+            assert!(!o.status.success());
+        }
     }
 
     #[test]
