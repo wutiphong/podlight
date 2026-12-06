@@ -10,7 +10,6 @@
 
 use std::{
     collections::VecDeque,
-    io::Write as _,
     path::PathBuf,
     pin::Pin,
     sync::Mutex,
@@ -113,19 +112,9 @@ pub fn record(entry: Entry) {
     if let Some(path) = &s.file
         && let Ok(line) = serde_json::to_string(&entry)
     {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let opened = std::fs::OpenOptions::new().create(true).append(true).open(path);
-        if let Ok(mut f) = opened {
-            #[cfg(unix)]
-            {
-                // The file holds object names and command lines: keep it private.
-                use std::os::unix::fs::PermissionsExt;
-                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-            }
-            let _ = writeln!(f, "{line}");
-        }
+        // The file holds object names and command lines: it is kept private,
+        // and rotated so loading its tail at startup stays quick.
+        crate::mcp::log::append(path, &line);
     }
     s.entries.push_back(entry);
     while s.entries.len() > KEEP {

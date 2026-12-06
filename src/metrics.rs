@@ -242,8 +242,7 @@ pub async fn fetch(kube: &Kube, scope: &PodScope) -> Result<Snapshot> {
         };
         get(kube, &path).await
     };
-    let (nodes, pods, alloc) =
-        tokio::join!(get(kube, "/apis/metrics.k8s.io/v1beta1/nodes"), pods, get(kube, "/api/v1/nodes"),);
+    let (nodes, pods, alloc) = tokio::join!(get(kube, "/apis/metrics.k8s.io/v1beta1/nodes"), pods, node_alloc(kube));
     let nodes = nodes.map_err(|e| {
         let e = e.to_string();
         if e.contains("404") {
@@ -264,11 +263,32 @@ pub async fn fetch(kube: &Kube, scope: &PodScope) -> Result<Snapshot> {
         }
     }
     if let Ok(alloc) = alloc {
-        for n in items(&alloc) {
-            snap.node_alloc.insert(meta(n, "name"), usage_of(&n["status"]["allocatable"]));
-        }
+        snap.node_alloc = alloc;
     }
     Ok(snap)
+}
+
+/// Node allocatable by name, shared by the clones of one [`Kube`].
+pub type AllocCache = std::sync::Arc<std::sync::Mutex<Option<(std::time::Instant, HashMap<String, Usage>)>>>;
+
+/// How long node allocatable is reused before Nodes are listed again. A full
+/// Node carries its image list and conditions, far more than the polled
+/// usage, so listing them every poll costs the most of the whole fetch.
+const ALLOC_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn node_alloc(kube: &Kube) -> Result<HashMap<String, Usage>> {
+    let cached = {
+        let c = kube.node_alloc.lock().unwrap();
+        c.as_ref().filter(|(at, _)| at.elapsed() < ALLOC_TTL).map(|(_, m)| m.clone())
+    };
+    if let Some(m) = cached {
+        return Ok(m);
+    }
+    let list = get(kube, "/api/v1/nodes").await?;
+    let m: HashMap<String, Usage> =
+        items(&list).map(|n| (meta(n, "name"), usage_of(&n["status"]["allocatable"]))).collect();
+    *kube.node_alloc.lock().unwrap() = Some((std::time::Instant::now(), m.clone()));
+    Ok(m)
 }
 
 fn items_of(v: &Value) -> impl Iterator<Item = &Value> {

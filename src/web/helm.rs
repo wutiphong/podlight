@@ -62,7 +62,7 @@ pub fn explain(c: &explain::Cmds, view: &str, q: &HelmQuery) -> Result<(String, 
 pub async fn list(State(srv): S, Query(q): Query<HelmQuery>) -> ApiResult {
     let kube = srv.conn.read().await.kube.clone();
     let ns = ns_param(&q.ns);
-    let revs = helm::revisions(&kube, ns.as_deref(), None).await?;
+    let revs = helm::releases(&kube, ns.as_deref()).await?;
     if !q.quiet.unwrap_or(false) {
         let items = explain::helm_list(&explain::Cmds { context: &kube.context }, ns.as_deref());
         note_read(&kube.context, "helm releases", &items);

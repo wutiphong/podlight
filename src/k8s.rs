@@ -138,6 +138,60 @@ pub struct ContextInfo {
     pub namespace: String,
 }
 
+/// The most of a child's stdout, and of its stderr, kept by [`output_capped`].
+pub const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Like `Command::output`, keeping at most [`OUTPUT_LIMIT`] bytes of each
+/// stream: a plugin or diff that prints without end would otherwise grow
+/// podlight's memory until it is killed. Past the limit the child is killed
+/// and the cut output ends with a note. stdin is closed.
+pub async fn output_capped(cmd: &[String]) -> std::io::Result<std::process::Output> {
+    output_capped_at(cmd, OUTPUT_LIMIT).await
+}
+
+async fn output_capped_at(cmd: &[String], limit: usize) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncRead, AsyncReadExt as _};
+    let (program, args) = cmd.split_first().ok_or_else(|| std::io::Error::other("empty command"))?;
+    let mut child = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let full = tokio::sync::Notify::new();
+    // Read up to the limit, then keep draining (so the child never blocks on
+    // a full pipe) while it is killed.
+    let read = |r: Option<Box<dyn AsyncRead + Unpin + Send>>| {
+        let full = &full;
+        async move {
+            let mut buf = Vec::new();
+            let Some(mut r) = r else { return Ok::<_, std::io::Error>(buf) };
+            (&mut r).take(limit as u64).read_to_end(&mut buf).await?;
+            if buf.len() >= limit {
+                full.notify_one();
+                tokio::io::copy(&mut r, &mut tokio::io::sink()).await?;
+                buf.extend_from_slice(b"\n[output cut]\n");
+            }
+            Ok(buf)
+        }
+    };
+    let stdout = child.stdout.take().map(|r| Box::new(r) as Box<dyn AsyncRead + Unpin + Send>);
+    let stderr = child.stderr.take().map(|r| Box::new(r) as Box<dyn AsyncRead + Unpin + Send>);
+    let reads = async { tokio::join!(read(stdout), read(stderr)) };
+    tokio::pin!(reads);
+    let (out, err) = tokio::select! {
+        r = &mut reads => r,
+        _ = full.notified() => {
+            let _ = child.start_kill();
+            reads.await
+        }
+    };
+    let status = child.wait().await?;
+    Ok(std::process::Output { status, stdout: out?, stderr: err? })
+}
+
 /// How long an ordinary request may go without receiving anything.
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -156,6 +210,9 @@ pub struct Kube {
     pub user: String,
     pub default_ns: String,
     kubeconfig: Arc<Kubeconfig>,
+    /// Node allocatable, which changes rarely, kept between metrics polls
+    /// ([`crate::metrics::fetch`]) so they need not list full Node objects.
+    pub(crate) node_alloc: crate::metrics::AllocCache,
 }
 
 impl Kube {
@@ -186,7 +243,16 @@ impl Kube {
         let mut timed = config;
         timed.read_timeout = Some(READ_TIMEOUT);
         let client = build(timed)?;
-        Ok(Self { client, stream, context: ctx, cluster, user, default_ns, kubeconfig: Arc::new(kc) })
+        Ok(Self {
+            client,
+            stream,
+            context: ctx,
+            cluster,
+            user,
+            default_ns,
+            kubeconfig: Arc::new(kc),
+            node_alloc: Default::default(),
+        })
     }
 
     /// A client for tests that never reaches a cluster.
@@ -201,6 +267,7 @@ impl Kube {
             user: "test".into(),
             default_ns: "default".into(),
             kubeconfig: Arc::new(Kubeconfig::default()),
+            node_alloc: Default::default(),
         })
     }
 
@@ -1372,6 +1439,20 @@ pub fn container_rows(pod: &Value) -> TableData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn child_output_is_capped() {
+        let sh = |c: &str| vec!["sh".to_string(), "-c".to_string(), c.to_string()];
+        let o = output_capped_at(&sh("echo hi; echo err >&2"), 1024).await.unwrap();
+        assert_eq!((o.stdout.as_slice(), o.stderr.as_slice()), (&b"hi\n"[..], &b"err\n"[..]));
+        // Endless output: cut, and the child is killed instead of hanging.
+        let o = tokio::time::timeout(std::time::Duration::from_secs(10), output_capped_at(&sh("yes"), 4096))
+            .await
+            .expect("endless output must not hang")
+            .unwrap();
+        assert!(o.stdout.starts_with(b"y\ny\n") && String::from_utf8_lossy(&o.stdout).ends_with("[output cut]\n"));
+        assert!(!o.status.success());
+    }
 
     #[test]
     fn escapes_names_in_paths() {

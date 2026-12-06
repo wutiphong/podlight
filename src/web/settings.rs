@@ -200,13 +200,7 @@ pub async fn run(State(srv): S, Json(b): Json<PluginBody>) -> ApiResult {
 /// most), record it in history, and return its output. The caller checks read-only mode.
 pub async fn run_plugin(p: &config::Plugin, cmd: &[String], context: &str) -> Result<Value, ApiError> {
     let context = context.to_string();
-    let child = tokio::process::Command::new(&cmd[0])
-        .args(&cmd[1..])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .output();
+    let child = crate::k8s::output_capped(cmd);
     let line = cmd.iter().map(|w| q(w)).collect::<Vec<_>>().join(" ");
     let out = match tokio::time::timeout(PLUGIN_TIMEOUT, child).await {
         Ok(Ok(o)) => o,

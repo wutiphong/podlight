@@ -43,7 +43,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - `ctrl-k` (or `:kubectl`) shows how the view on screen gets its data: the API request, and the kubectl (or helm) commands that print the same thing, for the list and for the selected row. Views podlight computes itself (doctor, cost, overview) list the reads they are built from.
 - Lists any resource the cluster serves, CRDs included. It uses the API server's Table format, so columns match `kubectl get`.
 - Resources are found through API discovery, so short names work: `:po`, `:deploy`, `:svc`, `:ns`, `:no`, `:cm`.
-- Refreshes every 2 seconds and keeps your selection.
+- Refreshes every 2 seconds and keeps your selection. A list that takes long to load (thousands of pods, a slow API server) refreshes less often: no sooner than five times as long as its last load took.
 - Drill down with Enter: namespace → pods, deployment/sts/ds/rs/job/service → its pods (by selector), node → pods on it, pod → containers.
 - A details pane beside every list (on terminals 120+ columns wide; `i` toggles it). For the selected row it shows:
   - key facts: owner, node, IP, images, replicas, ports, schedule
@@ -158,7 +158,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - **write**: every API request that is not a GET, recorded where it leaves the client, so nothing that changes the cluster is missed. It also records kubectl and helm commands that change things (exec, edit, apply, cp, rollback).
   - **read**: each view you open (lists, YAML, describe, logs, charts), with the kubectl command that reads the same data. Refreshes are not recorded.
   - **command**: the `:` commands you typed.
-- The history is appended to `~/.local/state/podlight/history.jsonl` (or under `$XDG_STATE_HOME`), readable only by you. Set `PODLIGHT_HISTORY` to another path, or to `off` to keep it in memory only. Write entries record the request path, not the body sent.
+- The history is appended to `~/.local/state/podlight/history.jsonl` (or under `$XDG_STATE_HOME`), readable only by you; past 4 MiB it moves to `history.jsonl.1`. Set `PODLIGHT_HISTORY` to another path, or to `off` to keep it in memory only. Write entries record the request path, not the body sent.
 
 **Web UI**
 - The same cluster in a browser: `podlight web` serves it on its own, `podlight --web` serves it while the terminal UI runs, and `:web` starts it from the terminal UI (`:web stop` stops it). It opens your browser unless you pass `--no-open`.

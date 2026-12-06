@@ -147,7 +147,9 @@ fn for_disk(call: &Call) -> Call {
     c
 }
 
-fn append(path: &std::path::Path, line: &str) {
+/// Appends a line to a private (0600) log file, first moving it to `NAME.1`
+/// once it passes 4 MiB, so the file stays bounded and quick to read back.
+pub(crate) fn append(path: &std::path::Path, line: &str) {
     if let Some(dir) = path.parent() {
         let mut mkdir = std::fs::DirBuilder::new();
         mkdir.recursive(true);

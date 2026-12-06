@@ -969,7 +969,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(format!("{}\n{}", q.title(), table_text(&t, DEFAULT_ROWS)))
         }
         "helm_releases" => {
-            let revs = helm::revisions(k, a.ns_any().as_deref(), None).await.map_err(e)?;
+            let revs = helm::releases(k, a.ns_any().as_deref()).await.map_err(e)?;
             Ok(table_text(&helm::list_table(helm::latest(revs)), DEFAULT_ROWS))
         }
         "helm_history" => {

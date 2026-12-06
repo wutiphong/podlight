@@ -327,6 +327,44 @@ where
     api.list(&ListParams::default()).await.map(|l| l.items).map_err(short_error)
 }
 
+/// Like [`list_ns`] with only each object's metadata, for kinds whose checks
+/// read nothing else: a ConfigMap may carry megabytes of data.
+async fn list_ns_meta<K>(client: &Client, ns: Option<&str>) -> Result<Vec<K>, String>
+where
+    K: kube::Resource<Scope = NamespaceResourceScope> + Clone + DeserializeOwned + std::fmt::Debug + Default,
+    K::DynamicType: Default,
+{
+    let api: Api<K> = match ns {
+        Some(ns) => Api::namespaced(client.clone(), ns),
+        None => Api::all(client.clone()),
+    };
+    let list = api.list_metadata(&ListParams::default()).await.map_err(short_error)?;
+    Ok(list
+        .items
+        .into_iter()
+        .map(|p| {
+            let mut k = K::default();
+            *k.meta_mut() = p.metadata;
+            k
+        })
+        .collect())
+}
+
+/// Secret types the "unused" check skips: managed by Kubernetes or Helm.
+/// They are also the large ones (each Helm revision is a Secret), so they are
+/// not even listed.
+const SYSTEM_SECRET_TYPES: [&str; 3] =
+    ["kubernetes.io/service-account-token", "helm.sh/release.v1", "bootstrap.kubernetes.io/token"];
+
+async fn list_user_secrets(client: &Client, ns: Option<&str>) -> Result<Vec<Secret>, String> {
+    let api: Api<Secret> = match ns {
+        Some(ns) => Api::namespaced(client.clone(), ns),
+        None => Api::all(client.clone()),
+    };
+    let fields = SYSTEM_SECRET_TYPES.iter().map(|t| format!("type!={t}")).collect::<Vec<_>>().join(",");
+    api.list(&ListParams::default().fields(&fields)).await.map(|l| l.items).map_err(short_error)
+}
+
 pub(crate) fn short_error(e: kube::Error) -> String {
     match e {
         kube::Error::Api(s) => s.message.to_string(),
@@ -349,8 +387,8 @@ pub async fn run(kube: &Kube, namespace: Option<&str>) -> Report {
         list_ns::<Job>(c, namespace),
         list_ns::<CronJob>(c, namespace),
         list_ns::<Service>(c, namespace),
-        list_ns::<ConfigMap>(c, namespace),
-        list_ns::<Secret>(c, namespace),
+        list_ns_meta::<ConfigMap>(c, namespace),
+        list_user_secrets(c, namespace),
         list_ns::<PersistentVolumeClaim>(c, namespace),
         list_ns::<Ingress>(c, namespace),
         async { Api::<Node>::all(c.clone()).list(&ListParams::default()).await.map(|l| l.items).map_err(short_error) },
@@ -472,12 +510,10 @@ pub async fn run(kube: &Kube, namespace: Option<&str>) -> Report {
         }
     }
     if let Some(secrets) = &secrets {
-        const SYSTEM_TYPES: [&str; 3] =
-            ["kubernetes.io/service-account-token", "helm.sh/release.v1", "bootstrap.kubernetes.io/token"];
         for s in secrets {
             let (ns, name) = meta_name(&s.metadata);
             let mut i = Issues::new();
-            let system = s.type_.as_deref().is_some_and(|t| SYSTEM_TYPES.contains(&t));
+            let system = s.type_.as_deref().is_some_and(|t| SYSTEM_SECRET_TYPES.contains(&t));
             let key = (ns.clone(), name.clone());
             if let Some(r) = &refs
                 && !system

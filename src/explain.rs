@@ -233,7 +233,9 @@ pub fn rbac(c: &Cmds, r: &rbac::Query) -> Vec<Item> {
 /// The Helm release list.
 pub fn helm_list(c: &Cmds, ns: Option<&str>) -> Vec<Item> {
     vec![
-        note("Releases are read from helm's storage Secrets; no helm binary is needed:"),
+        note(
+            "Releases are read from helm's storage Secrets (labels of all, then the newest revision of each); no helm binary is needed:",
+        ),
         c.helm(&format!("list -a{}", ns_flag(true, ns))),
         c.kubectl(&format!("get secrets -l owner=helm{}", ns_flag(true, ns))),
     ]

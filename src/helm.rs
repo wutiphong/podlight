@@ -141,6 +141,39 @@ pub async fn revisions(kube: &Kube, ns: Option<&str>, name: Option<&str>) -> Res
     Ok(list.items.iter().filter_map(release_of).collect())
 }
 
+/// The newest revision of each release, as `helm list -a` shows them. Every
+/// revision is a Secret of up to megabytes, so only their labels are listed
+/// (Helm labels each with its release `name` and `version`) and then the
+/// newest of each release fetched, instead of downloading and decoding the
+/// whole history.
+pub async fn releases(kube: &Kube, ns: Option<&str>) -> Result<Vec<Release>> {
+    use futures::StreamExt as _;
+    let api: Api<Secret> = match ns {
+        Some(ns) => Api::namespaced(kube.client.clone(), ns),
+        None => Api::all(kube.client.clone()),
+    };
+    let list = api.list_metadata(&ListParams::default().labels("owner=helm")).await?;
+    let mut newest: std::collections::BTreeMap<(String, String), i64> = Default::default();
+    for m in &list.items {
+        let labels = m.metadata.labels.as_ref();
+        let (Some(name), Some(version), Some(ns)) = (
+            labels.and_then(|l| l.get("name")).filter(|n| valid_release_name(n)),
+            labels.and_then(|l| l.get("version")).and_then(|v| v.parse::<i64>().ok()),
+            m.metadata.namespace.as_ref(),
+        ) else {
+            continue;
+        };
+        let v = newest.entry((ns.clone(), name.clone())).or_insert(version);
+        *v = (*v).max(version);
+    }
+    let fetched: Vec<Option<Release>> = futures::stream::iter(newest)
+        .map(|((ns, name), v)| async move { revision(kube, &ns, &name, v).await.ok() })
+        .buffered(8)
+        .collect()
+        .await;
+    Ok(fetched.into_iter().flatten().collect())
+}
+
 /// One revision, fetched by its Secret name.
 pub async fn revision(kube: &Kube, ns: &str, name: &str, revision: i64) -> Result<Release> {
     let api: Api<Secret> = Api::namespaced(kube.client.clone(), ns);

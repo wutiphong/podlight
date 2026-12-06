@@ -233,6 +233,9 @@ pub struct TableView {
     inflight: bool,
     /// Bumped by each list request; an answer carrying an older number is stale.
     load_seq: u64,
+    /// When the newest list request was sent, and how long the last one took.
+    load_started: Option<Instant>,
+    load_took: Duration,
 }
 
 impl TableView {
@@ -255,7 +258,17 @@ impl TableView {
             saved_selector: None,
             inflight: false,
             load_seq: 0,
+            load_started: None,
+            load_took: Duration::ZERO,
         }
+    }
+
+    /// Whether the 2s tick should reload this list. A list that took long
+    /// (thousands of pods, a slow API server) waits several times as long as
+    /// it took, so polling never keeps the API server or podlight busy.
+    fn poll_due(&self) -> bool {
+        let Source::List(_) = self.source else { return true };
+        self.load_started.is_none_or(|at| at.elapsed() >= (self.load_took * POLL_LOAD_FACTOR).max(POLL_MIN))
     }
 
     pub fn title(&self) -> String {
@@ -1317,6 +1330,7 @@ impl App {
             Source::List(q) => {
                 t.inflight = true;
                 t.load_seq += 1;
+                t.load_started = Some(Instant::now());
                 let seq = t.load_seq;
                 let q = q.clone();
                 let tx = self.tx.clone();
@@ -1393,7 +1407,7 @@ impl App {
                 t.inflight = true;
                 let ns = namespace.clone();
                 self.spawn(async move {
-                    let result = helm::revisions(&kube, ns.as_deref(), None).await.map(helm::list_table);
+                    let result = helm::releases(&kube, ns.as_deref()).await.map(helm::list_table);
                     Msg::Table { id, seq: 0, result: result.map_err(|e| e.to_string()) }
                 });
             }
@@ -1619,6 +1633,11 @@ impl App {
                     // while it ran) would overwrite the newer one: drop it.
                     if seq != 0 && seq != t.load_seq {
                         return;
+                    }
+                    if seq != 0
+                        && let Some(at) = t.load_started
+                    {
+                        t.load_took = at.elapsed();
                     }
                     t.inflight = false;
                     t.loaded = true;
@@ -1857,6 +1876,7 @@ impl App {
         }
         if let Some(View::Table(t)) = self.views.get(i)
             && !t.inflight
+            && t.poll_due()
             && !matches!(
                 t.source,
                 Source::Contexts
@@ -3286,7 +3306,7 @@ impl App {
                         cmd.extend(["diff".into(), "-f".into(), path.display().to_string()]);
                         history::add_command(&self.kube.context, &cmd, "ok");
                         self.spawn(async move {
-                            let result = match tokio::process::Command::new(&cmd[0]).args(&cmd[1..]).output().await {
+                            let result = match k8s::output_capped(&cmd).await {
                                 // kubectl diff exits 1 when there are differences.
                                 Ok(o) if o.status.code() == Some(0) => Ok("No differences with the cluster.".into()),
                                 Ok(o) if o.status.code() == Some(1) => Ok(String::from_utf8_lossy(&o.stdout).into()),
@@ -4188,7 +4208,7 @@ impl App {
                 self.flash(Level::Info, format!("Copying {src} to {dst}..."));
                 let ctx = self.kube.context.clone();
                 self.spawn(async move {
-                    let out = tokio::process::Command::new(&cmd[0]).args(&cmd[1..]).output().await;
+                    let out = k8s::output_capped(&cmd).await;
                     let result = match &out {
                         Ok(o) if o.status.success() => "ok".to_string(),
                         Ok(o) => o.status.to_string(),
@@ -4351,7 +4371,7 @@ impl App {
             Action::Plugin { cmd, background: true, name } => {
                 self.flash(Level::Info, format!("Running {name}..."));
                 self.spawn(async move {
-                    let out = tokio::process::Command::new(&cmd[0]).args(&cmd[1..]).output().await;
+                    let out = k8s::output_capped(&cmd).await;
                     match out {
                         Ok(o) if o.status.success() => {
                             let text = String::from_utf8_lossy(&o.stdout);
@@ -4390,7 +4410,7 @@ impl App {
                 let ctx = self.kube.context.clone();
                 self.flash(Level::Info, format!("Applying {}...", path.display()));
                 self.spawn(async move {
-                    let out = tokio::process::Command::new(&cmd[0]).args(&cmd[1..]).output().await;
+                    let out = k8s::output_capped(&cmd).await;
                     let result = match &out {
                         Ok(o) if o.status.success() => "ok".to_string(),
                         Ok(o) => o.status.to_string(),
@@ -4721,6 +4741,10 @@ impl App {
 }
 
 /// How long after a confirm opens before `enter` answers it.
+/// A list is reloaded no sooner than this after its last request…
+const POLL_MIN: Duration = Duration::from_millis(1900);
+/// …nor sooner than this many times as long as that request took.
+const POLL_LOAD_FACTOR: u32 = 5;
 const CONFIRM_SETTLE: Duration = Duration::from_millis(400);
 
 /// What plugins match on for a table's rows: its resource, and a scope name.
@@ -4838,6 +4862,26 @@ fn toggle_sort(t: &mut TableView, key: SortKey) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_lists_poll_less_often() {
+        let q = ListQuery {
+            resource: k8s::builtin_resources().remove(0),
+            namespace: None,
+            label_selector: None,
+            field_selector: None,
+        };
+        let mut t = TableView::new(1, Source::List(q));
+        assert!(t.poll_due(), "never loaded");
+        t.load_started = Some(Instant::now() - Duration::from_secs(2));
+        t.load_took = Duration::from_millis(300);
+        assert!(t.poll_due(), "a quick list polls every tick");
+        t.load_took = Duration::from_secs(1);
+        assert!(!t.poll_due(), "a 1s list waits 5s");
+        t.load_started = Some(Instant::now() - Duration::from_secs(6));
+        assert!(t.poll_due());
+        assert!(TableView::new(2, Source::Contexts).poll_due(), "only lists back off");
+    }
 
     #[test]
     fn target_descriptions() {
