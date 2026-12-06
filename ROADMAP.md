@@ -70,7 +70,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | AI | MCP config: `mcp.readonly`, `mcp.port`, and which tools are on (`mcp.tools` / `mcp.disable`: names, `prefix*`, `read`, `write`), checked for typos; `podlight mcp --list` | config `mcp:` | `833bfff` |
 | AI | MCP tools view: turn each tool on or off, all write tools off, MCP read-only; saved to the config's `mcp:` section and applied to the running server | `:mcp tools` `t` | `6020565` |
 | AI | MCP: tool switches on the web Config page; running servers re-read the config and send `tools/list_changed` (HTTP event stream, stdio); checked with Claude Code 2.1.337 | Config page | `30f1abb` |
-| Actions | CPU/memory form instead of a one-line prompt: a field per request and limit for each container, step through common values, limit = request, checked as you type (TUI `R` and the web UI) | `R` | `TBD` |
+| Actions | CPU/memory form instead of a one-line prompt: a field per request and limit for each container, step through common values, limit = request, checked as you type (TUI `R` and the web UI) | `R` | `07e8706` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
