@@ -118,7 +118,7 @@ pub fn kubectl(c: &Cmds, verb: &str, res: &Resource, ns: Option<&str>, name: &st
 
 pub async fn action(State(srv): S, Json(b): Json<ActionBody>) -> ApiResult {
     writable(srv.readonly)?;
-    let c = srv.conn.read().await;
+    let c = srv.current().await;
     let res = find_resource(&c.resources, &b.res).ok_or_else(|| bad(format!("unknown resource {:?}", b.res)))?;
     Ok(Json(run(&c.kube, &res, &b).await?))
 }
@@ -216,7 +216,7 @@ pub async fn run(k: &Kube, res: &Resource, b: &ActionBody) -> Result<Value, ApiE
 
 /// The current images or resources, in the form `image` / `resources` take.
 pub async fn containers_text(State(srv): S, axum::extract::Query(b): axum::extract::Query<ActionBody>) -> ApiResult {
-    let c = srv.conn.read().await;
+    let c = srv.current().await;
     let res = find_resource(&c.resources, &b.res).ok_or_else(|| bad(format!("unknown resource {:?}", b.res)))?;
     if !containers::editable(&res.kind) {
         return Err(bad(format!("{} has no containers to edit", res.kind)));

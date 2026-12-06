@@ -158,21 +158,50 @@ fn names_subject(b: &Value, kind: &str, ns: Option<&str>, name: &str) -> bool {
     })
 }
 
-/// Every binding in scope with its role's rules: (binding, rules).
-async fn bindings_with_rules(kube: &Kube, ns: Option<&str>) -> Result<Vec<(Value, Vec<Value>)>> {
-    let crb_path = format!("{RBAC}/clusterrolebindings");
-    let rb_path = match ns {
-        Some(ns) => format!("{RBAC}/namespaces/{ns}/rolebindings"),
-        None => format!("{RBAC}/rolebindings"),
+/// Lists that could not be read (most often forbidden): `(what, why)`.
+type Skipped = Vec<(String, String)>;
+
+/// Every binding in scope with its role's rules: (binding, rules), and the
+/// lists that could not be read. A user allowed to read RBAC only in their own
+/// namespace still gets an answer: a forbidden list is left out and reported,
+/// and with `fallback_ns` the namespace's RoleBindings and Roles stand in for
+/// the cluster-wide ones. Only when nothing could be read is it an error.
+async fn bindings_with_rules(
+    kube: &Kube,
+    ns: Option<&str>,
+    fallback_ns: Option<&str>,
+) -> Result<(Vec<(Value, Vec<Value>)>, Skipped)> {
+    let in_ns = |kind: &str, ns: Option<&str>| match ns {
+        Some(ns) => format!("{RBAC}/namespaces/{ns}/{kind}"),
+        None => format!("{RBAC}/{kind}"),
     };
-    let role_path = match ns {
-        Some(ns) => format!("{RBAC}/namespaces/{ns}/roles"),
-        None => format!("{RBAC}/roles"),
-    };
-    let cr_path = format!("{RBAC}/clusterroles");
-    let (crbs, rbs, roles, crs) =
+    let (crb_path, cr_path) = (format!("{RBAC}/clusterrolebindings"), format!("{RBAC}/clusterroles"));
+    let (rb_path, role_path) = (in_ns("rolebindings", ns), in_ns("roles", ns));
+    let (crbs, mut rbs, mut roles, crs) =
         tokio::join!(items(kube, &crb_path), items(kube, &rb_path), items(kube, &role_path), items(kube, &cr_path));
-    let (crbs, rbs, roles, crs) = (crbs?, rbs?, roles?, crs?);
+    if ns.is_none()
+        && let Some(f) = fallback_ns
+    {
+        if rbs.is_err() {
+            rbs = items(kube, &in_ns("rolebindings", Some(f))).await;
+        }
+        if roles.is_err() {
+            roles = items(kube, &in_ns("roles", Some(f))).await;
+        }
+    }
+    let results = [("ClusterRoleBindings", crbs), ("RoleBindings", rbs), ("Roles", roles), ("ClusterRoles", crs)];
+    if let Some(first) = results.iter().find_map(|(_, r)| r.as_ref().err())
+        && results.iter().all(|(_, r)| r.is_err())
+    {
+        return Err(anyhow!("{first:#}"));
+    }
+    let mut skipped = Skipped::new();
+    let [crbs, rbs, roles, crs] = results.map(|(what, r)| {
+        r.unwrap_or_else(|e| {
+            skipped.push((what.to_string(), format!("{e:#}")));
+            Vec::new()
+        })
+    });
     let rules_of = |b: &Value| -> Vec<Value> {
         let r = &b["roleRef"];
         let found = match s(&r["kind"]) {
@@ -183,7 +212,22 @@ async fn bindings_with_rules(kube: &Kube, ns: Option<&str>) -> Result<Vec<(Value
         };
         found.and_then(|x| x["rules"].as_array().cloned()).unwrap_or_default()
     };
-    Ok(crbs.iter().chain(&rbs).map(|b| (b.clone(), rules_of(b))).collect())
+    Ok((crbs.iter().chain(&rbs).map(|b| (b.clone(), rules_of(b))).collect(), skipped))
+}
+
+/// A row per list that could not be read, so a partial answer says so.
+fn skipped_rows(skipped: &Skipped, width: usize) -> Vec<Row> {
+    skipped
+        .iter()
+        .map(|(what, why)| {
+            let mut cells = vec![String::new(); width];
+            cells[0] = "(not read)".into();
+            if width > 1 {
+                cells[1] = format!("{what}: {why}");
+            }
+            Row { name: format!("(not read) {what}"), cells, ..Default::default() }
+        })
+        .collect()
 }
 
 fn binding_label(b: &Value) -> String {
@@ -197,8 +241,10 @@ fn scope(b: &Value) -> String {
 
 /// Rules granted to a subject, one row per rule, with the binding and role they come from.
 async fn policies(kube: &Kube, kind: &str, ns: Option<&str>, name: &str) -> Result<TableData> {
-    let all = bindings_with_rules(kube, None).await?;
-    let mut rows = Vec::new();
+    // A ServiceAccount's own namespace is where to look when the cluster-wide
+    // lists are forbidden.
+    let (all, skipped) = bindings_with_rules(kube, None, ns.filter(|_| kind == "ServiceAccount")).await?;
+    let mut rows = skipped_rows(&skipped, 6);
     for (b, rules) in all.iter().filter(|(b, _)| names_subject(b, kind, ns, name)) {
         let role = format!("{}/{}", s(&b["roleRef"]["kind"]), s(&b["roleRef"]["name"]));
         for r in rules {
@@ -227,12 +273,22 @@ async fn who_can(kube: &Kube, verb: &str, resource: &str, ns: Option<&str>) -> R
     if verb.is_empty() || resource.is_empty() {
         return Err(anyhow!("usage: :who-can VERB RESOURCE [namespace|all]"));
     }
-    let all = bindings_with_rules(kube, ns).await?;
+    let (all, skipped) = bindings_with_rules(kube, ns, None).await?;
     let mut rows = Vec::new();
     for (b, rules) in &all {
-        if !rules.iter().any(|r| allows(r, verb, resource)) {
+        let matching: Vec<&Value> = rules.iter().filter(|r| allows(r, verb, resource)).collect();
+        if matching.is_empty() {
             continue;
         }
+        // A rule limited to named objects (resourceNames) does not grant the
+        // verb on every one: show the names, empty = all.
+        let names = if matching.iter().any(|r| r["resourceNames"].as_array().is_none_or(|a| a.is_empty())) {
+            String::new()
+        } else {
+            let mut n: Vec<String> = matching.iter().map(|r| join(&r["resourceNames"])).collect();
+            n.dedup();
+            n.join(",")
+        };
         for sub in b["subjects"].as_array().into_iter().flatten() {
             rows.push(Row {
                 name: s(&sub["name"]).into(),
@@ -242,6 +298,7 @@ async fn who_can(kube: &Kube, verb: &str, resource: &str, ns: Option<&str>) -> R
                     s(&sub["name"]).into(),
                     s(&sub["namespace"]).into(),
                     scope(b),
+                    names.clone(),
                     format!("{}/{}", s(&b["roleRef"]["kind"]), s(&b["roleRef"]["name"])),
                     binding_label(b),
                 ],
@@ -250,7 +307,12 @@ async fn who_can(kube: &Kube, verb: &str, resource: &str, ns: Option<&str>) -> R
         }
     }
     rows.sort_by(|a, b| a.cells.cmp(&b.cells));
-    Ok(TableData { columns: columns(&["KIND", "SUBJECT", "NAMESPACE", "SCOPE", "ROLE", "BINDING"]), rows })
+    let mut out = skipped_rows(&skipped, 7);
+    out.extend(rows);
+    Ok(TableData {
+        columns: columns(&["KIND", "SUBJECT", "NAMESPACE", "SCOPE", "NAMES", "ROLE", "BINDING"]),
+        rows: out,
+    })
 }
 
 /// `Kind/name` in a cell, split.

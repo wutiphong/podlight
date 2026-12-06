@@ -54,6 +54,15 @@ impl Spec {
         }
         Ok(s)
     }
+
+    /// In read-only mode a benchmark may only read: GET or HEAD, since 200
+    /// DELETEs or POSTs through a port-forward change the app's data.
+    pub fn check_readonly(&self, readonly: bool) -> Result<()> {
+        if readonly && !matches!(self.method.as_str(), "GET" | "HEAD") {
+            bail!("read-only mode: a benchmark may only send GET or HEAD, not {}", self.method);
+        }
+        Ok(())
+    }
 }
 
 /// One request: the status code and bytes received, or an error.
@@ -208,6 +217,15 @@ pub fn report(spec: &Spec, o: &Outcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readonly_benchmarks_only_read() {
+        let get = Spec::parse(1, "").unwrap();
+        assert!(get.check_readonly(true).is_ok());
+        let delete = Spec::parse(1, "method=delete").unwrap();
+        assert!(delete.check_readonly(true).is_err());
+        assert!(delete.check_readonly(false).is_ok());
+    }
 
     #[test]
     fn parses_spec() {

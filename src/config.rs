@@ -296,11 +296,14 @@ pub fn css_color(c: Color) -> String {
 
 /// `ctrl-x`, `alt-x`, `f5`, or a single character (`1`, `D`).
 pub fn parse_key(spec: &str) -> Result<(KeyCode, KeyModifiers)> {
-    let lower = spec.to_lowercase();
-    let (mods, rest) = if let Some(r) = lower.strip_prefix("ctrl-") {
-        (KeyModifiers::CONTROL, &spec[5..][..r.len()])
-    } else if let Some(r) = lower.strip_prefix("alt-") {
-        (KeyModifiers::ALT, &spec[4..][..r.len()])
+    // Match the prefix without lowercasing the whole spec: lowercasing can change
+    // a string's byte length (the Kelvin sign is 3 bytes, `k` one), and slicing
+    // the original by the lowered length then panics.
+    let prefixed = |p: &str| spec.get(..p.len()).filter(|s| s.eq_ignore_ascii_case(p)).map(|_| &spec[p.len()..]);
+    let (mods, rest) = if let Some(r) = prefixed("ctrl-") {
+        (KeyModifiers::CONTROL, r)
+    } else if let Some(r) = prefixed("alt-") {
+        (KeyModifiers::ALT, r)
     } else {
         (KeyModifiers::NONE, spec)
     };
@@ -427,6 +430,18 @@ pub fn save_mcp(path: &std::path::Path, mcp: &McpConfig) -> Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_specs_with_unicode_do_not_panic() {
+        // The Kelvin sign lowercases to a one-byte `k`.
+        // It used to panic ("not a char boundary"); any answer will do.
+        let _ = parse_key("ctrl-\u{212A}");
+        let _ = parse_key("\u{212A}\u{212A}\u{212A}-x");
+        assert!(parse_key("\u{212A}-x").is_err());
+        assert_eq!(parse_key("CTRL-k").unwrap(), (KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(parse_key("Alt-F5").unwrap(), (KeyCode::F(5), KeyModifiers::ALT));
+        assert!(parse_key("ctrl-é").is_ok());
+    }
     use crate::k8s::{Column, Row};
 
     #[test]

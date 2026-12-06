@@ -158,7 +158,7 @@ fn parse_args() -> Result<Args> {
     let price = |name: &str, v: String| -> Result<f64> {
         v.parse::<f64>()
             .ok()
-            .filter(|p| *p >= 0.0)
+            .filter(|p| p.is_finite() && *p >= 0.0)
             .ok_or_else(|| anyhow::anyhow!("{name} must be a non-negative number"))
     };
     while let Some(arg) = it.next() {
@@ -396,6 +396,14 @@ async fn main() -> Result<()> {
     }
 
     let mut terminal = ratatui::init();
+    // ratatui's hook restores the terminal on a panic, but tokio catches a
+    // panic in a background task and the loop goes on drawing over a normal
+    // terminal. End the program instead, with the message left readable.
+    let restore_and_report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_and_report(info);
+        std::process::exit(101);
+    }));
     let res = run(&mut terminal, &mut app, &mut rx).await;
     ratatui::restore();
     res

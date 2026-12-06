@@ -98,10 +98,21 @@ impl Running {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Conn {
     kube: Kube,
     resources: Vec<Resource>,
     server_version: String,
+}
+
+impl Srv {
+    /// A copy of the connection, so the lock is not held while a handler
+    /// waits on the cluster: a context switch takes the write lock, and with
+    /// a reader holding it through a slow call (a drain, an unreachable
+    /// cluster) every other request would queue behind the switch.
+    pub(crate) async fn current(&self) -> Conn {
+        self.conn.read().await.clone()
+    }
 }
 
 pub(crate) struct Srv {
@@ -428,7 +439,7 @@ fn note_read(context: &str, title: &str, items: &[Item]) {
 }
 
 async fn info(State(srv): S) -> Json<Value> {
-    let c = srv.conn.read().await;
+    let c = srv.current().await;
     let contexts: Vec<String> = c.kube.contexts().into_iter().map(|c| c.name).collect();
     let namespace = srv.namespace.clone().unwrap_or_default();
     Json(json!({
@@ -464,14 +475,14 @@ async fn switch_context(State(srv): S, Json(body): Json<ContextBody>) -> ApiResu
 }
 
 async fn resources(State(srv): S) -> Json<Value> {
-    let c = srv.conn.read().await;
+    let c = srv.current().await;
     let mut list: Vec<&Resource> = c.resources.iter().filter(|r| r.can("list")).collect();
     list.sort_by(|a, b| a.plural.cmp(&b.plural).then(a.group.cmp(&b.group)));
     Json(Value::Array(list.into_iter().map(resource_json).collect()))
 }
 
 async fn namespaces(State(srv): S) -> ApiResult {
-    let c = srv.conn.read().await;
+    let c = srv.current().await;
     let res = find_resource(&c.resources, "namespaces").ok_or_else(|| anyhow!("namespaces not found"))?;
     let q = ListQuery { resource: res, namespace: None, label_selector: None, field_selector: None };
     let mut names: Vec<String> = c.kube.list_table(&q).await?.rows.into_iter().map(|r| r.name).collect();
@@ -546,7 +557,7 @@ impl Target {
 }
 
 async fn list(State(srv): S, Query(t): Query<Target>) -> ApiResult {
-    let c = srv.conn.read().await;
+    let c = srv.current().await;
     let q = t.list_query(&c.resources)?;
     let mut table = c.kube.list_table(&q).await?;
     srv.live.add_columns(&c.kube, &q.resource.kind, q.namespace.as_deref(), &mut table).await;
@@ -560,7 +571,7 @@ async fn list(State(srv): S, Query(t): Query<Target>) -> ApiResult {
 }
 
 async fn object(State(srv): S, Query(t): Query<Target>) -> ApiResult {
-    let c = srv.conn.read().await;
+    let c = srv.current().await;
     let res = t.resource(&c.resources)?;
     let name = t.name()?;
     let ns = ns_param(&t.ns).filter(|_| res.namespaced);
@@ -586,7 +597,7 @@ async fn object(State(srv): S, Query(t): Query<Target>) -> ApiResult {
 }
 
 async fn events_list(State(srv): S, Query(t): Query<Target>) -> ApiResult {
-    let c = srv.conn.read().await;
+    let c = srv.current().await;
     let q = t.event_query();
     let table = events::list(&c.kube, &q).await?;
     if !t.quiet.unwrap_or(false) {
@@ -612,7 +623,7 @@ async fn logs(
     Query(t): Query<Target>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let (kube, spec) = {
-        let c = srv.conn.read().await;
+        let c = srv.current().await;
         (c.kube.clone(), t.log_spec(&c.resources)?)
     };
     let items = explain::logs(&explain::Cmds { context: &kube.context }, &spec);
@@ -683,7 +694,7 @@ async fn explain_view(
     Query(hq): Query<helm::HelmQuery>,
     Query(raw): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let c = srv.conn.read().await;
+    let c = srv.current().await;
     let cmds = explain::Cmds { context: &c.kube.context };
     let ns = ns_param(&t.ns);
     let what = raw.get("what").map(String::as_str).unwrap_or("list");
@@ -973,7 +984,7 @@ struct ForwardBody {
 
 /// Port-forwarding works in read-only mode, as in the terminal UI: it reads.
 async fn forward_start(State(srv): S, Json(b): Json<ForwardBody>) -> ApiResult {
-    let c = srv.conn.read().await;
+    let c = srv.current().await;
     let res = find_resource(&c.resources, &b.res).ok_or_else(|| bad(format!("unknown resource {:?}", b.res)))?;
     let started = srv.forwards.start(&c.kube, &res.kind, &b.ns, &b.name, &b.ports).await?;
     let cmds = explain::Cmds { context: &c.kube.context };
@@ -1043,6 +1054,7 @@ async fn bench_run(State(srv): S, Json(b): Json<BenchBody>) -> ApiResult {
         words.push(format!("path={p}"));
     }
     let spec = crate::bench::Spec::parse(port, &words.join(" ")).map_err(|e| bad(e.to_string()))?;
+    spec.check_readonly(srv.readonly).map_err(|e| bad(e.to_string()))?;
     let outcome = crate::bench::run(spec.clone()).await;
     Ok(Json(json!({ "report": crate::bench::report(&spec, &outcome) })))
 }

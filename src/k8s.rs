@@ -389,7 +389,16 @@ impl Kube {
             loop {
                 tokio::select! {
                     accepted = listener.accept() => {
-                        let Ok((mut sock, _)) = accepted else { continue };
+                        let (mut sock, _) = match accepted {
+                            Ok(conn) => conn,
+                            Err(err) => {
+                                // Out of file descriptors, say: report it and back
+                                // off, rather than retrying in a busy loop.
+                                on_error(format!("port-forward to {pod}: accept failed: {err}"));
+                                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                                continue;
+                            }
+                        };
                         let (api, pod, on_error) = (api.clone(), pod.clone(), on_error.clone());
                         conns.spawn(async move {
                             let res: Result<()> = async {
@@ -430,10 +439,12 @@ impl Kube {
             return Ok(crate::describe::render(&obj?, &events.unwrap_or_default()));
         }
         let mut cmd = tokio::process::Command::new("kubectl");
-        cmd.args(["--context", &self.context, "describe", &res.kubectl_name(), name]);
+        cmd.args(["--context", &self.context, "describe", &res.kubectl_name()]);
         if let (Some(ns), true) = (ns, res.namespaced) {
             cmd.args(["-n", ns]);
         }
+        // `--` ends the flags: an RBAC object may be named like `--token=x`.
+        cmd.args(["--", name]);
         let out = cmd.output().await.context("running kubectl (is it on PATH?)")?;
         if !out.status.success() {
             return Err(anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim()));

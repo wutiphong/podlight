@@ -1366,7 +1366,7 @@ async function rbacPane(body, d) {
   const col = (r, name) => r.cells[t.columns.findIndex((c) => c.name === name)];
   const onRow = {
     binding: (r) => (r.cells[0] === 'role' ? openRole(col(r, 'KIND'), r.name, r.namespace) : openSubject(col(r, 'KIND'), r.name, r.namespace)),
-    policies: (r) => { const [kind, name] = (col(r, 'ROLE') || '').split('/'); openRole(kind, name, r.namespace); },
+    policies: (r) => { const [kind, name] = (col(r, 'ROLE') || '').split('/'); if (name) openRole(kind, name, r.namespace); },
     rules: null,
   }[rbacParams(d).view];
   const hint = { binding: 'Click the role for its rules, a subject for everything it may do.', policies: 'Each row is a role bound to this ServiceAccount; click it for its rules.', rules: '' }[rbacParams(d).view];

@@ -1081,6 +1081,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 }
             }
             let spec = bench::Spec::parse(port, &words.join(" ")).map_err(e)?;
+            spec.check_readonly(srv.readonly()).map_err(e)?;
             let outcome = bench::run(spec.clone()).await;
             Ok(bench::report(&spec, &outcome))
         }

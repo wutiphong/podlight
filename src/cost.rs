@@ -46,7 +46,9 @@ impl Prices {
     /// Defaults, overridden by PODLIGHT_CPU_PRICE, PODLIGHT_MEM_PRICE and PODLIGHT_CURRENCY.
     pub fn from_env() -> Self {
         let mut p = Self::default();
-        let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v >= 0.0);
+        let num = |k: &str| {
+            std::env::var(k).ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0)
+        };
         if let Some(v) = num("PODLIGHT_CPU_PRICE") {
             p.cpu_hour = v;
         }

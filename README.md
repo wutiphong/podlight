@@ -20,7 +20,7 @@ cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c RESOURCE] [--rea
 
 `podlight mcp` gives AI agents podlight's features as MCP tools (see [MCP server](#features)), and `--mcp` serves them alongside the terminal UI.
 
-`--readonly` (or `PODLIGHT_READONLY=1`) is for browsing a cluster you must not touch. It refuses deletes, edits, scaling, restarts, rollbacks, node cordon, drain and shell, CronJob trigger and suspend, Helm rollback and uninstall, and shell, attach and debug. The MCP server hides and refuses its write tools (delete, scale, restart, rollback, set image or resources, node and CronJob actions, force finalize, replace, apply, Helm rollback and uninstall, exec, pod file copies, ServiceAccount kubeconfigs, plugins). Port-forwarding and reading (logs, YAML, decoded secrets) still work. The footer shows a red READ-ONLY badge.
+`--readonly` (or `PODLIGHT_READONLY=1`) is for browsing a cluster you must not touch. It refuses deletes, edits, scaling, restarts, rollbacks, node cordon, drain and shell, CronJob trigger and suspend, Helm rollback and uninstall, and shell, attach and debug. The MCP server hides and refuses its write tools (delete, scale, restart, rollback, set image or resources, node and CronJob actions, force finalize, replace, apply, Helm rollback and uninstall, exec, pod file copies, ServiceAccount kubeconfigs, plugins). Port-forwarding and reading (logs, YAML, decoded secrets) still work, and HTTP benchmarks through a port-forward send only GET or HEAD. The footer shows a red READ-ONLY badge.
 
 It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most actions talk to the API server directly. `kubectl` on `PATH` is needed only for edit, shell, attach, debug, copy, and apply/diff of local manifests.
 
@@ -61,7 +61,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - `enter` on a Role or ClusterRole lists its rules.
   - `enter` on a RoleBinding or ClusterRoleBinding shows its role and subjects. `enter` on the role or a subject goes on from there.
   - `enter` on a ServiceAccount lists everything it may do, with the binding and role each rule comes from.
-  - `:who-can VERB RESOURCE [ns|all]` (e.g. `:who-can delete pods`, `:who-can patch deployments.apps`) lists the subjects allowed, and through which binding.
+  - `:who-can VERB RESOURCE [ns|all]` (e.g. `:who-can delete pods`, `:who-can patch deployments.apps`) lists the subjects allowed, and through which binding; NAMES shows when a rule allows it only on named objects (`resourceNames`). Policies and who-can work with RBAC read access to one namespace only: lists you may not read are left out and named at the top (for a ServiceAccount, its namespace's RoleBindings stand in for the cluster-wide list).
   - Short names `cr`, `rb`, `crb`.
 - Relations:
   - `o` jumps to the object's owner (pod → ReplicaSet → Deployment, Job → CronJob).

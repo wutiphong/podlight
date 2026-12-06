@@ -60,6 +60,8 @@ pub enum Msg {
     Version(String),
     Table {
         id: u64,
+        /// The list request this answers ([`TableView::load_seq`]); 0 = no order to keep.
+        seq: u64,
         result: Result<TableData, String>,
     },
     Text {
@@ -229,6 +231,8 @@ pub struct TableView {
     /// The label selector before `/-l` replaced it, restored by esc.
     saved_selector: Option<Option<String>>,
     inflight: bool,
+    /// Bumped by each list request; an answer carrying an older number is stale.
+    load_seq: u64,
 }
 
 impl TableView {
@@ -250,6 +254,7 @@ impl TableView {
             faults: false,
             saved_selector: None,
             inflight: false,
+            load_seq: 0,
         }
     }
 
@@ -711,6 +716,10 @@ pub enum Mode {
     Confirm {
         message: String,
         action: Action,
+        /// When it opened: `enter` is ignored for a moment, so a key typed
+        /// ahead (a confirm can open when a background lookup finishes)
+        /// does not answer it. `y` always does.
+        since: Instant,
     },
     Input {
         prompt: String,
@@ -1066,11 +1075,13 @@ impl App {
         // re-polling at once when the on-screen pod scope changes.
         let (k, tx) = (self.kube.clone(), self.tx.clone());
         let mut scope_rx = self.metrics_scope.subscribe();
+        let (conn_gen, gen_now) = (self.conn_gen.clone(), self.conn_gen.load(Ordering::SeqCst));
         let poller = tokio::spawn(async move {
             loop {
                 let scope = scope_rx.borrow_and_update().clone();
                 let r = metrics::fetch(&k, &scope).await.map_err(|e| format!("{e:#}"));
-                if tx.send(Msg::Metrics(r)).is_err() {
+                // A sample of the old cluster that lands after a switch is dropped.
+                if conn_gen.load(Ordering::SeqCst) != gen_now || tx.send(Msg::Metrics(r)).is_err() {
                     break;
                 }
                 tokio::select! {
@@ -1188,7 +1199,7 @@ impl App {
         }
         let action = Action::Plugin { cmd, background: plugin.background, name: plugin.name.clone() };
         if plugin.confirm {
-            self.mode = Mode::Confirm { message: format!("Run {}?", plugin.name), action };
+            self.mode = Mode::Confirm { message: format!("Run {}?", plugin.name), action, since: Instant::now() };
         } else {
             self.run_action(action);
         }
@@ -1305,6 +1316,8 @@ impl App {
         match &t.source {
             Source::List(q) => {
                 t.inflight = true;
+                t.load_seq += 1;
+                let seq = t.load_seq;
                 let q = q.clone();
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
@@ -1321,7 +1334,7 @@ impl App {
                     } else {
                         kube.list_table(&q).await
                     };
-                    let _ = tx.send(Msg::Table { id, result: result.map_err(|e| e.to_string()) });
+                    let _ = tx.send(Msg::Table { id, seq, result: result.map_err(|e| e.to_string()) });
                 });
             }
             Source::Containers { ns, pod } => {
@@ -1334,7 +1347,7 @@ impl App {
                         .await
                         .map(|v| k8s::container_rows(&v))
                         .map_err(|e| e.to_string());
-                    Msg::Table { id, result }
+                    Msg::Table { id, seq: 0, result }
                 });
             }
             Source::Contexts => {
@@ -1381,7 +1394,7 @@ impl App {
                 let ns = namespace.clone();
                 self.spawn(async move {
                     let result = helm::revisions(&kube, ns.as_deref(), None).await.map(helm::list_table);
-                    Msg::Table { id, result: result.map_err(|e| e.to_string()) }
+                    Msg::Table { id, seq: 0, result: result.map_err(|e| e.to_string()) }
                 });
             }
             Source::Dir(path) => {
@@ -1390,6 +1403,7 @@ impl App {
                 self.spawn(async move {
                     Msg::Table {
                         id,
+                        seq: 0,
                         result: manifests::list_dir(&path).map_err(|e| format!("{}: {e}", path.display())),
                     }
                 });
@@ -1399,7 +1413,7 @@ impl App {
                 let q = q.clone();
                 self.spawn(async move {
                     let result = rbac::run(&kube, &q).await.map_err(|e| e.to_string());
-                    Msg::Table { id, result }
+                    Msg::Table { id, seq: 0, result }
                 });
             }
             Source::Events(q) => {
@@ -1407,7 +1421,7 @@ impl App {
                 let q = q.clone();
                 self.spawn(async move {
                     let result = events::list(&kube, &q).await.map_err(|e| e.to_string());
-                    Msg::Table { id, result }
+                    Msg::Table { id, seq: 0, result }
                 });
             }
             Source::UsedBy { ns, kind, name } => {
@@ -1415,7 +1429,7 @@ impl App {
                 let (ns, kind, name) = (ns.clone(), kind.clone(), name.clone());
                 self.spawn(async move {
                     let result = relations::used_by(&kube, &ns, &kind, &name).await.map_err(|e| e.to_string());
-                    Msg::Table { id, result }
+                    Msg::Table { id, seq: 0, result }
                 });
             }
             Source::HelmHistory { ns, name } => {
@@ -1423,7 +1437,7 @@ impl App {
                 let (ns, name) = (ns.clone(), name.clone());
                 self.spawn(async move {
                     let result = helm::revisions(&kube, Some(&ns), Some(&name)).await.map(helm::history_table);
-                    Msg::Table { id, result: result.map_err(|e| e.to_string()) }
+                    Msg::Table { id, seq: 0, result: result.map_err(|e| e.to_string()) }
                 });
             }
         }
@@ -1589,7 +1603,7 @@ impl App {
                 }
             }
             Msg::Mcp(Err(e)) => self.flash(Level::Error, format!("MCP server failed to start: {e}")),
-            Msg::Table { id, mut result } => {
+            Msg::Table { id, seq, mut result } => {
                 let res = self.views.iter().find_map(|v| match v {
                     View::Table(TableView { id: vid, source: Source::List(q), .. }) if *vid == id => {
                         Some(q.resource.clone())
@@ -1601,6 +1615,11 @@ impl App {
                     self.config.apply_columns(&res, data);
                 }
                 if let Some(t) = self.find_table(id) {
+                    // An answer to an older request (the selector or scope changed
+                    // while it ran) would overwrite the newer one: drop it.
+                    if seq != 0 && seq != t.load_seq {
+                        return;
+                    }
                     t.inflight = false;
                     t.loaded = true;
                     match result {
@@ -1675,10 +1694,41 @@ impl App {
                 self.after_external = None;
                 let cancelled = if pending { " (pending action cancelled)" } else { "" };
                 self.flash(Level::Info, format!("Switched to context {}{cancelled}", kube.context));
+                // The MCP server keeps its own connection (its use_context tool
+                // switches it), so say which cluster agents still see.
+                if let Some(m) = &self.mcp
+                    && m.context != kube.context
+                {
+                    self.flash(
+                        Level::Info,
+                        format!(
+                            "Switched to context {}{cancelled}; the MCP server stays on {}",
+                            kube.context, m.context
+                        ),
+                    );
+                }
                 self.namespace = Some(kube.default_ns.clone());
                 self.kube = kube;
                 self.server_version = "n/a".into();
                 self.metrics = Metrics::default();
+                // Nothing read from the old cluster stays on screen: the details
+                // pane, the last doctor report, and the overview underneath (a
+                // new id, so a scan still running for the old one is dropped).
+                self.details = None;
+                self.last_report = None;
+                let id = self.id();
+                let ns = self.namespace.clone();
+                if let Some(View::Overview(o)) = self.views.first_mut() {
+                    *o = OverviewView {
+                        id,
+                        namespace: o.namespace.as_ref().and(ns),
+                        doctor: None,
+                        cost: None,
+                        state: TableState::default().with_selected(Some(0)),
+                        loaded_at: None,
+                        inflight: false,
+                    };
+                }
                 self.connect_tasks();
                 let pods = self.pods();
                 self.set_root_list(pods);
@@ -1837,10 +1887,11 @@ impl App {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Command(input) => self.on_command_key(key, input),
             Mode::Filter => self.on_filter_key(key),
-            Mode::Confirm { message, action } => match key.code {
-                KeyCode::Char('y') | KeyCode::Enter => self.run_action(action),
+            Mode::Confirm { message, action, since } => match key.code {
+                KeyCode::Char('y') => self.run_action(action),
+                KeyCode::Enter if since.elapsed() >= CONFIRM_SETTLE => self.run_action(action),
                 KeyCode::Char('n') | KeyCode::Esc => {}
-                _ => self.mode = Mode::Confirm { message, action },
+                _ => self.mode = Mode::Confirm { message, action, since },
             },
             Mode::Resources(mut form) => match key.code {
                 KeyCode::Esc => {}
@@ -4105,10 +4156,11 @@ impl App {
                 });
             }
             Action::Bench { port } => {
-                let spec = match bench::Spec::parse(port, input) {
-                    Ok(s) => s,
-                    Err(e) => return self.flash(Level::Error, e.to_string()),
-                };
+                let spec =
+                    match bench::Spec::parse(port, input).and_then(|s| s.check_readonly(self.readonly).map(|()| s)) {
+                        Ok(s) => s,
+                        Err(e) => return self.flash(Level::Error, e.to_string()),
+                    };
                 let title = format!("Benchmark localhost:{port}{}", spec.path);
                 let id = self.open_text(title, TextKind::Describe);
                 if let Some(t) = self.find_text(id) {
@@ -4664,9 +4716,12 @@ impl App {
         if self.denied() {
             return;
         }
-        self.mode = Mode::Confirm { message, action };
+        self.mode = Mode::Confirm { message, action, since: Instant::now() };
     }
 }
+
+/// How long after a confirm opens before `enter` answers it.
+const CONFIRM_SETTLE: Duration = Duration::from_millis(400);
 
 /// What plugins match on for a table's rows: its resource, and a scope name.
 fn plugin_scope(t: &TableView) -> (Option<&Resource>, String) {
