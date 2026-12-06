@@ -9,3 +9,8 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  # zizmor for security.yml, pinned by hash.
+  - package-ecosystem: pip
+    directory: /.github/tools
+    schedule:
+      interval: monthly

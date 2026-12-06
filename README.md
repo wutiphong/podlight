@@ -413,9 +413,9 @@ Hotkeys and plugin keys take precedence over the built-in keys, and plugins are 
 3. If the repository has a `TAP_GITHUB_TOKEN` secret (a token that can push to `wutiphong/homebrew-tap`), the workflow commits the formula to the tap. Otherwise copy `podlight.rb` from the release into the tap's `Formula/` folder.
 
 Security checks run on their own:
-- `.github/workflows/security.yml` runs `cargo audit` (RustSec advisories for every crate in `Cargo.lock`) and `zizmor` (workflow mistakes: injection, leaked credentials, cache poisoning, unpinned actions). It runs weekly, on changes to the dependencies or workflows, and before every release; a release publishes nothing if it fails.
+- `.github/workflows/security.yml` runs `cargo audit` (RustSec advisories for every crate in `Cargo.lock`) and `zizmor` (workflow mistakes: injection, leaked credentials, cache poisoning, unpinned actions). zizmor is installed only from the wheels whose hashes `.github/tools/requirements.txt` lists, and runs offline with no token. It runs weekly, on changes to the dependencies or workflows, and before every release; a release publishes nothing if it fails.
 - Release builds use no cache shared with CI, and each archive gets a build attestation. Before the tap token is used, the release job checks every archive against its checksum and attestation, and that the formula points only at this release's archives with those checksums.
-- Actions are pinned to commit SHAs; Dependabot proposes updates monthly in one pull request, and security updates (Actions and crates) as soon as an advisory appears. Secret scanning with push protection is on for the repository.
+- Actions are pinned to commit SHAs; Dependabot proposes updates monthly in one pull request (and zizmor's, with new hashes), and security updates (Actions and crates) as soon as an advisory appears. Secret scanning with push protection is on for the repository.
 
 ## Roadmap
 
