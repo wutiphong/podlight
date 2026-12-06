@@ -703,6 +703,26 @@ pub const THEMES: &[Theme] = &[
         },
     },
     Theme {
+        name: "amber-screen",
+        kind: Kind::Dark,
+        about: "amber phosphor terminal: brighter means more urgent",
+        palette: Palette {
+            // As green-screen: healthy rows in the plain amber, warnings and
+            // errors paler and brighter.
+            healthy: rgb(0xe8a000),
+            ..rgb_palette(
+                0x140c02,
+                0x1a1004,
+                0x5c3a0a,
+                [0xe8a000, 0xffc040, 0xb07800, 0x7a5200],
+                [0xffb000, 0xffc040, 0xffd080, 0xffe0b0],
+                [0xe8a000, 0xffd080, 0xfff0d8, 0xb07800],
+                [0xffe0b0, 0xffb000, 0xffd080],
+                [0x140c02, 0x140c02],
+            )
+        },
+    },
+    Theme {
         name: "high-contrast",
         kind: Kind::Dark,
         about: "bright colors on black",
@@ -826,7 +846,10 @@ mod tests {
     #[test]
     fn borrowed_themes_are_credited() {
         let credits = include_str!("../THIRD_PARTY_THEMES.md");
-        for t in THEMES.iter().filter(|t| !["terminal", "high-contrast", "mono", "green-screen"].contains(&t.name)) {
+        for t in THEMES
+            .iter()
+            .filter(|t| !["terminal", "high-contrast", "mono", "green-screen", "amber-screen"].contains(&t.name))
+        {
             let row = credits.lines().find(|l| l.starts_with('|') && l.contains(&format!("`{}`", t.name)));
             let row = row.unwrap_or_else(|| panic!("{} is not credited in THIRD_PARTY_THEMES.md", t.name));
             assert!(row.contains("MIT") || row.contains("Apache-2.0"), "{} has no license in its row", t.name);

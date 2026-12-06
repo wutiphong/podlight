@@ -82,6 +82,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | UI | 12 more themes from editors and IDEs (one-dark, monokai, github-dark, solarized-dark, rose-pine, everforest-dark, kanagawa, night-owl, darcula; one-light, gruvbox-light, rose-pine-dawn), colors taken from each theme's published palette and held to the same contrast test; mono's one accent now marks errors while healthy rows stay plain | — | `af2616f` |
 | UI | 16 more themes (ayu dark/mirage/light, catppuccin frappé/macchiato, tokyo-night-storm, nightfox, dayfox, sonokai, iceberg dark/light, flexoki dark/light, cobalt2, poimandres, oxocarbon), 39 in all; THIRD_PARTY_THEMES.md credits every borrowed theme with its copyright and license (all MIT, Darcula Apache-2.0 with JetBrains' NOTICE), ships in the release archive and Homebrew prefix, and a test fails when a theme is missing from it | — | `1c6f758` |
 | UI | `green-screen` theme (green phosphor: brighter is more urgent); `:theme`, its names (`:theme ca` → catppuccin-mocha), `history`, `web`, `mcp` and `kubectl` in the `:` autocomplete; the web UI's help lists themes and Find a resource takes `theme [NAME]` and finds Config by "theme" | — | `0e7fe19` |
+| UI | `amber-screen` theme: amber phosphor, brighter is more urgent, like green-screen | — | `TBD` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
