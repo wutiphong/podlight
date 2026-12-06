@@ -316,14 +316,31 @@ svg.spark.ok polyline { stroke: var(--ok); }
 pre.text.bench { max-height: 260px; border-radius: 6px; flex: none; }
 .form { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
 .form input[type=number] { width: 90px; }
-.resform td { padding: 4px 6px 4px 0; vertical-align: middle; }
-.resform th { text-align: left; padding: 0 6px 6px 0; font-weight: 600; color: var(--muted); font-size: 12px; }
-.resform .q { display: inline-flex; align-items: center; gap: 2px; }
-.resform .q input { width: 86px; font-family: var(--mono); }
-.resform .q button { padding: 2px 6px; }
-.resform .q input.changed { border-color: var(--accent); }
-.resform .q input.bad { border-color: var(--bad); color: var(--bad); }
-.resform .problems { color: var(--bad); min-height: 1.4em; }
+.resform .res-card { border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px 12px; margin: 10px 0; }
+.resform .res-name { font-weight: 700; margin-bottom: 6px; }
+.resform .res-grid { display: grid; grid-template-columns: 110px 1fr 1fr; gap: 4px 16px; align-items: start; }
+.resform .res-head { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.resform .res-kind { font-weight: 600; padding-top: 6px; }
+.resform .res-span { grid-column: 2 / 4; }
+.resform .res-line { display: flex; align-items: center; gap: 6px; }
+.resform .res-step { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+.resform .res-step button { border: 0; border-radius: 0; width: 32px; font-size: 16px; padding: 4px 0; }
+.resform .res-step input { border: 0; border-left: 1px solid var(--line); border-right: 1px solid var(--line); border-radius: 0;
+  width: 96px; text-align: center; font: 14px var(--mono); padding: 6px 4px; outline: none; }
+.resform .res-step:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.resform .res-step.changed input { color: var(--accent); font-weight: 700; }
+.resform .res-step.bad { border-color: var(--bad); }
+.resform .res-step.bad input { color: var(--bad); }
+.resform .res-note { font-size: 12px; color: var(--muted); min-height: 16px; padding: 2px 0 0 36px; }
+.resform .res-cell:has(.bad) .res-note { color: var(--bad); }
+.resform .res-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 0 0 6px; }
+.resform .chip { background: transparent; color: var(--muted); border: 1px solid var(--line); border-radius: 999px;
+  padding: 1px 8px; font: 12px var(--mono); }
+.resform .chip:hover { color: var(--text); background: var(--accent-soft); }
+.resform .res-foot { display: flex; justify-content: space-between; align-items: center; margin: 4px 0 8px; }
+.resform .res-summary { color: var(--muted); }
+.resform .res-summary.ok { color: var(--accent); font-weight: 600; }
+.resform .res-summary.bad { color: var(--bad); font-weight: 600; }
 a { color: var(--accent); }
 button:disabled { opacity: .5; cursor: default; }
 
