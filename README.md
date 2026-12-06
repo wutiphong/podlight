@@ -417,7 +417,7 @@ Hotkeys and plugin keys take precedence over the built-in keys, and plugins are 
 
 ### Themes
 
-`:theme` lists the built-in themes; moving through them previews each one, `enter` keeps it and writes `theme: NAME` into the config file, and `esc` returns to the one you had. `:theme NAME` switches straight away. The web UI's **Config** page picks from the same list, and both read `theme:` when they start.
+`:theme` lists the built-in themes beside a sample screen (pods in every state, a doctor list, charts, badges and a search match) drawn in the theme under the cursor; moving through them previews each one on that sample and the whole screen, `enter` keeps it and writes `theme: NAME` into the config file, and `esc` returns to the one you had. `:theme NAME` switches straight away. The web UI's **Config** page picks from the same list, and both read `theme:` when they start.
 
 | Theme | Kind |
 | --- | --- |

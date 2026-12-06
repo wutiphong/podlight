@@ -102,6 +102,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     draw_doctor_summary(f, r, t.min_level, top);
                     draw_table(f, t, rest);
                 }
+                // The theme list with a sample screen in the theme being previewed.
+                _ if matches!(t.source, Source::Themes) && main.width >= 100 => {
+                    let w = (main.width / 2).clamp(60, 76);
+                    let [left, right] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(w)]).areas(main);
+                    draw_table(f, t, left);
+                    draw_theme_preview(f, right);
+                }
                 _ if app.show_details && main.width >= DETAILS_MIN_WIDTH && matches!(t.source, Source::List(_)) => {
                     app.details_visible = true;
                     let w = (main.width * 2 / 5).clamp(44, 72);
@@ -655,6 +662,84 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+/// A made-up screen drawn with the current palette by the same rules as the
+/// real views (row colors as `status_color` gives them, the selection, the
+/// footer's badges, a doctor list, charts), so a theme can be judged before it
+/// is used.
+fn draw_theme_preview(f: &mut Frame, area: Rect) {
+    let p = pal();
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(accent()))
+        .title(Line::from(Span::styled(" Preview ", Style::new().fg(accent()).bold())).alignment(Alignment::Center));
+    let row =
+        |cells: [&str; 5]| format!(" {:<7}{:<17}{:<6}{:<18}{:>4} ", cells[0], cells[1], cells[2], cells[3], cells[4]);
+    let plain = |text: String, color: Color| Line::styled(text, Style::new().fg(color));
+    let label = |l: &str, v: &str| {
+        Line::from(vec![
+            Span::styled(format!(" {l:<11}"), Style::new().fg(label_color()).bold()),
+            Span::styled(v.to_string(), Style::new().fg(p.text)),
+        ])
+    };
+    let hint = |k: &str, d: &str| {
+        vec![
+            Span::styled(format!("<{k}> "), Style::new().fg(key_color())),
+            Span::styled(format!("{d}  "), Style::new().fg(p.text)),
+        ]
+    };
+    let mut lines = vec![
+        label("Context:", "prod-east"),
+        label("Namespace:", "shop"),
+        Line::from([vec![Span::raw(" ")], hint("l", "logs"), hint("d", "describe"), hint("s", "shell")].concat()),
+        Line::from(vec![
+            Span::styled(" CPU ", Style::new().fg(label_color()).bold()),
+            Span::styled(" 42% ▂▃▅▆▇▆▅ ", Style::new().fg(p.chart_cpu)),
+            Span::styled(" MEM ", Style::new().fg(label_color()).bold()),
+            Span::styled(" 61% ▃▃▄▅▅▆▆", Style::new().fg(p.chart_mem)),
+        ]),
+        Line::raw(""),
+        Line::styled(row(["NS", "NAME", "READY", "STATUS", "AGE"]), Style::new().fg(p.bright).bold()),
+        plain(row(["shop", "web-7d9f-x2k", "1/1", "Running", "3d"]), p.healthy),
+        Line::styled(
+            row(["shop", "web-7d9f-q8n", "1/1", "Running", "3d"]),
+            Style::new().bg(accent()).fg(p.on_light).add_modifier(Modifier::BOLD),
+        ),
+        plain(row(["shop", "api-5c4b-m1z", "0/1", "Running", "2h"]), p.warn),
+        plain(row(["shop", "pay-66f8-t7r", "0/1", "CrashLoopBackOff", "15m"]), p.error),
+        plain(row(["batch", "report-29401", "0/1", "Completed", "1h"]), p.dim),
+        Line::styled(row(["shop", "cache-0", "1/1", "Running", "9d"]), Style::new().fg(mark()).bold()),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(" Doctor ", Style::new().fg(p.bright).bold()),
+            Span::styled(" grade ", Style::new().fg(p.muted)),
+            Span::styled("B", Style::new().fg(p.ok).bold()),
+        ]),
+        plain(" ERROR  pay      0/2 replicas available".into(), p.error),
+        plain(" WARN   api      no readiness probe".into(), p.warn),
+        plain(" info   web      no PodDisruptionBudget".into(), p.dim),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(" image: ", Style::new().fg(p.muted)),
+            Span::styled("shop/pay", Style::new().fg(p.text)),
+            Span::styled(":1.4", Style::new().bg(p.highlight).fg(p.on_light)),
+            Span::styled("  (search match)", Style::new().fg(p.muted)),
+        ]),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(" READ-ONLY ", Style::new().bg(p.error).fg(p.on_dark).bold()),
+            Span::raw(" "),
+            Span::styled(" MCP 3 ", Style::new().bg(p.key).fg(p.on_dark).bold()),
+            Span::raw(" "),
+            Span::styled(" <deploy> ", Style::new().bg(p.info).fg(p.on_dark)),
+            Span::raw(" "),
+            Span::styled(" <pods> ", Style::new().bg(p.highlight).fg(p.on_light).bold()),
+            Span::styled(" Restarted web", Style::new().fg(p.ok).bold()),
+        ]),
+    ];
+    lines.truncate(area.height.saturating_sub(2) as usize);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width);
     let h = h.min(area.height);
@@ -670,7 +755,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
             &[
                 (":<resource> [ns]", "open resource (e.g. :deploy, :po kube-system, :svc all)"),
                 (":ctx [name]", "list / switch contexts"),
-                (":theme [name]", "color themes: j/k previews, enter uses and saves"),
+                (":theme [name]", "color themes with a sample screen: j/k previews, enter uses and saves"),
                 (":overview [ns]", "home: health grade, cost, nodes, problems (D/$ for full reports)"),
                 (":pulses [ns]", "live dashboard: health per kind, fault trends, cluster CPU/MEM"),
                 (":top", "cluster CPU/MEM charts (metrics-server)"),
