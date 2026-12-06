@@ -1,7 +1,11 @@
-# Keep the pinned GitHub Actions (full commit SHAs) up to date.
+# Keep the pinned GitHub Actions (full commit SHAs) up to date: one pull
+# request a month with every update, instead of one per action.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
