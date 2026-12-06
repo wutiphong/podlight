@@ -8,7 +8,7 @@ A terminal UI for Kubernetes, written in Rust (ratatui + kube-rs).
 brew install wutiphong/tap/podlight
 ```
 
-podlight is in alpha: things work and are checked against real clusters, but keys, the config file and the MCP tools may still change between releases.
+podlight is in alpha: things work and are checked against real clusters, but keys, the config file and the MCP tools may still change between releases. Report security problems privately, as [SECURITY.md](SECURITY.md) describes.
 
 Each release archive carries a build attestation. To check that one was built by this repository's release workflow from the tagged source: `gh attestation verify podlight-vVERSION-TARGET.tar.gz --repo wutiphong/podlight`.
 
