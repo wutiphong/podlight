@@ -86,6 +86,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | UI | `:theme` shows a sample screen beside the list (pods healthy, selected, warning, failing, completed and marked; a doctor list; CPU/MEM charts; footer badges; a search match), drawn by the real views' color rules in the theme under the cursor | — | `b0f136a` |
 | UI | Theme review fixes: the web page keeps its own colors under terminal/mono (no ANSI label/key/mark on the light page); the web UI and MCP server use `--config` like the TUI; `:theme NAME` on the Themes view keeps the cursor on NAME; `dim` held to 3:1 and fainter than `muted` in every theme; MCP badge color a skin can't change; new `:` completions after the old ones (`:h` stays helm); web ctrl-k notes the theme picker; MCP `list_themes`/`set_theme`; the theme line keeps CRLF, a comment and a quoted key; an unknown theme warns and falls back to terminal instead of dropping the whole config | — | `2e8c21a` |
 | UI | Web Config page: a sample of every theme (pods table with selected, warning and failing rows, keys, badges, a button) built from the page's own styles in that theme's colors; click one to use and save it | — | `b2d33dc` |
+| Infra | Stricter release gates: the tag must be on `main`, and the tagged source must pass fmt, clippy and tests; `cargo deny` (`deny.toml`: advisories, yanked crates, allowed licenses, crates.io only) next to cargo audit; CodeQL (Rust and workflows, `security-extended`) on every push, pull request and weekly, and no open code scanning alert for the tag; each binary checked for its CPU and version; archives checked for exactly the expected files before anything is published; `brew install`, `brew test` and `brew audit --strict` of the new formula on macOS and Linux before the tap job (in the `release` environment) pushes it. serde_json 1.0.157 for RUSTSEC-2026-0649/0650/0659 | — | `TBD` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -93,6 +94,8 @@ All features below are tested on a kind cluster and pushed to `main`.
 Items come from comparing podlight with other Kubernetes tools, most worthwhile first.
 
 Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15–21 (see the table above). New ideas go in a table here.
+
+- Replace `chrono` with `jiff`: chrono is marked unmaintained (RUSTSEC-2026-0543, no vulnerability), and `deny.toml` ignores that notice until then.
 
 ### Web UI: the rest of the terminal UI
 

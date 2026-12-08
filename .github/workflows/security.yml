@@ -2,6 +2,8 @@ name: Security
 
 # Checks nobody has to remember to run:
 # - cargo audit: known vulnerabilities (RustSec) in the crates Cargo.lock pins.
+# - cargo deny (deny.toml): the same advisories plus yanked crates, licenses
+#   outside the allowed list, and crates from anywhere but crates.io.
 # - zizmor: mistakes in these workflows (injection, credentials left on disk,
 #   cache poisoning, broad permissions, actions not pinned to a commit).
 # Weekly, because advisories appear without any change here; on changes to
@@ -10,9 +12,9 @@ name: Security
 on:
   push:
     branches: [main]
-    paths: [Cargo.toml, Cargo.lock, .github/**]
+    paths: [Cargo.toml, Cargo.lock, deny.toml, .github/**]
   pull_request:
-    paths: [Cargo.toml, Cargo.lock, .github/**]
+    paths: [Cargo.toml, Cargo.lock, deny.toml, .github/**]
   schedule:
     - cron: "17 3 * * 1"
   workflow_dispatch:
@@ -35,6 +37,20 @@ jobs:
 
       - name: Audit
         run: cargo audit
+
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --version 0.22.3 --locked
+
+      - name: Check advisories, licenses, bans and sources
+        run: cargo deny --locked check
 
   zizmor:
     name: zizmor

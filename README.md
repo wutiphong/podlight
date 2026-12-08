@@ -432,14 +432,19 @@ Every theme but `terminal` and `mono` paints its own background in 24-bit color,
 
 ## Releasing
 
-1. Set `version` in `Cargo.toml`, commit, and push a matching tag: `git tag v0.1.0 && git push origin v0.1.0`. A version with a suffix, such as `0.1.0-alpha.1`, is published as a pre-release; the tap still gets its formula, so `brew install` follows the newest tag either way.
-2. `.github/workflows/release.yml` builds macOS and Linux binaries (arm64 and x86_64), publishes a GitHub Release with them, and attaches `podlight.rb`, the Homebrew formula written by `packaging/homebrew/formula.sh`.
-3. If the repository has a `TAP_GITHUB_TOKEN` secret (a token that can push to `wutiphong/homebrew-tap`), the workflow commits the formula to the tap. Otherwise copy `podlight.rb` from the release into the tap's `Formula/` folder.
+1. Set `version` in `Cargo.toml`, commit it to `main`, push, and push a matching tag: `git tag v0.1.0 && git push origin v0.1.0`. A version with a suffix, such as `0.1.0-alpha.1`, is published as a pre-release; the tap still gets its formula, so `brew install` follows the newest tag either way.
+2. `.github/workflows/release.yml` first runs its gates on the tagged commit; if any fails, nothing is published and the tap is not touched:
+   - the tag is a commit on `main` and matches `Cargo.toml`, and the source passes `cargo fmt --check`, clippy with `-D warnings` and the tests, built without CI's cache;
+   - `security.yml`: `cargo audit`, `cargo deny` and zizmor (below);
+   - `codeql.yml` analyzes the tagged commit, and no code scanning alert may be open for it (a false positive has to be dismissed with a reason in the Security tab first).
+3. It builds macOS and Linux binaries (arm64 and x86_64) and checks each is for the right CPU and, where the runner can run it, reports the tagged version. Each archive gets a build attestation.
+4. Before publishing, it checks every archive against its checksum and attestation and that it holds exactly `podlight`, `LICENSE`, `README.md` and `THIRD_PARTY_THEMES.md`, and that `podlight.rb` (the formula from `packaging/homebrew/formula.sh`) points only at this release's archives with those checksums. Then it publishes the GitHub Release with the archives and the formula.
+5. On macOS and Linux it installs the new formula from the published release with `brew install`, runs `brew test` and `brew audit --strict`. Only then does the `tap` job, in the `release` environment, commit the formula to `wutiphong/homebrew-tap` with the `TAP_GITHUB_TOKEN` secret (a token that can push to the tap). Without the secret, copy `podlight.rb` from the release into the tap's `Formula/` folder.
 
-Security checks run on their own:
-- `.github/workflows/security.yml` runs `cargo audit` (RustSec advisories for every crate in `Cargo.lock`) and `zizmor` (workflow mistakes: injection, leaked credentials, cache poisoning, unpinned actions). zizmor is installed only from the wheels whose hashes `.github/tools/requirements.txt` lists, and runs offline with no token. It runs weekly, on changes to the dependencies or workflows, and before every release; a release publishes nothing if it fails.
-- Release builds use no cache shared with CI, and each archive gets a build attestation. Before the tap token is used, the release job checks every archive against its checksum and attestation, and that the formula points only at this release's archives with those checksums.
-- Actions are pinned to commit SHAs; Dependabot proposes updates monthly in one pull request (and zizmor's, with new hashes), and security updates (Actions and crates) as soon as an advisory appears. Secret scanning with push protection is on for the repository.
+Security checks also run on their own:
+- `.github/workflows/security.yml` runs `cargo audit` (RustSec advisories for every crate in `Cargo.lock`), `cargo deny` (`deny.toml`: the same advisories plus yanked crates, licenses outside an allowed list, and any crate not from crates.io) and `zizmor` (workflow mistakes: injection, leaked credentials, cache poisoning, unpinned actions). zizmor is installed only from the wheels whose hashes `.github/tools/requirements.txt` lists, and runs offline with no token. It runs weekly, on changes to the dependencies or workflows, and before every release.
+- `.github/workflows/codeql.yml` runs CodeQL (`security-extended` queries) on the Rust code and the workflows on every push to `main`, pull request and weekly; findings are code scanning alerts.
+- Release builds use no cache shared with CI. Actions are pinned to commit SHAs; Dependabot proposes updates monthly in one pull request (and zizmor's, with new hashes), and security updates (Actions and crates) as soon as an advisory appears. Secret scanning with push protection is on for the repository.
 
 ## Roadmap
 
