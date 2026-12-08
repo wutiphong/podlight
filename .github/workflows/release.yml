@@ -81,6 +81,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # An empty alert list only counts if CodeQL did analyze this commit
+          # in both languages; otherwise the check would pass by default.
+          done=$(gh api --paginate "repos/$GITHUB_REPOSITORY/code-scanning/analyses?ref=$GITHUB_REF&per_page=100" \
+            --jq ".[] | select(.commit_sha == \"$GITHUB_SHA\") | .category" | sort -u)
+          for c in /language:rust /language:actions; do
+            grep -Fxq "$c" <<<"$done" || { echo "no CodeQL analysis $c for $GITHUB_SHA" >&2; exit 1; }
+          done
           open=$(gh api --paginate "repos/$GITHUB_REPOSITORY/code-scanning/alerts?ref=$GITHUB_REF&state=open&per_page=100" \
             --jq '.[] | "\(.rule.security_severity_level // .rule.severity) \(.rule.id) \(.most_recent_instance.location.path):\(.most_recent_instance.location.start_line) \(.html_url)"')
           if [ -n "$open" ]; then
@@ -239,7 +246,9 @@ jobs:
         run: |
           [ -x /home/linuxbrew/.linuxbrew/bin/brew ] && eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
           brew tap-new --no-git podlight-check/local
-          cp podlight.rb "$(brew --repository podlight-check/local)/Formula/podlight.rb"
+          tap=$(brew --repository podlight-check/local)
+          mkdir -p "$tap/Formula"
+          cp podlight.rb "$tap/Formula/podlight.rb"
           brew install podlight-check/local/podlight
           brew test podlight-check/local/podlight
           brew audit --strict --formula podlight-check/local/podlight
