@@ -60,3 +60,10 @@ cargo test --locked
 - Hotkeys and plugin keys from the user config take precedence over built-in keys, so check for key collisions in `on_key`.
 - `ROADMAP.md` must be updated in the same change as a finished feature: move the item into the Done table with its commit hash. Fixed known limitations are ticked with their commit.
 - Commits use Conventional Commits with a scope, e.g. `feat(doctor): ...`, `fix(keys)!: ...`, `docs(roadmap): ...`.
+
+## Branches, review and merging
+
+- Every change goes on its own branch named after its commit type (`feat/...`, `fix/...`, `ci/...`, `docs/...`); nothing is committed straight to `main`.
+- Before merging, run `/code-review` on the branch's diff against `main`: `low` or `medium` for docs-only changes, `high` for code, workflows and release changes (`max` and `ultra` only when asked). Fix the real findings on the branch.
+- No pull request: merge locally with `git merge --no-ff` (one merge commit per change, so `git log --first-parent main` reads one line each), push `main`, and delete the branch. Release commits follow the same flow; pushing a release tag is a separate decision.
+- To try a change to `release.yml` without publishing, run it on the branch: `gh workflow run release.yml --ref BRANCH` builds and brew-checks the archives, and skips the release and tap jobs.
