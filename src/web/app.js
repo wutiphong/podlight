@@ -514,7 +514,7 @@ function visibleColumns(t) {
 // The last filter compiled: the table is filtered on every keystroke.
 let filterRe = { src: null, re: null };
 
-// What the filter box means, as in the terminal UI and k9s: a regex, any
+// What the filter box means, as in the terminal UI: a regex, any
 // case (`!` in front for rows without a match). Text that is not a valid
 // regex (`web-(`, half typed) is matched as written.
 function rowFilter(text) {

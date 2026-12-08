@@ -884,8 +884,8 @@ pub enum PaletteRun {
 #[derive(Debug)]
 enum RowFilter {
     None,
-    /// `text`: rows with a cell the regex matches (case-insensitive), as in
-    /// k9s. Text that is not a valid regex (`web-(`) is matched as written.
+    /// `text`: rows with a cell the regex matches (case-insensitive).
+    /// Text that is not a valid regex (`web-(`) is matched as written.
     Match(regex::Regex),
     /// `!text`: rows with no cell it matches.
     NotMatch(regex::Regex),
