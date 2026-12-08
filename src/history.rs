@@ -16,7 +16,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use chrono::{DateTime, Local, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::k8s::{Column, Row, TableData};
@@ -50,7 +50,7 @@ impl Kind {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub context: String,
     pub kind: Kind,
     /// What was done: get, delete, patch scale, exec, :doctor, …
@@ -124,7 +124,7 @@ pub fn record(entry: Entry) {
 
 pub fn add(context: &str, kind: Kind, verb: &str, target: &str, detail: &str, result: &str) {
     record(Entry {
-        at: Utc::now(),
+        at: Timestamp::now(),
         context: context.into(),
         kind,
         verb: verb.into(),
@@ -140,8 +140,13 @@ pub fn entries(kind: Option<Kind>) -> Vec<Entry> {
     s.entries.iter().rev().filter(|e| kind.is_none_or(|k| e.kind == k)).cloned().collect()
 }
 
-pub fn local_time(at: DateTime<Utc>) -> String {
-    at.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string()
+pub fn local_time(at: Timestamp) -> String {
+    local(at, "%Y-%m-%d %H:%M:%S")
+}
+
+/// `at` in the system time zone, as `strftime` formats it.
+pub fn local(at: Timestamp, fmt: &str) -> String {
+    at.to_zoned(jiff::tz::TimeZone::system()).strftime(fmt).to_string()
 }
 
 /// kubectl verbs that only look.
@@ -307,7 +312,7 @@ pub fn table(kind: Option<Kind>) -> TableData {
         .into_iter()
         .enumerate()
         .map(|(i, e)| Row {
-            name: format!("{}#{i}", e.at.timestamp_nanos_opt().unwrap_or_default()),
+            name: format!("{}#{i}", e.at.as_nanosecond()),
             cells: vec![local_time(e.at), e.kind.name().into(), e.verb, e.target, e.result, e.context, e.detail],
             ..Default::default()
         })
@@ -318,6 +323,17 @@ pub fn table(kind: Option<Kind>) -> TableData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Files written before the move from chrono to jiff stay readable.
+    #[test]
+    fn reads_entries_written_by_chrono() {
+        let line = r#"{"at":"2026-12-06T05:51:34.123456Z","context":"kind-x","kind":"write","verb":"delete","target":"pods default/web","detail":"DELETE /api/v1/namespaces/default/pods/web","result":"ok"}"#;
+        let e: Entry = serde_json::from_str(line).unwrap();
+        assert_eq!(e.at.as_second(), 1_796_536_294);
+        assert_eq!(e.at.subsec_microsecond(), 123_456);
+        let back = serde_json::to_string(&e).unwrap();
+        assert!(back.contains(r#""at":"2026-12-06T05:51:34.123456Z""#), "{back}");
+    }
 
     fn v(words: &[&str]) -> Vec<String> {
         words.iter().map(|s| s.to_string()).collect()
@@ -363,7 +379,7 @@ mod tests {
     #[test]
     fn entries_round_trip() {
         let e = Entry {
-            at: Utc::now(),
+            at: Timestamp::now(),
             context: "kind".into(),
             kind: Kind::Command,
             verb: ":doctor".into(),

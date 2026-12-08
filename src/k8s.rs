@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use chrono::{DateTime, Utc};
 use futures::{AsyncBufReadExt, StreamExt, future::join_all};
+use jiff::Timestamp;
 use k8s_openapi::{
     api::{
         apps::v1::{Deployment, ReplicaSet},
@@ -666,7 +666,7 @@ impl Kube {
     /// Rolling restart, as `kubectl rollout restart` does it: bump an
     /// annotation on the pod template.
     pub async fn restart(&self, res: &Resource, ns: Option<&str>, name: &str) -> Result<()> {
-        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let now = Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
         let body = serde_json::json!({
             "spec": { "template": { "metadata": { "annotations": { "kubectl.kubernetes.io/restartedAt": now } } } }
         });
@@ -823,7 +823,7 @@ impl Kube {
     pub async fn trigger_cronjob(&self, ns: &str, name: &str) -> Result<String> {
         let cj = Api::<CronJob>::namespaced(self.client.clone(), ns).get(name).await?;
         let tmpl = cj.spec.job_template;
-        let suffix = format!("manual-{}", Utc::now().format("%m%d%H%M%S"));
+        let suffix = format!("manual-{}", Timestamp::now().strftime("%m%d%H%M%S"));
         let base: String = name.chars().take(63 - suffix.len() - 1).collect();
         let job_name = format!("{}-{suffix}", base.trim_end_matches('-'));
         let meta = tmpl.metadata.unwrap_or_default();
@@ -957,7 +957,7 @@ pub struct Column {
 pub struct Row {
     pub name: String,
     pub namespace: Option<String>,
-    pub created: Option<DateTime<Utc>>,
+    pub created: Option<Timestamp>,
     pub cells: Vec<String>,
     /// Live usage from metrics-server (millicores, bytes), for sorting.
     pub cpu: Option<f64>,
@@ -970,7 +970,7 @@ pub struct TableData {
     pub rows: Vec<Row>,
 }
 
-fn meta_of(obj: &Value) -> (String, Option<String>, Option<DateTime<Utc>>) {
+fn meta_of(obj: &Value) -> (String, Option<String>, Option<Timestamp>) {
     let m = &obj["metadata"];
     (
         m["name"].as_str().unwrap_or_default().to_string(),
@@ -1027,8 +1027,8 @@ fn cell_to_string(v: &Value) -> String {
     }
 }
 
-pub fn age_string(t: DateTime<Utc>) -> String {
-    let s = (Utc::now() - t).num_seconds().max(0);
+pub fn age_string(t: Timestamp) -> String {
+    let s = Timestamp::now().duration_since(t).as_secs().max(0);
     match s {
         s if s < 120 => format!("{s}s"),
         s if s < 3600 * 2 => format!("{}m", s / 60),
@@ -1219,7 +1219,7 @@ impl Details {
             ));
         }
 
-        let mut evs: Vec<(DateTime<Utc>, &Value)> = events["items"]
+        let mut evs: Vec<(Timestamp, &Value)> = events["items"]
             .as_array()
             .into_iter()
             .flatten()
@@ -1245,8 +1245,8 @@ impl Details {
     }
 }
 
-pub(crate) fn parse_time(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s).ok().map(|t| t.with_timezone(&Utc))
+pub(crate) fn parse_time(s: &str) -> Option<Timestamp> {
+    s.parse::<Timestamp>().ok()
 }
 
 /// Lines fetched when a log view opens without a time window.
@@ -1311,16 +1311,16 @@ pub fn on_path(name: &str) -> bool {
 /// The time a log line was written, from the timestamp `timestamps=true` adds.
 /// Fractions vary in length (RFC 3339 nano trims zeros), so compare parsed
 /// times, not strings.
-pub fn log_time(line: &str) -> Option<DateTime<Utc>> {
+pub fn log_time(line: &str) -> Option<Timestamp> {
     let (ts, _) = line.split_once(' ')?;
-    DateTime::parse_from_rfc3339(ts).ok().map(|t| t.with_timezone(&Utc))
+    ts.parse::<Timestamp>().ok()
 }
 
 /// Add `batch` to `lines` in time order. Each source's lines already arrive in
 /// order, but several sources interleave by arrival, so merge the batch into
 /// the tail it overlaps. Lines without a timestamp (stream errors) sort last.
 pub fn merge_log_lines(lines: &mut Vec<String>, mut batch: Vec<String>) {
-    let key = |l: &str| log_time(l).unwrap_or(DateTime::<Utc>::MAX_UTC);
+    let key = |l: &str| log_time(l).unwrap_or(Timestamp::MAX);
     batch.sort_by_cached_key(|l| key(l));
     let Some(first) = batch.first().map(|l| key(l)) else { return };
     // Fast path: the batch comes after everything shown.

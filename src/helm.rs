@@ -6,8 +6,8 @@ use std::io::Read;
 
 use anyhow::{Context as _, Result, anyhow};
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
+use jiff::Timestamp;
 use k8s_openapi::api::core::v1::Secret;
 use kube::{Api, api::ListParams};
 use serde_json::Value;
@@ -24,7 +24,7 @@ pub struct Release {
     pub chart: String,
     pub chart_version: String,
     pub app_version: String,
-    pub updated: Option<DateTime<Utc>>,
+    pub updated: Option<Timestamp>,
     pub description: String,
     /// User-supplied values (`helm get values`).
     pub values: Value,
@@ -43,10 +43,7 @@ impl Release {
             chart: s(&meta["name"]),
             chart_version: s(&meta["version"]),
             app_version: s(&meta["appVersion"]),
-            updated: v["info"]["last_deployed"]
-                .as_str()
-                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-                .map(|t| t.with_timezone(&Utc)),
+            updated: v["info"]["last_deployed"].as_str().and_then(|t| t.parse::<Timestamp>().ok()),
             description: s(&v["info"]["description"]),
             values: v["config"].clone(),
             manifest: s(&v["manifest"]),

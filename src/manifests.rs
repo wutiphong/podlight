@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Deserialize as _;
 
 use crate::k8s::{Column, Row, TableData, age_string};
@@ -41,7 +41,7 @@ pub fn list_dir(dir: &Path) -> Result<TableData> {
             continue;
         }
         let meta = entry.metadata()?;
-        let modified: Option<DateTime<Utc>> = meta.modified().ok().map(DateTime::from);
+        let modified: Option<Timestamp> = meta.modified().ok().and_then(|t| Timestamp::try_from(t).ok());
         if meta.is_dir() {
             dirs.push(Row {
                 name: path.display().to_string(),

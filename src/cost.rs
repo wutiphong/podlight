@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use k8s_openapi::api::{
     apps::v1::ReplicaSet,
     batch::v1::Job,
@@ -131,7 +131,7 @@ pub struct ClusterCost {
 pub struct CostReport {
     pub context: String,
     pub namespace: Option<String>,
-    pub generated: DateTime<Utc>,
+    pub generated: Timestamp,
     pub prices: Prices,
     pub has_usage: bool,
     /// How usage was measured: one sample, or an average over time.
@@ -357,7 +357,7 @@ pub async fn run(
     CostReport {
         context: kube.context.clone(),
         namespace: namespace.map(str::to_string),
-        generated: Utc::now(),
+        generated: Timestamp::now(),
         prices,
         has_usage: usage.is_some(),
         usage_basis,

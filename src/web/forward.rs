@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 
 use crate::{
@@ -27,7 +27,7 @@ pub struct Forward {
     pub pod: String,
     pub local: u16,
     pub remote: u16,
-    pub started: DateTime<Utc>,
+    pub started: Timestamp,
     errors: Arc<Mutex<VecDeque<String>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -41,7 +41,7 @@ pub struct ForwardInfo {
     pub local: u16,
     pub remote: u16,
     pub url: String,
-    pub started: DateTime<Utc>,
+    pub started: Timestamp,
     pub errors: Vec<String>,
 }
 
@@ -136,7 +136,7 @@ impl Forwards {
                     if q.len() >= KEEP_ERRORS {
                         q.pop_front();
                     }
-                    q.push_back(format!("{} {e}", Utc::now().format("%H:%M:%S")));
+                    q.push_back(format!("{} {e}", Timestamp::now().strftime("%H:%M:%S")));
                 }
             })?;
             let f = Forward {
@@ -146,7 +146,7 @@ impl Forwards {
                 pod: pod.clone(),
                 local,
                 remote,
-                started: Utc::now(),
+                started: Timestamp::now(),
                 errors,
                 task,
             };

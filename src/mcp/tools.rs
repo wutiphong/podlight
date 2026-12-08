@@ -5,7 +5,7 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use k8s_openapi::api::core::v1::Pod;
 use kube::{Api, api::AttachParams};
 use serde_json::{Map, Value, json};
@@ -926,13 +926,17 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let queries = prom::queries(&kind, &ns, &name).ok_or_else(|| format!("no Prometheus charts for {kind}"))?;
             let range = prom::parse_range(a.opt("range").as_deref().unwrap_or("1h")).map_err(e)?;
             let ep = prom::locate(k).await.map_err(e)?;
-            let end = Utc::now();
+            let end = Timestamp::now();
             let start = end - range;
             let step = range / prom::WIDTH as i32;
             let runs = queries.iter().map(|(_, _, q)| prom::query_range(k, &ep, q, start, end, step));
             let results = futures::future::join_all(runs).await;
-            let mut out =
-                vec![format!("Prometheus {}, {} to {}", ep.describe(), start.format("%H:%M"), end.format("%H:%M UTC"))];
+            let mut out = vec![format!(
+                "Prometheus {}, {} to {}",
+                ep.describe(),
+                start.strftime("%H:%M"),
+                end.strftime("%H:%M UTC")
+            )];
             for ((title, unit, query), r) in queries.iter().zip(results) {
                 out.push(String::new());
                 out.push(format!("{title}  ({query})"));

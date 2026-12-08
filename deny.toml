@@ -10,11 +10,7 @@ all-features = true
 version = 2
 yanked = "deny"
 unmaintained = "workspace"
-ignore = [
-  # chrono is unmaintained, but has no known vulnerability; podlight uses it
-  # for timestamps in many files. Moving to jiff is on the roadmap.
-  { id = "RUSTSEC-2026-0543", reason = "no vulnerability; jiff migration planned" },
-]
+ignore = []
 
 # Only licenses that let a MIT program be shipped as a binary. A new license
 # fails the check until someone reads it and adds it here.

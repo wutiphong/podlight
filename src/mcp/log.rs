@@ -16,7 +16,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -37,7 +37,7 @@ const MAX_FILE: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Call {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     /// `http` or `stdio`.
     pub transport: String,
     /// The client's name and version, from its `initialize`.
@@ -232,12 +232,13 @@ pub fn args_text(args: &Value) -> String {
 }
 
 /// `HH:MM:SS` today, `MM-DD HH:MM` before.
-fn short_time(at: DateTime<Utc>) -> String {
-    let local = at.with_timezone(&chrono::Local);
-    if local.date_naive() == chrono::Local::now().date_naive() {
-        local.format("%H:%M:%S").to_string()
+fn short_time(at: Timestamp) -> String {
+    let tz = jiff::tz::TimeZone::system();
+    let local = at.to_zoned(tz.clone());
+    if local.date() == Timestamp::now().to_zoned(tz).date() {
+        local.strftime("%H:%M:%S").to_string()
     } else {
-        local.format("%m-%d %H:%M").to_string()
+        local.strftime("%m-%d %H:%M").to_string()
     }
 }
 
@@ -251,7 +252,7 @@ pub fn table() -> TableData {
         .into_iter()
         .enumerate()
         .map(|(i, c)| Row {
-            name: format!("{}#{i}", c.at.timestamp_nanos_opt().unwrap_or_default()),
+            name: format!("{}#{i}", c.at.as_nanosecond()),
             cells: vec![
                 short_time(c.at),
                 one_line(&c.client, 24),
@@ -297,7 +298,7 @@ mod tests {
     #[test]
     fn keeps_secrets_and_long_args_off_disk() {
         let call = |tool: &str, args: Value, output: &str| Call {
-            at: Utc::now(),
+            at: Timestamp::now(),
             transport: "http".into(),
             client: "c".into(),
             method: "tools/call".into(),
@@ -328,7 +329,7 @@ mod tests {
         let a = serde_json::json!({"resource": "pods", "replicas": 3});
         assert_eq!(args_text(&a), "replicas=3 resource=pods");
         let c = Call {
-            at: Utc::now(),
+            at: Timestamp::now(),
             transport: "http".into(),
             client: "claude-code 2".into(),
             method: "tools/call".into(),

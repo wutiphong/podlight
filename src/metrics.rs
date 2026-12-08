@@ -4,7 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 
 use crate::k8s::{Column, Kube, TableData};
@@ -12,7 +12,7 @@ use crate::k8s::{Column, Kube, TableData};
 /// How often metrics-server is polled.
 pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 /// How much history to keep per object.
-const HISTORY: Duration = Duration::minutes(15);
+const HISTORY: SignedDuration = SignedDuration::from_mins(15);
 
 /// CPU in millicores and memory in bytes.
 #[derive(Clone, Copy, Debug, Default)]
@@ -63,7 +63,7 @@ pub enum MetricKey {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Sample {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub usage: Usage,
 }
 
@@ -96,7 +96,7 @@ impl Metrics {
                 return;
             }
         };
-        let now = Utc::now();
+        let now = Timestamp::now();
         self.available = Some(true);
         self.error = None;
 
@@ -124,7 +124,7 @@ impl Metrics {
     /// Every pod's usage averaged over the history kept (up to 15 minutes).
     pub fn pod_averages(&self) -> Averaged {
         let mut avg = Averaged::default();
-        let (mut first, mut last): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = (None, None);
+        let (mut first, mut last): (Option<Timestamp>, Option<Timestamp>) = (None, None);
         for (key, h) in &self.history {
             let MetricKey::Pod(ns, name) = key else { continue };
             let n = h.len() as f64;
@@ -135,7 +135,7 @@ impl Metrics {
             first = first.into_iter().chain(h.front().map(|s| s.at)).min();
             last = last.into_iter().chain(h.back().map(|s| s.at)).max();
         }
-        avg.span = first.zip(last).map(|(a, b)| b - a).unwrap_or_default();
+        avg.span = first.zip(last).map(|(a, b)| b.duration_since(a)).unwrap_or_default();
         avg
     }
 
@@ -155,7 +155,7 @@ pub struct Averaged {
     /// Samples behind the best-covered pod.
     pub samples: usize,
     /// Time from the first sample to the last.
-    pub span: Duration,
+    pub span: SignedDuration,
 }
 
 impl Averaged {
@@ -181,7 +181,7 @@ impl Averaged {
         if self.samples < 2 {
             return "one metrics-server sample".into();
         }
-        let secs = self.span.num_seconds();
+        let secs = self.span.as_secs();
         let span = if secs >= 120 { format!("{}m", secs / 60) } else { format!("{secs}s") };
         format!("average of {} metrics-server samples over {span}", self.samples)
     }

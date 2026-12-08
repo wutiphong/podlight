@@ -730,7 +730,7 @@ pub struct PortForward {
     pub pod: String,
     pub local: u16,
     pub remote: u16,
-    pub started: chrono::DateTime<chrono::Utc>,
+    pub started: jiff::Timestamp,
     task: AbortHandle,
 }
 
@@ -1447,7 +1447,7 @@ fn dump_file(title: &str, ext: &str, body: &str) -> std::io::Result<std::path::P
         .unwrap_or_else(|| std::env::temp_dir().join("podlight"));
     let stem: String =
         title.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
-    let path = dir.join(format!("{stem}-{}.{ext}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    let path = dir.join(format!("{stem}-{}.{ext}", jiff::Zoned::now().strftime("%Y%m%d-%H%M%S")));
     let mut mkdir = std::fs::DirBuilder::new();
     mkdir.recursive(true);
     let mut opts = std::fs::OpenOptions::new();
