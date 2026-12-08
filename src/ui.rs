@@ -222,7 +222,15 @@ fn draw_resources(f: &mut Frame, form: &crate::app::ResForm) {
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
+    // Key hints come in columns of up to 8 rows, HINT_W wide. On a narrow
+    // terminal the logo goes first, then whole columns (ctrl-p and ? list
+    // everything), rather than squeezing the columns into each other.
+    const HINT_W: u16 = 24;
+    let hints_list = key_hints(app);
+    let cols = hints_list.chunks(8).collect::<Vec<_>>();
+    let need = cols.len() as u16 * HINT_W;
     let logo_w = LOGO_LETTERS.iter().map(|l| l[0].len() as u16).sum::<u16>() + 1;
+    let logo_w = if area.width >= 42 + need + logo_w { logo_w } else { 0 };
     let [info, hints, logo] =
         Layout::horizontal([Constraint::Length(42), Constraint::Fill(1), Constraint::Length(logo_w)]).areas(area);
 
@@ -245,10 +253,8 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     ];
     f.render_widget(Paragraph::new(lines), info);
 
-    // Key hints in columns of up to 8 rows.
-    let hints_list = key_hints(app);
-    let cols = hints_list.chunks(8).collect::<Vec<_>>();
-    let col_areas = Layout::horizontal(cols.iter().map(|_| Constraint::Length(24))).split(hints);
+    let fit = (hints.width / HINT_W) as usize;
+    let col_areas = Layout::horizontal(cols.iter().take(fit).map(|_| Constraint::Length(HINT_W))).split(hints);
     for (chunk, a) in cols.iter().zip(col_areas.iter()) {
         let lines = chunk
             .iter()
@@ -268,7 +274,9 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             Line::styled(s, Style::new().fg(pal().highlight).bold())
         })
         .collect::<Vec<_>>();
-    f.render_widget(Paragraph::new(logo_lines), logo);
+    if logo.width > 0 {
+        f.render_widget(Paragraph::new(logo_lines), logo);
+    }
 }
 
 fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
