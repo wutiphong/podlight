@@ -214,12 +214,27 @@ pub enum Source {
     },
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum SortKey {
     Name,
     Age,
     Cpu,
     Mem,
+    /// Any column, by its name (the index changes with wide columns).
+    Column(String),
+}
+
+impl SortKey {
+    /// The column it sorts by, as the table names it.
+    pub fn column(&self) -> &str {
+        match self {
+            SortKey::Name => "NAME",
+            SortKey::Age => "AGE",
+            SortKey::Cpu => "CPU",
+            SortKey::Mem => "MEM",
+            SortKey::Column(c) => c,
+        }
+    }
 }
 
 pub struct TableView {
@@ -381,8 +396,9 @@ impl TableView {
                     || self.data.rows[i].cells.first().and_then(|c| Severity::from_label(c)) >= Some(self.min_level)
             })
             .collect();
-        if let Some((key, desc)) = self.sort {
-            let rows = &self.data.rows;
+        if let Some((key, desc)) = &self.sort {
+            let (rows, desc) = (&self.data.rows, *desc);
+            let col = self.data.columns.iter().position(|c| c.name == key.column());
             idx.sort_by(|&a, &b| {
                 let o = match key {
                     SortKey::Name => rows[a].name.cmp(&rows[b].name),
@@ -391,6 +407,10 @@ impl TableView {
                     // Heaviest first.
                     SortKey::Cpu => rows[b].cpu.partial_cmp(&rows[a].cpu).unwrap_or(std::cmp::Ordering::Equal),
                     SortKey::Mem => rows[b].mem.partial_cmp(&rows[a].mem).unwrap_or(std::cmp::Ordering::Equal),
+                    SortKey::Column(_) => {
+                        let cell = |r: usize| col.and_then(|c| rows[r].cells.get(c)).map_or("", String::as_str);
+                        return compare_cells(cell(a), cell(b), desc);
+                    }
                 };
                 if desc { o.reverse() } else { o }
             });
@@ -1573,10 +1593,148 @@ fn add_metric_columns(m: &Metrics, kind: &str, data: &mut TableData) {
 }
 
 fn toggle_sort(t: &mut TableView, key: SortKey) {
-    t.sort = match t.sort {
+    t.sort = match t.sort.take() {
         Some((k, desc)) if k == key => Some((key, !desc)),
         _ => Some((key, false)),
     };
+}
+
+/// `>` / `<`: sort by the next or previous column on screen, ascending,
+/// starting from the one sorted by now (or the first or last column).
+pub(crate) fn step_sort(t: &mut TableView, forward: bool) {
+    let names: Vec<String> = t.visible_columns().into_iter().map(|i| t.data.columns[i].name.clone()).collect();
+    if names.is_empty() {
+        return;
+    }
+    let now = t.sort.as_ref().and_then(|(k, _)| names.iter().position(|n| n == k.column()));
+    let next = match (now, forward) {
+        (Some(i), true) => (i + 1) % names.len(),
+        (Some(i), false) => (i + names.len() - 1) % names.len(),
+        (None, true) => 0,
+        (None, false) => names.len() - 1,
+    };
+    t.sort = Some((SortKey::Column(names[next].clone()), false));
+}
+
+/// `S`: reverse the current order (with none, sort by the first column, descending).
+pub(crate) fn reverse_sort(t: &mut TableView) {
+    t.sort = match t.sort.take() {
+        Some((k, desc)) => Some((k, !desc)),
+        None => t.visible_columns().first().map(|&i| (SortKey::Column(t.data.columns[i].name.clone()), true)),
+    };
+}
+
+/// Order two table cells: ages (`3d4h`), then quantities (`250m`, `64Mi`),
+/// then text with its numbers read as numbers (`pod-2` < `pod-10`, `1/2` <
+/// `2/2`, `3 (5m ago)` < `12`), any case. Empty cells (``, `<none>`, `n/a`)
+/// go last whichever way it sorts. The web UI sorts its columns the same way.
+pub fn compare_cells(a: &str, b: &str, desc: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let blank = |s: &str| matches!(s.trim(), "" | "<none>" | "n/a" | "<unknown>");
+    match (blank(a), blank(b)) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        _ => {}
+    }
+    let o = match ((age_secs(a), age_secs(b)), (quantity(a), quantity(b))) {
+        ((Some(x), Some(y)), _) => x.cmp(&y),
+        (_, (Some(x), Some(y))) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+        _ => natural_cmp(a, b),
+    };
+    if desc { o.reverse() } else { o }
+}
+
+/// `3d4h`, `15m`, `20s`, `2y30d` as seconds.
+fn age_secs(s: &str) -> Option<u64> {
+    let (mut total, mut num, mut any) = (0u64, None::<u64>, false);
+    let mut last_unit = 0; // units must come in order: y d h m s
+    for c in s.trim().chars() {
+        if let Some(d) = c.to_digit(10) {
+            num = Some(num.unwrap_or(0).checked_mul(10)?.checked_add(d as u64)?);
+            continue;
+        }
+        let (rank, secs) = match c {
+            'y' => (1, 365 * 86400),
+            'd' => (2, 86400),
+            'h' => (3, 3600),
+            'm' => (4, 60),
+            's' => (5, 1),
+            _ => return None,
+        };
+        if rank <= last_unit {
+            return None;
+        }
+        last_unit = rank;
+        total = total.checked_add(num.take()?.checked_mul(secs)?)?;
+        any = true;
+    }
+    (any && num.is_none()).then_some(total)
+}
+
+/// A Kubernetes quantity (`250m`, `1.5`, `64Mi`, `1G`) as one number.
+fn quantity(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    if num.is_empty() || num == "." {
+        return None;
+    }
+    let x: f64 = num.parse().ok()?;
+    let mult = match unit {
+        "" => 1.0,
+        "m" => 1e-3,
+        "k" => 1e3,
+        "M" => 1e6,
+        "G" => 1e9,
+        "T" => 1e12,
+        "P" => 1e15,
+        "E" => 1e18,
+        "Ki" => 1024f64,
+        "Mi" => 1024f64.powi(2),
+        "Gi" => 1024f64.powi(3),
+        "Ti" => 1024f64.powi(4),
+        "Pi" => 1024f64.powi(5),
+        "Ei" => 1024f64.powi(6),
+        _ => return None,
+    };
+    Some(x * mult)
+}
+
+/// Compare text with runs of digits read as numbers, any case.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(p), Some(q)) if p.is_ascii_digit() && q.is_ascii_digit() => {
+                let run = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut s = String::new();
+                    while let Some(c) = it.next_if(char::is_ascii_digit) {
+                        s.push(c);
+                    }
+                    s
+                };
+                let (m, n) = (run(&mut x), run(&mut y));
+                let (m, n) = (m.trim_start_matches('0'), n.trim_start_matches('0'));
+                let o = m.len().cmp(&n.len()).then_with(|| m.cmp(n));
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            (Some(p), Some(q)) => {
+                let o = p.to_lowercase().cmp(q.to_lowercase());
+                if o != Ordering::Equal {
+                    return o;
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
 }
 
 /// Rows of the history view, newest first.
@@ -1630,6 +1788,61 @@ mod tests {
             rows: vec![Row { cells: vec!["a".into(), "x, \"y\"".into()], ..Default::default() }],
         };
         assert_eq!(table_csv(&t), "NAME,MSG\na,\"x, \"\"y\"\"\"\n");
+    }
+
+    #[test]
+    fn cells_sort_by_value() {
+        use std::cmp::Ordering::*;
+        let asc = |a: &str, b: &str| compare_cells(a, b, false);
+        assert_eq!(asc("3d4h", "15m"), Greater, "ages");
+        assert_eq!(asc("2y30d", "400d"), Greater);
+        assert_eq!(asc("250m", "1"), Less, "quantities");
+        assert_eq!(asc("1Gi", "900Mi"), Greater);
+        assert_eq!(asc("pod-2", "pod-10"), Less, "numbers inside text");
+        assert_eq!(asc("1/2", "2/2"), Less);
+        assert_eq!(asc("3 (5m ago)", "12"), Less);
+        assert_eq!(asc("Running", "pending"), Greater, "any case");
+        assert_eq!(asc("10.244.0.9", "10.244.0.10"), Less, "IPs");
+        for desc in [false, true] {
+            assert_eq!(compare_cells("<none>", "a", desc), Greater, "empty cells last");
+            assert_eq!(compare_cells("", "n/a", desc), Equal);
+        }
+        assert_eq!(compare_cells("pod-2", "pod-10", true), Greater);
+        assert_eq!(age_secs("5m3h"), None, "units out of order are not an age");
+        assert_eq!(age_secs("12"), None);
+        assert_eq!(quantity("64Mx"), None);
+    }
+
+    #[test]
+    fn sort_steps_through_columns() {
+        let mut t = TableView::new(1, Source::Contexts);
+        t.data = TableData {
+            columns: ["NAME", "STATUS", "RESTARTS"].map(|n| Column { name: n.into(), priority: 0 }).to_vec(),
+            rows: [("b", "Running", "12"), ("a", "Pending", ""), ("c", "Error", "3 (5m ago)")]
+                .map(|(n, s, r)| Row {
+                    name: n.into(),
+                    cells: vec![n.into(), s.into(), r.into()],
+                    ..Default::default()
+                })
+                .to_vec(),
+        };
+        let names = |t: &TableView| t.visible().iter().map(|&i| t.data.rows[i].name.clone()).collect::<String>();
+        step_sort(&mut t, true);
+        assert_eq!(t.sort, Some((SortKey::Column("NAME".into()), false)));
+        assert_eq!(names(&t), "abc");
+        step_sort(&mut t, true);
+        assert_eq!(names(&t), "cab", "STATUS: Error, Pending, Running");
+        step_sort(&mut t, true);
+        assert_eq!(names(&t), "cba", "RESTARTS by number, empty last");
+        reverse_sort(&mut t);
+        assert_eq!(names(&t), "bca", "reversed, empty still last");
+        step_sort(&mut t, true);
+        assert_eq!(t.sort, Some((SortKey::Column("NAME".into()), false)), "wraps around");
+        step_sort(&mut t, false);
+        assert_eq!(t.sort.as_ref().map(|(k, _)| k.column()), Some("RESTARTS"));
+        toggle_sort(&mut t, SortKey::Name);
+        step_sort(&mut t, true);
+        assert_eq!(t.sort.as_ref().map(|(k, _)| k.column()), Some("STATUS"), "N counts as the NAME column");
     }
 
     #[test]

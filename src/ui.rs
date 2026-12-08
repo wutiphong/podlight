@@ -324,7 +324,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                     h.extend([("m", "metrics"), ("C", "sort cpu"), ("M", "sort mem")]);
                 }
                 h.extend([("ctrl-d", "delete"), ("0", "all ns"), ("w", "wide")]);
-                h.extend([("N", "sort name"), ("A", "sort age"), ("esc", "back")]);
+                h.extend([("N", "sort name"), ("A", "sort age"), ("</>", "sort column"), ("esc", "back")]);
             }
             Source::Containers { .. } => {
                 h.extend([("enter/l", "logs"), ("p", "logs-prev"), ("a", "all-containers"), ("s", "shell")]);
@@ -476,15 +476,9 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
     if !t.marked.is_empty() {
         title.push(Span::styled(format!("({} marked) ", t.marked.len()), Style::new().fg(mark()).bold()));
     }
-    if let Some((k, desc)) = t.sort {
-        use crate::app::SortKey;
-        let k = match k {
-            SortKey::Name => "name",
-            SortKey::Age => "age",
-            SortKey::Cpu => "cpu",
-            SortKey::Mem => "mem",
-        };
-        title.push(Span::styled(format!("↕{k}{} ", if desc { "↓" } else { "↑" }), Style::new().fg(pal().muted)));
+    if let Some((k, desc)) = &t.sort {
+        let k = k.column().to_lowercase();
+        title.push(Span::styled(format!("↕{k}{} ", if *desc { "↓" } else { "↑" }), Style::new().fg(pal().muted)));
     }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -502,7 +496,15 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
         return f.render_widget(Paragraph::new(" Loading...").fg(pal().dim).block(block), area);
     }
 
-    let mut widths: Vec<usize> = cols.iter().map(|&i| t.data.columns[i].name.len()).collect();
+    // The sorted column's header carries an arrow.
+    let sorted = t.sort.as_ref().map(|(k, desc)| (k.column(), *desc));
+    let mut widths: Vec<usize> = cols
+        .iter()
+        .map(|&i| {
+            let name = &t.data.columns[i].name;
+            name.chars().count() + usize::from(sorted.is_some_and(|(c, _)| c == name))
+        })
+        .collect();
     for &r in &vis {
         for (w, &c) in widths.iter_mut().zip(&cols) {
             let len = t.data.rows[r].cells.get(c).map_or(0, |s| s.chars().count());
@@ -512,8 +514,14 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
     // Inside the borders, with two spaces between columns.
     let room = (area.width as usize).saturating_sub(2).saturating_sub(2 * widths.len().saturating_sub(1));
     fit_widths(&mut widths, room);
-    let header = Row::new(cols.iter().map(|&i| Cell::from(t.data.columns[i].name.clone())))
-        .style(Style::new().fg(pal().bright).bold());
+    let header = Row::new(cols.iter().map(|&i| {
+        let name = &t.data.columns[i].name;
+        match sorted {
+            Some((c, desc)) if c == name => Cell::from(format!("{name}{}", if desc { "↓" } else { "↑" })),
+            _ => Cell::from(name.clone()),
+        }
+    }))
+    .style(Style::new().fg(pal().bright).bold());
     let rows = vis.iter().map(|&r| {
         let row = &t.data.rows[r];
         let marked = t.marked.contains(&(row.namespace.clone(), row.name.clone()));
@@ -839,6 +847,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("0", "all namespaces"),
                 ("N / A / w", "sort by name / age, toggle wide columns"),
                 ("C / M", "sort by CPU / memory (pods, nodes)"),
+                ("< / > / S", "sort by the previous / next column, reverse the order"),
                 ("m", "CPU/MEM charts for the pod or node"),
                 ("i", "show or hide the details pane (wide terminals)"),
                 ("ctrl-s", "save the table as CSV"),

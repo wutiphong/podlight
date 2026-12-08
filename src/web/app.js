@@ -543,7 +543,7 @@ function visibleRows(t) {
   if (state.sort) {
     const { col, dir } = state.sort;
     // Cells with no figure (n/a, <none>, empty) go last in either direction.
-    const blank = (v) => v === '' || v === 'n/a' || v === '<none>';
+    const blank = (v) => v === '' || v === 'n/a' || v === '<none>' || v === '<unknown>';
     rows = [...rows].sort((a, b) => {
       const x = a.cells[col] ?? '';
       const y = b.cells[col] ?? '';

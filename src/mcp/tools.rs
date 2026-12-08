@@ -107,6 +107,7 @@ fn all() -> Vec<Tool> {
                 "resource": str_p(RES), "namespace": str_p(NS_ANY),
                 "label_selector": str_p("e.g. app=web,tier!=db"), "field_selector": str_p("e.g. status.phase=Running"),
                 "limit": int_p("Rows to show (default 500)"),
+                "sort": str_p("Sort by this column, e.g. RESTARTS, AGE, CPU (`-` in front: descending; empty cells go last)"),
             }),
             &["resource"],
             false,
@@ -752,6 +753,18 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 if let Ok(snap) = metrics::fetch(k, &scope).await {
                     metrics::add_columns(&snap, &res.kind, &mut t);
                 }
+            }
+            if let Some(by) = a.opt("sort") {
+                let (desc, by) = match by.strip_prefix('-') {
+                    Some(b) => (true, b.trim()),
+                    None => (false, by.as_str()),
+                };
+                let Some(c) = t.columns.iter().position(|c| c.name.eq_ignore_ascii_case(by)) else {
+                    let names: Vec<_> = t.columns.iter().map(|c| c.name.as_str()).collect();
+                    return Err(format!("no column {by:?}; columns: {}", names.join(", ")));
+                };
+                let cell = |r: &crate::k8s::Row| r.cells.get(c).cloned().unwrap_or_default();
+                t.rows.sort_by(|x, y| crate::app::compare_cells(&cell(x), &cell(y), desc));
             }
             history::add(&k.context, history::Kind::Read, "mcp list", &res.plural, "", "ok");
             Ok(table_text(&t, a.int("limit").map(|l| l.max(1) as usize).unwrap_or(DEFAULT_ROWS)))

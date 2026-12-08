@@ -187,6 +187,9 @@ impl App {
                         a.push(k('w', "w", "Toggle wide columns"));
                         a.push(k('N', "N", "Sort by name"));
                         a.push(k('A', "A", "Sort by age"));
+                        a.push(k('>', ">", "Sort by the next column"));
+                        a.push(k('<', "<", "Sort by the previous column"));
+                        a.push(k('S', "S", "Reverse the sort order"));
                         if matches!(kind, "Pod" | "Node") {
                             a.push(k('C', "C", "Sort by CPU"));
                             a.push(k('M', "M", "Sort by memory"));

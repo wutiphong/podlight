@@ -447,6 +447,8 @@ impl App {
             KeyCode::Char('A') => toggle_sort(t, SortKey::Age),
             KeyCode::Char('C') => toggle_sort(t, SortKey::Cpu),
             KeyCode::Char('M') => toggle_sort(t, SortKey::Mem),
+            KeyCode::Char(c @ ('<' | '>')) => step_sort(t, c == '>'),
+            KeyCode::Char('S') => reverse_sort(t),
             KeyCode::Char('i') if matches!(t.source, Source::Mcp) => self.mcp_info(),
             KeyCode::Char('c') if matches!(t.source, Source::Mcp) => match &self.mcp {
                 Some(m) => {
