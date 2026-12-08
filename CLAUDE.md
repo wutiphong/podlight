@@ -51,6 +51,8 @@ cargo test --locked
 
 ## Conventions when adding a feature
 
+- A new feature starts with a spec in `docs/specs/` (see its README; copy `TEMPLATE.md`). Write it first and ask the user to approve it; start the code only once it is approved. Keep the spec in step with the code on the same branch, and give it to `/code-review` with the diff. Bug fixes, refactors, docs and releases need no spec, and finished features get one only when their behavior changes substantially.
+
 - A new view or action also needs:
   - its `explain` entry (the API request plus the equivalent kubectl/helm command)
   - an entry in the `ctrl-p` palette (`palette_items`)
