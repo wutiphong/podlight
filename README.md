@@ -1,12 +1,118 @@
-# podlight
+<h1 align="center">podlight</h1>
 
-A terminal UI for Kubernetes, written in Rust (ratatui + kube-rs).
+<p align="center">
+  <b>A fast terminal UI for Kubernetes, with a cluster doctor, cost estimates, a web UI and an MCP server for AI agents.</b><br>
+  One Rust binary. Reads your kubeconfig. Works with any cluster and every CRD.
+</p>
+
+<p align="center">
+  <a href="https://github.com/wutiphong/podlight/releases"><img alt="release" src="https://img.shields.io/github/v/release/wutiphong/podlight?include_prereleases&label=release"></a>
+  <a href="https://github.com/wutiphong/podlight/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/wutiphong/podlight/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="license" src="https://img.shields.io/github/license/wutiphong/podlight"></a>
+  <img alt="macOS | Linux" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-informational">
+</p>
+
+<p align="center">
+  <img src="docs/images/overview.png" alt="podlight opens on an overview of the cluster: health grade, nodes, pods, CPU and memory, monthly cost and every problem to look at" width="900">
+</p>
+
+## Quick start
+
+```sh
+brew install wutiphong/tap/podlight
+podlight                 # the terminal UI, current context and namespace
+podlight -A -c pods      # every pod in every namespace
+podlight doctor -A       # health report for CI (exit 1 on errors)
+podlight web             # the same cluster in your browser
+```
+
+Inside the TUI, `ctrl-p` lists everything you can do with the row under the cursor, `:` jumps to any resource (`:po`, `:deploy`, `:svc`...), `/` filters rows, `?` shows every key, and `esc` goes back.
+
+## Highlights
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**See what is broken, first**<br>
+The overview grades the cluster and lists every error and warning. `:doctor` checks pods, workloads, services, ingresses, volumes and nodes, and scores each kind.
+
+<img src="docs/images/doctor.png" alt="the doctor view: a grade per kind and a list of findings">
+
+</td>
+<td width="50%" valign="top">
+
+**Every detail beside the list**<br>
+The details pane shows owner, node, images, container states, conditions and recent events for the selected row, with CPU and memory sparklines.
+
+<img src="docs/images/pods.png" alt="a pods list with the details pane of a pod stuck in ImagePullBackOff">
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**Xray a workload**<br>
+`X` draws a deployment down to its ReplicaSets, pods and containers, with the Services, ConfigMaps, Secrets and PVCs around it.
+
+<img src="docs/images/xray.png" alt="an xray tree of a deployment">
+
+</td>
+<td width="50%" valign="top">
+
+**Learn the kubectl behind it**<br>
+`ctrl-k` shows the API request behind the view, and the kubectl commands that print the same thing for the list and the selected row.
+
+<img src="docs/images/explain.png" alt="ctrl-k shows the kubectl commands for the deployments view">
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**A web UI too**<br>
+`podlight web` serves the same views, logs, shells and actions in the browser, on 127.0.0.1 behind a token.
+
+<img src="docs/images/web.png" alt="the web UI overview page">
+
+</td>
+<td width="50%" valign="top">
+
+**41 themes, previewed live**<br>
+`:theme` previews each theme on a sample screen as you move through the list, and keeps the one you pick.
+
+<img src="docs/images/themes.png" alt="the theme picker with a live preview">
+
+</td>
+</tr>
+</table>
+
+Also in the box:
+
+| Feature | What it does |
+| --- | --- |
+| **Any resource** | Lists anything the API server serves, CRDs included, with `kubectl get`'s own columns. Short names work. |
+| **Logs, shell, port-forward** | Follow logs across pods, shell, attach and debug into containers, copy files, port-forward and benchmark HTTP through it. |
+| **Actions** | Scale, restart, roll back, set image or resources, cordon and drain, trigger CronJobs, Helm rollback and uninstall, all with a confirm. |
+| **Cost** | `podlight cost` and `:cost` estimate the monthly bill and the idle (requested but unused) part, by pod or namespace. |
+| **RBAC** | What a ServiceAccount may do, and `:who-can delete pods`. |
+| **MCP server** | `podlight mcp` gives AI agents the same features as MCP tools, read-only if you want. |
+| **Safe browsing** | `--readonly` refuses every change to the cluster, in the TUI, the web UI and MCP. |
+| **Your way** | Aliases, hotkeys, plugins, custom columns and skins in one YAML file. |
+
+<p align="center">
+  <img src="docs/images/theme-catppuccin-mocha.png" alt="catppuccin-mocha theme" width="49%">
+  <img src="docs/images/theme-github-light.png" alt="github-light theme" width="49%">
+  <img src="docs/images/theme-gruvbox-dark.png" alt="gruvbox-dark theme" width="49%">
+  <img src="docs/images/theme-green-screen.png" alt="green-screen theme" width="49%">
+</p>
 
 ## Install
 
-```
+```sh
 brew install wutiphong/tap/podlight
 ```
+
 
 podlight is in alpha: things work and are checked against real clusters, but keys, the config file and the MCP tools may still change between releases. Report security problems privately, as [SECURITY.md](SECURITY.md) describes.
 
@@ -27,6 +133,9 @@ cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c RESOURCE] [--rea
 It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most actions talk to the API server directly. `kubectl` on `PATH` is needed only for edit, shell, attach, debug, copy, and apply/diff of local manifests.
 
 ## Features
+
+<details>
+<summary>Every feature, in detail</summary>
 
 **Overview (home screen)**
 - podlight opens on an overview of the whole cluster:
@@ -223,7 +332,12 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - **Doctor** scans for problems and risky configuration and grades the cluster from A to F: `:doctor [ns|all]`, or `podlight doctor`. See [Doctor](#doctor).
 - **Cost** estimates what each workload or namespace costs per month and how much of it is requested but idle: `:cost [ns|all]`, or `podlight cost`. See [Cost](#cost).
 
+</details>
+
 ## Keys
+
+<details>
+<summary>Every key and command</summary>
 
 **General**
 
@@ -313,6 +427,8 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `t` | show or hide timestamps (logs) |
 | `0` `1`–`5` | last 500 lines; last 1m, 5m, 15m, 30m, 1h (logs) |
 | `ctrl-s` | save to a file |
+
+</details>
 
 ## Doctor
 
@@ -432,6 +548,9 @@ Every theme but `terminal` and `mono` paints its own background in 24-bit color,
 
 ## Releasing
 
+<details>
+<summary>How a release is gated, built and published</summary>
+
 When to release: every release asks each Homebrew user to upgrade, so features are batched. A release goes out about weekly, or once two or three worthwhile features have collected on `main`. Three cases go out at once:
 - a security fix, such as a dependency advisory;
 - a bug that makes podlight unusable or could damage a cluster;
@@ -455,11 +574,16 @@ Security checks also run on their own:
 - `.github/workflows/codeql.yml` runs CodeQL (`security-extended` queries) on the Rust code and the workflows on every push to `main`, pull request and weekly; findings are code scanning alerts.
 - Release builds use no cache shared with CI. Actions are pinned to commit SHAs; Dependabot proposes updates monthly in one pull request (and zizmor's, with new hashes), and security updates (Actions and crates) as soon as an advisory appears. Secret scanning with push protection is on for the repository. Rulesets let only an admin create, move or delete `v*` tags, and refuse force pushes to and deletion of `main`.
 
+</details>
+
 ## Roadmap
 
 What is done, what is planned and known limitations: [ROADMAP.md](ROADMAP.md).
 
 ## Layout
+
+<details>
+<summary>Where the code lives</summary>
 
 - `src/k8s.rs`: connection, discovery, Table listing, YAML, delete, describe, log streaming
 - `src/app.rs`: state, view stack, background tasks; `src/app/` splits its methods (keys, commands, actions, loading, messages, explain, web/MCP)
@@ -475,6 +599,8 @@ What is done, what is planned and known limitations: [ROADMAP.md](ROADMAP.md).
 - `src/doctor.rs`: health checks, scoring, and the text report
 - `src/main.rs`: arguments, event loop, and suspending the terminal for shell and edit
 - `src/web.rs`: the web UI server (127.0.0.1, token, JSON API, log streaming); `src/web/`: the page it embeds
+
+</details>
 
 ## License
 
