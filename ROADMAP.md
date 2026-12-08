@@ -100,6 +100,17 @@ Items come from comparing podlight with other Kubernetes tools, most worthwhile 
 
 Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15–21 (see the table above). New ideas go in a table here.
 
+### Next features (2026-12-09)
+
+| # | Feature | Priority | Status |
+|---|---|---|---|
+| 39 | Filter log and text views to the matching lines: regex by default, `!` inverse, like the table filter (today `/` only jumps to a plain-text match) | P1 | doing |
+| 40 | Sort by any column (status, restarts, namespace, node, IP...), not only name, age, CPU and memory | P1 | todo |
+| 41 | Kill: delete a pod at once (grace period 0), for pods stuck in Terminating | P1 | todo |
+| 42 | Workloads view: deployments, statefulsets, daemonsets, jobs and cronjobs in one table | P2 | todo |
+| 43 | Favorite namespaces switched with `1`–`9` | P2 | todo |
+| 44 | Helm install and upgrade: install a chart from a repository, edit values and upgrade a release, manage repositories | P2 | todo |
+
 
 ### Web UI: the rest of the terminal UI
 
