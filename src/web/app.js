@@ -511,15 +511,42 @@ function visibleColumns(t) {
   return t.columns.map((c, i) => [c, i]).filter(([c]) => wide || c.priority === 0);
 }
 
+// The last `-r` pattern compiled: the table is filtered on every keystroke.
+let filterRe = { src: null, re: null, err: '' };
+
+// What the filter box means, as in the terminal UI: `text` and `!text`
+// (any case), `-r regex` and `!-r regex` (any case). A pattern that does not
+// compile hides nothing; the box shows why.
+function rowFilter(text) {
+  const raw = text.trimStart();
+  const m = raw.match(/^(!?)-r (.*)$/s);
+  if (m) {
+    const src = m[2].trim();
+    if (!src) return null;
+    if (filterRe.src !== src) {
+      try { filterRe = { src, re: new RegExp(src, 'i'), err: '' }; } catch (e) { filterRe = { src, re: null, err: e.message }; }
+    }
+    if (!filterRe.re) return { bad: filterRe.err };
+    const re = filterRe.re;
+    return { neg: m[1] === '!', hit: (s) => re.test(s) };
+  }
+  const f = raw.trim().toLowerCase();
+  const neg = f.startsWith('!');
+  const needle = neg ? f.slice(1) : f;
+  if (!needle) return null;
+  return { neg, hit: (s) => s.toLowerCase().includes(needle) };
+}
+
 function visibleRows(t) {
-  const f = $('filter').value.trim().toLowerCase();
+  const filter = rowFilter($('filter').value);
+  const bad = filter && filter.bad;
+  $('filter').classList.toggle('bad', !!bad);
+  $('filter').title = bad ? `regex: ${bad}` : 'text, !text, -r regex, !-r regex';
   let rows = t.rows;
-  if (f) {
-    const neg = f.startsWith('!');
-    const needle = neg ? f.slice(1) : f;
+  if (filter && !bad) {
     rows = rows.filter((r) => {
-      const hit = r.cells.some((c) => c.toLowerCase().includes(needle)) || r.name.toLowerCase().includes(needle);
-      return neg ? !hit : hit;
+      const hit = r.cells.some(filter.hit) || filter.hit(r.name);
+      return filter.neg ? !hit : hit;
     });
   }
   if (state.sort) {
@@ -2452,7 +2479,7 @@ async function explain() {
 
 function help() {
   const keys = [
-    ['/', 'filter rows (start with ! to exclude)'],
+    ['/', 'filter rows: text, !text to exclude, -r regex, !-r regex (any case)'],
     ['j / k, ↓ / ↑', 'move the selection'],
     ['enter', 'open the selected row'],
     ['esc', 'close the panel or dialog, clear the filter'],
