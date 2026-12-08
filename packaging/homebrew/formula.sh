@@ -11,6 +11,9 @@ set -euo pipefail
 version=${1:?usage: formula.sh VERSION DIR}
 dir=${2:?usage: formula.sh VERSION DIR}
 repo=${PODLIGHT_REPO:-wutiphong/podlight}
+# Where the archives are; the release workflow points this at a local folder
+# (file://...) to install the formula before anything is published.
+base=${PODLIGHT_BASE_URL:-https://github.com/$repo/releases/download/v$version}
 
 targets=(aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu)
 
@@ -28,7 +31,7 @@ sha() {
 }
 
 url() {
-  echo "https://github.com/$repo/releases/download/v$version/podlight-v$version-$1.tar.gz"
+  echo "$base/podlight-v$version-$1.tar.gz"
 }
 
 cat <<EOF

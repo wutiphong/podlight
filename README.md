@@ -558,6 +558,8 @@ When to release: every release asks each Homebrew user to upgrade, so features a
 
 A failing weekly Security run is the usual signal for the first case: fix it, then release.
 
+A dry run: start the Release workflow by hand on a branch (Actions → Release → Run workflow, or `gh workflow run release.yml --ref BRANCH`). It runs the gates, builds and brew-checks the archives, and publishes nothing.
+
 How a release runs:
 
 1. Set `version` in `Cargo.toml`, commit it to `main`, push, and push a matching tag: `git tag v0.1.0 && git push origin v0.1.0`. A version with a suffix, such as `0.1.0-alpha.1`, is published as a pre-release; the tap still gets its formula, so `brew install` follows the newest tag either way.
@@ -565,9 +567,9 @@ How a release runs:
    - the tag is a commit on `main` and matches `Cargo.toml`, and the source passes `cargo fmt --check`, clippy with `-D warnings` and the tests, built without CI's cache;
    - `security.yml`: `cargo audit`, `cargo deny` and zizmor (below);
    - `codeql.yml` analyzes the tagged commit, and no code scanning alert may be open for it (a false positive has to be dismissed with a reason in the Security tab first).
-3. It builds macOS and Linux binaries (arm64 and x86_64) and checks each is for the right CPU and, where the runner can run it, reports the tagged version. Each archive gets a build attestation.
+3. It builds macOS and Linux binaries (arm64 and x86_64; both macOS ones in one job, since macOS runners are the scarce ones) and checks each is for the right CPU and, where the runner can run it, reports the tagged version. On macOS and on x86_64 Linux the same job then installs the release formula pointed at its own archives (`file://`), runs `brew test` and `brew audit --strict`, so a formula brew users could not install stops the release before anything is published. Each archive gets a build attestation.
 4. Before publishing, it checks every archive against its checksum and attestation and that it holds exactly `podlight`, `LICENSE`, `README.md` and `THIRD_PARTY_THEMES.md`, and that `podlight.rb` (the formula from `packaging/homebrew/formula.sh`) points only at this release's archives with those checksums. Then it publishes the GitHub Release with the archives and the formula.
-5. On macOS and Linux it installs the new formula from the published release with `brew install`, runs `brew test` and `brew audit --strict`. Only then does the `tap` job commit the formula to `wutiphong/homebrew-tap`. It runs in the `release` environment, which only `v*` tags may use and which waits for the maintainer's approval (Actions → the run → Review deployments); its `TAP_GITHUB_TOKEN` secret, a fine-grained token that can write only to the tap, exists only there, so no other job can read it. Without the secret, copy `podlight.rb` from the release into the tap's `Formula/` folder.
+5. The `tap` job then commits the formula to `wutiphong/homebrew-tap`. It runs in the `release` environment, which only `v*` tags may use and which waits for the maintainer's approval (Actions → the run → Review deployments); its `TAP_GITHUB_TOKEN` secret, a fine-grained token that can write only to the tap, exists only there, so no other job can read it. Without the secret, copy `podlight.rb` from the release into the tap's `Formula/` folder.
 
 Security checks also run on their own:
 - `.github/workflows/security.yml` runs `cargo audit` (RustSec advisories for every crate in `Cargo.lock`), `cargo deny` (`deny.toml`: the same advisories plus yanked crates, licenses outside an allowed list, and any crate not from crates.io) and `zizmor` (workflow mistakes: injection, leaked credentials, cache poisoning, unpinned actions). zizmor is installed only from the wheels whose hashes `.github/tools/requirements.txt` lists, and runs offline with no token. It runs weekly, on changes to the dependencies or workflows, and before every release.
