@@ -4,6 +4,8 @@ This file tracks what podlight already has and what is planned next. Update it i
 
 Status: `todo` · `doing` · `done`
 
+A planned feature gets a spec in [docs/specs](docs/specs/README.md) before its code, and its row links to it.
+
 ## Done
 
 All features below are tested on a kind cluster and pushed to `main`.
