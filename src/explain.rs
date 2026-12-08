@@ -179,7 +179,7 @@ pub fn logs(c: &Cmds, spec: &LogSpec) -> Vec<Item> {
         out.push(note("(--all-pods needs kubectl 1.31+; older: kubectl logs -l <the workload's selector> --prefix)"));
     }
     out.push(note(
-        "A `/` filter runs in podlight, not on the server: like piping to grep -iE PATTERN (grep -viE for !).",
+        "A line filter runs in podlight, not on the server: like piping to grep -iP PATTERN (grep -viP for !).",
     ));
     out
 }

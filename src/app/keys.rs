@@ -148,6 +148,11 @@ impl App {
 
     pub(super) fn on_filter_key(&mut self, key: KeyEvent) {
         let Some(view) = self.views.last_mut() else { return };
+        // A log filter changes which lines `scroll` counts: keep the top line.
+        let anchor = match view {
+            View::Text(t) if t.kind == TextKind::Logs => t.anchor(),
+            _ => None,
+        };
         let buf = match view {
             View::Table(t) => &mut t.filter,
             View::Text(t) => &mut t.search,
@@ -168,6 +173,7 @@ impl App {
         }
         match view {
             View::Table(t) => t.state.select(Some(0)),
+            View::Text(t) if t.kind == TextKind::Logs => t.restore(anchor),
             // Logs filter as you type; other text views jump to a match on enter.
             View::Text(t) if !keep && !t.search.is_empty() && t.kind != TextKind::Logs => {
                 // Jump to the first match at or after the current position.
@@ -337,7 +343,9 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 if !t.search.is_empty() && key.code == KeyCode::Esc {
+                    let anchor = t.anchor();
                     t.search.clear();
+                    t.restore(anchor);
                 } else {
                     self.pop();
                 }
@@ -381,6 +389,9 @@ impl App {
             }
             KeyCode::Char('w') => t.wrap = !t.wrap,
             KeyCode::Char('/') => self.mode = Mode::Filter,
+            KeyCode::Char('n' | 'N') if t.kind == TextKind::Logs => {
+                self.flash(Level::Info, "In logs / keeps only the matching lines: scroll with j/k");
+            }
             KeyCode::Char(c @ ('n' | 'N')) => {
                 let found = t.find(c == 'n');
                 if !found {

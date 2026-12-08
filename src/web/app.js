@@ -2091,11 +2091,14 @@ async function logsPane(body, d) {
     const sp = line.indexOf(' ');
     return sp > 0 && /^\d{4}-\d\d-\d\dT/.test(line) ? line.slice(sp + 1) : line;
   }
+  // What Copy takes: the lines shown, as in the terminal UI.
+  let copyText = '';
   function render() {
     // The same rules as the table filter: a regex, any case, `!` for lines without a match.
     const filter = rowFilter(opts.grep);
     const all = logs.lines.map(shown);
     const lines = filter ? all.filter((l) => filter.hit(l) !== filter.neg) : all;
+    copyText = lines.join('\n');
     pre.textContent = lines.join('\n');
     pre.classList.toggle('wrap', opts.wrap);
     if (opts.follow) pre.scrollTop = pre.scrollHeight;
@@ -2108,7 +2111,7 @@ async function logsPane(body, d) {
       check('all', 'all containers', true), check('previous', 'previous', true),
       check('ts', 'timestamps'), check('wrap', 'wrap'), check('follow', 'follow'),
       el('span', { class: 'spacer' }), status,
-      el('button', { class: 'ghost small', text: 'Copy', onclick: () => copy(logs.lines.map(shown).join('\n')) })),
+      el('button', { class: 'ghost small', text: 'Copy', onclick: () => copy(copyText) })),
     pre,
   );
 

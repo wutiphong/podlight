@@ -490,13 +490,33 @@ impl TextView {
         }
     }
 
-    /// The `/` text as a line matcher, if there is one.
+    /// The `/` text as a line matcher, if there is one. Logs read it as a
+    /// filter (`!` inverts it, spaces around it are dropped, as in the web UI
+    /// and MCP); YAML and describe search for it exactly as typed.
     pub fn line_filter(&self) -> Option<LineFilter> {
-        LineFilter::parse(&self.search)
+        if self.kind == TextKind::Logs { LineFilter::parse(&self.search) } else { LineFilter::search(&self.search) }
     }
 
     pub fn max_scroll(&self) -> usize {
-        self.shown().len().saturating_sub(self.height)
+        self.max_scroll_of(self.shown().len())
+    }
+
+    /// The last scroll position for `n` lines on screen.
+    pub fn max_scroll_of(&self, n: usize) -> usize {
+        n.saturating_sub(self.height)
+    }
+
+    /// The line at the top of the screen, as an index into all lines, so the
+    /// place survives a change of filter (`scroll` counts the lines shown).
+    pub fn anchor(&self) -> Option<usize> {
+        self.shown().get(self.scroll).copied()
+    }
+
+    /// Scroll back to `anchor` (or the first line after it) once the filter changed.
+    pub fn restore(&mut self, anchor: Option<usize>) {
+        if let Some(a) = anchor {
+            self.scroll = self.shown().partition_point(|&i| i < a);
+        }
     }
 
     fn scroll_by(&mut self, delta: isize) {
@@ -951,13 +971,19 @@ pub struct LineFilter {
 }
 
 impl LineFilter {
+    /// A filter: `!` in front keeps the lines without a match.
     pub fn parse(text: &str) -> Option<Self> {
-        let t = text.trim_start();
+        let t = text.trim();
         let (not, pattern) = match t.strip_prefix('!') {
-            Some(p) => (true, p),
+            Some(p) => (true, p.trim_start()),
             None => (false, t),
         };
         (!pattern.is_empty()).then(|| LineFilter { re: compile_filter(pattern), not })
+    }
+
+    /// A search, taken as typed (`/  name:` keeps its spaces, `!` is literal).
+    fn search(text: &str) -> Option<Self> {
+        (!text.is_empty()).then(|| LineFilter { re: compile_filter(text), not: false })
     }
 
     pub fn hit(&self, line: &str) -> bool {
@@ -1621,6 +1647,43 @@ mod tests {
         assert_eq!(t.shown(), [0]);
         t.timestamps = true;
         assert!(t.shown().is_empty());
+    }
+
+    #[test]
+    fn log_filter_keeps_the_place() {
+        let mut t = TextView::new(1, "logs".into(), TextKind::Logs);
+        t.lines = (0..100).map(|i| if i % 10 == 0 { format!("panic {i}") } else { format!("ok {i}") }).collect();
+        t.height = 3;
+        t.follow = false;
+        t.search = "panic".into();
+        t.scroll = 5; // "panic 50"
+        let a = t.anchor();
+        assert_eq!(a, Some(50));
+        t.search.clear();
+        t.restore(a);
+        assert_eq!(t.scroll, 50, "clearing the filter keeps the line on top");
+        t.scroll = 55;
+        let a = t.anchor();
+        t.search = "panic".into();
+        t.restore(a);
+        assert_eq!(t.shown()[t.scroll], 60, "filtering moves to the next match");
+        assert_eq!(t.max_scroll(), 7);
+    }
+
+    #[test]
+    fn search_is_taken_as_typed_but_a_log_filter_is_trimmed() {
+        let mut t = TextView::new(1, "yaml".into(), TextKind::Yaml);
+        t.lines = ["name: a", "  name: b", "tag: !!binary"].map(String::from).to_vec();
+        t.height = 1;
+        t.search = "  name:".into();
+        assert!(t.find(true));
+        assert_eq!(t.scroll, 1, "leading spaces count in a search");
+        t.search = "!!binary".into();
+        assert!(t.find(true));
+        assert_eq!(t.scroll, 2, "! is literal in a search");
+        assert!(t.line_filter().is_some_and(|f| !f.not));
+        let f = LineFilter::parse(" !  error ").unwrap();
+        assert!(f.not && f.hit("all good") && !f.hit("an ERROR"));
     }
 
     #[test]

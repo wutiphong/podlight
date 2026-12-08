@@ -383,7 +383,8 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ]),
         },
         Some(View::Text(t)) => {
-            h.extend([("j/k", "scroll"), ("g/G", "top/bottom"), ("n/N", "next/prev")]);
+            h.extend([("j/k", "scroll"), ("g/G", "top/bottom")]);
+            h.extend(if t.kind == TextKind::Logs { [("/", "filter lines")] } else { [("n/N", "next/prev")] });
             h.extend([("w", "wrap"), ("ctrl-s", "save"), ("esc", "back")]);
             if t.kind == TextKind::Logs {
                 h.extend([("f", "follow"), ("t", "timestamps"), ("0-5", "tail/1m/5m/15m/30m/1h")]);
@@ -634,10 +635,11 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
         .title(Line::from(title).alignment(Alignment::Center));
     let inner = block.inner(area);
     t.height = inner.height as usize;
+    let max = t.max_scroll_of(shown.len());
     if t.follow {
-        t.scroll = t.max_scroll();
+        t.scroll = max;
     }
-    t.scroll = t.scroll.min(t.max_scroll());
+    t.scroll = t.scroll.min(max);
 
     // `!x` marks nothing: the lines on screen are the ones without a match.
     let mark = filter.as_ref().filter(|f| !f.not).map(|f| &f.re);

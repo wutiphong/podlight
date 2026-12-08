@@ -78,8 +78,13 @@ impl App {
                     k8s::merge_log_lines(&mut t.lines, lines);
                     if t.lines.len() > MAX_LOG_LINES {
                         let drop = t.lines.len() - MAX_LOG_LINES;
+                        // `scroll` counts the lines shown: move it up by the dropped ones the filter showed.
+                        let gone = match t.line_filter() {
+                            Some(f) => t.lines[..drop].iter().filter(|l| f.hit(t.display(l))).count(),
+                            None => drop,
+                        };
                         t.lines.drain(..drop);
-                        t.scroll = t.scroll.saturating_sub(drop);
+                        t.scroll = t.scroll.saturating_sub(gone);
                     }
                 }
             }

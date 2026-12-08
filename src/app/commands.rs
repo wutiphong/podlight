@@ -306,7 +306,9 @@ impl App {
                 a.push((KeyCode::Char('r'), ctrl, "ctrl-r", "Rescan now".into()));
             }
             Some(View::Text(t)) => {
-                a.push((KeyCode::Char('/'), none, "/", "Search".into()));
+                let slash =
+                    if t.kind == TextKind::Logs { "Filter lines (regex, !text for the others)" } else { "Search" };
+                a.push((KeyCode::Char('/'), none, "/", slash.into()));
                 a.push(k('w', "w", "Wrap lines"));
                 if t.kind == TextKind::Logs {
                     a.push(k('f', "f", "Follow new lines"));
