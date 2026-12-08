@@ -433,6 +433,15 @@ Every theme but `terminal` and `mono` paints its own background in 24-bit color,
 
 ## Releasing
 
+When to release: every release asks each Homebrew user to upgrade, so features are batched. A release goes out about weekly, or once two or three worthwhile features have collected on `main`. Three cases go out at once:
+- a security fix, such as a dependency advisory;
+- a bug that makes podlight unusable or could damage a cluster;
+- a broken latest release, for example one `brew install` fails on.
+
+A failing weekly Security run is the usual signal for the first case: fix it, then release.
+
+How a release runs:
+
 1. Set `version` in `Cargo.toml`, commit it to `main`, push, and push a matching tag: `git tag v0.1.0 && git push origin v0.1.0`. A version with a suffix, such as `0.1.0-alpha.1`, is published as a pre-release; the tap still gets its formula, so `brew install` follows the newest tag either way.
 2. `.github/workflows/release.yml` first runs its gates on the tagged commit; if any fails, nothing is published and the tap is not touched:
    - the tag is a commit on `main` and matches `Cargo.toml`, and the source passes `cargo fmt --check`, clippy with `-D warnings` and the tests, built without CI's cache;
