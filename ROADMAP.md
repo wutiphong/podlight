@@ -96,6 +96,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Browsing | Sort by any column: `>`/`<` step through the columns on screen, `S` reverses, the header marks the sorted column; ages, quantities and numbers in text sort by value, empty cells last; MCP `list_resources` `sort` | `<` `>` `S` | `921c4b6` |
 | Actions | Kill pods: `K` deletes the marked or selected pods at once (grace period 0) after a confirmation, for pods stuck in Terminating; web UI More… → Kill, MCP `kill_pod` | `K` | `b9681cf` |
 | Browsing | Workloads view: deployments, statefulsets, daemonsets, jobs and cronjobs in one table (READY, STATUS, INFO), each row with its kind's keys; MCP `list_workloads` | `:workloads` `:wl` | `b0eebf8` |
+| Browsing | Favorite namespaces on `1`–`9`: the config's `favorites`, or the namespaces visited with this context; listed in the header and `ctrl-p` | `1`–`9` | `a679536` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -108,7 +109,6 @@ Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15�
 
 | # | Feature | Priority | Status |
 |---|---|---|---|
-| 43 | Favorite namespaces switched with `1`–`9` | P2 | todo |
 | 44 | Helm install and upgrade: install a chart from a repository, edit values and upgrade a release, manage repositories | P2 | todo |
 
 
