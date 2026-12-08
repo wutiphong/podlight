@@ -6,6 +6,14 @@ impl App {
     /// The marked rows of a list, or else the selected one.
     pub(super) fn targets(&self) -> Vec<Target> {
         let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
+        // The workloads view mixes kinds, so it acts on the selected row only.
+        if let Source::Workloads { namespace } = &t.source {
+            return t
+                .selected()
+                .map(|r| (r.namespace.clone().or_else(|| namespace.clone()), r.name.clone()))
+                .into_iter()
+                .collect();
+        }
         let Source::List(q) = &t.source else { return Vec::new() };
         let resolve = |(ns, name): (Option<String>, String)| (ns.or_else(|| q.namespace.clone()), name);
         if t.marked.is_empty() {
@@ -638,6 +646,11 @@ impl App {
                 self.bulk("Deleting", kind, targets, move |k, ns, name| {
                     let res = res.clone();
                     async move { k.delete(&res, ns.as_deref(), &name).await }
+                });
+            }
+            Action::Kill { targets } => {
+                self.bulk("Killing", "Pod".into(), targets, move |k, ns, name| async move {
+                    k.kill_pod(ns.as_deref().unwrap_or_default(), &name).await
                 });
             }
             Action::Restart { res, targets } => {

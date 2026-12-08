@@ -38,6 +38,8 @@ impl App {
             cmd("Doctor: scan all namespaces", "doctor all"),
             cmd("Cost: monthly estimate for this namespace", "cost"),
             cmd("Cost: monthly estimate by namespace", "cost all"),
+            cmd("Workloads: deployments, statefulsets, daemonsets, jobs, cronjobs", "workloads"),
+            cmd("Workloads in all namespaces", "workloads all"),
             cmd("Helm releases in this namespace", "helm"),
             cmd("Helm releases in all namespaces", "helm all"),
             cmd("Cluster CPU/MEM charts", "top"),
@@ -78,6 +80,15 @@ impl App {
         match run {
             PaletteRun::Key(code, mods) => self.on_normal_key(KeyEvent::new(code, mods)),
             PaletteRun::Command(c) => self.exec_command(&c),
+        }
+    }
+
+    /// Palette entries for the namespaces on `1`–`9`.
+    fn favorite_actions(&self, a: &mut Vec<(KeyCode, KeyModifiers, &'static str, String)>) {
+        const KEYS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+        for (c, ns) in self.favorite_keys() {
+            let label = KEYS[(c as u8 - b'1') as usize];
+            a.push((KeyCode::Char(c), KeyModifiers::NONE, label, format!("Namespace {ns}")));
         }
     }
 
@@ -154,6 +165,9 @@ impl App {
                                     a.push(k('s', "s", "Suspend or resume the schedule"));
                                 }
                                 "Secret" => a.push(k('x', "x", "Show decoded values")),
+                                "Pod" if q.resource.can("delete") => {
+                                    a.push(k('K', "K", "Kill: delete at once (grace period 0)"))
+                                }
                                 _ => {}
                             }
                             a.push(k('o', "o", "Jump to the owner"));
@@ -184,13 +198,64 @@ impl App {
                         }
                         a.push(k('i', "i", "Show or hide the details pane"));
                         a.push(k('0', "0", "Show all namespaces"));
+                        self.favorite_actions(&mut a);
                         a.push(k('w', "w", "Toggle wide columns"));
                         a.push(k('N', "N", "Sort by name"));
                         a.push(k('A', "A", "Sort by age"));
+                        a.push(k('>', ">", "Sort by the next column"));
+                        a.push(k('<', "<", "Sort by the previous column"));
+                        a.push(k('S', "S", "Reverse the sort order"));
                         if matches!(kind, "Pod" | "Node") {
                             a.push(k('C', "C", "Sort by CPU"));
                             a.push(k('M', "M", "Sort by memory"));
                         }
+                    }
+                    Source::Workloads { .. } => {
+                        let kind = t
+                            .data
+                            .columns
+                            .iter()
+                            .position(|c| c.name == "KIND")
+                            .and_then(|i| t.selected()?.cells.get(i).cloned())
+                            .unwrap_or_default();
+                        if !kind.is_empty() {
+                            let enter = if k8s::has_pod_selector(&kind) { "Show pods of" } else { "Show YAML of" };
+                            a.push((KeyCode::Enter, none, "enter", format!("{enter} {kind} {sel}")));
+                            if k8s::has_pod_selector(&kind) {
+                                a.push(k('l', "l", &format!("Logs of every pod of {sel}")));
+                            }
+                            a.push(k('d', "d", &format!("Describe {kind} {sel}")));
+                            a.push(k('y', "y", &format!("YAML of {kind} {sel}")));
+                            a.push(k('e', "e", &format!("Edit {kind} {sel}")));
+                            if restartable(&kind) {
+                                a.push(k('r', "r", &format!("Rollout restart {sel}")));
+                            }
+                            if scalable(&kind) {
+                                a.push(k('s', "s", &format!("Scale {sel}")));
+                            }
+                            if kind == "Deployment" {
+                                a.push(k('u', "u", "Roll back to the previous revision"));
+                            }
+                            if kind == "CronJob" {
+                                a.push(k('t', "t", "Run the CronJob now"));
+                                a.push(k('s', "s", "Suspend or resume the schedule"));
+                            }
+                            if containers::editable(&kind) {
+                                a.push(k('I', "I", "Set container image"));
+                                a.push(k('R', "R", "CPU/memory requests and limits"));
+                                a.push(k('V', "V", "Scan images for vulnerabilities"));
+                            }
+                            if relations::xrayable(&kind) {
+                                a.push(k('X', "X", "Xray: tree of pods, containers, configs, services"));
+                            }
+                            a.push(k('E', "E", &format!("Events of {sel}")));
+                            a.push((KeyCode::Char('d'), ctrl, "ctrl-d", format!("Delete {kind} {sel}")));
+                        }
+                        a.push(k('0', "0", "Show all namespaces"));
+                        self.favorite_actions(&mut a);
+                        a.push(k('>', ">", "Sort by the next column"));
+                        a.push(k('<', "<", "Sort by the previous column"));
+                        a.push(k('S', "S", "Reverse the sort order"));
                     }
                     Source::Containers { .. } if t.selected().is_some() => {
                         a.push((KeyCode::Enter, none, "enter", format!("Logs of {sel}")));
@@ -380,6 +445,7 @@ impl App {
             "web",
             "mcp",
             "kubectl",
+            "workloads",
         ];
         builtins
             .iter()
@@ -577,6 +643,16 @@ impl App {
                 let warnings_only = cmd.starts_with("warn");
                 self.views.truncate(1);
                 self.push_table(Source::Events(EventQuery { namespace, warnings_only, object: None }));
+            }
+            // A cluster resource of that name (Kueue's Workload) keeps `:workloads`; `:wl` is always this view.
+            "workloads" | "workload" | "wl" if cmd == "wl" || self.find_resource(cmd).is_none() => {
+                let namespace = match arg {
+                    Some("all" | "-A" | "*") => None,
+                    Some(ns) => Some(ns.to_string()),
+                    None => self.namespace.clone(),
+                };
+                self.views.truncate(1);
+                self.push_table(Source::Workloads { namespace });
             }
             "helm" | "releases" | "hr" => {
                 let namespace = match arg {

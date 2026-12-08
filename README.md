@@ -128,7 +128,7 @@ cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c RESOURCE] [--rea
 
 `podlight mcp` gives AI agents podlight's features as MCP tools (see [MCP server](#features)), and `--mcp` serves them alongside the terminal UI.
 
-`--readonly` (or `PODLIGHT_READONLY=1`) is for browsing a cluster you must not touch. It refuses deletes, edits, scaling, restarts, rollbacks, node cordon, drain and shell, CronJob trigger and suspend, Helm rollback and uninstall, and shell, attach and debug. The MCP server hides and refuses its write tools (delete, scale, restart, rollback, set image or resources, node and CronJob actions, force finalize, replace, apply, Helm rollback and uninstall, exec, pod file copies, ServiceAccount kubeconfigs, plugins). Port-forwarding and reading (logs, YAML, decoded secrets) still work, and HTTP benchmarks through a port-forward send only GET or HEAD. The footer shows a red READ-ONLY badge.
+`--readonly` (or `PODLIGHT_READONLY=1`) is for browsing a cluster you must not touch. It refuses deletes and kills, edits, scaling, restarts, rollbacks, node cordon, drain and shell, CronJob trigger and suspend, Helm rollback and uninstall, and shell, attach and debug. The MCP server hides and refuses its write tools (delete, kill, scale, restart, rollback, set image or resources, node and CronJob actions, force finalize, replace, apply, Helm rollback and uninstall, exec, pod file copies, ServiceAccount kubeconfigs, plugins). Port-forwarding and reading (logs, YAML, decoded secrets) still work, and HTTP benchmarks through a port-forward send only GET or HEAD. The footer shows a red READ-ONLY badge.
 
 It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most actions talk to the API server directly. `kubectl` on `PATH` is needed only for edit, shell, attach, debug, copy, and apply/diff of local manifests.
 
@@ -178,7 +178,8 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - `o` jumps to the object's owner (pod → ReplicaSet → Deployment, Job → CronJob).
   - `U` lists the pods that use a ConfigMap, Secret, PVC or ServiceAccount, and how (volume, env, envFrom, imagePullSecret).
   - `X` (xray) draws a tree from a deployment, statefulset, daemonset, replicaset, job, cronjob, service or pod down to its pods and containers. The tree includes the ConfigMaps, Secrets and PVCs they use, and the Services and Ingresses that reach them.
-- Filter rows, sort by name, age, CPU or memory, wide columns, and switch between contexts. Filter forms:
+- Switch namespaces with `1`–`9`: the config's `favorites`, or without them the namespaces you visited with this context, first seen first (up to nine). The header lists the first eight beside the keys, and `0` shows all namespaces. A hotkey on a digit wins over its favorite.
+- Filter rows, sort by any column, wide columns, and switch between contexts. `N`, `A`, `C` and `M` sort by name, age, CPU and memory; `>` and `<` sort by the next or previous column on screen, and `S` reverses the order. The sorted column's header has an arrow. Ages (`3d4h`), quantities (`250m`, `64Mi`) and numbers inside text (`pod-2` before `pod-10`, `1/2` before `2/2`) sort by their value, and empty cells (`<none>`, `n/a`) go last either way. Filter forms:
   - `/text`: rows with a cell the text matches as a regular expression, any case: `/web`, `/^api-`, `/\b0/\d+` (a READY of 0). Text that is not a valid regex, such as a half-typed `web-(`, is matched as written; for a literal `.` in a valid one, write `\.`. The web UI's filter box works the same way.
   - `/!text`: rows without a match (`/!\b0/\d+`: deployments with a pod ready).
   - `/-f text`: fuzzy match on the name, best match first.
@@ -202,11 +203,17 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - `del` unsets a field and `ctrl-r` puts back the values it opened with
   - changed values are highlighted, and a value that is not a quantity or a limit below its request is shown in red and stops `enter` from applying
 - Force finalize (`ctrl-x`, after a confirmation): remove the finalizers of an object stuck in deletion. podlight refuses if the object is not being deleted.
+- Kill pods (`K`, after a confirmation, on the marked pods or the selected one): delete them at once with a grace period of 0, like `kubectl delete --force --grace-period=0`, for a pod stuck in Terminating. The containers get no time to stop, and a StatefulSet may start a replacement while the old pod still runs on a node that cannot be reached.
 - Kubeconfig for a ServiceAccount (`K`): writes a kubeconfig signed in with a token from the TokenRequest API, valid for the hours you type. The file is written to the dump dir with mode 0600, and the token is never shown on screen.
 - Scale deployments, statefulsets and replicasets through the `/scale` subresource. The prompt shows the current replica count.
 - Nodes: cordon, uncordon and drain. Drain cordons the node and evicts every pod except DaemonSet and static pods through the Eviction API, so PodDisruptionBudgets are respected and refused evictions are reported.
 - CronJobs: run one now (creates a Job from its template, like `kubectl create job --from=cronjob/NAME`), and suspend or resume its schedule.
 - Secrets: show the decoded values. Multi-line values are shown as blocks, binary values as their size.
+
+**Workloads**
+- `:workloads [ns|all]` (or `:wl`) lists deployments, statefulsets, daemonsets, jobs and cronjobs in one table: KIND, NAME, READY, STATUS (`Running`, `NotReady`, `ScaledDown`, `Complete`, `Failed`, `Suspended`, `Active N`, `Scheduled`), INFO (up-to-date and available replicas, a job's completions and duration, a cronjob's schedule and last run) and AGE.
+- Each row takes the keys of its kind: `enter` shows its pods, `l` its logs, `d`/`y`/`e` describe, YAML and edit, `r` restart, `s` scale (or suspend a cronjob), `t` runs a cronjob, `u` rolls a deployment back, `I`/`R` set images and resources, `X` xray, `ctrl-d` delete. Marking rows works only in single-kind lists.
+- `ctrl-z` keeps the faulty ones (`NotReady`, `Failed`, short of replicas), and `0` switches to all namespaces.
 
 **Helm**
 - `:helm [ns|all]` lists Helm 3 releases with their revision, status, chart and app version.
@@ -280,7 +287,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - **Pulses**: health per kind every 5 seconds, with fault trend lines and cluster CPU/MEM.
   - A sidebar with workload kinds, tools and every resource the cluster serves (CRDs included). Pick a context and namespace at the top.
   - Sortable, filterable tables with live refresh. Click a row for its YAML, describe, events and logs. Logs stream and merge several pods by time, with container, since, previous, timestamps and filter options.
-  - Restart, scale and delete, each confirmed first. **More…** has the rest of the terminal UI's actions for the kind: roll back a Deployment (or its owner to a ReplicaSet), set images, CPU/memory requests and limits in a form: a card per container with a stepper for each request and limit (− and +, or ↑ and ↓ in the field), common values to click, **= request** for a limit, the value it opened with next to a changed one, problems shown in place and the kubectl command for the new values (a pod is resized in place), cordon, uncordon and drain a node, trigger, suspend and resume a CronJob, force-finalize an object stuck deleting, and download a kubeconfig for a ServiceAccount with a short-lived token. Every confirm shows the kubectl command that does the same.
+  - Restart, scale and delete, each confirmed first. **More…** has the rest of the terminal UI's actions for the kind: roll back a Deployment (or its owner to a ReplicaSet), set images, CPU/memory requests and limits in a form: a card per container with a stepper for each request and limit (− and +, or ↑ and ↓ in the field), common values to click, **= request** for a limit, the value it opened with next to a changed one, problems shown in place and the kubectl command for the new values (a pod is resized in place), cordon, uncordon and drain a node, trigger, suspend and resume a CronJob, kill a pod (grace period 0), force-finalize an object stuck deleting, and download a kubeconfig for a ServiceAccount with a short-lived token. Every confirm shows the kubectl command that does the same.
   - The **Edit** tab edits an object's YAML in the page and saves it whole; if the object changed since it was loaded, the save is refused (resourceVersion), so nothing is overwritten.
   - A Secret's **Decoded** tab shows its values base64-decoded (also in `--readonly`).
   - A pod's **Files** tab downloads a file from a container, or uploads one (up to 64 MiB), through the exec API, so kubectl is not needed. Uploads check the size that arrived.
@@ -310,13 +317,13 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - It serves `http://127.0.0.1:7787/mcp` (Streamable HTTP; `--mcp-port N`, or `--port N` for `podlight mcp`). Connect Claude Code once with the command `i` shows (`c` copies it):
   `claude mcp add --transport http podlight http://127.0.0.1:7787/mcp --header "Authorization: Bearer TOKEN"`
 - Clients that start the server themselves use stdio: `podlight mcp --stdio [--context NAME] [--readonly]`.
-- Tools (50, grouped):
-  - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), get as YAML or JSON, describe, events, logs (merged across a workload's pods), containers, decoded Secrets, relations (owner, used-by, xray).
+- Tools (52, grouped):
+  - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), every workload in one table, get as YAML or JSON, describe, events, logs (merged across a workload's pods), containers, decoded Secrets, relations (owner, used-by, xray).
   - **Health and usage**: doctor, cost, top, pulses, Prometheus history.
   - **RBAC, Helm, images**: rules, subjects, policies and who-can; Helm releases, history, values and manifests; image vulnerability scans.
   - **Local manifests**: browse a directory, read a file, starter templates, diff against the cluster.
   - **Other**: podlight's history, port-forwards (start, list, stop) and the HTTP benchmark, plugins from the config file, color themes (list, and set: writes only the config file's `theme:` line, so read-only mode allows it).
-  - **Changes**: delete, scale, restart, rollback, set image, set resources, node cordon/uncordon/drain, CronJob trigger/suspend/resume, force finalize, replace an object's YAML (refused if it changed meanwhile), apply a manifest, Helm rollback and uninstall, exec a command, read and write a file in a pod, ServiceAccount kubeconfig, run a plugin. Write tools are marked destructive, so clients ask before calling them.
+  - **Changes**: delete, kill a pod (grace period 0), scale, restart, rollback, set image, set resources, node cordon/uncordon/drain, CronJob trigger/suspend/resume, force finalize, replace an object's YAML (refused if it changed meanwhile), apply a manifest, Helm rollback and uninstall, exec a command, read and write a file in a pod, ServiceAccount kubeconfig, run a plugin. Write tools are marked destructive, so clients ask before calling them.
 - The **MCP tools view** (`:mcp tools`, or `t` in the MCP view) lists every tool with whether it is on and whether it reads or writes. `enter` (or `space`) turns the selected tool on or off, `W` turns every write tool off (or back on), `a` turns every tool on, and `r` turns MCP read-only on or off. Each change is saved to the `mcp:` section of the [config file](#config) (the rest of the file is kept as written) and applies to a running server at once.
 - The web UI's **Config** page has the same switches: a checkbox per tool, read-only, **Write tools off/on** and **All on** (refused in `--readonly`).
 - Every running MCP server, in the terminal UI, headless or on stdio, reads the config file again within 2 seconds of a change, from any of these or from an editor. A turned-off tool is refused at once, and clients are sent `notifications/tools/list_changed` (over the HTTP event stream a client opens with `GET /mcp`, or on stdout for stdio), so agents such as Claude Code pick up the new tool list without reconnecting. If the file gets an error, the server keeps its last good settings and says so in the MCP view.
@@ -356,6 +363,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `:pf` | list active port-forwards (`enter` opens in the browser, `b` benchmarks, `ctrl-d` stops one) |
 | `:events` / `:warnings` | events, newest first / warnings only |
 | `:who-can VERB RESOURCE` | subjects allowed to do it |
+| `:workloads [ns\|all]` | deployments, statefulsets, daemonsets, jobs and cronjobs in one table, each row with its kind's keys |
 | `:helm [ns\|all]` | Helm releases (Enter history, `v` values, `m` manifest, `r` rollback, `ctrl-d` uninstall) |
 | `:top` | cluster CPU/MEM charts |
 | `:doctor [ns\|all]` | health scan. `v` cycles the levels shown; Enter or `d` describes the object, `y` shows its YAML; `ctrl-r` rescans |
@@ -381,7 +389,9 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `ctrl-d` | delete (the marked rows, or the selected one) |
 | `space` | mark or unmark a row |
 | `0` | all namespaces |
+| `1`–`9` | favorite namespaces: the config's `favorites`, or else the namespaces visited with this context, in the order first seen (the header lists the first eight) |
 | `N` `A` `C` `M` `w` | sort by name, age, CPU, memory; wide columns |
+| `<` `>` `S` | sort by the previous / next column; reverse the order |
 | `m` | CPU/MEM charts for a pod or node |
 | `i` | show or hide the details pane |
 | `ctrl-r` | refresh now |
@@ -411,6 +421,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | any | `o` | jump to the owner |
 | any | `E` | events of the object |
 | any | `ctrl-x` | force finalize (only while it is being deleted) |
+| Pod | `K` | kill: delete at once (grace period 0) |
 | ServiceAccount | `K` | write a kubeconfig with a fresh token |
 | Role, ClusterRole, RoleBinding, ClusterRoleBinding, ServiceAccount | `enter` | rules / subjects / policies |
 | Event | `enter` / `W` | go to the object / warnings only |
@@ -510,6 +521,7 @@ columns:                 # which columns a resource shows, in order
   pods: [NAME, STATUS, NODE, AGE]
 doctor:
   weight: objects        # overall score: kinds (default) or objects
+favorites: [prod, staging, kube-system]   # namespaces on the keys 1-9 (default: the ones visited)
 mcp:                     # the MCP server for AI agents
   readonly: true         # always read-only, as with --readonly (default false)
   port: 7787             # --mcp-port wins

@@ -107,8 +107,16 @@ fn all() -> Vec<Tool> {
                 "resource": str_p(RES), "namespace": str_p(NS_ANY),
                 "label_selector": str_p("e.g. app=web,tier!=db"), "field_selector": str_p("e.g. status.phase=Running"),
                 "limit": int_p("Rows to show (default 500)"),
+                "sort": str_p("Sort by this column, e.g. RESTARTS, AGE, CPU (`-` in front: descending; empty cells go last)"),
             }),
             &["resource"],
+            false,
+        ),
+        t(
+            "list_workloads",
+            "Deployments, statefulsets, daemonsets, jobs and cronjobs in one table: kind, name, ready, status (Running, NotReady, ScaledDown, Complete, Failed, Suspended...), info, age.",
+            json!({ "namespace": str_p(NS_ANY) }),
+            &[],
             false,
         ),
         t(
@@ -388,6 +396,13 @@ fn all() -> Vec<Tool> {
             "Trigger a CronJob now (creates a Job), or suspend/resume its schedule.",
             json!({ "action": enum_p("What to do", &["trigger", "suspend", "resume"]), "namespace": str_p(NS_ONE), "name": str_p("CronJob") }),
             &["action", "name"],
+            true,
+        ),
+        t(
+            "kill_pod",
+            "Delete a pod at once (grace period 0, like kubectl delete --force --grace-period=0), for a pod stuck terminating.",
+            json!({ "name": str_p("Pod name"), "namespace": str_p(NS_ONE) }),
+            &["name"],
             true,
         ),
         t(
@@ -753,8 +768,36 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                     metrics::add_columns(&snap, &res.kind, &mut t);
                 }
             }
+            if let Some(by) = a.opt("sort") {
+                let (desc, by) = match by.strip_prefix('-') {
+                    Some(b) => (true, b.trim()),
+                    None => (false, by.as_str()),
+                };
+                let Some(c) = t.columns.iter().position(|c| c.name.eq_ignore_ascii_case(by)) else {
+                    let names: Vec<_> = t.columns.iter().map(|c| c.name.as_str()).collect();
+                    return Err(format!("no column {by:?}; columns: {}", names.join(", ")));
+                };
+                let cell = |r: &crate::k8s::Row| r.cells.get(c).cloned().unwrap_or_default();
+                let mode = crate::app::CellOrder::of(t.rows.iter().filter_map(|r| r.cells.get(c)));
+                t.rows.sort_by(|x, y| crate::app::compare_cells(mode, &cell(x), &cell(y), desc));
+            }
             history::add(&k.context, history::Kind::Read, "mcp list", &res.plural, "", "ok");
             Ok(table_text(&t, a.int("limit").map(|l| l.max(1) as usize).unwrap_or(DEFAULT_ROWS)))
+        }
+        "list_workloads" => {
+            // Like the TUI, a kind the cluster does not serve is left out.
+            let mut resources = Vec::new();
+            for (_, plural) in crate::workloads::KINDS {
+                if let Ok(r) = resource(srv, plural).await {
+                    resources.push(r);
+                }
+            }
+            if resources.is_empty() {
+                return Err("no workload kind is served by this cluster".into());
+            }
+            let t = crate::workloads::list(k, resources, a.ns_any()).await.map_err(e)?;
+            history::add(&k.context, history::Kind::Read, "mcp list", "workloads", "", "ok");
+            Ok(table_text(&t, DEFAULT_ROWS))
         }
         "get" => {
             let (res, ns, name) = target(srv, a).await?;
@@ -1219,6 +1262,17 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 replicas: a.int("replicas"),
                 text,
                 hours: None,
+            };
+            action(k, &res, &body).await
+        }
+        "kill_pod" => {
+            let res = resource(srv, "pods").await?;
+            let body = act::ActionBody {
+                verb: "kill".into(),
+                res: res.kubectl_name(),
+                ns: Some(ns_one(srv, a).await),
+                name: a.req("name")?,
+                ..Default::default()
             };
             action(k, &res, &body).await
         }

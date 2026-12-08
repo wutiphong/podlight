@@ -226,8 +226,17 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     // terminal the logo goes first, then whole columns (ctrl-p and ? list
     // everything), rather than squeezing the columns into each other.
     const HINT_W: u16 = 24;
-    let hints_list = key_hints(app);
-    let cols = hints_list.chunks(8).collect::<Vec<_>>();
+    let hints_list: Vec<(String, String)> = key_hints(app).into_iter().map(|(k, d)| (k.into(), d.into())).collect();
+    let mut cols = hints_list.chunks(8).map(<[_]>::to_vec).collect::<Vec<_>>();
+    // In lists, the namespaces on 1-9 get a column of their own, second.
+    if matches!(app.views.last(), Some(View::Table(t)) if matches!(t.source, Source::List(_) | Source::Workloads { .. }))
+    {
+        let favs: Vec<(String, String)> =
+            app.favorite_keys().into_iter().take(8).map(|(c, ns)| (c.to_string(), ns)).collect();
+        if !favs.is_empty() {
+            cols.insert(1.min(cols.len()), favs);
+        }
+    }
     let need = cols.len() as u16 * HINT_W;
     let logo_w = LOGO_LETTERS.iter().map(|l| l[0].len() as u16).sum::<u16>() + 1;
     let logo_w = if area.width >= 42 + need + logo_w { logo_w } else { 0 };
@@ -259,6 +268,8 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         let lines = chunk
             .iter()
             .map(|(k, d)| {
+                // A long namespace is cut to the column.
+                let d: String = d.chars().take((HINT_W as usize).saturating_sub(k.len() + 4)).collect();
                 Line::from(vec![
                     Span::styled(format!("<{k}>"), Style::new().fg(key_color()).bold()),
                     Span::raw(format!(" {d}")),
@@ -324,7 +335,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                     h.extend([("m", "metrics"), ("C", "sort cpu"), ("M", "sort mem")]);
                 }
                 h.extend([("ctrl-d", "delete"), ("0", "all ns"), ("w", "wide")]);
-                h.extend([("N", "sort name"), ("A", "sort age"), ("esc", "back")]);
+                h.extend([("N", "sort name"), ("A", "sort age"), ("</>", "sort column"), ("esc", "back")]);
             }
             Source::Containers { .. } => {
                 h.extend([("enter/l", "logs"), ("p", "logs-prev"), ("a", "all-containers"), ("s", "shell")]);
@@ -357,6 +368,11 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             Source::Helm { .. } => {
                 h.extend([("enter", "history"), ("v", "values"), ("m", "manifest"), ("r", "rollback")]);
                 h.extend([("ctrl-d", "uninstall"), ("ctrl-r", "refresh"), ("esc", "back")]);
+            }
+            Source::Workloads { .. } => {
+                h.extend([("enter", "pods/yaml"), ("l", "logs"), ("d", "describe"), ("y", "yaml"), ("r", "restart")]);
+                h.extend([("s", "scale/suspend"), ("t", "run cronjob"), ("X", "xray"), ("ctrl-d", "delete")]);
+                h.extend([("esc", "back")]);
             }
             Source::UsedBy { .. } => {
                 h.extend([("enter", "containers"), ("l", "logs"), ("d", "describe"), ("esc", "back")])
@@ -476,15 +492,9 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
     if !t.marked.is_empty() {
         title.push(Span::styled(format!("({} marked) ", t.marked.len()), Style::new().fg(mark()).bold()));
     }
-    if let Some((k, desc)) = t.sort {
-        use crate::app::SortKey;
-        let k = match k {
-            SortKey::Name => "name",
-            SortKey::Age => "age",
-            SortKey::Cpu => "cpu",
-            SortKey::Mem => "mem",
-        };
-        title.push(Span::styled(format!("↕{k}{} ", if desc { "↓" } else { "↑" }), Style::new().fg(pal().muted)));
+    if let Some((k, desc)) = &t.sort {
+        let k = k.column().to_lowercase();
+        title.push(Span::styled(format!("↕{k}{} ", if *desc { "↓" } else { "↑" }), Style::new().fg(pal().muted)));
     }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -502,7 +512,15 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
         return f.render_widget(Paragraph::new(" Loading...").fg(pal().dim).block(block), area);
     }
 
-    let mut widths: Vec<usize> = cols.iter().map(|&i| t.data.columns[i].name.len()).collect();
+    // The sorted column's header carries an arrow.
+    let sorted = t.sort.as_ref().map(|(k, desc)| (k.column(), *desc));
+    let mut widths: Vec<usize> = cols
+        .iter()
+        .map(|&i| {
+            let name = &t.data.columns[i].name;
+            name.chars().count() + usize::from(sorted.is_some_and(|(c, _)| c == name))
+        })
+        .collect();
     for &r in &vis {
         for (w, &c) in widths.iter_mut().zip(&cols) {
             let len = t.data.rows[r].cells.get(c).map_or(0, |s| s.chars().count());
@@ -512,8 +530,14 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
     // Inside the borders, with two spaces between columns.
     let room = (area.width as usize).saturating_sub(2).saturating_sub(2 * widths.len().saturating_sub(1));
     fit_widths(&mut widths, room);
-    let header = Row::new(cols.iter().map(|&i| Cell::from(t.data.columns[i].name.clone())))
-        .style(Style::new().fg(pal().bright).bold());
+    let header = Row::new(cols.iter().map(|&i| {
+        let name = &t.data.columns[i].name;
+        match sorted {
+            Some((c, desc)) if c == name => Cell::from(format!("{name}{}", if desc { "↓" } else { "↑" })),
+            _ => Cell::from(name.clone()),
+        }
+    }))
+    .style(Style::new().fg(pal().bright).bold());
     let rows = vis.iter().map(|&r| {
         let row = &t.data.rows[r];
         let marked = t.marked.contains(&(row.namespace.clone(), row.name.clone()));
@@ -807,6 +831,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":doctor [ns|all]", "scan for problems and grade the cluster"),
                 (":cost [ns|all]", "monthly cost estimate, usage averaged over time"),
                 (":helm [ns|all]", "helm releases: history, values, manifest, rollback, uninstall"),
+                (":workloads [ns|all]", "deployments, statefulsets, daemonsets, jobs and cronjobs in one table"),
                 (":events [ns|all]", "events, newest first (:warnings for warnings only)"),
                 (":who-can V R [ns]", "who may do verb V on resource R, through which binding"),
                 (":pf", "active port-forwards"),
@@ -837,8 +862,10 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("ctrl-d", "delete (with confirmation)"),
                 ("space", "mark rows; ctrl-d / r / c / u act on all marked (esc clears)"),
                 ("0", "all namespaces"),
+                ("1-9", "favorite namespaces (config favorites, else the ones visited; the first 8 in the header)"),
                 ("N / A / w", "sort by name / age, toggle wide columns"),
                 ("C / M", "sort by CPU / memory (pods, nodes)"),
+                ("< / > / S", "sort by the previous / next column, reverse the order"),
                 ("m", "CPU/MEM charts for the pod or node"),
                 ("i", "show or hide the details pane (wide terminals)"),
                 ("ctrl-s", "save the table as CSV"),
@@ -870,6 +897,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("E", "events of the selected object"),
                 ("o / X / U", "jump to owner / xray tree / pods using a cm, secret, pvc, sa"),
                 ("ctrl-x", "force finalize: remove the finalizers of an object stuck deleting"),
+                ("K", "pods: kill, delete at once (grace period 0), for a pod stuck terminating"),
             ],
         ),
         (

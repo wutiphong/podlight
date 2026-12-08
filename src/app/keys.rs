@@ -8,6 +8,7 @@ impl App {
     pub fn on_key(&mut self, key: KeyEvent) {
         let before = self.read_signature();
         self.on_key_inner(key);
+        self.remember_namespace();
         self.note_read(before);
         self.preview_theme();
     }
@@ -447,6 +448,8 @@ impl App {
             KeyCode::Char('A') => toggle_sort(t, SortKey::Age),
             KeyCode::Char('C') => toggle_sort(t, SortKey::Cpu),
             KeyCode::Char('M') => toggle_sort(t, SortKey::Mem),
+            KeyCode::Char(c @ ('<' | '>')) => step_sort(t, c == '>'),
+            KeyCode::Char('S') => reverse_sort(t),
             KeyCode::Char('i') if matches!(t.source, Source::Mcp) => self.mcp_info(),
             KeyCode::Char('c') if matches!(t.source, Source::Mcp) => match &self.mcp {
                 Some(m) => {
@@ -534,6 +537,13 @@ impl App {
                 }
             }
             KeyCode::Char('0') => self.set_namespace(None),
+            KeyCode::Char(c @ '1'..='9') if t.follows_namespace() => match self
+                .favorites()
+                .get((c as u8 - b'1') as usize)
+            {
+                Some(ns) => self.set_namespace(Some(ns.clone())),
+                None => self.flash(Level::Warn, format!("No namespace on {c} (config favorites, or the ones visited)")),
+            },
             KeyCode::Char('i') if matches!(t.source, Source::List(_)) => {
                 self.show_details = !self.show_details;
                 if !self.details_visible && self.show_details {
@@ -547,12 +557,18 @@ impl App {
     pub(super) fn set_namespace(&mut self, ns: Option<String>) {
         self.namespace = ns.clone();
         let i = self.views.len() - 1;
-        if let Some(View::Table(t)) = self.views.last_mut()
-            && let Source::List(q) = &mut t.source
-            && q.resource.namespaced
-        {
-            q.namespace = ns.clone();
-            self.load(i);
+        if let Some(View::Table(t)) = self.views.last_mut() {
+            match &mut t.source {
+                Source::List(q) if q.resource.namespaced => {
+                    q.namespace = ns.clone();
+                    self.load(i);
+                }
+                Source::Workloads { namespace } => {
+                    *namespace = ns.clone();
+                    self.load(i);
+                }
+                _ => {}
+            }
         }
         self.flash(Level::Info, format!("Namespace: {}", ns.as_deref().unwrap_or("all")));
     }
@@ -825,195 +841,226 @@ impl App {
                 }
             }
             Source::List(q) => {
-                let res = q.resource.clone();
-                let ns = row.namespace.clone().or_else(|| q.namespace.clone());
-                let name = row.name.clone();
-                let is_pod = res.kind == "Pod";
-                match key.code {
-                    KeyCode::Enter => self.drill(res, ns, name),
-                    KeyCode::Char('y') => self.open_yaml(res, ns, name),
-                    KeyCode::Char('d') if ctrl => {
-                        if res.can("delete") {
-                            let targets = self.targets();
-                            self.confirm(
-                                format!("Delete {}?", describe_targets(&res.kind, &targets)),
-                                Action::Delete { res, targets },
-                            );
-                        } else {
-                            self.flash(Level::Warn, format!("{} cannot be deleted", res.kind));
-                        }
-                    }
-                    KeyCode::Char('r') if restartable(&res.kind) => {
-                        let targets = self.targets();
-                        self.confirm(
-                            format!("Restart {}?", describe_targets(&res.kind, &targets)),
-                            Action::Restart { res, targets },
-                        );
-                    }
-                    KeyCode::Char(c @ ('c' | 'u')) if res.kind == "Node" => self.cordon(self.targets(), c == 'c'),
-                    KeyCode::Char('u') if res.kind == "Deployment" => self.confirm(
-                        format!("Roll back Deployment {name} to its previous revision?"),
-                        Action::RolloutUndo { ns: ns.unwrap_or_default(), deploy: Some(name), rs: None },
-                    ),
-                    KeyCode::Char('u') if res.kind == "ReplicaSet" => self.confirm(
-                        format!("Roll back the Deployment that owns {name} to this ReplicaSet's pod template?"),
-                        Action::RolloutUndo { ns: ns.unwrap_or_default(), deploy: None, rs: Some(name) },
-                    ),
-                    KeyCode::Char('s') if res.kind == "Node" => self.node_shell(name),
-                    // `r` restarts workloads; on a node it once meant drain, so point
-                    // at the new key instead of doing nothing.
-                    KeyCode::Char('r') if res.kind == "Node" => {
-                        self.flash(Level::Info, "r restarts workloads; drain a node with n")
-                    }
-                    KeyCode::Char('n') if res.kind == "Node" => {
-                        self.confirm(format!(
-                                "Drain node {name}? It is cordoned, then every pod except DaemonSet and static pods is evicted."
-                            ), Action::Drain { node: name });
-                    }
-                    KeyCode::Char('t') if res.kind == "CronJob" => {
-                        self.confirm(
-                            format!("Run CronJob {name} now (creates a Job)?"),
-                            Action::TriggerCronJob { ns: ns.unwrap_or_default(), name },
-                        );
-                    }
-                    KeyCode::Char('s') if res.kind == "CronJob" => {
-                        let suspended = t
-                            .data
-                            .columns
-                            .iter()
-                            .position(|c| c.name.eq_ignore_ascii_case("suspend"))
-                            .and_then(|i| row.cells.get(i))
-                            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                        let verb = if suspended { "Resume" } else { "Suspend" };
-                        self.confirm(
-                            format!("{verb} CronJob {name}?"),
-                            Action::SuspendCronJob { ns: ns.unwrap_or_default(), name, suspend: !suspended },
-                        );
-                    }
-                    KeyCode::Char('K') if res.kind == "ServiceAccount" => {
-                        if self.denied() {
-                            return;
-                        }
-                        self.on_msg(Msg::Prompt {
-                            prompt: format!("Kubeconfig for ServiceAccount {name}: token valid for (hours)"),
-                            initial: "24".into(),
-                            action: Action::SaKubeconfig { ns: ns.unwrap_or_default(), name },
-                        });
-                    }
-                    KeyCode::Char('x') if ctrl => self.confirm(
-                        format!(
-                            "Remove all finalizers of {} {name}? Whatever they guard (cleanup, volumes, \
-                             cloud resources) will not run.",
-                            res.kind
-                        ),
-                        Action::ForceFinalize { res, ns, name },
-                    ),
-                    KeyCode::Char('E') => {
-                        let object = Some((res.kind.clone(), name));
-                        let namespace = if res.namespaced { ns } else { None };
-                        self.push_table(Source::Events(EventQuery { namespace, warnings_only: false, object }));
-                    }
-                    KeyCode::Char('o') => {
-                        let k = self.kube.clone();
-                        self.spawn(async move {
-                            let obj = match k.get_json(&res, ns.as_deref(), &name).await {
-                                Ok(o) => o,
-                                Err(e) => return Msg::Flash(Level::Error, e.to_string()),
-                            };
-                            let refs = obj["metadata"]["ownerReferences"].as_array().cloned().unwrap_or_default();
-                            let owner = refs.iter().find(|r| r["controller"] == true).or(refs.first());
-                            match owner {
-                                Some(o) => Msg::JumpTo {
-                                    kind: o["kind"].as_str().unwrap_or_default().to_string(),
-                                    ns,
-                                    name: o["name"].as_str().unwrap_or_default().to_string(),
-                                },
-                                None => Msg::Flash(Level::Info, format!("{} {name} has no owner", res.kind)),
-                            }
-                        });
-                    }
-                    KeyCode::Char('U') if relations::has_users(&res.kind) => {
-                        self.push_table(Source::UsedBy { ns: ns.unwrap_or_default(), kind: res.kind.clone(), name })
-                    }
-                    KeyCode::Char('X') if relations::xrayable(&res.kind) => {
-                        let ns = ns.unwrap_or_default();
-                        let id = self.open_text(format!("Xray {} {ns}/{name}", res.kind), TextKind::Describe);
-                        let k = self.kube.clone();
-                        self.spawn(async move {
-                            let result = relations::xray(&k, &ns, &res.kind, &name).await.map_err(|e| e.to_string());
-                            Msg::Text { id, result }
-                        });
-                    }
-                    KeyCode::Char('x') if res.kind == "Secret" => {
-                        let ns = ns.unwrap_or_default();
-                        let id = self.open_text(format!("Secret(decoded) {ns}/{name}"), TextKind::Yaml);
-                        let how = explain::object(&self.cmds(), &res, Some(&ns), &name).split_off(4);
-                        self.set_how(id, how);
-                        let k = self.kube.clone();
-                        self.spawn(async move {
-                            let result = k.decoded_secret(&ns, &name).await.map_err(|e| e.to_string());
-                            Msg::Text { id, result }
-                        });
-                    }
-                    KeyCode::Char('d') => self.open_describe(res, ns, name),
-                    KeyCode::Char('e') => {
-                        if self.denied() {
-                            return;
-                        }
-                        let mut cmd = self.kube.kubectl_base();
-                        cmd.extend(["edit".into(), res.kubectl_name(), name]);
-                        if let (Some(ns), true) = (ns, res.namespaced) {
-                            cmd.extend(["-n".into(), ns]);
-                        }
-                        self.external = Some(cmd);
-                    }
-                    KeyCode::Char(c @ ('l' | 'p' | 'a')) if is_pod => self.open_logs(LogSpec {
-                        ns: ns.unwrap_or_default(),
-                        target: LogTarget::Pod { pod: name, container: None },
-                        all_containers: c == 'a',
-                        previous: c == 'p',
-                        since: None,
-                    }),
-                    KeyCode::Char(c @ ('l' | 'p')) if k8s::has_pod_selector(&res.kind) => self.open_logs(LogSpec {
-                        ns: ns.unwrap_or_default(),
-                        target: LogTarget::Workload { res, name },
-                        all_containers: false,
-                        previous: c == 'p',
-                        since: None,
-                    }),
-                    KeyCode::Char('s') if is_pod => self.shell(ns.unwrap_or_default(), name, None),
-                    KeyCode::Char('T') if is_pod => self.attach(ns.unwrap_or_default(), name, None),
-                    KeyCode::Char('t') if is_pod && ctrl => self.begin_copy(ns.unwrap_or_default(), name, None),
-                    KeyCode::Char('D') if is_pod => self.debug(ns.unwrap_or_default(), name, None),
-                    KeyCode::Char('s') if scalable(&res.kind) => self.begin_scale(res, ns, name),
-                    KeyCode::Char('V') if containers::editable(&res.kind) => self.scan_images(res, ns, name),
-                    KeyCode::Char('H') if prom::queries(&res.kind, "", "").is_some() => self.on_msg(Msg::Prompt {
-                        prompt: format!("History of {} {name} from Prometheus: range (30m, 1h, 6h, 1d, 7d)", res.kind),
-                        initial: "1h".into(),
-                        action: Action::PromChart { kind: res.kind.clone(), ns: ns.unwrap_or_default(), name },
-                    }),
-                    KeyCode::Char(c @ ('I' | 'R')) if containers::editable(&res.kind) => {
-                        self.begin_edit_containers(res, ns, name, c == 'I')
-                    }
-                    KeyCode::Char('F') if is_pod || res.kind == "Service" => {
-                        self.begin_forward(res.kind.clone(), ns.unwrap_or_default(), name, None)
-                    }
-                    KeyCode::Char('F') => {
-                        self.flash(Level::Warn, "Port-forward works on pods, containers and services")
-                    }
-                    KeyCode::Char('m') if is_pod => {
-                        let ns = ns.unwrap_or_default();
-                        self.open_metrics(MetricKey::Pod(ns.clone(), name.clone()), format!("Pod {ns}/{name}"))
-                    }
-                    KeyCode::Char('m') if res.kind == "Node" => {
-                        self.open_metrics(MetricKey::Node(name.clone()), format!("Node {name}"))
-                    }
-                    KeyCode::Char('l' | 's' | 'p') => {
-                        self.flash(Level::Warn, "Logs/shell are available on pods and workloads (Enter to drill down)")
-                    }
-                    _ => {}
+                let q = q.clone();
+                self.on_object_key(key, &q, row);
+            }
+            Source::Workloads { namespace } => {
+                // A row's kind decides what its keys do, as in that kind's own list.
+                let kind = t.data.columns.iter().position(|c| c.name == "KIND").and_then(|i| row.cells.get(i)).cloned();
+                let plural = crate::workloads::KINDS.iter().find(|(k, _)| Some(*k) == kind.as_deref()).map(|(_, p)| *p);
+                let Some(resource) = plural.and_then(|p| self.find_resource(p)) else { return };
+                let q =
+                    ListQuery { resource, namespace: namespace.clone(), label_selector: None, field_selector: None };
+                self.on_object_key(key, &q, row);
+            }
+        }
+    }
+
+    /// Keys on one object of a list (`q`): drill down, logs, describe, delete,
+    /// restart... The workloads view sends its rows here too, with their kind's list.
+    fn on_object_key(&mut self, key: KeyEvent, q: &ListQuery, row: Row) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let res = q.resource.clone();
+        let ns = row.namespace.clone().or_else(|| q.namespace.clone());
+        let name = row.name.clone();
+        let is_pod = res.kind == "Pod";
+        match key.code {
+            KeyCode::Enter => self.drill(res, ns, name),
+            KeyCode::Char('y') => self.open_yaml(res, ns, name),
+            KeyCode::Char('d') if ctrl => {
+                if res.can("delete") {
+                    let targets = self.targets();
+                    self.confirm(
+                        format!("Delete {}?", describe_targets(&res.kind, &targets)),
+                        Action::Delete { res, targets },
+                    );
+                } else {
+                    self.flash(Level::Warn, format!("{} cannot be deleted", res.kind));
                 }
             }
+            KeyCode::Char('r') if restartable(&res.kind) => {
+                let targets = self.targets();
+                self.confirm(
+                    format!("Restart {}?", describe_targets(&res.kind, &targets)),
+                    Action::Restart { res, targets },
+                );
+            }
+            KeyCode::Char(c @ ('c' | 'u')) if res.kind == "Node" => self.cordon(self.targets(), c == 'c'),
+            KeyCode::Char('u') if res.kind == "Deployment" => self.confirm(
+                format!("Roll back Deployment {name} to its previous revision?"),
+                Action::RolloutUndo { ns: ns.unwrap_or_default(), deploy: Some(name), rs: None },
+            ),
+            KeyCode::Char('u') if res.kind == "ReplicaSet" => self.confirm(
+                format!("Roll back the Deployment that owns {name} to this ReplicaSet's pod template?"),
+                Action::RolloutUndo { ns: ns.unwrap_or_default(), deploy: None, rs: Some(name) },
+            ),
+            KeyCode::Char('s') if res.kind == "Node" => self.node_shell(name),
+            // `r` restarts workloads; on a node it once meant drain, so point
+            // at the new key instead of doing nothing.
+            KeyCode::Char('r') if res.kind == "Node" => {
+                self.flash(Level::Info, "r restarts workloads; drain a node with n")
+            }
+            KeyCode::Char('n') if res.kind == "Node" => {
+                self.confirm(
+                    format!(
+                        "Drain node {name}? It is cordoned, then every pod except DaemonSet and static pods is evicted."
+                    ),
+                    Action::Drain { node: name },
+                );
+            }
+            KeyCode::Char('t') if res.kind == "CronJob" => {
+                self.confirm(
+                    format!("Run CronJob {name} now (creates a Job)?"),
+                    Action::TriggerCronJob { ns: ns.unwrap_or_default(), name },
+                );
+            }
+            KeyCode::Char('s') if res.kind == "CronJob" => {
+                // The CronJob list has a SUSPEND column, the workloads view a STATUS.
+                let Some(View::Table(t)) = self.views.last() else { return };
+                let cell = |name: &str| {
+                    t.data.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)).and_then(|i| row.cells.get(i))
+                };
+                let suspended = cell("suspend").is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                    || cell("status").is_some_and(|v| v == "Suspended");
+                let verb = if suspended { "Resume" } else { "Suspend" };
+                self.confirm(
+                    format!("{verb} CronJob {name}?"),
+                    Action::SuspendCronJob { ns: ns.unwrap_or_default(), name, suspend: !suspended },
+                );
+            }
+            KeyCode::Char('K') if is_pod && res.can("delete") => {
+                let targets = self.targets();
+                self.confirm(
+                    format!(
+                        "Kill {}? Deleted at once (grace period 0): containers get no time to stop.",
+                        describe_targets("Pod", &targets)
+                    ),
+                    Action::Kill { targets },
+                );
+            }
+            KeyCode::Char('K') if res.kind == "ServiceAccount" => {
+                if self.denied() {
+                    return;
+                }
+                self.on_msg(Msg::Prompt {
+                    prompt: format!("Kubeconfig for ServiceAccount {name}: token valid for (hours)"),
+                    initial: "24".into(),
+                    action: Action::SaKubeconfig { ns: ns.unwrap_or_default(), name },
+                });
+            }
+            KeyCode::Char('x') if ctrl => self.confirm(
+                format!(
+                    "Remove all finalizers of {} {name}? Whatever they guard (cleanup, volumes, \
+                     cloud resources) will not run.",
+                    res.kind
+                ),
+                Action::ForceFinalize { res, ns, name },
+            ),
+            KeyCode::Char('E') => {
+                let object = Some((res.kind.clone(), name));
+                let namespace = if res.namespaced { ns } else { None };
+                self.push_table(Source::Events(EventQuery { namespace, warnings_only: false, object }));
+            }
+            KeyCode::Char('o') => {
+                let k = self.kube.clone();
+                self.spawn(async move {
+                    let obj = match k.get_json(&res, ns.as_deref(), &name).await {
+                        Ok(o) => o,
+                        Err(e) => return Msg::Flash(Level::Error, e.to_string()),
+                    };
+                    let refs = obj["metadata"]["ownerReferences"].as_array().cloned().unwrap_or_default();
+                    let owner = refs.iter().find(|r| r["controller"] == true).or(refs.first());
+                    match owner {
+                        Some(o) => Msg::JumpTo {
+                            kind: o["kind"].as_str().unwrap_or_default().to_string(),
+                            ns,
+                            name: o["name"].as_str().unwrap_or_default().to_string(),
+                        },
+                        None => Msg::Flash(Level::Info, format!("{} {name} has no owner", res.kind)),
+                    }
+                });
+            }
+            KeyCode::Char('U') if relations::has_users(&res.kind) => {
+                self.push_table(Source::UsedBy { ns: ns.unwrap_or_default(), kind: res.kind.clone(), name })
+            }
+            KeyCode::Char('X') if relations::xrayable(&res.kind) => {
+                let ns = ns.unwrap_or_default();
+                let id = self.open_text(format!("Xray {} {ns}/{name}", res.kind), TextKind::Describe);
+                let k = self.kube.clone();
+                self.spawn(async move {
+                    let result = relations::xray(&k, &ns, &res.kind, &name).await.map_err(|e| e.to_string());
+                    Msg::Text { id, result }
+                });
+            }
+            KeyCode::Char('x') if res.kind == "Secret" => {
+                let ns = ns.unwrap_or_default();
+                let id = self.open_text(format!("Secret(decoded) {ns}/{name}"), TextKind::Yaml);
+                let how = explain::object(&self.cmds(), &res, Some(&ns), &name).split_off(4);
+                self.set_how(id, how);
+                let k = self.kube.clone();
+                self.spawn(async move {
+                    let result = k.decoded_secret(&ns, &name).await.map_err(|e| e.to_string());
+                    Msg::Text { id, result }
+                });
+            }
+            KeyCode::Char('d') => self.open_describe(res, ns, name),
+            KeyCode::Char('e') => {
+                if self.denied() {
+                    return;
+                }
+                let mut cmd = self.kube.kubectl_base();
+                cmd.extend(["edit".into(), res.kubectl_name(), name]);
+                if let (Some(ns), true) = (ns, res.namespaced) {
+                    cmd.extend(["-n".into(), ns]);
+                }
+                self.external = Some(cmd);
+            }
+            KeyCode::Char(c @ ('l' | 'p' | 'a')) if is_pod => self.open_logs(LogSpec {
+                ns: ns.unwrap_or_default(),
+                target: LogTarget::Pod { pod: name, container: None },
+                all_containers: c == 'a',
+                previous: c == 'p',
+                since: None,
+            }),
+            KeyCode::Char(c @ ('l' | 'p')) if k8s::has_pod_selector(&res.kind) => self.open_logs(LogSpec {
+                ns: ns.unwrap_or_default(),
+                target: LogTarget::Workload { res, name },
+                all_containers: false,
+                previous: c == 'p',
+                since: None,
+            }),
+            KeyCode::Char('s') if is_pod => self.shell(ns.unwrap_or_default(), name, None),
+            KeyCode::Char('T') if is_pod => self.attach(ns.unwrap_or_default(), name, None),
+            KeyCode::Char('t') if is_pod && ctrl => self.begin_copy(ns.unwrap_or_default(), name, None),
+            KeyCode::Char('D') if is_pod => self.debug(ns.unwrap_or_default(), name, None),
+            KeyCode::Char('s') if scalable(&res.kind) => self.begin_scale(res, ns, name),
+            KeyCode::Char('V') if containers::editable(&res.kind) => self.scan_images(res, ns, name),
+            KeyCode::Char('H') if prom::queries(&res.kind, "", "").is_some() => self.on_msg(Msg::Prompt {
+                prompt: format!("History of {} {name} from Prometheus: range (30m, 1h, 6h, 1d, 7d)", res.kind),
+                initial: "1h".into(),
+                action: Action::PromChart { kind: res.kind.clone(), ns: ns.unwrap_or_default(), name },
+            }),
+            KeyCode::Char(c @ ('I' | 'R')) if containers::editable(&res.kind) => {
+                self.begin_edit_containers(res, ns, name, c == 'I')
+            }
+            KeyCode::Char('F') if is_pod || res.kind == "Service" => {
+                self.begin_forward(res.kind.clone(), ns.unwrap_or_default(), name, None)
+            }
+            KeyCode::Char('F') => self.flash(Level::Warn, "Port-forward works on pods, containers and services"),
+            KeyCode::Char('m') if is_pod => {
+                let ns = ns.unwrap_or_default();
+                self.open_metrics(MetricKey::Pod(ns.clone(), name.clone()), format!("Pod {ns}/{name}"))
+            }
+            KeyCode::Char('m') if res.kind == "Node" => {
+                self.open_metrics(MetricKey::Node(name.clone()), format!("Node {name}"))
+            }
+            KeyCode::Char('s') if matches!(res.kind.as_str(), "DaemonSet" | "Job") => {
+                self.flash(Level::Warn, format!("A {} cannot be scaled", res.kind))
+            }
+            KeyCode::Char('l' | 's' | 'p') => {
+                self.flash(Level::Warn, "Logs/shell are available on pods and workloads (Enter to drill down)")
+            }
+            _ => {}
         }
     }
 }

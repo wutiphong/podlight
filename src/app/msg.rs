@@ -53,7 +53,7 @@ impl App {
                     t.loaded = true;
                     match result {
                         Ok(data) => {
-                            let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+                            let key = t.selected().map(|r| t.row_key(r));
                             t.marked.retain(|m| data.rows.iter().any(|r| r.namespace == m.0 && r.name == m.1));
                             t.data = data;
                             t.error = None;
@@ -157,6 +157,8 @@ impl App {
                     );
                 }
                 self.namespace = Some(kube.default_ns.clone());
+                // Visited namespaces belong to the old cluster.
+                self.recent_ns = vec![kube.default_ns.clone()];
                 self.kube = kube;
                 self.server_version = "n/a".into();
                 self.metrics = Metrics::default();
