@@ -639,6 +639,21 @@ mod tests {
         }))
     }
 
+    /// POST /mcp parses the body before anything else. Deep nesting must be
+    /// a parse error, not a stack overflow (RUSTSEC-2026-0650; CodeQL
+    /// rust/unsafe-deserialization, dismissed on this basis). The stdio
+    /// transport parses each line the same way.
+    #[tokio::test]
+    async fn deep_json_is_a_parse_error() {
+        let s = srv(true).await.expect("an offline client");
+        for body in ["[".repeat(1_000_000), format!("{}1{}", "{\"a\":".repeat(200_000), "}".repeat(200_000))] {
+            let resp = http_post(State(s.clone()), HeaderMap::new(), Bytes::from(body)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+        let err = serde_json::from_str::<Value>(&"[".repeat(1_000_000)).unwrap_err().to_string();
+        assert!(err.contains("recursion limit"), "{err}");
+    }
+
     #[tokio::test]
     async fn speaks_json_rpc() {
         let s = srv(true).await.expect("an offline client");

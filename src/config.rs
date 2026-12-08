@@ -110,6 +110,7 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
+        check_shape(text)?;
         let cfg: Config = if text.trim().is_empty() { Config::default() } else { serde_yaml::from_str(text)? };
         for k in cfg.hotkeys.keys() {
             parse_key(k).with_context(|| format!("hotkey {k:?}"))?;
@@ -469,6 +470,29 @@ pub fn save_mcp(path: &std::path::Path, mcp: &McpConfig) -> Result<Config> {
     Ok(cfg)
 }
 
+/// The largest config text accepted. Real files are a few KiB.
+const MAX_TEXT: usize = 1 << 20;
+/// The most `[` and `{` accepted, wherever they are. Real files have a few
+/// dozen.
+const MAX_BRACKETS: usize = 4096;
+
+/// Refuse text serde_yaml would take too long on, before it sees it: its time
+/// grows with the square of `[`/`{` nesting (64 KiB of `[` takes seconds, the
+/// 2 MiB the web UI accepts would take hours), and the web UI's PUT
+/// /api/config passes text through here. Every bracket counts, in quotes and
+/// comments too: telling those apart would mean parsing YAML, and a crafted
+/// quote could hide nesting. 4096 nested brackets parse in about 15 ms.
+fn check_shape(text: &str) -> Result<()> {
+    if text.len() > MAX_TEXT {
+        bail!("config is {} bytes; the limit is {MAX_TEXT}", text.len());
+    }
+    let brackets = text.bytes().filter(|b| matches!(b, b'[' | b'{')).count();
+    if brackets > MAX_BRACKETS {
+        bail!("config has {brackets} [ and {{; the limit is {MAX_BRACKETS}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,6 +624,42 @@ columns:
         assert!(Config::parse("skin: {accent: notacolor}").is_err());
         assert!(Config::parse("hotkeys: {ctrl-xyz: pods}").is_err());
         assert!(Config::parse("typo: 1").is_err());
+    }
+
+    /// The config is parsed from the file and from the web UI's PUT
+    /// /api/config. serde_yaml must keep refusing alias bombs and deep
+    /// nesting (CodeQL rust/unsafe-deserialization, dismissed on this basis).
+    #[test]
+    fn yaml_bombs_are_refused() {
+        let mut bomb = String::from("a0: &a0 [x, x, x, x, x, x, x, x, x]\n");
+        for i in 1..10 {
+            bomb += &format!("a{i}: &a{i} [{}]\n", vec![format!("*a{}", i - 1); 9].join(", "));
+        }
+        let started = std::time::Instant::now();
+        let err = serde_yaml::from_str::<serde_yaml::Value>(&bomb).unwrap_err().to_string();
+        assert!(err.contains("repetition limit"), "{err}");
+        assert!(Config::parse(&bomb).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let deep = format!("aliases: {}", "[".repeat(1_000));
+        let err = serde_yaml::from_str::<serde_yaml::Value>(&deep).unwrap_err().to_string();
+        assert!(err.contains("recursion limit"), "{err}");
+
+        // serde_yaml slows with the square of this nesting: refused before it,
+        // however the brackets are dressed up.
+        for text in [
+            format!("aliases: {}", "[".repeat(500_000)),
+            format!("aliases: [x ', {}", "[".repeat(10_000)),
+            format!("aliases: \"{}\" {}", "]".repeat(10_000), "[".repeat(10_000)),
+        ] {
+            let started = std::time::Instant::now();
+            let err = format!("{:#}", Config::parse(&text).unwrap_err());
+            assert!(err.contains("the limit is 4096"), "{err}");
+            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        }
+        assert!(Config::parse(&"#".repeat(MAX_TEXT + 1)).unwrap_err().to_string().contains("limit"));
+        assert!(Config::parse(&format!("aliases: {}x{}", "[".repeat(64), "]".repeat(64))).is_err(), "not a map");
+        assert!(Config::parse(&format!("# {}\ntheme: nord\n", "[".repeat(MAX_BRACKETS))).is_ok());
     }
 
     #[test]
