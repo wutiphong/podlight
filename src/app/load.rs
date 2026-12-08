@@ -1,0 +1,340 @@
+//! Opening views and loading their data.
+
+use super::*;
+
+impl App {
+    pub(super) fn load(&mut self, i: usize) {
+        if let Some(View::Pulses(p)) = self.views.get_mut(i) {
+            if p.inflight {
+                return;
+            }
+            p.inflight = true;
+            p.started = Some(Instant::now());
+            let (id, ns, kube) = (p.id, p.namespace.clone(), self.kube.clone());
+            self.spawn(async move { Msg::Pulse { id, sample: pulses::sample(&kube, ns.as_deref()).await } });
+            return;
+        }
+        if let Some(View::Overview(o)) = self.views.get_mut(i) {
+            if o.inflight {
+                return;
+            }
+            o.inflight = true;
+            let (id, ns, kube, prices) = (o.id, o.namespace.clone(), self.kube.clone(), self.prices.clone());
+            let averaged = Some(self.metrics.pod_averages());
+            self.spawn(async move {
+                let (doctor, cost) =
+                    tokio::join!(doctor::run(&kube, ns.as_deref()), cost::run(&kube, ns.as_deref(), prices, averaged));
+                Msg::Overview { id, doctor: Box::new(doctor), cost: Box::new(cost) }
+            });
+            return;
+        }
+        if matches!(self.views.get(i), Some(View::Table(t)) if matches!(t.source, Source::McpTools)) {
+            let data = self.mcp_tools_table();
+            if let Some(View::Table(t)) = self.views.get_mut(i) {
+                let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+                t.data = data;
+                t.loaded = true;
+                t.select_by_key(key);
+            }
+            return;
+        }
+        if let Some(View::Table(t)) = self.views.get_mut(i)
+            && matches!(t.source, Source::Mcp)
+        {
+            let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+            t.data = crate::mcp::log::table();
+            t.loaded = true;
+            t.select_by_key(key);
+            return;
+        }
+        if let Some(View::Table(t)) = self.views.get_mut(i)
+            && let Source::History(kind) = t.source
+        {
+            let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+            t.data = history::table(kind);
+            t.loaded = true;
+            t.select_by_key(key);
+            return;
+        }
+        if let Some(View::Table(t)) = self.views.get(i)
+            && matches!(t.source, Source::PortForwards)
+        {
+            let data = self.port_forward_rows();
+            if let Some(View::Table(t)) = self.views.get_mut(i) {
+                let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+                t.data = data;
+                t.loaded = true;
+                t.select_by_key(key);
+            }
+            return;
+        }
+        let kube = self.kube.clone();
+        let current_ctx = self.kube.context.clone();
+        let Some(View::Table(t)) = self.views.get_mut(i) else { return };
+        let id = t.id;
+        match &t.source {
+            Source::List(q) => {
+                t.inflight = true;
+                t.load_seq += 1;
+                t.load_started = Some(Instant::now());
+                let seq = t.load_seq;
+                let q = q.clone();
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let result = if q.resource.kind == "Pod" && q.resource.group.is_empty() {
+                        // Mark pods with recent warning events; a failed event list just skips it.
+                        let ns = q.namespace.as_deref();
+                        let (table, warnings) = tokio::join!(kube.list_table(&q), events::pod_warnings(&kube, ns));
+                        table.map(|mut t| {
+                            if let Ok(w) = warnings {
+                                events::add_warn_column(&mut t, &w);
+                            }
+                            t
+                        })
+                    } else {
+                        kube.list_table(&q).await
+                    };
+                    let _ = tx.send(Msg::Table { id, seq, result: result.map_err(|e| e.to_string()) });
+                });
+            }
+            Source::Containers { ns, pod } => {
+                t.inflight = true;
+                let (ns, pod) = (ns.clone(), pod.clone());
+                let pods = self.pods();
+                self.spawn(async move {
+                    let result = kube
+                        .get_json(&pods, Some(&ns), &pod)
+                        .await
+                        .map(|v| k8s::container_rows(&v))
+                        .map_err(|e| e.to_string());
+                    Msg::Table { id, seq: 0, result }
+                });
+            }
+            Source::Contexts => {
+                let rows = kube
+                    .contexts()
+                    .into_iter()
+                    .map(|c| Row {
+                        cells: vec![
+                            if c.name == current_ctx { format!("{}(*)", c.name) } else { c.name.clone() },
+                            c.cluster,
+                            c.user,
+                            c.namespace,
+                        ],
+                        name: c.name,
+                        ..Default::default()
+                    })
+                    .collect();
+                let columns = ["NAME", "CLUSTER", "USER", "NAMESPACE"]
+                    .iter()
+                    .map(|n| Column { name: n.to_string(), priority: 0 })
+                    .collect();
+                t.data = TableData { columns, rows };
+                t.loaded = true;
+                t.select_by_key(Some((None, current_ctx)));
+            }
+            Source::Themes => {
+                let current = crate::theme::current_name();
+                let rows = crate::theme::THEMES
+                    .iter()
+                    .map(|th| Row {
+                        cells: vec![
+                            if th.name == current { format!("{}(*)", th.name) } else { th.name.to_string() },
+                            th.kind.label().to_string(),
+                            th.about.to_string(),
+                        ],
+                        name: th.name.to_string(),
+                        ..Default::default()
+                    })
+                    .collect();
+                let columns =
+                    ["NAME", "KIND", "ABOUT"].iter().map(|n| Column { name: n.to_string(), priority: 0 }).collect();
+                let key = t.selected().map(|r| (None, r.name.clone())).unwrap_or((None, current.to_string()));
+                t.data = TableData { columns, rows };
+                t.loaded = true;
+                t.select_by_key(Some(key));
+            }
+            Source::PortForwards | Source::History(_) | Source::Mcp | Source::McpTools => {}
+            Source::Cost { namespace, .. } => {
+                t.inflight = true;
+                let (ns, prices, averaged) =
+                    (namespace.clone(), self.prices.clone(), Some(self.metrics.pod_averages()));
+                self.spawn(async move {
+                    Msg::Cost { id, report: Box::new(cost::run(&kube, ns.as_deref(), prices, averaged).await) }
+                });
+            }
+            Source::Doctor { namespace } => {
+                t.inflight = true;
+                let ns = namespace.clone();
+                self.spawn(
+                    async move { Msg::Doctor { id, report: Box::new(doctor::run(&kube, ns.as_deref()).await) } },
+                );
+            }
+            Source::Helm { namespace } => {
+                t.inflight = true;
+                let ns = namespace.clone();
+                self.spawn(async move {
+                    let result = helm::releases(&kube, ns.as_deref()).await.map(helm::list_table);
+                    Msg::Table { id, seq: 0, result: result.map_err(|e| e.to_string()) }
+                });
+            }
+            Source::Dir(path) => {
+                t.inflight = true;
+                let path = path.clone();
+                self.spawn(async move {
+                    Msg::Table {
+                        id,
+                        seq: 0,
+                        result: manifests::list_dir(&path).map_err(|e| format!("{}: {e}", path.display())),
+                    }
+                });
+            }
+            Source::Rbac(q) => {
+                t.inflight = true;
+                let q = q.clone();
+                self.spawn(async move {
+                    let result = rbac::run(&kube, &q).await.map_err(|e| e.to_string());
+                    Msg::Table { id, seq: 0, result }
+                });
+            }
+            Source::Events(q) => {
+                t.inflight = true;
+                let q = q.clone();
+                self.spawn(async move {
+                    let result = events::list(&kube, &q).await.map_err(|e| e.to_string());
+                    Msg::Table { id, seq: 0, result }
+                });
+            }
+            Source::UsedBy { ns, kind, name } => {
+                t.inflight = true;
+                let (ns, kind, name) = (ns.clone(), kind.clone(), name.clone());
+                self.spawn(async move {
+                    let result = relations::used_by(&kube, &ns, &kind, &name).await.map_err(|e| e.to_string());
+                    Msg::Table { id, seq: 0, result }
+                });
+            }
+            Source::HelmHistory { ns, name } => {
+                t.inflight = true;
+                let (ns, name) = (ns.clone(), name.clone());
+                self.spawn(async move {
+                    let result = helm::revisions(&kube, Some(&ns), Some(&name)).await.map(helm::history_table);
+                    Msg::Table { id, seq: 0, result: result.map_err(|e| e.to_string()) }
+                });
+            }
+        }
+    }
+
+    /// Show a Helm revision's user-supplied values or its rendered manifest.
+    pub(super) fn open_helm_text(&mut self, ns: String, name: String, revision: i64, manifest: bool) {
+        let what = if manifest { "Manifest" } else { "Values" };
+        let id = self.open_text(format!("{what} {ns}/{name} (revision {revision})"), TextKind::Yaml);
+        let how = explain::helm_text(&self.cmds(), &ns, &name, revision, manifest);
+        self.set_how(id, how);
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let result = helm::revision(&k, &ns, &name, revision)
+                .await
+                .map(|r| if manifest { r.manifest } else { r.values_yaml() })
+                .map_err(|e| e.to_string());
+            Msg::Text { id, result }
+        });
+    }
+
+    pub(super) fn port_forward_rows(&self) -> TableData {
+        let columns = ["NAMESPACE", "TARGET", "POD", "LOCAL", "REMOTE", "AGE"]
+            .iter()
+            .map(|n| Column { name: n.to_string(), priority: 0 })
+            .collect();
+        let rows = self
+            .port_forwards
+            .iter()
+            .map(|pf| Row {
+                name: pf.local.to_string(),
+                cells: vec![
+                    pf.ns.clone(),
+                    pf.target.clone(),
+                    pf.pod.clone(),
+                    format!("127.0.0.1:{}", pf.local),
+                    pf.remote.to_string(),
+                    k8s::age_string(pf.started),
+                ],
+                ..Default::default()
+            })
+            .collect();
+        TableData { columns, rows }
+    }
+
+    pub(super) fn open_text(&mut self, title: String, kind: TextKind) -> u64 {
+        let id = self.id();
+        self.views.push(View::Text(TextView::new(id, title, kind)));
+        id
+    }
+
+    pub(super) fn open_yaml(&mut self, res: Resource, ns: Option<String>, name: String) {
+        let id = self.open_text(format!("YAML {}/{}", res.kind, name), TextKind::Yaml);
+        let how = explain::yaml(&self.cmds(), &res, ns.as_deref(), &name);
+        self.set_how(id, how);
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let result = k.get_yaml(&res, ns.as_deref(), &name).await.map_err(|e| e.to_string());
+            Msg::Text { id, result }
+        });
+    }
+
+    pub(super) fn open_describe(&mut self, res: Resource, ns: Option<String>, name: String) {
+        let id = self.open_text(format!("Describe {}/{}", res.kind, name), TextKind::Describe);
+        let how = explain::describe(&self.cmds(), &res, ns.as_deref(), &name);
+        self.set_how(id, how);
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let result = k.describe(&res, ns.as_deref(), &name).await.map_err(|e| e.to_string());
+            Msg::Text { id, result }
+        });
+    }
+
+    pub(super) fn open_logs(&mut self, spec: LogSpec) {
+        let id = self.open_text(spec.title(), TextKind::Logs);
+        let how = explain::logs(&self.cmds(), &spec);
+        self.set_how(id, how);
+        self.start_logs(id, spec);
+    }
+
+    /// Start (or restart) the log stream of text view `id`.
+    pub(super) fn start_logs(&mut self, id: u64, spec: LogSpec) {
+        let k = self.kube.clone();
+        let tx = self.tx.clone();
+        let s = spec.clone();
+        let handle = self.spawn(async move {
+            let r = k.stream_logs(&s, |lines| tx.send(Msg::LogLines { id, lines }).is_ok()).await;
+            Msg::LogEnd { id, error: r.err().map(|e| e.to_string()) }
+        });
+        if let Some(t) = self.find_text(id) {
+            if let Some(old) = t.task.replace(handle) {
+                old.abort();
+            }
+            t.log = Some(spec);
+            t.lines.clear();
+            t.scroll = 0;
+            t.follow = true;
+            t.loading = true;
+            t.ended = None;
+        }
+    }
+
+    /// Write the text view's lines to a file and say where.
+    pub(super) fn save_text(&mut self) {
+        let Some(View::Text(t)) = self.views.last() else { return };
+        let ext = match t.kind {
+            TextKind::Logs => "log",
+            TextKind::Yaml => "yaml",
+            TextKind::Describe => "txt",
+        };
+        let mut body = t.lines.join("\n");
+        body.push('\n');
+        let n = t.lines.len();
+        match dump_file(&t.title, ext, &body) {
+            Ok(path) => self.flash(Level::Info, format!("Saved {n} lines to {}", path.display())),
+            Err(e) => self.flash(Level::Error, format!("Saving: {e}")),
+        }
+    }
+}

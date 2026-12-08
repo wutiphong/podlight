@@ -1,0 +1,707 @@
+//! The `:` command line, its completion and history, and the ctrl-p palette.
+
+use super::*;
+
+impl App {
+    /// Palette entries matching `query`: actions for the current view first, then commands.
+    pub fn palette_items(&self, query: &str) -> Vec<PaletteItem> {
+        let mut items: Vec<PaletteItem> = self
+            .context_actions()
+            .into_iter()
+            .map(|(code, mods, keys, label)| PaletteItem { label, keys: keys.into(), run: PaletteRun::Key(code, mods) })
+            .collect();
+        if let Some(View::Table(t)) = self.views.last()
+            && t.selected().is_some()
+        {
+            let (res, scope) = plugin_scope(t);
+            for p in self.config.plugins_for(res, &scope) {
+                if let Ok((code, mods)) = config::parse_key(&p.key) {
+                    items.push(PaletteItem {
+                        label: format!("Plugin: {}", p.name),
+                        keys: p.key.clone(),
+                        run: PaletteRun::Key(code, mods),
+                    });
+                }
+            }
+        }
+        let cmd = |label: &str, cmd: &str| PaletteItem {
+            label: label.into(),
+            keys: format!(":{cmd}"),
+            run: PaletteRun::Command(cmd.into()),
+        };
+        items.extend([
+            cmd("How this view gets its data (kubectl equivalent)", "kubectl"),
+            cmd("History: everything read, written and typed", "history"),
+            cmd("History: writes only", "history write"),
+            cmd("Overview: cluster health at a glance", "overview"),
+            cmd("Doctor: scan this namespace for problems", "doctor"),
+            cmd("Doctor: scan all namespaces", "doctor all"),
+            cmd("Cost: monthly estimate for this namespace", "cost"),
+            cmd("Cost: monthly estimate by namespace", "cost all"),
+            cmd("Helm releases in this namespace", "helm"),
+            cmd("Helm releases in all namespaces", "helm all"),
+            cmd("Cluster CPU/MEM charts", "top"),
+            cmd("Contexts: list and switch", "ctx"),
+            cmd("Themes: preview and pick a color theme", "theme"),
+            cmd("Port-forwards: list and stop", "pf"),
+            cmd("Web UI: open it in the browser", "web"),
+            cmd("Web UI: stop its server", "web stop"),
+            cmd("MCP server: start it for AI agents, and show its calls", "mcp"),
+            cmd("MCP server: start it read-only", "mcp ro"),
+            cmd("MCP server: stop it", "mcp stop"),
+            cmd("MCP tools: turn tools on or off, and read-only (config file)", "mcp tools"),
+            cmd("Help", "help"),
+            cmd("Quit", "quit"),
+        ]);
+        let mut res: Vec<&Resource> = self.resources.iter().collect();
+        // One entry per kind (the first discovered group wins), listed by plural name.
+        res.sort_by(|a, b| a.kind.cmp(&b.kind));
+        res.dedup_by(|a, b| a.kind == b.kind);
+        res.sort_by(|a, b| a.plural.cmp(&b.plural));
+        for r in res {
+            let short = r.short_names.first().cloned().unwrap_or_else(|| r.plural.clone());
+            items.push(cmd(&format!("Open {}", r.plural), &short));
+        }
+        if query.is_empty() {
+            return items;
+        }
+        let mut scored: Vec<(i64, usize, PaletteItem)> = items
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, it)| fuzzy_score(&it.label, query).map(|s| (s, i, it)))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, it)| it).collect()
+    }
+
+    pub(super) fn run_palette(&mut self, run: PaletteRun) {
+        match run {
+            PaletteRun::Key(code, mods) => self.on_normal_key(KeyEvent::new(code, mods)),
+            PaletteRun::Command(c) => self.exec_command(&c),
+        }
+    }
+
+    /// What can be done in the current view, as (key, modifiers, key label, description).
+    /// Mirrors the key handlers, so the palette never offers something a key would refuse.
+    pub(super) fn context_actions(&self) -> Vec<(KeyCode, KeyModifiers, &'static str, String)> {
+        let none = KeyModifiers::NONE;
+        let ctrl = KeyModifiers::CONTROL;
+        let k = |c: char, keys: &'static str, d: &str| (KeyCode::Char(c), none, keys, d.to_string());
+        let mut a = Vec::new();
+        match self.views.last() {
+            Some(View::Table(t)) => {
+                let sel = t.selected().map(|r| r.name.clone()).unwrap_or_default();
+                match &t.source {
+                    Source::List(q) => {
+                        let kind = q.resource.kind.as_str();
+                        if t.selected().is_some() {
+                            let enter = match kind {
+                                "Namespace" | "Node" => "Show pods of",
+                                "Pod" => "Show containers of",
+                                k if k8s::has_pod_selector(k) => "Show pods of",
+                                _ => "Show YAML of",
+                            };
+                            a.push((KeyCode::Enter, none, "enter", format!("{enter} {kind} {sel}")));
+                            a.push(k('d', "d", &format!("Describe {kind} {sel}")));
+                            a.push(k('y', "y", &format!("YAML of {kind} {sel}")));
+                            a.push(k('e', "e", &format!("Edit {kind} {sel}")));
+                            if kind == "Pod" {
+                                a.push(k('l', "l", "Logs"));
+                                a.push(k('p', "p", "Previous logs"));
+                                a.push(k('a', "a", "Logs of every container"));
+                                a.push(k('s', "s", "Shell into the pod"));
+                                a.push(k('T', "T", "Attach to the main process"));
+                                a.push((KeyCode::Char('t'), ctrl, "ctrl-t", "Copy files to or from the pod".into()));
+                                a.push(k('D', "D", "Debug: add an ephemeral debug container"));
+                                a.push(k('F', "F", "Port-forward"));
+                                a.push(k('m', "m", "CPU/MEM charts"));
+                            } else if k8s::has_pod_selector(kind) {
+                                a.push(k('l', "l", &format!("Logs of every pod of {sel}")));
+                                a.push(k('p', "p", "Previous logs of every pod"));
+                            }
+                            if kind == "Service" {
+                                a.push(k('F', "F", "Port-forward"));
+                            }
+                            if scalable(kind) {
+                                a.push(k('s', "s", &format!("Scale {sel}")));
+                            }
+                            if containers::editable(kind) {
+                                a.push(k('I', "I", "Set container image"));
+                                a.push(k('V', "V", "Scan images for vulnerabilities"));
+                                a.push(k('R', "R", "Resize container CPU / memory"));
+                            }
+                            if prom::queries(kind, "", "").is_some() {
+                                a.push(k('H', "H", "History charts from Prometheus"));
+                            }
+                            if restartable(kind) {
+                                a.push(k('r', "r", &format!("Restart {sel} (rollout)")));
+                            }
+                            match kind {
+                                "Deployment" => a.push(k('u', "u", "Roll back to the previous revision")),
+                                "ReplicaSet" => a.push(k('u', "u", "Roll the Deployment back to this ReplicaSet")),
+                                _ => {}
+                            }
+                            match kind {
+                                "Node" => {
+                                    a.push(k('m', "m", "CPU/MEM charts"));
+                                    a.push(k('s', "s", "Root shell on the node (privileged pod)"));
+                                    a.push(k('c', "c", "Cordon (stop scheduling)"));
+                                    a.push(k('u', "u", "Uncordon"));
+                                    a.push(k('n', "n", "Drain (cordon and evict pods)"));
+                                }
+                                "CronJob" => {
+                                    a.push(k('t', "t", "Run the CronJob now"));
+                                    a.push(k('s', "s", "Suspend or resume the schedule"));
+                                }
+                                "Secret" => a.push(k('x', "x", "Show decoded values")),
+                                _ => {}
+                            }
+                            a.push(k('o', "o", "Jump to the owner"));
+                            a.push(k('E', "E", &format!("Events of {sel}")));
+                            a.push((KeyCode::Char('x'), ctrl, "ctrl-x", "Force finalize (remove finalizers)".into()));
+                            if kind == "ServiceAccount" {
+                                a.push(k('K', "K", "Write a kubeconfig for this ServiceAccount"));
+                            }
+                            a.push(k('Y', "Y", &format!("Copy the name {sel}")));
+                            if q.resource.namespaced {
+                                a.push((KeyCode::Char('y'), ctrl, "ctrl-y", "Copy namespace/name".into()));
+                            }
+                            if relations::xrayable(kind) {
+                                a.push(k('X', "X", "Xray: tree of pods, containers, configs, services"));
+                            }
+                            if relations::has_users(kind) {
+                                a.push(k('U', "U", "Pods that use it"));
+                            }
+                            a.push(k(' ', "space", "Mark or unmark the row"));
+                            if q.resource.can("delete") {
+                                let what = if t.marked.is_empty() {
+                                    format!("{kind} {sel}")
+                                } else {
+                                    format!("{} marked rows", t.marked.len())
+                                };
+                                a.push((KeyCode::Char('d'), ctrl, "ctrl-d", format!("Delete {what}")));
+                            }
+                        }
+                        a.push(k('i', "i", "Show or hide the details pane"));
+                        a.push(k('0', "0", "Show all namespaces"));
+                        a.push(k('w', "w", "Toggle wide columns"));
+                        a.push(k('N', "N", "Sort by name"));
+                        a.push(k('A', "A", "Sort by age"));
+                        if matches!(kind, "Pod" | "Node") {
+                            a.push(k('C', "C", "Sort by CPU"));
+                            a.push(k('M', "M", "Sort by memory"));
+                        }
+                    }
+                    Source::Containers { .. } if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", format!("Logs of {sel}")));
+                        a.push(k('p', "p", "Previous logs"));
+                        a.push(k('a', "a", "Logs of every container"));
+                        a.push(k('s', "s", &format!("Shell into {sel}")));
+                        a.push(k('T', "T", &format!("Attach to {sel}")));
+                        a.push((KeyCode::Char('t'), ctrl, "ctrl-t", "Copy files to or from the container".into()));
+                        a.push(k('D', "D", &format!("Debug {sel} with an ephemeral container")));
+                        a.push(k('F', "F", "Port-forward"));
+                        a.push(k('d', "d", "Describe the pod"));
+                        a.push(k('y', "y", "YAML of the pod"));
+                    }
+                    Source::Contexts if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", format!("Switch to {sel}")));
+                    }
+                    Source::Themes if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", format!("Use the {sel} theme and save it")));
+                    }
+                    Source::PortForwards if t.selected().is_some() => {
+                        a.push((KeyCode::Char('d'), ctrl, "ctrl-d", "Stop this port-forward".into()));
+                    }
+                    Source::McpTools => {
+                        if t.selected().is_some() {
+                            a.push((KeyCode::Enter, none, "enter", "Turn this tool on or off".into()));
+                        }
+                        a.push(k('r', "r", "Read-only on or off (mcp.readonly)"));
+                        a.push(k('W', "W", "Every write tool off, or back on"));
+                        a.push(k('a', "a", "Every tool on"));
+                    }
+                    Source::Mcp => {
+                        a.push(k('t', "t", "Turn tools on or off, and read-only"));
+                        a.push(k('i', "i", "How to connect an agent (URL, token, config)"));
+                        a.push(k('c', "c", "Copy the claude mcp add command"));
+                        if t.selected().is_some() {
+                            a.push((KeyCode::Enter, none, "enter", "The call in full: arguments and answer".into()));
+                        }
+                    }
+                    Source::History(_) => {
+                        a.push((KeyCode::Char('t'), none, "t", "Show all / reads / writes / commands".into()));
+                        if t.selected().is_some() {
+                            a.push((KeyCode::Enter, none, "enter", "The full request or command".into()));
+                        }
+                    }
+                    Source::Helm { .. } if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", format!("History of {sel}")));
+                        a.push(k('v', "v", "User-supplied values"));
+                        a.push(k('m', "m", "Rendered manifest"));
+                        a.push(k('r', "r", "Roll back to the previous revision (helm)"));
+                        a.push((KeyCode::Char('d'), ctrl, "ctrl-d", format!("Uninstall {sel} (helm)")));
+                    }
+                    Source::Dir(_) if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", "Open the directory or show the file".into()));
+                        a.push(k('a', "a", "Apply the file to the cluster"));
+                        a.push(k('d', "d", "Diff the file against the cluster"));
+                        a.push(k('e', "e", "Edit the file, then offer to apply it"));
+                    }
+                    Source::Rbac(q) if t.selected().is_some() => {
+                        let what = match q {
+                            rbac::Query::Binding { .. } => "Open the role's rules or the subject's policies",
+                            rbac::Query::Policies { .. } => "Open the role's rules",
+                            rbac::Query::WhoCan { .. } => "Everything this subject may do",
+                            rbac::Query::Rules { .. } => "",
+                        };
+                        if !what.is_empty() {
+                            a.push((KeyCode::Enter, none, "enter", what.into()));
+                        }
+                    }
+                    Source::Events(_) if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", "Go to the object".into()));
+                        a.push(k('W', "W", "Toggle warnings only"));
+                    }
+                    Source::UsedBy { .. } if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", format!("Containers of {sel}")));
+                        a.push(k('l', "l", "Logs"));
+                        a.push(k('d', "d", "Describe the pod"));
+                        a.push(k('y', "y", "YAML of the pod"));
+                    }
+                    Source::HelmHistory { .. } if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", format!("Values of revision {sel}")));
+                        a.push(k('m', "m", "Rendered manifest"));
+                        a.push(k('r', "r", &format!("Roll back to revision {sel} (helm)")));
+                    }
+                    Source::Doctor { .. } => {
+                        if t.selected().is_some() {
+                            a.push((KeyCode::Enter, none, "enter", format!("Describe {sel}")));
+                            a.push(k('y', "y", &format!("YAML of {sel}")));
+                        }
+                        a.push(k('v', "v", "Change the lowest level shown"));
+                        a.push(k('W', "W", "Score by kind or by object"));
+                    }
+                    Source::Cost { by_namespace, .. } => {
+                        if t.selected().is_some() {
+                            let open = if *by_namespace { "Break down" } else { "Describe" };
+                            a.push((KeyCode::Enter, none, "enter", format!("{open} {sel}")));
+                        }
+                        a.push(k('b', "b", "Group by namespace or workload"));
+                        a.push(k('C', "C", "Sort by cost"));
+                        a.push(k('M', "M", "Sort by idle cost"));
+                    }
+                    _ => {}
+                }
+                a.push((KeyCode::Char('/'), none, "/", "Filter rows".into()));
+                a.push((KeyCode::Char('r'), ctrl, "ctrl-r", "Refresh now".into()));
+            }
+            Some(View::Overview(o)) => {
+                if let Some(f) = o.problems().get(o.state.selected().unwrap_or(0)) {
+                    a.push((KeyCode::Enter, none, "enter", format!("Describe {} {}", f.kind, f.name)));
+                    a.push(k('y', "y", &format!("YAML of {} {}", f.kind, f.name)));
+                }
+                a.push(k('D', "D", "Full doctor report"));
+                a.push(k('$', "$", "Full cost report"));
+                a.push((KeyCode::Char('r'), ctrl, "ctrl-r", "Rescan now".into()));
+            }
+            Some(View::Text(t)) => {
+                a.push((KeyCode::Char('/'), none, "/", "Search".into()));
+                a.push(k('w', "w", "Wrap lines"));
+                if t.kind == TextKind::Logs {
+                    a.push(k('f', "f", "Follow new lines"));
+                    a.push(k('t', "t", "Show or hide timestamps"));
+                    a.push(k('0', "0", "Last 500 lines"));
+                    for (c, d) in [
+                        ('1', "1 minute"),
+                        ('2', "5 minutes"),
+                        ('3', "15 minutes"),
+                        ('4', "30 minutes"),
+                        ('5', "1 hour"),
+                    ] {
+                        a.push((
+                            KeyCode::Char(c),
+                            none,
+                            ["1", "2", "3", "4", "5"][(c as u8 - b'1') as usize],
+                            format!("Logs from the last {d}"),
+                        ));
+                    }
+                }
+                a.push((KeyCode::Char('s'), ctrl, "ctrl-s", "Save to a file".into()));
+            }
+            _ => {}
+        }
+        if self.views.len() > 1 {
+            a.push((KeyCode::Esc, none, "esc", "Go back".into()));
+        }
+        a
+    }
+
+    pub fn command_suggestion(&self, input: &str) -> Option<String> {
+        // `:theme <prefix>` completes a theme's name.
+        if let Some((cmd, prefix)) = input.split_once(' ')
+            && matches!(cmd, "theme" | "themes")
+            && !prefix.contains(' ')
+        {
+            return crate::theme::THEMES
+                .iter()
+                .map(|t| t.name)
+                .find(|n| n.starts_with(prefix) && *n != prefix)
+                .map(|n| format!("{cmd} {n}"));
+        }
+        if input.is_empty() || input.contains(' ') {
+            return None;
+        }
+        let builtins = [
+            "ctx",
+            "contexts",
+            "cost",
+            "doctor",
+            "events",
+            "dir",
+            "new",
+            "helm",
+            "who-can",
+            "overview",
+            "pf",
+            "portforwards",
+            "top",
+            "pulses",
+            "warnings",
+            "help",
+            "quit",
+            // Added later, so they come after the ones a prefix found before
+            // (`:h` stays helm, `:t` top, `:w` who-can).
+            "theme",
+            "themes",
+            "history",
+            "web",
+            "mcp",
+            "kubectl",
+        ];
+        builtins
+            .iter()
+            .map(|s| s.to_string())
+            .chain(self.config.aliases.keys().cloned())
+            .chain(
+                self.resources
+                    .iter()
+                    .flat_map(|r| std::iter::once(r.plural.clone()).chain(r.short_names.iter().cloned())),
+            )
+            .find(|c| c.starts_with(input) && c != input)
+    }
+
+    pub(super) fn on_command_key(&mut self, key: KeyEvent, mut input: String) {
+        match key.code {
+            KeyCode::Esc => return self.cmd_hist = None,
+            KeyCode::Enter => {
+                self.cmd_hist = None;
+                return self.exec_command(input.trim());
+            }
+            KeyCode::Up | KeyCode::Down if !self.history.is_empty() => {
+                let last = self.history.len() - 1;
+                let next = match (self.cmd_hist, key.code == KeyCode::Up) {
+                    (None, true) => Some(last),
+                    (None, false) => None,
+                    (Some(i), true) => Some(i.saturating_sub(1)),
+                    (Some(i), false) => (i < last).then_some(i + 1),
+                };
+                self.cmd_hist = next;
+                input = next.map(|i| self.history[i].clone()).unwrap_or_default();
+            }
+            KeyCode::Tab | KeyCode::Right => {
+                if let Some(s) = self.command_suggestion(&input) {
+                    input = s;
+                }
+            }
+            KeyCode::Backspace => {
+                if input.pop().is_none() {
+                    return;
+                }
+            }
+            KeyCode::Char(c) => input.push(c),
+            _ => {}
+        }
+        self.mode = Mode::Command(input);
+    }
+
+    /// Run a `:` command and remember it, so `[` `]` `-` can go back to it.
+    pub(super) fn exec_command(&mut self, input: &str) {
+        let input = input.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !input.is_empty() {
+            let (cmd, rest) = input.split_once(' ').unwrap_or((&input, ""));
+            history::add(
+                &self.kube.context,
+                history::Kind::Command,
+                &format!(":{cmd}"),
+                rest,
+                &format!(":{input}"),
+                "ok",
+            );
+        }
+        if self.run_command(&input) {
+            self.record(input);
+        }
+    }
+
+    /// Re-weigh every doctor report on screen.
+    pub fn set_doctor_weight(&mut self, w: doctor::Weighting) {
+        self.doctor_weight = w;
+        for v in &mut self.views {
+            match v {
+                View::Table(t) => t.report.iter_mut().for_each(|r| r.weigh(w)),
+                View::Overview(o) => o.doctor.iter_mut().for_each(|r| r.weigh(w)),
+                _ => {}
+            }
+        }
+        if let Some(r) = &mut self.last_report {
+            r.weigh(w);
+        }
+        if let Some(View::Table(t)) = self.views.last()
+            && let Some(r) = &t.report
+        {
+            let msg = format!("Score {}: grade {} ({:.0}%)", w.label(), r.grade, r.score);
+            self.flash(Level::Info, msg);
+        }
+    }
+
+    /// Called when an interactive command has exited.
+    pub fn external_done(&mut self, ok: bool) {
+        if let Some((message, action)) = self.after_external.take()
+            && ok
+        {
+            self.confirm(message, action);
+        }
+    }
+
+    /// The editor for local files: $VISUAL, $EDITOR, else vi.
+    pub(super) fn editor() -> String {
+        std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into())
+    }
+
+    /// Edit `path` in the editor; when it exits cleanly, offer to apply it.
+    pub(super) fn edit_then_apply(&mut self, path: std::path::PathBuf) {
+        // The editor may be "code -w": split its words.
+        let mut cmd: Vec<String> = Self::editor().split_whitespace().map(String::from).collect();
+        cmd.push(path.display().to_string());
+        self.after_external = Some((format!("Apply {}?", path.display()), Action::Apply { path }));
+        self.external = Some(cmd);
+    }
+
+    pub(super) fn record(&mut self, cmd: String) {
+        if self.history.get(self.hist_pos) == Some(&cmd) {
+            return;
+        }
+        self.history.truncate(self.hist_pos + 1);
+        self.history.push(cmd);
+        if self.history.len() > MAX_HISTORY {
+            self.history.remove(0);
+        }
+        self.hist_pos = self.history.len() - 1;
+    }
+
+    /// `[` / `]`: step through history without changing it.
+    pub(super) fn history_step(&mut self, back: bool) {
+        let pos = if back { self.hist_pos.checked_sub(1) } else { Some(self.hist_pos + 1) };
+        match pos.and_then(|p| self.history.get(p).cloned().map(|c| (p, c))) {
+            Some((p, cmd)) => {
+                self.hist_pos = p;
+                self.run_command(&cmd);
+            }
+            None => self.flash(Level::Info, if back { "No earlier command" } else { "No later command" }),
+        }
+    }
+
+    /// `-`: back to the previous command, recorded, so pressing it again flips back.
+    pub(super) fn history_toggle(&mut self) {
+        match self.hist_pos.checked_sub(1).and_then(|p| self.history.get(p)).cloned() {
+            Some(cmd) => self.exec_command(&cmd),
+            None => self.flash(Level::Info, "No previous command"),
+        }
+    }
+
+    /// Run a command; true when it opened a view worth remembering.
+    pub(super) fn run_command(&mut self, input: &str) -> bool {
+        // An alias expands once, so an alias naming itself cannot loop.
+        let expanded = self.config.expand_alias(input);
+        let input = expanded.as_deref().unwrap_or(input);
+        let mut parts = input.split_whitespace();
+        let Some(cmd) = parts.next() else { return false };
+        let arg = parts.next();
+        if matches!(cmd, "who-can" | "whocan" | "can") {
+            let (Some(verb), Some(resource)) = (arg, parts.next()) else {
+                self.flash(Level::Error, "Usage: :who-can VERB RESOURCE [namespace|all], e.g. :who-can delete pods");
+                return false;
+            };
+            let ns = match parts.next() {
+                Some("all" | "-A" | "*") => None,
+                Some(ns) => Some(ns.to_string()),
+                None => self.namespace.clone(),
+            };
+            self.views.truncate(1);
+            let q = rbac::Query::WhoCan { verb: verb.into(), resource: resource.into(), ns };
+            self.push_table(Source::Rbac(q));
+            return true;
+        }
+        match cmd {
+            "q" | "q!" | "quit" | "exit" => {
+                self.should_quit = true;
+                return false;
+            }
+            "theme" | "themes" => match arg {
+                Some(name) => self.use_theme(name),
+                None => self.push_table(Source::Themes),
+            },
+            "ctx" | "context" | "contexts" => match arg {
+                Some(name) => self.switch_context(name.to_string()),
+                None => {
+                    self.views.truncate(1);
+                    self.push_table(Source::Contexts);
+                }
+            },
+            "overview" | "home" | "o" => {
+                let namespace = match arg {
+                    None | Some("all" | "-A" | "*") => None,
+                    Some(ns) => Some(ns.to_string()),
+                };
+                self.open_overview(namespace);
+            }
+            "events" | "event" | "ev" | "warnings" | "warn" => {
+                let namespace = match arg {
+                    Some("all" | "-A" | "*") => None,
+                    Some(ns) => Some(ns.to_string()),
+                    None => self.namespace.clone(),
+                };
+                let warnings_only = cmd.starts_with("warn");
+                self.views.truncate(1);
+                self.push_table(Source::Events(EventQuery { namespace, warnings_only, object: None }));
+            }
+            "helm" | "releases" | "hr" => {
+                let namespace = match arg {
+                    Some("all" | "-A" | "*") => None,
+                    Some(ns) => Some(ns.to_string()),
+                    None => self.namespace.clone(),
+                };
+                self.views.truncate(1);
+                self.push_table(Source::Helm { namespace });
+            }
+            "doctor" | "dr" => {
+                let namespace = match arg {
+                    Some("all" | "-A" | "*") => None,
+                    Some(ns) => Some(ns.to_string()),
+                    None => self.namespace.clone(),
+                };
+                self.views.truncate(1);
+                self.push_table(Source::Doctor { namespace });
+                self.flash(Level::Info, "Scanning...");
+            }
+            "cost" | "costs" => {
+                let namespace = match arg {
+                    Some("all" | "-A" | "*") => None,
+                    Some(ns) => Some(ns.to_string()),
+                    None => self.namespace.clone(),
+                };
+                self.views.truncate(1);
+                self.push_table(Source::Cost { by_namespace: namespace.is_none(), namespace });
+            }
+            "top" => {
+                self.views.truncate(1);
+                self.open_metrics(MetricKey::Cluster, "Cluster".into());
+            }
+            "dir" => {
+                let path = match arg {
+                    Some(p) => std::path::PathBuf::from(p),
+                    None => std::env::current_dir().unwrap_or_else(|_| ".".into()),
+                };
+                let path = std::fs::canonicalize(&path).unwrap_or(path);
+                self.views.truncate(1);
+                self.push_table(Source::Dir(path));
+            }
+            "new" => {
+                let Some(kind) = arg else {
+                    self.flash(Level::Error, format!("Usage: :new KIND ({})", manifests::TEMPLATE_KINDS.join(", ")));
+                    return false;
+                };
+                let ns = self.namespace.clone().unwrap_or_else(|| self.kube.default_ns.clone());
+                let Some(text) = manifests::template(kind, &ns) else {
+                    let kinds = manifests::TEMPLATE_KINDS.join(", ");
+                    self.flash(Level::Error, format!("No template for {kind:?} (try {kinds})"));
+                    return false;
+                };
+                match dump_file(&format!("new-{kind}"), "yaml", &text) {
+                    Ok(path) => self.edit_then_apply(path),
+                    Err(e) => self.flash(Level::Error, format!("Writing the template: {e}")),
+                }
+                return false;
+            }
+            "history" | "hist" | "audit" => {
+                let kind = match arg {
+                    None | Some("all") => None,
+                    Some(a) => match history::Kind::parse(a) {
+                        Some(k) => Some(k),
+                        None => {
+                            self.flash(Level::Error, "Usage: :history [read|write|command|all]");
+                            return false;
+                        }
+                    },
+                };
+                self.push_table(Source::History(kind));
+                return true;
+            }
+            "web" | "webui" => {
+                self.web_command(arg);
+                return false;
+            }
+            "mcp" => {
+                self.mcp_command(arg);
+                return false;
+            }
+            "kubectl" | "how" => {
+                self.explain();
+                return false;
+            }
+            "pulses" | "pulse" | "pu" => {
+                let namespace = match arg {
+                    Some("all" | "-A" | "*") | None => None,
+                    Some(ns) => Some(ns.to_string()),
+                };
+                self.views.truncate(1);
+                let id = self.id();
+                self.push(View::Pulses(PulsesView {
+                    id,
+                    namespace,
+                    history: Default::default(),
+                    selected: 0,
+                    inflight: false,
+                    sampled_at: None,
+                    started: None,
+                    took: Duration::ZERO,
+                }));
+            }
+            "pf" | "portforward" | "portforwards" => {
+                self.views.truncate(1);
+                self.push_table(Source::PortForwards);
+            }
+            "help" | "h" | "?" => {
+                self.views.push(View::Help);
+                return false;
+            }
+            _ => match self.find_resource(cmd) {
+                Some(res) => {
+                    if let Some(ns) = arg {
+                        self.namespace = match ns {
+                            "all" | "-A" | "*" => None,
+                            ns => Some(ns.to_string()),
+                        };
+                    }
+                    self.set_root_list(res);
+                }
+                None => {
+                    self.flash(Level::Error, format!("Unknown command or resource: {cmd}"));
+                    return false;
+                }
+            },
+        }
+        true
+    }
+}

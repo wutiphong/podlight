@@ -453,7 +453,7 @@ What is done, what is planned and known limitations: [ROADMAP.md](ROADMAP.md).
 ## Layout
 
 - `src/k8s.rs`: connection, discovery, Table listing, YAML, delete, describe, log streaming
-- `src/app.rs`: state, view stack, key handling, background tasks
+- `src/app.rs`: state, view stack, background tasks; `src/app/` splits its methods (keys, commands, actions, loading, messages, explain, web/MCP)
 - `src/ui.rs`: rendering (header, tables, text views, popups)
 - `src/cost.rs`: cost model and the text report
 - `src/config.rs`: config file: aliases, hotkeys, plugins, theme and skin, columns

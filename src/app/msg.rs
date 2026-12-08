@@ -1,0 +1,277 @@
+//! Results of background tasks.
+
+use super::*;
+
+impl App {
+    pub fn on_msg(&mut self, msg: Msg) {
+        match msg {
+            Msg::Discovered(Ok(list)) => self.resources = list,
+            Msg::Discovered(Err(e)) => self.flash(Level::Error, format!("Discovery failed: {e}")),
+            Msg::Version(v) => self.server_version = v,
+            Msg::Web(Ok(running)) => {
+                let _ = open_url(&running.url);
+                self.flash(Level::Info, format!("Web UI: {} (:web stop to stop it)", running.url));
+                self.web = Some(running);
+            }
+            Msg::Web(Err(e)) => self.flash(Level::Error, format!("Web UI failed to start: {e}")),
+            Msg::Mcp(Ok(running)) => {
+                let ro = if running.readonly() { " read-only" } else { "" };
+                self.flash(Level::Info, format!("MCP server{ro}: {} (i: how to connect, :mcp stop)", running.url));
+                self.set_mcp(running);
+                self.open_mcp_view();
+            }
+            Msg::McpCall => {
+                let i = self.views.len() - 1;
+                if matches!(self.views.last(), Some(View::Table(t)) if matches!(t.source, Source::Mcp)) {
+                    self.load(i);
+                }
+            }
+            Msg::Mcp(Err(e)) => self.flash(Level::Error, format!("MCP server failed to start: {e}")),
+            Msg::Table { id, seq, mut result } => {
+                let res = self.views.iter().find_map(|v| match v {
+                    View::Table(TableView { id: vid, source: Source::List(q), .. }) if *vid == id => {
+                        Some(q.resource.clone())
+                    }
+                    _ => None,
+                });
+                if let (Some(res), Ok(data)) = (res, result.as_mut()) {
+                    add_metric_columns(&self.metrics, &res.kind, data);
+                    self.config.apply_columns(&res, data);
+                }
+                if let Some(t) = self.find_table(id) {
+                    // An answer to an older request (the selector or scope changed
+                    // while it ran) would overwrite the newer one: drop it.
+                    if seq != 0 && seq != t.load_seq {
+                        return;
+                    }
+                    if seq != 0
+                        && let Some(at) = t.load_started
+                    {
+                        t.load_took = at.elapsed();
+                    }
+                    t.inflight = false;
+                    t.loaded = true;
+                    match result {
+                        Ok(data) => {
+                            let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+                            t.marked.retain(|m| data.rows.iter().any(|r| r.namespace == m.0 && r.name == m.1));
+                            t.data = data;
+                            t.error = None;
+                            t.select_by_key(key);
+                        }
+                        Err(e) => t.error = Some(e),
+                    }
+                }
+            }
+            Msg::Text { id, result } => {
+                if let Some(t) = self.find_text(id) {
+                    t.loading = false;
+                    match result {
+                        Ok(s) => t.lines = s.lines().map(str::to_string).collect(),
+                        Err(e) => t.ended = Some(e),
+                    }
+                }
+            }
+            Msg::LogLines { id, lines } => {
+                if let Some(t) = self.find_text(id) {
+                    t.loading = false;
+                    k8s::merge_log_lines(&mut t.lines, lines);
+                    if t.lines.len() > MAX_LOG_LINES {
+                        let drop = t.lines.len() - MAX_LOG_LINES;
+                        t.lines.drain(..drop);
+                        t.scroll = t.scroll.saturating_sub(drop);
+                    }
+                }
+            }
+            Msg::LogEnd { id, error } => {
+                if let Some(t) = self.find_text(id) {
+                    t.loading = false;
+                    t.ended = Some(error.unwrap_or_else(|| "stream closed".into()));
+                }
+            }
+            Msg::PushList(q) => self.push_table(Source::List(q)),
+            Msg::JumpTo { kind, ns, name } => self.jump_to(kind, ns, name),
+            Msg::Resources(form) => {
+                if !self.denied() && matches!(self.mode, Mode::Normal) {
+                    self.mode = Mode::Resources(form);
+                }
+            }
+            Msg::Prompt { prompt, initial, action } => {
+                // Don't clobber something the user is typing or confirming.
+                if matches!(
+                    action,
+                    Action::Scale { .. }
+                        | Action::EditContainers { .. }
+                        | Action::SaKubeconfig { .. }
+                        | Action::CopyFiles { .. }
+                ) && self.denied()
+                {
+                    return;
+                }
+                if matches!(self.mode, Mode::Normal) {
+                    self.mode = Mode::Input { prompt, buf: initial, action };
+                }
+            }
+            Msg::Connected(Ok(kube)) => {
+                self.conn_gen.fetch_add(1, Ordering::SeqCst);
+                // A question asked about the old cluster must not be answered
+                // against the new one: its action names only namespace/name.
+                let pending = matches!(self.mode, Mode::Confirm { .. } | Mode::Input { .. } | Mode::Resources(_));
+                if pending {
+                    self.mode = Mode::Normal;
+                }
+                self.after_external = None;
+                let cancelled = if pending { " (pending action cancelled)" } else { "" };
+                self.flash(Level::Info, format!("Switched to context {}{cancelled}", kube.context));
+                // The MCP server and the web UI keep their own connections
+                // (each switches its own), so say which cluster they still show.
+                let mut stays = Vec::new();
+                if let Some(m) = &self.mcp
+                    && m.context != kube.context
+                {
+                    stays.push(format!("the MCP server stays on {}", m.context));
+                }
+                if let Some(c) = self.web.as_ref().and_then(|w| w.context())
+                    && c != kube.context
+                {
+                    stays.push(format!("the web UI stays on {c}"));
+                }
+                if !stays.is_empty() {
+                    self.flash(
+                        Level::Info,
+                        format!("Switched to context {}{cancelled}; {}", kube.context, stays.join(", ")),
+                    );
+                }
+                self.namespace = Some(kube.default_ns.clone());
+                self.kube = kube;
+                self.server_version = "n/a".into();
+                self.metrics = Metrics::default();
+                // Nothing read from the old cluster stays on screen: the details
+                // pane, the last doctor report, and the overview underneath (a
+                // new id, so a scan still running for the old one is dropped).
+                self.details = None;
+                self.last_report = None;
+                let id = self.id();
+                let ns = self.namespace.clone();
+                if let Some(View::Overview(o)) = self.views.first_mut() {
+                    *o = OverviewView {
+                        id,
+                        namespace: o.namespace.as_ref().and(ns),
+                        doctor: None,
+                        cost: None,
+                        state: TableState::default().with_selected(Some(0)),
+                        loaded_at: None,
+                        inflight: false,
+                    };
+                }
+                self.connect_tasks();
+                let pods = self.pods();
+                self.set_root_list(pods);
+            }
+            Msg::Connected(Err(e)) => self.flash(Level::Error, e),
+            Msg::Flash(level, text) => self.flash(level, text),
+            Msg::AutoForward { ns, pod, target, pairs } => self.forward_all(ns, pod, target, &pairs),
+            Msg::RunExternal(cmd) => {
+                if matches!(self.mode, Mode::Normal) {
+                    self.external = Some(cmd);
+                }
+            }
+            Msg::ConfirmExternal { message, cmd } => {
+                if matches!(self.mode, Mode::Normal) {
+                    self.confirm(message, Action::External { cmd });
+                }
+            }
+            Msg::Metrics(r) => {
+                self.metrics.ingest(r);
+                // Refill CPU/MEM columns now rather than at the next table refresh.
+                let i = self.views.len() - 1;
+                if let Some(View::Table(t)) = self.views.get(i)
+                    && !t.inflight
+                    && matches!(&t.source, Source::List(q) if q.resource.kind == "Pod")
+                {
+                    self.load(i);
+                }
+            }
+            Msg::Pulse { id, sample } => {
+                if let Some(View::Pulses(p)) =
+                    self.views.iter_mut().find(|v| matches!(v, View::Pulses(p) if p.id == id))
+                {
+                    p.inflight = false;
+                    p.sampled_at = Some(Instant::now());
+                    p.took = p.started.map(|s| s.elapsed()).unwrap_or_default();
+                    p.history.push_back(sample);
+                    while p.history.len() > pulses::HISTORY {
+                        p.history.pop_front();
+                    }
+                }
+            }
+            Msg::Overview { id, doctor, cost } => {
+                if let Some(View::Overview(o)) =
+                    self.views.iter_mut().find(|v| matches!(v, View::Overview(o) if o.id == id))
+                {
+                    o.inflight = false;
+                    o.loaded_at = Some(Instant::now());
+                    let mut doctor = doctor;
+                    doctor.weigh(self.doctor_weight);
+                    self.last_report = Some((*doctor).clone());
+                    o.doctor = Some(*doctor);
+                    o.cost = Some(*cost);
+                    let n = o.problems().len();
+                    if o.state.selected().is_none_or(|s| s >= n) {
+                        o.state.select(Some(0));
+                    }
+                }
+            }
+            Msg::Details { key, result } => {
+                if let Some(d) = self.details.as_mut().filter(|d| d.key == key) {
+                    d.data = Some(result);
+                    d.fetched = Instant::now();
+                    d.task = None;
+                }
+            }
+            Msg::Cost { id, report } => {
+                if let Some(t) = self.find_table(id) {
+                    let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+                    t.inflight = false;
+                    t.loaded = true;
+                    let by_ns = matches!(t.source, Source::Cost { by_namespace: true, .. });
+                    t.data = report.to_table(by_ns);
+                    t.error = None;
+                    t.cost = Some(*report);
+                    t.select_by_key(key);
+                }
+            }
+            Msg::Doctor { id, mut report } => {
+                report.weigh(self.doctor_weight);
+                self.last_report = Some((*report).clone());
+                if let Some(t) = self.find_table(id) {
+                    let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+                    t.inflight = false;
+                    t.loaded = true;
+                    t.data = report.to_table();
+                    t.error = None;
+                    t.report = Some(*report);
+                    t.select_by_key(key);
+                    let r = t.report.as_ref().unwrap();
+                    let msg = format!(
+                        "Scan done: grade {} ({:.0}%), {} errors, {} warnings",
+                        r.grade,
+                        r.score,
+                        r.count(Severity::Error),
+                        r.count(Severity::Warn)
+                    );
+                    self.flash(Level::Info, msg);
+                }
+            }
+            Msg::Bounds { id, bounds } => {
+                for v in &mut self.views {
+                    if let View::Metrics(m) = v
+                        && m.id == id
+                    {
+                        m.bounds = Some(bounds);
+                    }
+                }
+            }
+        }
+    }
+}
