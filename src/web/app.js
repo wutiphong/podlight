@@ -2099,7 +2099,7 @@ async function logsPane(body, d) {
     const all = logs.lines.map(shown);
     const lines = filter ? all.filter((l) => filter.hit(l) !== filter.neg) : all;
     copyText = lines.join('\n');
-    pre.textContent = lines.join('\n');
+    pre.textContent = logs.endMsg ? [...lines, `-- ${logs.endMsg} --`].join('\n') : copyText;
     pre.classList.toggle('wrap', opts.wrap);
     if (opts.follow) pre.scrollTop = pre.scrollHeight;
     const count = filter ? `${lines.length} of ${all.length} lines` : `${all.length} lines`;
@@ -2131,7 +2131,8 @@ async function logsPane(body, d) {
   const finish = (msg) => {
     src.close();
     logs.ended = true;
-    if (msg) logs.lines.push(`-- ${msg} --`);
+    // Drawn after the lines, so a filter never hides why the stream ended.
+    logs.endMsg = msg;
     render();
   };
   src.addEventListener('end', () => finish(''));

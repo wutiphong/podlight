@@ -149,8 +149,10 @@ impl App {
     pub(super) fn on_filter_key(&mut self, key: KeyEvent) {
         let Some(view) = self.views.last_mut() else { return };
         // A log filter changes which lines `scroll` counts: keep the top line.
+        // Taken from the line on top when `/` was pressed, not from each
+        // keystroke's narrower view, so it does not drift while typing.
         let anchor = match view {
-            View::Text(t) if t.kind == TextKind::Logs => t.anchor(),
+            View::Text(t) if t.kind == TextKind::Logs => t.filter_anchor,
             _ => None,
         };
         let buf = match view {
@@ -373,7 +375,12 @@ impl App {
                 t.follow = !t.follow;
             }
             KeyCode::Char('s') if ctrl => self.save_text(),
-            KeyCode::Char('t') if t.kind == TextKind::Logs => t.timestamps = !t.timestamps,
+            KeyCode::Char('t') if t.kind == TextKind::Logs => {
+                // The filter sees timestamps when they are shown, so the lines shown may change.
+                let anchor = t.anchor();
+                t.timestamps = !t.timestamps;
+                t.restore(anchor);
+            }
             KeyCode::Char(c @ '0'..='5') if t.kind == TextKind::Logs => {
                 let since = [None, Some(60), Some(300), Some(900), Some(1800), Some(3600)][(c as u8 - b'0') as usize];
                 if let Some(mut spec) = t.log.clone() {
@@ -388,7 +395,10 @@ impl App {
                 }
             }
             KeyCode::Char('w') => t.wrap = !t.wrap,
-            KeyCode::Char('/') => self.mode = Mode::Filter,
+            KeyCode::Char('/') => {
+                t.filter_anchor = t.anchor();
+                self.mode = Mode::Filter;
+            }
             KeyCode::Char('n' | 'N') if t.kind == TextKind::Logs => {
                 self.flash(Level::Info, "In logs / keeps only the matching lines: scroll with j/k");
             }

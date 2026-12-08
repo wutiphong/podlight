@@ -567,7 +567,7 @@ fn colorize(line: &str) -> Vec<Span<'static>> {
     vec![Span::styled(line.to_string(), Style::new().fg(pal().bright))]
 }
 
-/// Highlight case-insensitive occurrences of `q` within spans.
+/// Mark what `re` matches in a line, even across the spans it was split into.
 fn highlight(spans: Vec<Span<'static>>, re: Option<&regex::Regex>) -> Vec<Span<'static>> {
     let Some(re) = re else { return spans };
     // Match the whole line, so a match may cross the spans `colorize` made.

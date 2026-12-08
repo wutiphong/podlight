@@ -447,6 +447,9 @@ pub struct TextView {
     /// Logs: what is streamed (kept to restart the stream), and whether to show timestamps.
     pub log: Option<LogSpec>,
     pub timestamps: bool,
+    /// Logs: the line on top when `/` was pressed, to come back to when the
+    /// filter is cleared or matches nothing.
+    pub filter_anchor: Option<usize>,
     /// Where the text came from, for ctrl-k.
     pub how: Vec<Item>,
     task: Option<AbortHandle>,
@@ -468,6 +471,7 @@ impl TextView {
             height: 20,
             log: None,
             timestamps: false,
+            filter_anchor: None,
             task: None,
             how: Vec::new(),
         }
@@ -491,8 +495,8 @@ impl TextView {
     }
 
     /// The `/` text as a line matcher, if there is one. Logs read it as a
-    /// filter (`!` inverts it, spaces around it are dropped, as in the web UI
-    /// and MCP); YAML and describe search for it exactly as typed.
+    /// filter (`!` inverts it, spaces around the whole text are dropped, as in
+    /// the web UI and MCP); YAML and describe search for it exactly as typed.
     pub fn line_filter(&self) -> Option<LineFilter> {
         if self.kind == TextKind::Logs { LineFilter::parse(&self.search) } else { LineFilter::search(&self.search) }
     }
@@ -512,9 +516,11 @@ impl TextView {
         self.shown().get(self.scroll).copied()
     }
 
-    /// Scroll back to `anchor` (or the first line after it) once the filter changed.
+    /// Scroll back to `anchor` (or the first line after it) once the filter
+    /// or what it matches changed. Without one (the filter matched nothing),
+    /// the line on top when `/` was pressed.
     pub fn restore(&mut self, anchor: Option<usize>) {
-        if let Some(a) = anchor {
+        if let Some(a) = anchor.or(self.filter_anchor) {
             self.scroll = self.shown().partition_point(|&i| i < a);
         }
     }
@@ -975,7 +981,7 @@ impl LineFilter {
     pub fn parse(text: &str) -> Option<Self> {
         let t = text.trim();
         let (not, pattern) = match t.strip_prefix('!') {
-            Some(p) => (true, p.trim_start()),
+            Some(p) => (true, p),
             None => (false, t),
         };
         (!pattern.is_empty()).then(|| LineFilter { re: compile_filter(pattern), not })
@@ -1668,6 +1674,19 @@ mod tests {
         t.restore(a);
         assert_eq!(t.shown()[t.scroll], 60, "filtering moves to the next match");
         assert_eq!(t.max_scroll(), 7);
+
+        // A filter that matches nothing has no top line: clearing it goes back
+        // to the line on top when `/` was pressed.
+        t.search.clear();
+        t.scroll = 42;
+        t.filter_anchor = t.anchor();
+        t.search = "erorr".into();
+        t.restore(t.anchor());
+        assert!(t.shown().is_empty());
+        let a = t.anchor();
+        t.search.clear();
+        t.restore(a);
+        assert_eq!(t.scroll, 42);
     }
 
     #[test]
@@ -1682,7 +1701,7 @@ mod tests {
         assert!(t.find(true));
         assert_eq!(t.scroll, 2, "! is literal in a search");
         assert!(t.line_filter().is_some_and(|f| !f.not));
-        let f = LineFilter::parse(" !  error ").unwrap();
+        let f = LineFilter::parse(" !error ").unwrap();
         assert!(f.not && f.hit("all good") && !f.hit("an ERROR"));
     }
 

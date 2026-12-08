@@ -811,13 +811,13 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let tail = a.int("tail").unwrap_or(200).clamp(1, 5000);
             let lines = k.fetch_logs(&spec, tail).await.map_err(e)?;
             let keep_ts = !matches!(a.0.get("timestamps"), Some(Value::Bool(false)));
-            // Matched without the timestamp, as the terminal UI matches a log line.
+            // Matched as returned: with the timestamp unless `timestamps` is false.
             let fetched = lines.len();
             let filter = a.opt("filter").and_then(|f| crate::app::LineFilter::parse(&f));
             let lines: Vec<&str> = lines
                 .iter()
-                .filter(|l| filter.as_ref().is_none_or(|f| f.hit(k8s::strip_timestamp(l))))
                 .map(|l| if keep_ts { l.as_str() } else { k8s::strip_timestamp(l) })
+                .filter(|l| filter.as_ref().is_none_or(|f| f.hit(l)))
                 .collect();
             Ok(match (lines.is_empty(), &filter) {
                 (true, Some(_)) => format!("(none of the last {fetched} lines matches the filter)"),
