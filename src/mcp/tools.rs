@@ -392,6 +392,13 @@ fn all() -> Vec<Tool> {
             true,
         ),
         t(
+            "kill_pod",
+            "Delete a pod at once (grace period 0, like kubectl delete --force --grace-period=0), for a pod stuck terminating.",
+            json!({ "name": str_p("Pod name"), "namespace": str_p(NS_ONE) }),
+            &["name"],
+            true,
+        ),
+        t(
             "force_finalize",
             "Remove the finalizers of an object stuck deleting (what they wait for is skipped).",
             object(json!({})),
@@ -1232,6 +1239,17 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 replicas: a.int("replicas"),
                 text,
                 hours: None,
+            };
+            action(k, &res, &body).await
+        }
+        "kill_pod" => {
+            let res = resource(srv, "pods").await?;
+            let body = act::ActionBody {
+                verb: "kill".into(),
+                res: res.kubectl_name(),
+                ns: Some(ns_one(srv, a).await),
+                name: a.req("name")?,
+                ..Default::default()
             };
             action(k, &res, &body).await
         }

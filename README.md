@@ -128,7 +128,7 @@ cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c RESOURCE] [--rea
 
 `podlight mcp` gives AI agents podlight's features as MCP tools (see [MCP server](#features)), and `--mcp` serves them alongside the terminal UI.
 
-`--readonly` (or `PODLIGHT_READONLY=1`) is for browsing a cluster you must not touch. It refuses deletes, edits, scaling, restarts, rollbacks, node cordon, drain and shell, CronJob trigger and suspend, Helm rollback and uninstall, and shell, attach and debug. The MCP server hides and refuses its write tools (delete, scale, restart, rollback, set image or resources, node and CronJob actions, force finalize, replace, apply, Helm rollback and uninstall, exec, pod file copies, ServiceAccount kubeconfigs, plugins). Port-forwarding and reading (logs, YAML, decoded secrets) still work, and HTTP benchmarks through a port-forward send only GET or HEAD. The footer shows a red READ-ONLY badge.
+`--readonly` (or `PODLIGHT_READONLY=1`) is for browsing a cluster you must not touch. It refuses deletes and kills, edits, scaling, restarts, rollbacks, node cordon, drain and shell, CronJob trigger and suspend, Helm rollback and uninstall, and shell, attach and debug. The MCP server hides and refuses its write tools (delete, kill, scale, restart, rollback, set image or resources, node and CronJob actions, force finalize, replace, apply, Helm rollback and uninstall, exec, pod file copies, ServiceAccount kubeconfigs, plugins). Port-forwarding and reading (logs, YAML, decoded secrets) still work, and HTTP benchmarks through a port-forward send only GET or HEAD. The footer shows a red READ-ONLY badge.
 
 It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most actions talk to the API server directly. `kubectl` on `PATH` is needed only for edit, shell, attach, debug, copy, and apply/diff of local manifests.
 
@@ -202,6 +202,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - `del` unsets a field and `ctrl-r` puts back the values it opened with
   - changed values are highlighted, and a value that is not a quantity or a limit below its request is shown in red and stops `enter` from applying
 - Force finalize (`ctrl-x`, after a confirmation): remove the finalizers of an object stuck in deletion. podlight refuses if the object is not being deleted.
+- Kill pods (`K`, after a confirmation, on the marked pods or the selected one): delete them at once with a grace period of 0, like `kubectl delete --force --grace-period=0`, for a pod stuck in Terminating. The containers get no time to stop, and a StatefulSet may start a replacement while the old pod still runs on a node that cannot be reached.
 - Kubeconfig for a ServiceAccount (`K`): writes a kubeconfig signed in with a token from the TokenRequest API, valid for the hours you type. The file is written to the dump dir with mode 0600, and the token is never shown on screen.
 - Scale deployments, statefulsets and replicasets through the `/scale` subresource. The prompt shows the current replica count.
 - Nodes: cordon, uncordon and drain. Drain cordons the node and evicts every pod except DaemonSet and static pods through the Eviction API, so PodDisruptionBudgets are respected and refused evictions are reported.
@@ -280,7 +281,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - **Pulses**: health per kind every 5 seconds, with fault trend lines and cluster CPU/MEM.
   - A sidebar with workload kinds, tools and every resource the cluster serves (CRDs included). Pick a context and namespace at the top.
   - Sortable, filterable tables with live refresh. Click a row for its YAML, describe, events and logs. Logs stream and merge several pods by time, with container, since, previous, timestamps and filter options.
-  - Restart, scale and delete, each confirmed first. **More…** has the rest of the terminal UI's actions for the kind: roll back a Deployment (or its owner to a ReplicaSet), set images, CPU/memory requests and limits in a form: a card per container with a stepper for each request and limit (− and +, or ↑ and ↓ in the field), common values to click, **= request** for a limit, the value it opened with next to a changed one, problems shown in place and the kubectl command for the new values (a pod is resized in place), cordon, uncordon and drain a node, trigger, suspend and resume a CronJob, force-finalize an object stuck deleting, and download a kubeconfig for a ServiceAccount with a short-lived token. Every confirm shows the kubectl command that does the same.
+  - Restart, scale and delete, each confirmed first. **More…** has the rest of the terminal UI's actions for the kind: roll back a Deployment (or its owner to a ReplicaSet), set images, CPU/memory requests and limits in a form: a card per container with a stepper for each request and limit (− and +, or ↑ and ↓ in the field), common values to click, **= request** for a limit, the value it opened with next to a changed one, problems shown in place and the kubectl command for the new values (a pod is resized in place), cordon, uncordon and drain a node, trigger, suspend and resume a CronJob, kill a pod (grace period 0), force-finalize an object stuck deleting, and download a kubeconfig for a ServiceAccount with a short-lived token. Every confirm shows the kubectl command that does the same.
   - The **Edit** tab edits an object's YAML in the page and saves it whole; if the object changed since it was loaded, the save is refused (resourceVersion), so nothing is overwritten.
   - A Secret's **Decoded** tab shows its values base64-decoded (also in `--readonly`).
   - A pod's **Files** tab downloads a file from a container, or uploads one (up to 64 MiB), through the exec API, so kubectl is not needed. Uploads check the size that arrived.
@@ -310,13 +311,13 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - It serves `http://127.0.0.1:7787/mcp` (Streamable HTTP; `--mcp-port N`, or `--port N` for `podlight mcp`). Connect Claude Code once with the command `i` shows (`c` copies it):
   `claude mcp add --transport http podlight http://127.0.0.1:7787/mcp --header "Authorization: Bearer TOKEN"`
 - Clients that start the server themselves use stdio: `podlight mcp --stdio [--context NAME] [--readonly]`.
-- Tools (50, grouped):
+- Tools (51, grouped):
   - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), get as YAML or JSON, describe, events, logs (merged across a workload's pods), containers, decoded Secrets, relations (owner, used-by, xray).
   - **Health and usage**: doctor, cost, top, pulses, Prometheus history.
   - **RBAC, Helm, images**: rules, subjects, policies and who-can; Helm releases, history, values and manifests; image vulnerability scans.
   - **Local manifests**: browse a directory, read a file, starter templates, diff against the cluster.
   - **Other**: podlight's history, port-forwards (start, list, stop) and the HTTP benchmark, plugins from the config file, color themes (list, and set: writes only the config file's `theme:` line, so read-only mode allows it).
-  - **Changes**: delete, scale, restart, rollback, set image, set resources, node cordon/uncordon/drain, CronJob trigger/suspend/resume, force finalize, replace an object's YAML (refused if it changed meanwhile), apply a manifest, Helm rollback and uninstall, exec a command, read and write a file in a pod, ServiceAccount kubeconfig, run a plugin. Write tools are marked destructive, so clients ask before calling them.
+  - **Changes**: delete, kill a pod (grace period 0), scale, restart, rollback, set image, set resources, node cordon/uncordon/drain, CronJob trigger/suspend/resume, force finalize, replace an object's YAML (refused if it changed meanwhile), apply a manifest, Helm rollback and uninstall, exec a command, read and write a file in a pod, ServiceAccount kubeconfig, run a plugin. Write tools are marked destructive, so clients ask before calling them.
 - The **MCP tools view** (`:mcp tools`, or `t` in the MCP view) lists every tool with whether it is on and whether it reads or writes. `enter` (or `space`) turns the selected tool on or off, `W` turns every write tool off (or back on), `a` turns every tool on, and `r` turns MCP read-only on or off. Each change is saved to the `mcp:` section of the [config file](#config) (the rest of the file is kept as written) and applies to a running server at once.
 - The web UI's **Config** page has the same switches: a checkbox per tool, read-only, **Write tools off/on** and **All on** (refused in `--readonly`).
 - Every running MCP server, in the terminal UI, headless or on stdio, reads the config file again within 2 seconds of a change, from any of these or from an editor. A turned-off tool is refused at once, and clients are sent `notifications/tools/list_changed` (over the HTTP event stream a client opens with `GET /mcp`, or on stdout for stdio), so agents such as Claude Code pick up the new tool list without reconnecting. If the file gets an error, the server keeps its last good settings and says so in the MCP view.
@@ -412,6 +413,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | any | `o` | jump to the owner |
 | any | `E` | events of the object |
 | any | `ctrl-x` | force finalize (only while it is being deleted) |
+| Pod | `K` | kill: delete at once (grace period 0) |
 | ServiceAccount | `K` | write a kubeconfig with a fresh token |
 | Role, ClusterRole, RoleBinding, ClusterRoleBinding, ServiceAccount | `enter` | rules / subjects / policies |
 | Event | `enter` / `W` | go to the object / warnings only |

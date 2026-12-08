@@ -879,6 +879,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("E", "events of the selected object"),
                 ("o / X / U", "jump to owner / xray tree / pods using a cm, secret, pvc, sa"),
                 ("ctrl-x", "force finalize: remove the finalizers of an object stuck deleting"),
+                ("K", "pods: kill, delete at once (grace period 0), for a pod stuck terminating"),
             ],
         ),
         (

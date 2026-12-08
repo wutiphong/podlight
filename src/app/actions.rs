@@ -640,6 +640,11 @@ impl App {
                     async move { k.delete(&res, ns.as_deref(), &name).await }
                 });
             }
+            Action::Kill { targets } => {
+                self.bulk("Killing", "Pod".into(), targets, move |k, ns, name| async move {
+                    k.kill_pod(ns.as_deref().unwrap_or_default(), &name).await
+                });
+            }
             Action::Restart { res, targets } => {
                 let kind = res.kind.clone();
                 self.bulk("Restarting", kind, targets, move |k, ns, name| {

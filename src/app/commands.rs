@@ -154,6 +154,7 @@ impl App {
                                     a.push(k('s', "s", "Suspend or resume the schedule"));
                                 }
                                 "Secret" => a.push(k('x', "x", "Show decoded values")),
+                                "Pod" => a.push(k('K', "K", "Kill: delete at once (grace period 0)")),
                                 _ => {}
                             }
                             a.push(k('o', "o", "Jump to the owner"));

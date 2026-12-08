@@ -670,6 +670,10 @@ pub enum Action {
         res: Resource,
         targets: Vec<Target>,
     },
+    /// Delete pods at once (grace period 0).
+    Kill {
+        targets: Vec<Target>,
+    },
     Restart {
         res: Resource,
         targets: Vec<Target>,

@@ -892,6 +892,16 @@ impl App {
                             Action::SuspendCronJob { ns: ns.unwrap_or_default(), name, suspend: !suspended },
                         );
                     }
+                    KeyCode::Char('K') if is_pod && res.can("delete") => {
+                        let targets = self.targets();
+                        self.confirm(
+                            format!(
+                                "Kill {}? Deleted at once (grace period 0): containers get no time to stop.",
+                                describe_targets("Pod", &targets)
+                            ),
+                            Action::Kill { targets },
+                        );
+                    }
                     KeyCode::Char('K') if res.kind == "ServiceAccount" => {
                         if self.denied() {
                             return;

@@ -364,9 +364,24 @@ impl Kube {
     }
 
     pub async fn delete(&self, res: &Resource, ns: Option<&str>, name: &str) -> Result<()> {
-        let body = serde_json::json!({
+        self.delete_with(res, ns, name, None).await
+    }
+
+    /// Kill a pod: delete it with a grace period of 0, as `kubectl delete
+    /// --force --grace-period=0` does. The API server removes it at once,
+    /// without waiting for the kubelet to stop its containers.
+    pub async fn kill_pod(&self, ns: &str, name: &str) -> Result<()> {
+        let pods = builtin_resources().into_iter().find(|r| r.kind == "Pod").context("no pods resource")?;
+        self.delete_with(&pods, Some(ns), name, Some(0)).await
+    }
+
+    async fn delete_with(&self, res: &Resource, ns: Option<&str>, name: &str, grace: Option<i64>) -> Result<()> {
+        let mut body = serde_json::json!({
             "kind": "DeleteOptions", "apiVersion": "v1", "propagationPolicy": "Background"
         });
+        if let Some(g) = grace {
+            body["gracePeriodSeconds"] = g.into();
+        }
         let req = http::Request::delete(res.one_path(ns, name)?)
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(serde_json::to_vec(&body)?)?;

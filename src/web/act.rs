@@ -50,6 +50,7 @@ pub fn applies(verb: &str, res: &Resource) -> bool {
     let kind = res.kind.as_str();
     match verb {
         "delete" => res.can("delete"),
+        "kill" => kind == "Pod" && res.can("delete"),
         "apply" => res.can("update"),
         "scale" => scalable(kind),
         "restart" => restartable(kind),
@@ -71,6 +72,7 @@ pub fn kubectl(c: &Cmds, verb: &str, res: &Resource, ns: Option<&str>, name: &st
     let single = &res.singular;
     match verb {
         "delete" => vec![c.kubectl(&format!("delete {r} {n}{nsf}"))],
+        "kill" => vec![c.kubectl(&format!("delete {r} {n}{nsf} --force --grace-period=0"))],
         "apply" => vec![
             note("The page sends the edited object back whole (PUT); a change made since you loaded it is refused:"),
             c.kubectl(&format!("edit {r} {n}{nsf}")),
@@ -141,6 +143,10 @@ pub async fn run(k: &Kube, res: &Resource, b: &ActionBody) -> Result<Value, ApiE
         "delete" => {
             k.delete(&res, ns, name).await?;
             json!({ "message": format!("Deleted {what}") })
+        }
+        "kill" => {
+            k.kill_pod(ns.unwrap_or_default(), name).await?;
+            json!({ "message": format!("Killed {what}") })
         }
         "scale" => {
             let n = b.replicas.filter(|n| *n >= 0).ok_or_else(|| bad("replicas must be 0 or more"))?;
@@ -314,9 +320,13 @@ mod tests {
     #[test]
     fn explains_each_verb() {
         let c = Cmds { context: "kind" };
-        for (verb, kind) in
-            [("delete", "Pod"), ("drain", "Node"), ("suspend", "CronJob"), ("kubeconfig", "ServiceAccount")]
-        {
+        for (verb, kind) in [
+            ("delete", "Pod"),
+            ("kill", "Pod"),
+            ("drain", "Node"),
+            ("suspend", "CronJob"),
+            ("kubeconfig", "ServiceAccount"),
+        ] {
             let items = kubectl(&c, verb, &res(kind), Some("a"), "x");
             assert!(items.iter().any(|i| matches!(i, Item::Cmd(_))), "{verb}");
         }

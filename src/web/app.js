@@ -788,6 +788,7 @@ function moreActions(res) {
     out.push(['resume', 'Resume', 'schedule runs again']);
   }
   if (k === 'ServiceAccount') out.push(['kubeconfig', 'Kubeconfig…', 'download a kubeconfig that signs in as it, with a short-lived token']);
+  if (k === 'Pod' && res.verbs.includes('delete')) out.push(['kill', 'Kill', 'delete at once (grace period 0), for a pod stuck terminating']);
   if (res.verbs.includes('patch')) out.push(['finalize', 'Force finalize', 'remove the finalizers of an object stuck deleting']);
   return out;
 }
@@ -798,13 +799,15 @@ function moreDialog(res, what) {
     $('modal').close();
     if (verb === 'image' || verb === 'resources') containersDialog(d, verb, what);
     else if (verb === 'kubeconfig') kubeconfigDialog(d, what);
-    else if (verb === 'finalize') {
+    else if (verb === 'kill') {
+      confirmVerb(d, verb, `Kill ${what}? It is deleted at once (grace period 0): its containers get no time to stop, and a StatefulSet may start a replacement while the old one still runs.`, label, {}, () => closeDetail());
+    } else if (verb === 'finalize') {
       confirmVerb(d, verb, `Remove the finalizers of ${what}? Whatever they wait for (volumes, cloud resources, cleanup) is skipped. Only objects already being deleted.`, label);
     } else confirmVerb(d, verb, `${label} ${what}?`, label);
   };
   modal(`Actions: ${what}`, el('div', { class: 'more' }, ...moreActions(res).map(([verb, label, help]) =>
     el('div', { class: 'moreitem' },
-      el('button', { class: verb === 'drain' || verb === 'finalize' ? 'danger small' : 'ghost small', text: label, onclick: () => run(verb, label) }),
+      el('button', { class: verb === 'drain' || verb === 'finalize' || verb === 'kill' ? 'danger small' : 'ghost small', text: label, onclick: () => run(verb, label) }),
       el('span', { class: 'muted', text: help })))));
 }
 
