@@ -511,39 +511,30 @@ function visibleColumns(t) {
   return t.columns.map((c, i) => [c, i]).filter(([c]) => wide || c.priority === 0);
 }
 
-// The last `-r` pattern compiled: the table is filtered on every keystroke.
-let filterRe = { src: null, re: null, err: '' };
+// The last filter compiled: the table is filtered on every keystroke.
+let filterRe = { src: null, re: null };
 
-// What the filter box means, as in the terminal UI: `text` and `!text`
-// (any case), `-r regex` and `!-r regex` (any case). A pattern that does not
-// compile hides nothing; the box shows why.
+// What the filter box means, as in the terminal UI and k9s: a regex, any
+// case (`!` in front for rows without a match). Text that is not a valid
+// regex (`web-(`, half typed) is matched as written.
 function rowFilter(text) {
-  const raw = text.trimStart();
-  const m = raw.match(/^(!?)-r (.*)$/s);
-  if (m) {
-    const src = m[2].trim();
-    if (!src) return null;
-    if (filterRe.src !== src) {
-      try { filterRe = { src, re: new RegExp(src, 'i'), err: '' }; } catch (e) { filterRe = { src, re: null, err: e.message }; }
-    }
-    if (!filterRe.re) return { bad: filterRe.err };
-    const re = filterRe.re;
-    return { neg: m[1] === '!', hit: (s) => re.test(s) };
+  const raw = text.trim();
+  const neg = raw.startsWith('!');
+  const src = neg ? raw.slice(1) : raw;
+  if (!src) return null;
+  if (filterRe.src !== src) {
+    let re;
+    try { re = new RegExp(src, 'i'); } catch { re = new RegExp(src.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&'), 'i'); }
+    filterRe = { src, re };
   }
-  const f = raw.trim().toLowerCase();
-  const neg = f.startsWith('!');
-  const needle = neg ? f.slice(1) : f;
-  if (!needle) return null;
-  return { neg, hit: (s) => s.toLowerCase().includes(needle) };
+  const re = filterRe.re;
+  return { neg, hit: (s) => re.test(s) };
 }
 
 function visibleRows(t) {
   const filter = rowFilter($('filter').value);
-  const bad = filter && filter.bad;
-  $('filter').classList.toggle('bad', !!bad);
-  $('filter').title = bad ? `regex: ${bad}` : 'text, !text, -r regex, !-r regex';
   let rows = t.rows;
-  if (filter && !bad) {
+  if (filter) {
     rows = rows.filter((r) => {
       const hit = r.cells.some(filter.hit) || filter.hit(r.name);
       return filter.neg ? !hit : hit;
@@ -2479,7 +2470,7 @@ async function explain() {
 
 function help() {
   const keys = [
-    ['/', 'filter rows: text, !text to exclude, -r regex, !-r regex (any case)'],
+    ['/', 'filter rows: a regex, any case (\\b0/\\d+); !text for rows without a match'],
     ['j / k, ↓ / ↑', 'move the selection'],
     ['enter', 'open the selected row'],
     ['esc', 'close the panel or dialog, clear the filter'],
