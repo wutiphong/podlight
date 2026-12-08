@@ -86,9 +86,9 @@ impl App {
     /// Palette entries for the namespaces on `1`–`9`.
     fn favorite_actions(&self, a: &mut Vec<(KeyCode, KeyModifiers, &'static str, String)>) {
         const KEYS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
-        for (i, ns) in self.favorites().into_iter().enumerate() {
-            let c = char::from(b'1' + i as u8);
-            a.push((KeyCode::Char(c), KeyModifiers::NONE, KEYS[i], format!("Namespace {ns}")));
+        for (c, ns) in self.favorite_keys() {
+            let label = KEYS[(c as u8 - b'1') as usize];
+            a.push((KeyCode::Char(c), KeyModifiers::NONE, label, format!("Namespace {ns}")));
         }
     }
 
@@ -165,7 +165,9 @@ impl App {
                                     a.push(k('s', "s", "Suspend or resume the schedule"));
                                 }
                                 "Secret" => a.push(k('x', "x", "Show decoded values")),
-                                "Pod" => a.push(k('K', "K", "Kill: delete at once (grace period 0)")),
+                                "Pod" if q.resource.can("delete") => {
+                                    a.push(k('K', "K", "Kill: delete at once (grace period 0)"))
+                                }
                                 _ => {}
                             }
                             a.push(k('o', "o", "Jump to the owner"));
@@ -642,7 +644,8 @@ impl App {
                 self.views.truncate(1);
                 self.push_table(Source::Events(EventQuery { namespace, warnings_only, object: None }));
             }
-            "workloads" | "workload" | "wl" => {
+            // A cluster resource of that name (Kueue's Workload) keeps `:workloads`; `:wl` is always this view.
+            "workloads" | "workload" | "wl" if cmd == "wl" || self.find_resource(cmd).is_none() => {
                 let namespace = match arg {
                     Some("all" | "-A" | "*") => None,
                     Some(ns) => Some(ns.to_string()),

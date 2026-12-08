@@ -232,7 +232,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     if matches!(app.views.last(), Some(View::Table(t)) if matches!(t.source, Source::List(_) | Source::Workloads { .. }))
     {
         let favs: Vec<(String, String)> =
-            app.favorites().into_iter().enumerate().take(8).map(|(i, ns)| ((i + 1).to_string(), ns)).collect();
+            app.favorite_keys().into_iter().take(8).map(|(c, ns)| (c.to_string(), ns)).collect();
         if !favs.is_empty() {
             cols.insert(1.min(cols.len()), favs);
         }
@@ -370,7 +370,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 h.extend([("ctrl-d", "uninstall"), ("ctrl-r", "refresh"), ("esc", "back")]);
             }
             Source::Workloads { .. } => {
-                h.extend([("enter", "pods"), ("l", "logs"), ("d", "describe"), ("y", "yaml"), ("r", "restart")]);
+                h.extend([("enter", "pods/yaml"), ("l", "logs"), ("d", "describe"), ("y", "yaml"), ("r", "restart")]);
                 h.extend([("s", "scale/suspend"), ("t", "run cronjob"), ("X", "xray"), ("ctrl-d", "delete")]);
                 h.extend([("esc", "back")]);
             }

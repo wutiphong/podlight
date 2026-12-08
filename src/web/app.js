@@ -540,7 +540,7 @@ function visibleRows(t) {
   if (state.sort) {
     const { col, dir } = state.sort;
     // Cells with no figure (n/a, <none>, empty) go last in either direction.
-    const blank = (v) => v === '' || v === 'n/a' || v === '<none>' || v === '<unknown>';
+    const blank = (v) => v === '' || v === 'n/a' || v === '<none>' || v === '<unknown>' || v === '<invalid>';
     // One way of reading the whole column, as in the terminal UI, so mixed
     // cells (1.9, 1.10, 1.9.1) still have one order.
     const full = rows.map((r) => r.cells[col] ?? '').filter((v) => !blank(v));

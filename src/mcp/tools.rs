@@ -785,9 +785,15 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(table_text(&t, a.int("limit").map(|l| l.max(1) as usize).unwrap_or(DEFAULT_ROWS)))
         }
         "list_workloads" => {
+            // Like the TUI, a kind the cluster does not serve is left out.
             let mut resources = Vec::new();
             for (_, plural) in crate::workloads::KINDS {
-                resources.push(resource(srv, plural).await?);
+                if let Ok(r) = resource(srv, plural).await {
+                    resources.push(r);
+                }
+            }
+            if resources.is_empty() {
+                return Err("no workload kind is served by this cluster".into());
             }
             let t = crate::workloads::list(k, resources, a.ns_any()).await.map_err(e)?;
             history::add(&k.context, history::Kind::Read, "mcp list", "workloads", "", "ok");

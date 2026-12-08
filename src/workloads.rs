@@ -72,7 +72,9 @@ fn row(kind: &str, t: &TableData, r: &Row) -> Row {
         "DaemonSet" => {
             let ready = format!("{}/{}", cell("READY"), cell("DESIRED"));
             let info = format!("up-to-date {}, available {}", cell("UP-TO-DATE"), cell("AVAILABLE"));
-            (ready.clone(), replicas_status(&ready), info)
+            // A DaemonSet is never scaled: DESIRED 0 means no node matches it.
+            let status = if cell("DESIRED") == "0" { "NoNodes".into() } else { replicas_status(&ready) };
+            (ready, status, info)
         }
         "Job" => {
             let done = cell("COMPLETIONS");
@@ -81,7 +83,8 @@ fn row(kind: &str, t: &TableData, r: &Row) -> Row {
                 s if !s.is_empty() => s,
                 _ => match done.split_once('/') {
                     Some((a, b)) if a == b => "Complete".into(),
-                    _ => "Running".into(),
+                    // Without conditions a failed job looks like a running one.
+                    _ => "Incomplete".into(),
                 },
             };
             // Completions go in INFO: a running job's 0/1 is not a fault, as READY 0/1 would be.
@@ -148,6 +151,13 @@ mod tests {
             &["x", "2", "2", "2", "2", "2", "1h"],
         );
         assert_eq!(row("DaemonSet", &ds, &ds.rows[0]).cells[2..4], ["2/2", "Running"]);
+        let ds = table(
+            &["NAME", "DESIRED", "CURRENT", "READY", "UP-TO-DATE", "AVAILABLE", "AGE"],
+            &["x", "0", "0", "0", "0", "0", "1h"],
+        );
+        assert_eq!(row("DaemonSet", &ds, &ds.rows[0]).cells[3], "NoNodes");
+        let job = table(&["NAME", "COMPLETIONS", "DURATION", "AGE"], &["x", "0/1", "9s", "2m"]);
+        assert_eq!(row("Job", &job, &job.rows[0]).cells[3], "Incomplete");
         let sts = table(&["NAME", "READY", "AGE"], &["x", "0/0", "1h"]);
         assert_eq!(row("StatefulSet", &sts, &sts.rows[0]).cells[3], "ScaledDown");
         let job = table(&["NAME", "COMPLETIONS", "DURATION", "AGE"], &["x", "1/1", "9s", "2m"]);

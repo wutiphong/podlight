@@ -272,6 +272,15 @@ pub struct TableView {
 }
 
 impl TableView {
+    /// Does switching the namespace reload this view? (`0`-`9` only act there.)
+    pub fn follows_namespace(&self) -> bool {
+        match &self.source {
+            Source::List(q) => q.resource.namespaced,
+            Source::Workloads { .. } => true,
+            _ => false,
+        }
+    }
+
     fn new(id: u64, source: Source) -> Self {
         Self {
             id,
@@ -1465,6 +1474,15 @@ impl App {
         favs.iter().take(MAX_FAVORITES).cloned().collect()
     }
 
+    /// The favorites with their digit, leaving out digits a hotkey takes.
+    pub fn favorite_keys(&self) -> Vec<(char, String)> {
+        let taken = |c: char| {
+            self.config.hotkey(&crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char(c))).is_some()
+        };
+        let digits = ('1'..='9').zip(self.favorites());
+        digits.filter(|(c, _)| !taken(*c)).collect()
+    }
+
     /// Keep the current namespace among the visited ones, first seen first;
     /// past nine the oldest goes.
     fn remember_namespace(&mut self) {
@@ -1645,7 +1663,12 @@ fn add_metric_columns(m: &Metrics, kind: &str, data: &mut TableData) {
 fn toggle_sort(t: &mut TableView, key: SortKey) {
     t.sort = match t.sort.take() {
         // `N` after `>` landed on NAME reverses it too.
-        Some((k, desc)) if k.column() == key.column() => Some((key, !desc)),
+        // CPU/MEM keys sort heaviest first where a column sorts lightest
+        // first, so going from one to the other keeps `desc` to reverse the rows.
+        Some((k, desc)) if k.column() == key.column() => {
+            let flipped = |s: &SortKey| matches!(s, SortKey::Cpu | SortKey::Mem);
+            Some((key.clone(), if flipped(&k) == flipped(&key) { !desc } else { desc }))
+        }
         _ => Some((key, false)),
     };
 }
@@ -1703,7 +1726,7 @@ impl CellOrder {
 }
 
 fn blank_cell(s: &str) -> bool {
-    matches!(s.trim(), "" | "<none>" | "n/a" | "<unknown>")
+    matches!(s.trim(), "" | "<none>" | "n/a" | "<unknown>" | "<invalid>")
 }
 
 /// Order two cells of a column read as `mode` (see [`CellOrder::of`]). Empty

@@ -537,7 +537,10 @@ impl App {
                 }
             }
             KeyCode::Char('0') => self.set_namespace(None),
-            KeyCode::Char(c @ '1'..='9') => match self.favorites().get((c as u8 - b'1') as usize) {
+            KeyCode::Char(c @ '1'..='9') if t.follows_namespace() => match self
+                .favorites()
+                .get((c as u8 - b'1') as usize)
+            {
                 Some(ns) => self.set_namespace(Some(ns.clone())),
                 None => self.flash(Level::Warn, format!("No namespace on {c} (config favorites, or the ones visited)")),
             },
@@ -1050,6 +1053,9 @@ impl App {
             }
             KeyCode::Char('m') if res.kind == "Node" => {
                 self.open_metrics(MetricKey::Node(name.clone()), format!("Node {name}"))
+            }
+            KeyCode::Char('s') if matches!(res.kind.as_str(), "DaemonSet" | "Job") => {
+                self.flash(Level::Warn, format!("A {} cannot be scaled", res.kind))
             }
             KeyCode::Char('l' | 's' | 'p') => {
                 self.flash(Level::Warn, "Logs/shell are available on pods and workloads (Enter to drill down)")
