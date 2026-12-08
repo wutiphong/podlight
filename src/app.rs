@@ -1153,6 +1153,9 @@ pub struct App {
     /// While browsing history at the `:` prompt: the entry shown.
     cmd_hist: Option<usize>,
     tx: UnboundedSender<Msg>,
+    /// Namespaces visited with this context, in the order first seen: the
+    /// keys `1`–`9` when the config has no `favorites`.
+    pub recent_ns: Vec<String>,
     /// Bumped when a context switch starts and when it lands. A background
     /// task that would ask or act (a prompt, a jump, a port-forward) is dropped
     /// if this moved while it ran: its answer belongs to the old cluster.
@@ -1163,6 +1166,9 @@ pub struct App {
 /// How often pulses resample.
 const PULSE_EVERY: Duration = Duration::from_secs(5);
 
+/// Namespaces on the keys `1`–`9`.
+const MAX_FAVORITES: usize = 9;
+
 /// Most commands kept in history.
 const MAX_HISTORY: usize = 50;
 
@@ -1172,6 +1178,7 @@ pub const PULSE_COLUMNS: usize = 4;
 impl App {
     pub fn new(kube: Kube, tx: UnboundedSender<Msg>, namespace: Option<String>, start: &str) -> Self {
         let mut app = Self {
+            recent_ns: namespace.iter().cloned().collect(),
             namespace,
             kube,
             resources: k8s::builtin_resources(),
@@ -1441,7 +1448,27 @@ impl App {
     }
 
     /// Periodic refresh of the visible table.
+    /// The namespaces on `1`–`9`: the config's `favorites`, or those visited.
+    pub fn favorites(&self) -> Vec<String> {
+        let favs = if self.config.favorites.is_empty() { &self.recent_ns } else { &self.config.favorites };
+        favs.iter().take(MAX_FAVORITES).cloned().collect()
+    }
+
+    /// Keep the current namespace among the visited ones, first seen first;
+    /// past nine the oldest goes.
+    fn remember_namespace(&mut self) {
+        if let Some(ns) = &self.namespace
+            && !self.recent_ns.contains(ns)
+        {
+            self.recent_ns.push(ns.clone());
+            if self.recent_ns.len() > MAX_FAVORITES {
+                self.recent_ns.remove(0);
+            }
+        }
+    }
+
     pub fn tick(&mut self) {
+        self.remember_namespace();
         if self.flash.as_ref().is_some_and(|f| f.at.elapsed() > FLASH_TTL) {
             self.flash = None;
         }

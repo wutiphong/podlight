@@ -8,6 +8,7 @@ impl App {
     pub fn on_key(&mut self, key: KeyEvent) {
         let before = self.read_signature();
         self.on_key_inner(key);
+        self.remember_namespace();
         self.note_read(before);
         self.preview_theme();
     }
@@ -536,6 +537,10 @@ impl App {
                 }
             }
             KeyCode::Char('0') => self.set_namespace(None),
+            KeyCode::Char(c @ '1'..='9') => match self.favorites().get((c as u8 - b'1') as usize) {
+                Some(ns) => self.set_namespace(Some(ns.clone())),
+                None => self.flash(Level::Warn, format!("No namespace on {c} (config favorites, or the ones visited)")),
+            },
             KeyCode::Char('i') if matches!(t.source, Source::List(_)) => {
                 self.show_details = !self.show_details;
                 if !self.details_visible && self.show_details {

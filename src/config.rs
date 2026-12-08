@@ -27,6 +27,9 @@ pub struct Config {
     pub columns: HashMap<String, Vec<String>>,
     pub doctor: DoctorConfig,
     pub mcp: McpConfig,
+    /// Namespaces for the keys `1`–`9`, in order. Without them, those keys
+    /// switch to the namespaces visited in this session.
+    pub favorites: Vec<String>,
 }
 
 /// The MCP server (`:mcp`, `--mcp`, `podlight mcp`).
@@ -496,6 +499,13 @@ fn check_shape(text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favorites_are_namespaces_in_order() {
+        let c = Config::parse("favorites: [prod, staging, kube-system]\n").unwrap();
+        assert_eq!(c.favorites, ["prod", "staging", "kube-system"]);
+        assert!(Config::parse("favorites: prod\n").is_err(), "a list, not one name");
+    }
 
     #[test]
     fn themes_with_skin_over_them() {

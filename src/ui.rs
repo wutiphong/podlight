@@ -226,8 +226,17 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     // terminal the logo goes first, then whole columns (ctrl-p and ? list
     // everything), rather than squeezing the columns into each other.
     const HINT_W: u16 = 24;
-    let hints_list = key_hints(app);
-    let cols = hints_list.chunks(8).collect::<Vec<_>>();
+    let hints_list: Vec<(String, String)> = key_hints(app).into_iter().map(|(k, d)| (k.into(), d.into())).collect();
+    let mut cols = hints_list.chunks(8).map(<[_]>::to_vec).collect::<Vec<_>>();
+    // In lists, the namespaces on 1-9 get a column of their own, second.
+    if matches!(app.views.last(), Some(View::Table(t)) if matches!(t.source, Source::List(_) | Source::Workloads { .. }))
+    {
+        let favs: Vec<(String, String)> =
+            app.favorites().into_iter().enumerate().take(8).map(|(i, ns)| ((i + 1).to_string(), ns)).collect();
+        if !favs.is_empty() {
+            cols.insert(1.min(cols.len()), favs);
+        }
+    }
     let need = cols.len() as u16 * HINT_W;
     let logo_w = LOGO_LETTERS.iter().map(|l| l[0].len() as u16).sum::<u16>() + 1;
     let logo_w = if area.width >= 42 + need + logo_w { logo_w } else { 0 };
@@ -259,6 +268,8 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         let lines = chunk
             .iter()
             .map(|(k, d)| {
+                // A long namespace is cut to the column.
+                let d: String = d.chars().take((HINT_W as usize).saturating_sub(k.len() + 4)).collect();
                 Line::from(vec![
                     Span::styled(format!("<{k}>"), Style::new().fg(key_color()).bold()),
                     Span::raw(format!(" {d}")),
@@ -851,6 +862,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("ctrl-d", "delete (with confirmation)"),
                 ("space", "mark rows; ctrl-d / r / c / u act on all marked (esc clears)"),
                 ("0", "all namespaces"),
+                ("1-9", "favorite namespaces (config favorites, else the ones visited; shown in the header)"),
                 ("N / A / w", "sort by name / age, toggle wide columns"),
                 ("C / M", "sort by CPU / memory (pods, nodes)"),
                 ("< / > / S", "sort by the previous / next column, reverse the order"),

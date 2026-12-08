@@ -157,6 +157,8 @@ impl App {
                     );
                 }
                 self.namespace = Some(kube.default_ns.clone());
+                // Visited namespaces belong to the old cluster.
+                self.recent_ns = vec![kube.default_ns.clone()];
                 self.kube = kube;
                 self.server_version = "n/a".into();
                 self.metrics = Metrics::default();

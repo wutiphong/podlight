@@ -84,6 +84,15 @@ impl App {
     }
 
     /// What can be done in the current view, as (key, modifiers, key label, description).
+    /// Palette entries for the namespaces on `1`–`9`.
+    fn favorite_actions(&self, a: &mut Vec<(KeyCode, KeyModifiers, &'static str, String)>) {
+        const KEYS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+        for (i, ns) in self.favorites().into_iter().enumerate() {
+            let c = char::from(b'1' + i as u8);
+            a.push((KeyCode::Char(c), KeyModifiers::NONE, KEYS[i], format!("Namespace {ns}")));
+        }
+    }
+
     /// Mirrors the key handlers, so the palette never offers something a key would refuse.
     pub(super) fn context_actions(&self) -> Vec<(KeyCode, KeyModifiers, &'static str, String)> {
         let none = KeyModifiers::NONE;
@@ -187,6 +196,7 @@ impl App {
                         }
                         a.push(k('i', "i", "Show or hide the details pane"));
                         a.push(k('0', "0", "Show all namespaces"));
+                        self.favorite_actions(&mut a);
                         a.push(k('w', "w", "Toggle wide columns"));
                         a.push(k('N', "N", "Sort by name"));
                         a.push(k('A', "A", "Sort by age"));
@@ -236,6 +246,7 @@ impl App {
                             a.push((KeyCode::Char('d'), ctrl, "ctrl-d", format!("Delete {kind} {sel}")));
                         }
                         a.push(k('0', "0", "Show all namespaces"));
+                        self.favorite_actions(&mut a);
                         a.push(k('>', ">", "Sort by the next column"));
                         a.push(k('S', "S", "Reverse the sort order"));
                     }
