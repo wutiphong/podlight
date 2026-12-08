@@ -500,6 +500,9 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
             *w = (*w).max(len.min(60));
         }
     }
+    // Inside the borders, with two spaces between columns.
+    let room = (area.width as usize).saturating_sub(2).saturating_sub(2 * widths.len().saturating_sub(1));
+    fit_widths(&mut widths, room);
     let header = Row::new(cols.iter().map(|&i| Cell::from(t.data.columns[i].name.clone())))
         .style(Style::new().fg(pal().bright).bold());
     let rows = vis.iter().map(|&r| {
@@ -518,6 +521,22 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
         .block(block)
         .row_highlight_style(Style::new().bg(accent()).fg(pal().on_light).add_modifier(Modifier::BOLD));
     f.render_stateful_widget(table, area, &mut t.state);
+}
+
+/// Narrow the widest columns first until they fit in `room`, so a long
+/// TARGET or DETAIL gives way before a short TIME or STATUS is cut (ratatui
+/// would squeeze every column). No column goes below `MIN_COL`.
+fn fit_widths(widths: &mut [usize], room: usize) {
+    const MIN_COL: usize = 6;
+    let mut total: usize = widths.iter().sum();
+    while total > room {
+        let Some(widest) = widths.iter_mut().max_by_key(|w| **w) else { return };
+        if *widest <= MIN_COL {
+            return;
+        }
+        *widest -= 1;
+        total -= 1;
+    }
 }
 
 /// Color `key:` prefixes in YAML / describe output.
@@ -1639,4 +1658,24 @@ fn draw_details(f: &mut Frame, d: Option<&DetailsPane>, m: &Metrics, report: Opt
     }
 
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widest_columns_give_way_first() {
+        // TIME, TYPE, VERB, TARGET, RESULT, CONTEXT, DETAIL in a narrow table.
+        let mut w = vec![19, 7, 16, 60, 6, 18, 60];
+        fit_widths(&mut w, 120);
+        assert_eq!(w.iter().sum::<usize>(), 120);
+        assert_eq!(&w[..3], &[19, 7, 16], "short columns keep their width");
+        let mut w = vec![19, 60];
+        fit_widths(&mut w, 10);
+        assert_eq!(w, [6, 6], "never below the minimum");
+        let mut w = vec![5, 9];
+        fit_widths(&mut w, 40);
+        assert_eq!(w, [5, 9], "room to spare: unchanged");
+    }
 }
