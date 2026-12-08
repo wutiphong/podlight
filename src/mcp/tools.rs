@@ -144,6 +144,7 @@ fn all() -> Vec<Tool> {
                 "container": str_p("Container (default: the pod's default)"), "all_containers": bool_p("Every container"),
                 "previous": bool_p("The previous (crashed) container's logs"), "tail": int_p("Lines (default 200, max 5000)"),
                 "since_seconds": int_p("Only lines newer than this"), "timestamps": bool_p("Keep timestamps (default true)"),
+                "filter": str_p("Only the lines, among the last `tail`, matching this regex, any case (`!` in front: lines without a match)"),
             }),
             &[],
             false,
@@ -810,9 +811,19 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let tail = a.int("tail").unwrap_or(200).clamp(1, 5000);
             let lines = k.fetch_logs(&spec, tail).await.map_err(e)?;
             let keep_ts = !matches!(a.0.get("timestamps"), Some(Value::Bool(false)));
-            let lines: Vec<&str> =
-                lines.iter().map(|l| if keep_ts { l.as_str() } else { k8s::strip_timestamp(l) }).collect();
-            Ok(if lines.is_empty() { "(no log lines)".into() } else { lines.join("\n") })
+            // Matched as returned: with the timestamp unless `timestamps` is false.
+            let fetched = lines.len();
+            let filter = a.opt("filter").and_then(|f| crate::app::LineFilter::parse(&f));
+            let lines: Vec<&str> = lines
+                .iter()
+                .map(|l| if keep_ts { l.as_str() } else { k8s::strip_timestamp(l) })
+                .filter(|l| filter.as_ref().is_none_or(|f| f.hit(l)))
+                .collect();
+            Ok(match (lines.is_empty(), &filter) {
+                (true, Some(_)) => format!("(none of the last {fetched} lines matches the filter)"),
+                (true, None) => "(no log lines)".into(),
+                _ => lines.join("\n"),
+            })
         }
         "containers" => {
             let ns = ns_one(srv, a).await;

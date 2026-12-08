@@ -148,6 +148,13 @@ impl App {
 
     pub(super) fn on_filter_key(&mut self, key: KeyEvent) {
         let Some(view) = self.views.last_mut() else { return };
+        // A log filter changes which lines `scroll` counts: keep the top line.
+        // Taken from the line on top when `/` was pressed, not from each
+        // keystroke's narrower view, so it does not drift while typing.
+        let anchor = match view {
+            View::Text(t) if t.kind == TextKind::Logs => t.filter_anchor,
+            _ => None,
+        };
         let buf = match view {
             View::Table(t) => &mut t.filter,
             View::Text(t) => &mut t.search,
@@ -168,7 +175,9 @@ impl App {
         }
         match view {
             View::Table(t) => t.state.select(Some(0)),
-            View::Text(t) if !keep && !t.search.is_empty() => {
+            View::Text(t) if t.kind == TextKind::Logs => t.restore(anchor),
+            // Logs filter as you type; other text views jump to a match on enter.
+            View::Text(t) if !keep && !t.search.is_empty() && t.kind != TextKind::Logs => {
                 // Jump to the first match at or after the current position.
                 t.scroll = t.scroll.saturating_sub(1);
                 if !t.find(true) {
@@ -336,13 +345,16 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 if !t.search.is_empty() && key.code == KeyCode::Esc {
+                    let anchor = t.anchor();
                     t.search.clear();
+                    t.restore(anchor);
                 } else {
                     self.pop();
                 }
             }
             KeyCode::Char('Y') => {
-                let text = t.lines.iter().map(|l| t.display(l)).collect::<Vec<_>>().join("\n");
+                // As shown: a filtered log copies only the lines it shows.
+                let text = t.shown().into_iter().map(|i| t.display(&t.lines[i])).collect::<Vec<_>>().join("\n");
                 self.copy(text);
             }
             KeyCode::Down | KeyCode::Char('j') => t.scroll_by(1),
@@ -363,7 +375,12 @@ impl App {
                 t.follow = !t.follow;
             }
             KeyCode::Char('s') if ctrl => self.save_text(),
-            KeyCode::Char('t') if t.kind == TextKind::Logs => t.timestamps = !t.timestamps,
+            KeyCode::Char('t') if t.kind == TextKind::Logs => {
+                // The filter sees timestamps when they are shown, so the lines shown may change.
+                let anchor = t.anchor();
+                t.timestamps = !t.timestamps;
+                t.restore(anchor);
+            }
             KeyCode::Char(c @ '0'..='5') if t.kind == TextKind::Logs => {
                 let since = [None, Some(60), Some(300), Some(900), Some(1800), Some(3600)][(c as u8 - b'0') as usize];
                 if let Some(mut spec) = t.log.clone() {
@@ -378,7 +395,13 @@ impl App {
                 }
             }
             KeyCode::Char('w') => t.wrap = !t.wrap,
-            KeyCode::Char('/') => self.mode = Mode::Filter,
+            KeyCode::Char('/') => {
+                t.filter_anchor = t.anchor();
+                self.mode = Mode::Filter;
+            }
+            KeyCode::Char('n' | 'N') if t.kind == TextKind::Logs => {
+                self.flash(Level::Info, "In logs / keeps only the matching lines: scroll with j/k");
+            }
             KeyCode::Char(c @ ('n' | 'N')) => {
                 let found = t.find(c == 'n');
                 if !found {

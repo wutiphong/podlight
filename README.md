@@ -179,7 +179,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - `U` lists the pods that use a ConfigMap, Secret, PVC or ServiceAccount, and how (volume, env, envFrom, imagePullSecret).
   - `X` (xray) draws a tree from a deployment, statefulset, daemonset, replicaset, job, cronjob, service or pod down to its pods and containers. The tree includes the ConfigMaps, Secrets and PVCs they use, and the Services and Ingresses that reach them.
 - Filter rows, sort by name, age, CPU or memory, wide columns, and switch between contexts. Filter forms:
-  - `/text`: rows with a cell the text matches as a regular expression, any case, as in k9s: `/web`, `/^api-`, `/\b0/\d+` (a READY of 0). Text that is not a valid regex, such as a half-typed `web-(`, is matched as written; for a literal `.` in a valid one, write `\.`. The web UI's filter box works the same way.
+  - `/text`: rows with a cell the text matches as a regular expression, any case: `/web`, `/^api-`, `/\b0/\d+` (a READY of 0). Text that is not a valid regex, such as a half-typed `web-(`, is matched as written; for a literal `.` in a valid one, write `\.`. The web UI's filter box works the same way.
   - `/!text`: rows without a match (`/!\b0/\d+`: deployments with a pod ready).
   - `/-f text`: fuzzy match on the name, best match first.
   - `/-l app=web`: list again with that label selector, on the server. `esc` restores the previous selector.
@@ -217,6 +217,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 **Logs and shell**
 - Logs of a pod, of one container, of every container in a pod, or of every pod in a workload (deployment, sts, ds, rs, job, service; up to 20 pods). Lines from several sources are tagged with `[pod/container]` and merged in timestamp order, not arrival order.
 - Follow, previous logs, search, wrap, timestamps on/off, and a time window: the last 500 lines, or the last 1m, 5m, 15m, 30m or 1h.
+- `/` in logs keeps only the lines that match, as a regular expression in any case, and `/!text` keeps the ones that don't: `/error|warn`, `/\b5\d\d\b`, `/!healthz`. The title shows how many lines are left, and `Y` and `ctrl-s` copy and save only those. Text that is not a valid regex is matched as written. In YAML and describe views, `/` searches with the same rules and `n`/`N` move between matches. The web UI's log filter works the same way, and so does the MCP `logs` tool's `filter`.
 - Save any log, YAML or describe view to a file with `ctrl-s`. Files go to `$PODLIGHT_DUMP_DIR`, or to `saved` in the state directory (`~/.local/state/podlight/saved`, or under `$XDG_STATE_HOME`), readable only by you (folder 0700, files 0600) since they can hold decoded Secrets; the full path is shown after saving.
 - Shell into a container (`kubectl exec`, bash if available, else sh).
 - Root shell on a node (`s` on a node), after a confirmation:
@@ -421,7 +422,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | Key | Action |
 | --- | --- |
 | `j/k` `space` `g/G` | scroll |
-| `/` `n` `N` | search, next match, previous match |
+| `/` `n` `N` | search (a regex, any case), next match, previous match; in logs `/` keeps only the matching lines and `/!text` the others |
 | `f` | follow (logs) |
 | `w` | wrap lines |
 | `t` | show or hide timestamps (logs) |

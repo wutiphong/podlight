@@ -89,9 +89,10 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Infra | Stricter release gates: the tag must be on `main`, and the tagged source must pass fmt, clippy and tests; `cargo deny` (`deny.toml`: advisories, yanked crates, allowed licenses, crates.io only) next to cargo audit; CodeQL (Rust and workflows, `security-extended`) on every push, pull request and weekly, and no open code scanning alert for the tag; each binary checked for its CPU and version; archives checked for exactly the expected files before anything is published; `brew install`, `brew test` and `brew audit --strict` of the new formula on macOS and Linux before the tap job (in the `release` environment) pushes it. serde_json 1.0.157 for RUSTSEC-2026-0649/0650/0659 | — | `bc68601` |
 | Security | serde_yaml's time grows with the square of `[`/`{` nesting (64 KiB took seconds; the 2 MiB `PUT /api/config` accepts would take hours): the config refuses more than 1 MiB or 4096 brackets before parsing. Tests that alias bombs and deep JSON/YAML stay refused, the basis on which CodeQL's two `rust/unsafe-deserialization` alerts were dismissed | — | `e80bbcb` |
 | UI | Regex row filter: `/-r regex` and `/!-r regex` (any case) in the terminal UI and the web UI's filter box; a pattern that does not compile hides nothing and says why (TUI title, red box with a tooltip on the web). The regex crate runs in linear time, and the last pattern is cached since tables filter every frame | `/-r` | `9b76505` |
-| UI | The `/` filter is a regex by default, as in k9s (`/\b0/\d+`, `/!\b0/\d+`), any case, in the terminal and web UI; text that is not a valid regex is matched as written, so a half-typed pattern never blanks the table. Replaces `-r`, which was never released | `/` | `b896a29` |
+| UI | The `/` filter is a regex by default (`/\b0/\d+`, `/!\b0/\d+`), any case, in the terminal and web UI; text that is not a valid regex is matched as written, so a half-typed pattern never blanks the table. Replaces `-r`, which was never released | `/` | `b896a29` |
 | Infra | jiff instead of chrono for every timestamp (chrono is marked unmaintained, RUSTSEC-2026-0543; kube and k8s-openapi already use jiff), so `deny.toml` ignores no advisory; ten crates fewer in `Cargo.lock`. History and MCP log files written before still read (a test pins it) | — | `bdda1ad` |
 | Infra | Release builds both macOS targets in one job, and installs, tests and audits the formula from the job's own archives (`file://`) on macOS and x86_64 Linux before anything is published, instead of after; `workflow_dispatch` runs it as a dry run that publishes nothing | — | `1bfa9ae` |
+| UI | Log filter: `/` keeps the matching lines (a regex, any case; `/!text` the others), the title counts them, `Y` and `ctrl-s` take only those; YAML and describe search with the same rules; web UI log filter and MCP `logs` `filter` too | `/` | `1e2e289` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -99,6 +100,16 @@ All features below are tested on a kind cluster and pushed to `main`.
 Items come from comparing podlight with other Kubernetes tools, most worthwhile first.
 
 Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15–21 (see the table above). New ideas go in a table here.
+
+### Next features (2026-12-09)
+
+| # | Feature | Priority | Status |
+|---|---|---|---|
+| 40 | Sort by any column (status, restarts, namespace, node, IP...), not only name, age, CPU and memory | P1 | todo |
+| 41 | Kill: delete a pod at once (grace period 0), for pods stuck in Terminating | P1 | todo |
+| 42 | Workloads view: deployments, statefulsets, daemonsets, jobs and cronjobs in one table | P2 | todo |
+| 43 | Favorite namespaces switched with `1`–`9` | P2 | todo |
+| 44 | Helm install and upgrade: install a chart from a repository, edit values and upgrade a release, manage repositories | P2 | todo |
 
 
 ### Web UI: the rest of the terminal UI

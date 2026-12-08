@@ -75,11 +75,25 @@ impl App {
             Msg::LogLines { id, lines } => {
                 if let Some(t) = self.find_text(id) {
                     t.loading = false;
+                    // Lines from another pod may land above the top: keep the place.
+                    let anchor = (!t.follow).then(|| t.anchor()).flatten().map(|a| (a, t.lines[a].clone()));
+                    let before = t.lines.len();
                     k8s::merge_log_lines(&mut t.lines, lines);
+                    if let Some((a, top)) = anchor {
+                        // The top line moved down by at most the number of lines added.
+                        let added = t.lines.len() - before;
+                        let now = (a..=a + added).find(|&i| t.lines.get(i) == Some(&top)).unwrap_or(a);
+                        t.restore(Some(now));
+                    }
                     if t.lines.len() > MAX_LOG_LINES {
                         let drop = t.lines.len() - MAX_LOG_LINES;
+                        // `scroll` counts the lines shown: move it up by the dropped ones the filter showed.
+                        let gone = match t.line_filter() {
+                            Some(f) => t.lines[..drop].iter().filter(|l| f.hit(t.display(l))).count(),
+                            None => drop,
+                        };
                         t.lines.drain(..drop);
-                        t.scroll = t.scroll.saturating_sub(drop);
+                        t.scroll = t.scroll.saturating_sub(gone);
                     }
                 }
             }

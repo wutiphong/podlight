@@ -329,9 +329,15 @@ impl App {
             TextKind::Yaml => "yaml",
             TextKind::Describe => "txt",
         };
-        let mut body = t.lines.join("\n");
+        // As shown: a filtered log saves only the lines it shows.
+        let shown = t.shown();
+        let mut body = shown.iter().map(|&i| t.lines[i].as_str()).collect::<Vec<_>>().join("\n");
         body.push('\n');
-        let n = t.lines.len();
+        let n = if shown.len() < t.lines.len() {
+            format!("{} of {}", shown.len(), t.lines.len())
+        } else {
+            shown.len().to_string()
+        };
         match dump_file(&t.title, ext, &body) {
             Ok(path) => self.flash(Level::Info, format!("Saved {n} lines to {}", path.display())),
             Err(e) => self.flash(Level::Error, format!("Saving: {e}")),

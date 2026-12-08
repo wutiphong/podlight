@@ -447,6 +447,9 @@ pub struct TextView {
     /// Logs: what is streamed (kept to restart the stream), and whether to show timestamps.
     pub log: Option<LogSpec>,
     pub timestamps: bool,
+    /// Logs: the line on top when `/` was pressed, to come back to when the
+    /// filter is cleared or matches nothing.
+    pub filter_anchor: Option<usize>,
     /// Where the text came from, for ctrl-k.
     pub how: Vec<Item>,
     task: Option<AbortHandle>,
@@ -468,6 +471,7 @@ impl TextView {
             height: 20,
             log: None,
             timestamps: false,
+            filter_anchor: None,
             task: None,
             how: Vec::new(),
         }
@@ -478,8 +482,47 @@ impl TextView {
         if self.kind == TextKind::Logs && !self.timestamps { k8s::strip_timestamp(line) } else { line }
     }
 
+    /// Indices of the lines on screen. In logs, `/` keeps only the lines that
+    /// match (`!` the ones that don't); other text views show every line and
+    /// `/` only searches.
+    pub fn shown(&self) -> Vec<usize> {
+        match self.line_filter() {
+            Some(f) if self.kind == TextKind::Logs => {
+                (0..self.lines.len()).filter(|&i| f.hit(self.display(&self.lines[i]))).collect()
+            }
+            _ => (0..self.lines.len()).collect(),
+        }
+    }
+
+    /// The `/` text as a line matcher, if there is one. Logs read it as a
+    /// filter (`!` inverts it, spaces around the whole text are dropped, as in
+    /// the web UI and MCP); YAML and describe search for it exactly as typed.
+    pub fn line_filter(&self) -> Option<LineFilter> {
+        if self.kind == TextKind::Logs { LineFilter::parse(&self.search) } else { LineFilter::search(&self.search) }
+    }
+
     pub fn max_scroll(&self) -> usize {
-        self.lines.len().saturating_sub(self.height)
+        self.max_scroll_of(self.shown().len())
+    }
+
+    /// The last scroll position for `n` lines on screen.
+    pub fn max_scroll_of(&self, n: usize) -> usize {
+        n.saturating_sub(self.height)
+    }
+
+    /// The line at the top of the screen, as an index into all lines, so the
+    /// place survives a change of filter (`scroll` counts the lines shown).
+    pub fn anchor(&self) -> Option<usize> {
+        self.shown().get(self.scroll).copied()
+    }
+
+    /// Scroll back to `anchor` (or the first line after it) once the filter
+    /// or what it matches changed. Without one (the filter matched nothing),
+    /// the line on top when `/` was pressed.
+    pub fn restore(&mut self, anchor: Option<usize>) {
+        if let Some(a) = anchor.or(self.filter_anchor) {
+            self.scroll = self.shown().partition_point(|&i| i < a);
+        }
     }
 
     fn scroll_by(&mut self, delta: isize) {
@@ -488,12 +531,11 @@ impl TextView {
     }
 
     fn find(&mut self, forward: bool) -> bool {
-        if self.search.is_empty() {
-            return false;
-        }
-        let q = self.search.to_lowercase();
-        let n = self.lines.len();
-        let hit = |i: usize| self.display(&self.lines[i]).to_lowercase().contains(&q);
+        let Some(f) = self.line_filter() else { return false };
+        // Positions in the lines on screen, as `scroll` is.
+        let shown = self.shown();
+        let n = shown.len();
+        let hit = |i: usize| f.hit(self.display(&self.lines[shown[i]]));
         let found =
             if forward { (self.scroll + 1..n).find(|&i| hit(i)) } else { (0..self.scroll).rev().find(|&i| hit(i)) };
         if let Some(i) = found {
@@ -884,8 +926,8 @@ pub enum PaletteRun {
 #[derive(Debug)]
 enum RowFilter {
     None,
-    /// `text`: rows with a cell the regex matches (case-insensitive), as in
-    /// k9s. Text that is not a valid regex (`web-(`) is matched as written.
+    /// `text`: rows with a cell the regex matches (case-insensitive).
+    /// Text that is not a valid regex (`web-(`) is matched as written.
     Match(regex::Regex),
     /// `!text`: rows with no cell it matches.
     NotMatch(regex::Regex),
@@ -924,6 +966,34 @@ impl PartialEq for RowFilter {
     fn eq(&self, other: &Self) -> bool {
         // A Regex has no equality; its Debug form is its pattern.
         format!("{self:?}") == format!("{other:?}")
+    }
+}
+
+/// What `/` means in a text view: a regex, any case, as in the table filter;
+/// with `!` in front, the lines it does not match.
+pub struct LineFilter {
+    pub re: regex::Regex,
+    pub not: bool,
+}
+
+impl LineFilter {
+    /// A filter: `!` in front keeps the lines without a match.
+    pub fn parse(text: &str) -> Option<Self> {
+        let t = text.trim();
+        let (not, pattern) = match t.strip_prefix('!') {
+            Some(p) => (true, p),
+            None => (false, t),
+        };
+        (!pattern.is_empty()).then(|| LineFilter { re: compile_filter(pattern), not })
+    }
+
+    /// A search, taken as typed (`/  name:` keeps its spaces, `!` is literal).
+    fn search(text: &str) -> Option<Self> {
+        (!text.is_empty()).then(|| LineFilter { re: compile_filter(text), not: false })
+    }
+
+    pub fn hit(&self, line: &str) -> bool {
+        self.re.is_match(line) != self.not
     }
 }
 
@@ -1560,6 +1630,96 @@ mod tests {
             rows: vec![Row { cells: vec!["a".into(), "x, \"y\"".into()], ..Default::default() }],
         };
         assert_eq!(table_csv(&t), "NAME,MSG\na,\"x, \"\"y\"\"\"\n");
+    }
+
+    #[test]
+    fn log_filter_keeps_matching_lines() {
+        let mut t = TextView::new(1, "logs".into(), TextKind::Logs);
+        t.lines = ["GET /health 200", "POST /api 500", "GET /api 200", "error: timeout"].map(String::from).to_vec();
+        t.height = 10;
+        assert_eq!(t.shown(), [0, 1, 2, 3], "no filter: every line");
+        t.search = r"\b5\d\d\b|ERROR".into();
+        assert_eq!(t.shown(), [1, 3], "a regex, any case");
+        t.search = "!get".into();
+        assert_eq!(t.shown(), [1, 3], "! keeps the lines without a match");
+        t.search = "/api (".into();
+        assert_eq!(t.shown(), Vec::<usize>::new(), "not a valid regex: matched as written");
+        t.search = "!".into();
+        assert_eq!(t.shown().len(), 4, "a bare ! filters nothing");
+
+        // Timestamps are hidden unless shown, and the filter sees the line as shown.
+        t.lines = vec!["2026-12-09T10:00:00.000000000Z GET /".into()];
+        t.search = "^GET".into();
+        assert_eq!(t.shown(), [0]);
+        t.timestamps = true;
+        assert!(t.shown().is_empty());
+    }
+
+    #[test]
+    fn log_filter_keeps_the_place() {
+        let mut t = TextView::new(1, "logs".into(), TextKind::Logs);
+        t.lines = (0..100).map(|i| if i % 10 == 0 { format!("panic {i}") } else { format!("ok {i}") }).collect();
+        t.height = 3;
+        t.follow = false;
+        t.search = "panic".into();
+        t.scroll = 5; // "panic 50"
+        let a = t.anchor();
+        assert_eq!(a, Some(50));
+        t.search.clear();
+        t.restore(a);
+        assert_eq!(t.scroll, 50, "clearing the filter keeps the line on top");
+        t.scroll = 55;
+        let a = t.anchor();
+        t.search = "panic".into();
+        t.restore(a);
+        assert_eq!(t.shown()[t.scroll], 60, "filtering moves to the next match");
+        assert_eq!(t.max_scroll(), 7);
+
+        // A filter that matches nothing has no top line: clearing it goes back
+        // to the line on top when `/` was pressed.
+        t.search.clear();
+        t.scroll = 42;
+        t.filter_anchor = t.anchor();
+        t.search = "erorr".into();
+        t.restore(t.anchor());
+        assert!(t.shown().is_empty());
+        let a = t.anchor();
+        t.search.clear();
+        t.restore(a);
+        assert_eq!(t.scroll, 42);
+    }
+
+    #[test]
+    fn search_is_taken_as_typed_but_a_log_filter_is_trimmed() {
+        let mut t = TextView::new(1, "yaml".into(), TextKind::Yaml);
+        t.lines = ["name: a", "  name: b", "tag: !!binary"].map(String::from).to_vec();
+        t.height = 1;
+        t.search = "  name:".into();
+        assert!(t.find(true));
+        assert_eq!(t.scroll, 1, "leading spaces count in a search");
+        t.search = "!!binary".into();
+        assert!(t.find(true));
+        assert_eq!(t.scroll, 2, "! is literal in a search");
+        assert!(t.line_filter().is_some_and(|f| !f.not));
+        let f = LineFilter::parse(" !error ").unwrap();
+        assert!(f.not && f.hit("all good") && !f.hit("an ERROR"));
+    }
+
+    #[test]
+    fn text_search_jumps_and_keeps_every_line() {
+        let mut t = TextView::new(1, "yaml".into(), TextKind::Yaml);
+        t.lines = (0..30).map(|i| format!("key{i}: {}", if i % 10 == 5 { "image" } else { "x" })).collect();
+        t.height = 5;
+        t.search = r"IMAGE$".into();
+        assert_eq!(t.shown().len(), 30, "YAML and describe are not filtered");
+        assert!(t.find(true));
+        assert_eq!(t.scroll, 5);
+        assert!(t.find(true));
+        assert_eq!(t.scroll, 15);
+        assert!(t.find(false));
+        assert_eq!(t.scroll, 5);
+        t.search = "nothing".into();
+        assert!(!t.find(true));
     }
 
     #[test]
