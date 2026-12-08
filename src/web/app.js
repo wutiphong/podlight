@@ -2081,7 +2081,7 @@ async function logsPane(body, d) {
   const since = el('select', { onchange: (e) => { opts.since = e.target.value; restart(); } },
     ...[['', 'last 500 lines'], ['300', '5 minutes'], ['3600', '1 hour'], ['86400', '24 hours']].map(([v, l]) =>
       el('option', { value: v, text: l, selected: v === opts.since })));
-  const grep = el('input', { type: 'search', placeholder: 'Filter lines', value: opts.grep });
+  const grep = el('input', { type: 'search', placeholder: 'Filter lines (regex, !not)', value: opts.grep });
   grep.addEventListener('input', () => { opts.grep = grep.value; render(); });
   const logs = { lines: [], ended: false, source: null };
   state.logs = logs;
@@ -2092,12 +2092,15 @@ async function logsPane(body, d) {
     return sp > 0 && /^\d{4}-\d\d-\d\dT/.test(line) ? line.slice(sp + 1) : line;
   }
   function render() {
-    const g = opts.grep.toLowerCase();
-    const lines = logs.lines.map(shown).filter((l) => !g || l.toLowerCase().includes(g));
+    // The same rules as the table filter: a regex, any case, `!` for lines without a match.
+    const filter = rowFilter(opts.grep);
+    const all = logs.lines.map(shown);
+    const lines = filter ? all.filter((l) => filter.hit(l) !== filter.neg) : all;
     pre.textContent = lines.join('\n');
     pre.classList.toggle('wrap', opts.wrap);
     if (opts.follow) pre.scrollTop = pre.scrollHeight;
-    status.textContent = `${logs.lines.length} lines${logs.ended ? ' · ended' : ' · streaming'}`;
+    const count = filter ? `${lines.length} of ${all.length} lines` : `${all.length} lines`;
+    status.textContent = `${count}${logs.ended ? ' · ended' : ' · streaming'}`;
   }
 
   body.replaceChildren(

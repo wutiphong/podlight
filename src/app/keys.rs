@@ -168,7 +168,8 @@ impl App {
         }
         match view {
             View::Table(t) => t.state.select(Some(0)),
-            View::Text(t) if !keep && !t.search.is_empty() => {
+            // Logs filter as you type; other text views jump to a match on enter.
+            View::Text(t) if !keep && !t.search.is_empty() && t.kind != TextKind::Logs => {
                 // Jump to the first match at or after the current position.
                 t.scroll = t.scroll.saturating_sub(1);
                 if !t.find(true) {
@@ -342,7 +343,8 @@ impl App {
                 }
             }
             KeyCode::Char('Y') => {
-                let text = t.lines.iter().map(|l| t.display(l)).collect::<Vec<_>>().join("\n");
+                // As shown: a filtered log copies only the lines it shows.
+                let text = t.shown().into_iter().map(|i| t.display(&t.lines[i])).collect::<Vec<_>>().join("\n");
                 self.copy(text);
             }
             KeyCode::Down | KeyCode::Char('j') => t.scroll_by(1),

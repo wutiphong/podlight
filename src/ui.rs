@@ -567,26 +567,31 @@ fn colorize(line: &str) -> Vec<Span<'static>> {
 }
 
 /// Highlight case-insensitive occurrences of `q` within spans.
-fn highlight(spans: Vec<Span<'static>>, q: &str) -> Vec<Span<'static>> {
-    if q.is_empty() {
+fn highlight(spans: Vec<Span<'static>>, re: Option<&regex::Regex>) -> Vec<Span<'static>> {
+    let Some(re) = re else { return spans };
+    // Match the whole line, so a match may cross the spans `colorize` made.
+    let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+    let hits: Vec<_> = re.find_iter(&text).filter(|m| !m.is_empty()).map(|m| m.range()).collect();
+    if hits.is_empty() {
         return spans;
     }
-    let q = q.to_ascii_lowercase();
     let hl = Style::new().bg(pal().highlight).fg(pal().on_light);
     let mut out = Vec::new();
+    let mut at = 0;
     for s in spans {
-        let text = s.content.to_string();
-        let lower = text.to_ascii_lowercase();
-        let mut last = 0;
-        for (i, _) in lower.match_indices(&q) {
-            if i > last {
-                out.push(Span::styled(text[last..i].to_string(), s.style));
+        let (start, end) = (at, at + s.content.len());
+        at = end;
+        let mut pos = start;
+        for r in hits.iter().filter(|r| r.start < end && r.end > start) {
+            let (a, b) = (r.start.max(start), r.end.min(end));
+            if a > pos {
+                out.push(Span::styled(text[pos..a].to_string(), s.style));
             }
-            out.push(Span::styled(text[i..i + q.len()].to_string(), hl));
-            last = i + q.len();
+            out.push(Span::styled(text[a..b].to_string(), hl));
+            pos = b;
         }
-        if last < text.len() {
-            out.push(Span::styled(text[last..].to_string(), s.style));
+        if pos < end {
+            out.push(Span::styled(text[pos..end].to_string(), s.style));
         }
     }
     out
@@ -614,8 +619,14 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
     if !flags.is_empty() {
         title.push(Span::styled(format!("[{}] ", flags.join(" ")), Style::new().fg(pal().muted)));
     }
+    let filter = t.line_filter();
+    let shown = t.shown();
     if !t.search.is_empty() {
         title.push(Span::styled(format!("</{}> ", t.search), Style::new().fg(label_color())));
+        if t.kind == TextKind::Logs && filter.is_some() {
+            let count = format!("{} of {} lines ", shown.len(), t.lines.len());
+            title.push(Span::styled(count, Style::new().fg(pal().muted)));
+        }
     }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -628,23 +639,28 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
     }
     t.scroll = t.scroll.min(t.max_scroll());
 
-    let mut lines: Vec<Line> = t.lines[t.scroll..]
+    // `!x` marks nothing: the lines on screen are the ones without a match.
+    let mark = filter.as_ref().filter(|f| !f.not).map(|f| &f.re);
+    let mut lines: Vec<Line> = shown[t.scroll.min(shown.len())..]
         .iter()
         .take(t.height)
-        .map(|l| {
-            let l = t.display(l).replace('\t', "    ");
+        .map(|&i| {
+            let l = t.display(&t.lines[i]).replace('\t', "    ");
             let spans = match t.kind {
                 TextKind::Logs => vec![Span::raw(l)],
                 _ => colorize(&l),
             };
-            Line::from(highlight(spans, &t.search))
+            Line::from(highlight(spans, mark))
         })
         .collect();
+    if t.kind == TextKind::Logs && filter.is_some() && shown.is_empty() && !t.lines.is_empty() {
+        lines.push(Line::styled("No line matches the filter (esc clears it)", Style::new().fg(pal().dim)));
+    }
     if t.loading && t.lines.is_empty() {
         lines.push(Line::styled("Loading...", Style::new().fg(pal().dim)));
     }
     if let Some(end) = &t.ended
-        && t.scroll + t.height >= t.lines.len()
+        && t.scroll + t.height >= shown.len()
     {
         let color = if t.kind == TextKind::Logs && end == "stream closed" { pal().dim } else { pal().error };
         lines.push(Line::styled(format!("-- {end} --"), Style::new().fg(color)));
@@ -871,7 +887,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
             "TEXT & LOGS",
             &[
                 ("j/k space g/G", "scroll"),
-                ("/ n N", "search, next, previous"),
+                ("/ n N", "search (a regex), next, previous; logs: / keeps matching lines, /!x the rest"),
                 ("f / w / t", "follow logs / wrap lines / timestamps"),
                 ("0 1-5", "logs: last 500 lines / 1m 5m 15m 30m 1h"),
                 ("ctrl-s", "save to a private file (~/.local/state/podlight/saved, or $PODLIGHT_DUMP_DIR)"),
@@ -1671,6 +1687,19 @@ fn draw_details(f: &mut Frame, d: Option<&DetailsPane>, m: &Metrics, report: Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlight_crosses_spans() {
+        let spans = vec![Span::raw("image"), Span::raw(": "), Span::raw("nginx")];
+        let re = regex::Regex::new("e: ng").unwrap();
+        let out = highlight(spans.clone(), Some(&re));
+        let text: Vec<_> = out.iter().map(|s| s.content.to_string()).collect();
+        assert_eq!(text, ["imag", "e", ": ", "ng", "inx"], "the match is cut at span edges");
+        assert_eq!(out.iter().map(|s| s.content.len()).sum::<usize>(), "image: nginx".len());
+        assert_eq!(highlight(spans.clone(), None), spans);
+        let empty = regex::Regex::new("^").unwrap();
+        assert_eq!(highlight(spans.clone(), Some(&empty)), spans, "empty matches mark nothing");
+    }
 
     #[test]
     fn widest_columns_give_way_first() {

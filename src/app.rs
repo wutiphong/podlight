@@ -478,8 +478,25 @@ impl TextView {
         if self.kind == TextKind::Logs && !self.timestamps { k8s::strip_timestamp(line) } else { line }
     }
 
+    /// Indices of the lines on screen. In logs, `/` keeps only the lines that
+    /// match (`!` the ones that don't); other text views show every line and
+    /// `/` only searches.
+    pub fn shown(&self) -> Vec<usize> {
+        match self.line_filter() {
+            Some(f) if self.kind == TextKind::Logs => {
+                (0..self.lines.len()).filter(|&i| f.hit(self.display(&self.lines[i]))).collect()
+            }
+            _ => (0..self.lines.len()).collect(),
+        }
+    }
+
+    /// The `/` text as a line matcher, if there is one.
+    pub fn line_filter(&self) -> Option<LineFilter> {
+        LineFilter::parse(&self.search)
+    }
+
     pub fn max_scroll(&self) -> usize {
-        self.lines.len().saturating_sub(self.height)
+        self.shown().len().saturating_sub(self.height)
     }
 
     fn scroll_by(&mut self, delta: isize) {
@@ -488,12 +505,11 @@ impl TextView {
     }
 
     fn find(&mut self, forward: bool) -> bool {
-        if self.search.is_empty() {
-            return false;
-        }
-        let q = self.search.to_lowercase();
-        let n = self.lines.len();
-        let hit = |i: usize| self.display(&self.lines[i]).to_lowercase().contains(&q);
+        let Some(f) = self.line_filter() else { return false };
+        // Positions in the lines on screen, as `scroll` is.
+        let shown = self.shown();
+        let n = shown.len();
+        let hit = |i: usize| f.hit(self.display(&self.lines[shown[i]]));
         let found =
             if forward { (self.scroll + 1..n).find(|&i| hit(i)) } else { (0..self.scroll).rev().find(|&i| hit(i)) };
         if let Some(i) = found {
@@ -924,6 +940,28 @@ impl PartialEq for RowFilter {
     fn eq(&self, other: &Self) -> bool {
         // A Regex has no equality; its Debug form is its pattern.
         format!("{self:?}") == format!("{other:?}")
+    }
+}
+
+/// What `/` means in a text view: a regex, any case, as in the table filter;
+/// with `!` in front, the lines it does not match.
+pub struct LineFilter {
+    pub re: regex::Regex,
+    pub not: bool,
+}
+
+impl LineFilter {
+    pub fn parse(text: &str) -> Option<Self> {
+        let t = text.trim_start();
+        let (not, pattern) = match t.strip_prefix('!') {
+            Some(p) => (true, p),
+            None => (false, t),
+        };
+        (!pattern.is_empty()).then(|| LineFilter { re: compile_filter(pattern), not })
+    }
+
+    pub fn hit(&self, line: &str) -> bool {
+        self.re.is_match(line) != self.not
     }
 }
 
@@ -1560,6 +1598,46 @@ mod tests {
             rows: vec![Row { cells: vec!["a".into(), "x, \"y\"".into()], ..Default::default() }],
         };
         assert_eq!(table_csv(&t), "NAME,MSG\na,\"x, \"\"y\"\"\"\n");
+    }
+
+    #[test]
+    fn log_filter_keeps_matching_lines() {
+        let mut t = TextView::new(1, "logs".into(), TextKind::Logs);
+        t.lines = ["GET /health 200", "POST /api 500", "GET /api 200", "error: timeout"].map(String::from).to_vec();
+        t.height = 10;
+        assert_eq!(t.shown(), [0, 1, 2, 3], "no filter: every line");
+        t.search = r"\b5\d\d\b|ERROR".into();
+        assert_eq!(t.shown(), [1, 3], "a regex, any case");
+        t.search = "!get".into();
+        assert_eq!(t.shown(), [1, 3], "! keeps the lines without a match");
+        t.search = "/api (".into();
+        assert_eq!(t.shown(), Vec::<usize>::new(), "not a valid regex: matched as written");
+        t.search = "!".into();
+        assert_eq!(t.shown().len(), 4, "a bare ! filters nothing");
+
+        // Timestamps are hidden unless shown, and the filter sees the line as shown.
+        t.lines = vec!["2026-12-09T10:00:00.000000000Z GET /".into()];
+        t.search = "^GET".into();
+        assert_eq!(t.shown(), [0]);
+        t.timestamps = true;
+        assert!(t.shown().is_empty());
+    }
+
+    #[test]
+    fn text_search_jumps_and_keeps_every_line() {
+        let mut t = TextView::new(1, "yaml".into(), TextKind::Yaml);
+        t.lines = (0..30).map(|i| format!("key{i}: {}", if i % 10 == 5 { "image" } else { "x" })).collect();
+        t.height = 5;
+        t.search = r"IMAGE$".into();
+        assert_eq!(t.shown().len(), 30, "YAML and describe are not filtered");
+        assert!(t.find(true));
+        assert_eq!(t.scroll, 5);
+        assert!(t.find(true));
+        assert_eq!(t.scroll, 15);
+        assert!(t.find(false));
+        assert_eq!(t.scroll, 5);
+        t.search = "nothing".into();
+        assert!(!t.find(true));
     }
 
     #[test]
