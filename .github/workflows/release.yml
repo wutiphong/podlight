@@ -254,10 +254,10 @@ jobs:
           brew audit --strict --formula podlight-check/local/podlight
           "$(brew --prefix)/bin/podlight" --version | grep -Fx "podlight ${GITHUB_REF_NAME#v}"
 
-  # With a TAP_GITHUB_TOKEN secret (a token that can push to
-  # wutiphong/homebrew-tap), the checked formula is committed to the tap.
-  # The secret can live in the "release" environment, so no other job can
-  # read it, and the environment can ask for an approval first.
+  # The checked formula is committed to the tap with TAP_GITHUB_TOKEN (a
+  # token that can write only to wutiphong/homebrew-tap). The secret lives in
+  # the "release" environment, so no other job can read it; the environment
+  # takes only v* tags and waits for the maintainer's approval.
   tap:
     name: update the tap
     needs: brew
