@@ -1006,9 +1006,12 @@ fn draw_metrics(f: &mut Frame, m: &Metrics, v: &MetricsView, area: Rect) {
     ];
 
     let [top, bottom] = Layout::vertical([Constraint::Fill(1), Constraint::Fill(1)]).areas(inner);
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let points = |pick: fn(&crate::metrics::Usage) -> f64, scale: f64| -> Vec<(f64, f64)> {
-        samples.iter().map(|s| (-((now - s.at).num_milliseconds() as f64) / 1000.0, pick(&s.usage) / scale)).collect()
+        samples
+            .iter()
+            .map(|s| (-(now.duration_since(s.at).as_millis() as f64) / 1000.0, pick(&s.usage) / scale))
+            .collect()
     };
     let mib = 1024.0 * 1024.0;
     chart(f, top, "CPU", &points(|u| u.cpu, 1.0), &cpu_refs, 1.0, pal().chart_cpu, fmt_cpu);
@@ -1109,7 +1112,7 @@ fn draw_doctor_summary(f: &mut Frame, r: &Report, min: Severity, area: Rect) {
     let title = Line::from(vec![
         Span::styled(" Doctor ", Style::new().fg(accent()).bold()),
         Span::styled(
-            format!("{scope} · scanned {} ", r.generated.with_timezone(&chrono::Local).format("%H:%M:%S")),
+            format!("{scope} · scanned {} ", crate::history::local(r.generated, "%H:%M:%S")),
             Style::new().fg(pal().muted),
         ),
     ]);
@@ -1178,7 +1181,7 @@ fn draw_cost_summary(f: &mut Frame, r: &CostReport, by_ns: bool, area: Rect) {
     let title = Line::from(vec![
         Span::styled(" Cost ", Style::new().fg(accent()).bold()),
         Span::styled(
-            format!("{scope} · {} ", r.generated.with_timezone(&chrono::Local).format("%H:%M:%S")),
+            format!("{scope} · {} ", crate::history::local(r.generated, "%H:%M:%S")),
             Style::new().fg(pal().muted),
         ),
     ]);

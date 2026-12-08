@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 
 use crate::k8s::{Kube, parse_time};
@@ -43,7 +43,7 @@ pub struct Sample {
 }
 
 /// Is this object healthy? Events count as "ok" unless they are recent warnings.
-pub fn healthy(kind: &str, o: &Value, now: DateTime<Utc>) -> bool {
+pub fn healthy(kind: &str, o: &Value, now: Timestamp) -> bool {
     let st = &o["status"];
     let int = |v: &Value| v.as_i64().unwrap_or(0);
     match kind {
@@ -63,7 +63,7 @@ pub fn healthy(kind: &str, o: &Value, now: DateTime<Utc>) -> bool {
             let recent = ["lastTimestamp", "eventTime", "firstTimestamp"]
                 .iter()
                 .find_map(|k| o[*k].as_str().and_then(parse_time))
-                .is_some_and(|t| t > now - Duration::minutes(5));
+                .is_some_and(|t| t > now - SignedDuration::from_mins(5));
             !(o["type"] == "Warning" && recent)
         }
         _ => true,
@@ -72,7 +72,7 @@ pub fn healthy(kind: &str, o: &Value, now: DateTime<Utc>) -> bool {
 
 pub async fn sample(kube: &Kube, ns: Option<&str>) -> Sample {
     let scope = ns.map(|n| format!("namespaces/{n}/")).unwrap_or_default();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let get = |path: String| async move {
         let req = http::Request::get(path).body(Vec::new()).ok()?;
         serde_json::from_str::<Value>(&kube.client.request_text(req).await.ok()?).ok()
@@ -94,7 +94,7 @@ pub async fn sample(kube: &Kube, ns: Option<&str>) -> Sample {
 /// Events are the longest list and only their warnings matter: count all of
 /// them from one item and the server's `remainingItemCount`, and download
 /// only the warnings.
-async fn events<F, Fut>(get: F, path: &str, now: DateTime<Utc>) -> Option<Count>
+async fn events<F, Fut>(get: F, path: &str, now: Timestamp) -> Option<Count>
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Option<Value>>,
@@ -121,7 +121,7 @@ mod tests {
 
     #[test]
     fn judges_health() {
-        let now: DateTime<Utc> = "2026-01-01T00:10:00Z".parse().unwrap();
+        let now: Timestamp = "2026-01-01T00:10:00Z".parse().unwrap();
         let pod =
             |phase: &str, ready: bool| json!({"status": {"phase": phase, "containerStatuses": [{"ready": ready}]}});
         assert!(healthy("Pods", &pod("Running", true), now));

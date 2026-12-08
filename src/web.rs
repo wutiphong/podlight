@@ -963,7 +963,7 @@ async fn pulses_sample(State(srv): S, Query(t): Query<Target>) -> ApiResult {
         let (u, a) = (s.cluster_usage(), s.cluster_alloc());
         json!({ "cpu": metrics::pct(u.cpu, a.cpu), "mem": metrics::pct(u.mem, a.mem) })
     });
-    Ok(Json(json!({ "kinds": kinds, "usage": usage, "at": chrono::Utc::now() })))
+    Ok(Json(json!({ "kinds": kinds, "usage": usage, "at": jiff::Timestamp::now() })))
 }
 
 /// A terminal over a WebSocket: shell, attach or debug. Refused in read-only mode.

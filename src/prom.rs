@@ -3,7 +3,7 @@
 //! `PODLIGHT_PROMETHEUS_URL` (plain http, e.g. a port-forward).
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{DateTime, Duration, Local, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -130,16 +130,16 @@ pub async fn query_range(
     kube: &Kube,
     ep: &Endpoint,
     query: &str,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
-    step: Duration,
+    start: Timestamp,
+    end: Timestamp,
+    step: SignedDuration,
 ) -> Result<Vec<(i64, f64)>> {
     let qs = format!(
         "query={}&start={}&end={}&step={}",
         encode(query),
-        start.timestamp(),
-        end.timestamp(),
-        step.num_seconds().max(1)
+        start.as_second(),
+        end.as_second(),
+        step.as_secs().max(1)
     );
     let body = match ep {
         Endpoint::Url { host, port, base } => http_get(host, *port, &format!("{base}/api/v1/query_range?{qs}")).await?,
@@ -173,18 +173,18 @@ pub fn parse_matrix(body: &str) -> Result<Vec<(i64, f64)>> {
 }
 
 /// `30m`, `1h`, `6h`, `1d`, `7d`.
-pub fn parse_range(s: &str) -> Result<Duration> {
+pub fn parse_range(s: &str) -> Result<SignedDuration> {
     let s = s.trim();
     let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
     let n: i64 = n.parse().map_err(|_| anyhow!("expected a range like 30m, 1h, 6h, 1d, 7d"))?;
     let d = match unit {
-        "m" => Duration::minutes(n),
-        "h" | "" => Duration::hours(n),
-        "d" => Duration::days(n),
-        "w" => Duration::weeks(n),
+        "m" => SignedDuration::from_mins(n),
+        "h" | "" => SignedDuration::from_hours(n),
+        "d" => SignedDuration::from_hours(24 * n),
+        "w" => SignedDuration::from_hours(24 * 7 * n),
         _ => bail!("unknown unit {unit:?}: use m, h, d or w"),
     };
-    if d < Duration::minutes(5) || d > Duration::days(90) {
+    if d < SignedDuration::from_mins(5) || d > SignedDuration::from_hours(24 * 90) {
         bail!("range must be between 5m and 90d");
     }
     Ok(d)
@@ -270,13 +270,13 @@ pub const WIDTH: usize = 100;
 const HEIGHT: usize = 8;
 
 /// A block chart, `HEIGHT` rows tall, with the y scale on the left and time below.
-pub fn render(title: &str, unit: Unit, points: &[(i64, f64)], start: DateTime<Utc>, end: DateTime<Utc>) -> Vec<String> {
+pub fn render(title: &str, unit: Unit, points: &[(i64, f64)], start: Timestamp, end: Timestamp) -> Vec<String> {
     let mut out = vec![title.to_string()];
     if points.is_empty() {
         out.push("  no data in this range".into());
         return out;
     }
-    let (t0, t1) = (start.timestamp(), end.timestamp().max(start.timestamp() + 1));
+    let (t0, t1) = (start.as_second(), end.as_second().max(start.as_second() + 1));
     // Bucket into columns; a column with no sample stays empty.
     let mut cols: Vec<Option<f64>> = vec![None; WIDTH];
     for (t, v) in points.iter().filter(|(t, _)| (t0..=t1).contains(t)) {
@@ -332,7 +332,7 @@ pub fn render(title: &str, unit: Unit, points: &[(i64, f64)], start: DateTime<Ut
     out.push(format!("{:>9} └{}", "", "─".repeat(WIDTH)));
     let at = |t: i64| {
         let fmt = if t1 - t0 > 86_400 { "%m-%d %H:%M" } else { "%H:%M" };
-        DateTime::from_timestamp(t, 0).map(|d| d.with_timezone(&Local).format(fmt).to_string()).unwrap_or_default()
+        Timestamp::from_second(t).map(|d| crate::history::local(d, fmt)).unwrap_or_default()
     };
     let (a, b, c) = (at(t0), at((t0 + t1) / 2), at(t1));
     let gap = (WIDTH - a.len() - b.len() - c.len()) / 2;
@@ -378,8 +378,8 @@ mod tests {
 
     #[test]
     fn parses_ranges_and_matrix() {
-        assert_eq!(parse_range("30m").unwrap(), Duration::minutes(30));
-        assert_eq!(parse_range("7d").unwrap(), Duration::days(7));
+        assert_eq!(parse_range("30m").unwrap(), SignedDuration::from_mins(30));
+        assert_eq!(parse_range("7d").unwrap(), SignedDuration::from_hours(24 * 7));
         assert!(parse_range("1m").is_err() && parse_range("abc").is_err());
         let body = r#"{"status":"success","data":{"resultType":"matrix","result":[
             {"metric":{"pod":"a"},"values":[[100,"1"],[160,"2"]]},
@@ -394,8 +394,8 @@ mod tests {
 
     #[test]
     fn renders_a_chart() {
-        let start = DateTime::from_timestamp(0, 0).unwrap();
-        let end = DateTime::from_timestamp(3600, 0).unwrap();
+        let start = Timestamp::from_second(0).unwrap();
+        let end = Timestamp::from_second(3600).unwrap();
         let pts: Vec<(i64, f64)> = (0..=60).map(|i| (i * 60, i as f64 / 60.0)).collect();
         let lines = render("CPU", Unit::Cores, &pts, start, end);
         assert!(lines[0].contains("now 1.00") && lines[0].contains("min 0m"));

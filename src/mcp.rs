@@ -43,7 +43,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt},
@@ -164,7 +164,7 @@ impl Srv {
         if before != after {
             self.tools_changed.send_modify(|n| *n += 1);
             log::record(log::Call {
-                at: Utc::now(),
+                at: Timestamp::now(),
                 transport: "server".into(),
                 client: "every client".into(),
                 method: "notifications/tools/list_changed".into(),
@@ -201,7 +201,7 @@ impl Srv {
                 match crate::config::Config::read(Some(&path)) {
                     Ok(c) => srv.set_policy(&c.mcp),
                     Err(e) => log::record(log::Call {
-                        at: Utc::now(),
+                        at: Timestamp::now(),
                         transport: "server".into(),
                         client: "config file".into(),
                         method: "config".into(),
@@ -245,7 +245,7 @@ pub struct Running {
     pub url: String,
     pub token: String,
     pub context: String,
-    pub started: DateTime<Utc>,
+    pub started: Timestamp,
     task: tokio::task::AbortHandle,
     srv: Arc<Srv>,
 }
@@ -357,7 +357,7 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
         url: format!("http://127.0.0.1:{port}/mcp"),
         token,
         context,
-        started: Utc::now(),
+        started: Timestamp::now(),
         task: task.abort_handle(),
         srv,
     })
@@ -538,7 +538,7 @@ async fn handle(srv: &Arc<Srv>, msg: Value, transport: &str, session: Option<&st
     let mut client = srv.client_of(session);
     let mut new_session = None;
     let mut entry = log::Call {
-        at: Utc::now(),
+        at: Timestamp::now(),
         transport: transport.into(),
         client: client.clone(),
         method: method.clone(),
@@ -554,7 +554,7 @@ async fn handle(srv: &Arc<Srv>, msg: Value, transport: &str, session: Option<&st
             let version = params["clientInfo"]["version"].as_str().unwrap_or("");
             client = if version.is_empty() { name.to_string() } else { format!("{name} {version}") };
             entry.client = client.clone();
-            let s = web::new_token().unwrap_or_else(|_| format!("{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+            let s = web::new_token().unwrap_or_else(|_| format!("{}", Timestamp::now().as_nanosecond()));
             if let Ok(mut m) = srv.sessions.lock() {
                 m.insert(s.clone(), client.clone());
             }

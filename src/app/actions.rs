@@ -141,7 +141,7 @@ impl App {
     pub(super) fn node_shell(&mut self, node: String) {
         let image = std::env::var("PODLIGHT_DEBUG_IMAGE").unwrap_or_else(|_| DEBUG_IMAGE.into());
         let ns = std::env::var("PODLIGHT_NODE_SHELL_NAMESPACE").unwrap_or_else(|_| "default".into());
-        let name = node_shell_pod_name(&node, chrono::Utc::now().timestamp());
+        let name = node_shell_pod_name(&node, jiff::Timestamp::now().as_second());
         let overrides = serde_json::json!({
             "apiVersion": "v1",
             "spec": {
@@ -449,7 +449,7 @@ impl App {
                         pod: pod.clone(),
                         local,
                         remote,
-                        started: chrono::Utc::now(),
+                        started: jiff::Timestamp::now(),
                         task: task.abort_handle(),
                     });
                 }
@@ -497,13 +497,12 @@ impl App {
                         Ok(ep) => ep,
                         Err(e) => return Msg::Text { id, result: Err(e.to_string()) },
                     };
-                    let end = chrono::Utc::now();
+                    let end = jiff::Timestamp::now();
                     let start = end - range;
                     let step = range / prom::WIDTH as i32;
                     let runs = queries.iter().map(|(_, _, q)| prom::query_range(&k, &ep, q, start, end, step));
                     let results = futures::future::join_all(runs).await;
-                    let mut lines =
-                        vec![format!("{kind} {label} from {} (step {}s)", ep.describe(), step.num_seconds())];
+                    let mut lines = vec![format!("{kind} {label} from {} (step {}s)", ep.describe(), step.as_secs())];
                     for ((title, unit, query), r) in queries.iter().zip(results) {
                         lines.push(String::new());
                         match r {

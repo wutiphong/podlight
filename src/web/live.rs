@@ -14,7 +14,7 @@ use axum::{
     Json,
     extract::{Query, State},
 };
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -218,7 +218,7 @@ pub async fn chart(State(srv): S, Query(q): Query<ChartQuery>) -> ApiResult {
             .samples(&key)
             .into_iter()
             .flatten()
-            .map(|x| json!({ "t": x.at.timestamp(), "cpu": x.usage.cpu, "mem": x.usage.mem }))
+            .map(|x| json!({ "t": x.at.as_second(), "cpu": x.usage.cpu, "mem": x.usage.mem }))
             .collect();
         let alloc = match &key {
             MetricKey::Cluster => Some(m.latest.cluster_alloc()),
@@ -241,7 +241,7 @@ pub async fn chart(State(srv): S, Query(q): Query<ChartQuery>) -> ApiResult {
         "error": error,
         "samples": samples,
         "refs": refs,
-        "now": Utc::now().timestamp(),
+        "now": Timestamp::now().as_second(),
     })))
 }
 
@@ -267,7 +267,7 @@ pub async fn prom_charts(State(srv): S, Query(q): Query<ChartQuery>) -> ApiResul
     let kube = srv.conn.read().await.kube.clone();
     let ep =
         prom::locate(&kube).await.map_err(|e| super::ApiError(axum::http::StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let end = Utc::now();
+    let end = Timestamp::now();
     let start = end - range;
     let step = range / prom::WIDTH as i32;
     let runs = queries.iter().map(|(_, _, query)| prom::query_range(&kube, &ep, query, start, end, step));
@@ -289,9 +289,9 @@ pub async fn prom_charts(State(srv): S, Query(q): Query<ChartQuery>) -> ApiResul
         .collect();
     Ok(Json(json!({
         "endpoint": ep.describe(),
-        "start": start.timestamp(),
-        "end": end.timestamp(),
-        "step": step.num_seconds(),
+        "start": start.as_second(),
+        "end": end.as_second(),
+        "step": step.as_secs(),
         "charts": charts,
     })))
 }

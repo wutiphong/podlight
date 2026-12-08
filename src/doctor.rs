@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use k8s_openapi::{
     NamespaceResourceScope,
     api::{
@@ -117,7 +117,7 @@ pub struct Report {
     pub context: String,
     /// `None` means all namespaces.
     pub namespace: Option<String>,
-    pub generated: DateTime<Utc>,
+    pub generated: Timestamp,
     /// The score under `weighting`, and its grade.
     pub score: f64,
     pub grade: char,
@@ -299,7 +299,7 @@ impl Scan {
         let mut report = Report {
             context,
             namespace,
-            generated: Utc::now(),
+            generated: Timestamp::now(),
             score: kind_score,
             grade: 'A',
             weighting: Weighting::Kinds,
@@ -398,7 +398,7 @@ pub async fn run(kube: &Kube, namespace: Option<&str>) -> Report {
     // Scanning everything: keep system namespaces to real failures. Scanning
     // kube-system by name: show it all.
     let mut scan = Scan { quiet_system: namespace.is_none(), ..Default::default() };
-    let now = Utc::now();
+    let now = Timestamp::now();
     let pods = scan.list("Pod", pods);
     let secrets = scan.list("Secret", secrets);
     let svcs = scan.list("Service", svcs);
@@ -579,7 +579,7 @@ const BAD_WAITING: [&str; 7] = [
     "RunContainerError",
 ];
 
-fn check_pod(p: &Pod, now: DateTime<Utc>) -> Issues {
+fn check_pod(p: &Pod, now: Timestamp) -> Issues {
     let mut i = Issues::new();
     let owner = p.metadata.owner_references.as_ref().and_then(|o| o.first()).map(|o| o.kind.as_str());
     let st = p.status.as_ref();
@@ -596,7 +596,7 @@ fn check_pod(p: &Pod, now: DateTime<Utc>) -> Issues {
         }
         "Pending" => {
             let created = p.metadata.creation_timestamp.as_ref().map(|t| t.0.as_second());
-            if created.is_some_and(|c| now.timestamp() - c >= 300) {
+            if created.is_some_and(|c| now.as_second() - c >= 300) {
                 let why = st
                     .and_then(|s| s.conditions.as_ref())
                     .into_iter()

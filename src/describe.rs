@@ -2,7 +2,7 @@
 //! metadata, a section per well-known kind (pods, workloads, services, nodes),
 //! spec and status for anything else, and its events.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::k8s::{age_string, parse_time};
@@ -104,7 +104,7 @@ impl Out {
 
 fn when(v: &Value) -> String {
     match v.as_str().and_then(parse_time) {
-        Some(t) => format!("{} ({} ago)", t.format("%a, %d %b %Y %H:%M:%S %z"), age_string(t)),
+        Some(t) => format!("{} ({} ago)", t.strftime("%a, %d %b %Y %H:%M:%S %z"), age_string(t)),
         None => "<unknown>".into(),
     }
 }
@@ -446,7 +446,7 @@ pub fn render(obj: &Value, events: &[Value]) -> String {
         let rows = evs
             .into_iter()
             .map(|e| {
-                let t: Option<DateTime<Utc>> = crate::events::event_time(e);
+                let t: Option<Timestamp> = crate::events::event_time(e);
                 let count = e["count"].as_i64().unwrap_or(1);
                 let age = t.map(age_string).unwrap_or_default();
                 let age = if count > 1 { format!("{age} (x{count})") } else { age };

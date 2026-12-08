@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 
 use crate::k8s::{Column, Kube, Row, TableData, age_string, parse_time, url_escape};
@@ -22,7 +22,7 @@ pub struct EventQuery {
 }
 
 /// When an event last happened.
-pub(crate) fn event_time(e: &Value) -> Option<DateTime<Utc>> {
+pub(crate) fn event_time(e: &Value) -> Option<Timestamp> {
     ["lastTimestamp", "eventTime", "firstTimestamp"]
         .iter()
         .find_map(|k| e[*k].as_str().and_then(parse_time))
@@ -67,7 +67,7 @@ pub async fn list(kube: &Kube, q: &EventQuery) -> Result<TableData> {
 
 /// Events as a table, newest first.
 pub fn table(items: &[Value], all_namespaces: bool) -> TableData {
-    let mut evs: Vec<(Option<DateTime<Utc>>, &Value)> = items.iter().map(|e| (event_time(e), e)).collect();
+    let mut evs: Vec<(Option<Timestamp>, &Value)> = items.iter().map(|e| (event_time(e), e)).collect();
     evs.sort_by_key(|e| std::cmp::Reverse(e.0));
     let rows = evs
         .into_iter()
@@ -107,7 +107,7 @@ pub async fn pod_warnings(kube: &Kube, ns: Option<&str>) -> Result<HashMap<(Opti
     }
     let fields = ["type=Warning".to_string(), "involvedObject.kind=Pod".to_string()];
     let items = fetch(kube, ns, &fields).await?;
-    let w = count_warnings(&items, Utc::now());
+    let w = count_warnings(&items, Timestamp::now());
     kube.pod_warnings.lock().unwrap().insert(key, (std::time::Instant::now(), w.clone()));
     Ok(w)
 }
@@ -123,8 +123,8 @@ pub type WarnCache = std::sync::Arc<
 /// warning event of the cluster on each refresh of a pod list costs a lot.
 const WARN_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
-fn count_warnings(items: &[Value], now: DateTime<Utc>) -> HashMap<(Option<String>, String), i64> {
-    let since = now - Duration::minutes(WARN_WINDOW_MINUTES);
+fn count_warnings(items: &[Value], now: Timestamp) -> HashMap<(Option<String>, String), i64> {
+    let since = now - SignedDuration::from_mins(WARN_WINDOW_MINUTES);
     let mut out = HashMap::new();
     for e in items {
         if event_time(e).is_none_or(|t| t < since) {
@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn counts_recent_pod_warnings() {
-        let now: DateTime<Utc> = "2026-01-01T02:00:00Z".parse().unwrap();
+        let now: Timestamp = "2026-01-01T02:00:00Z".parse().unwrap();
         let items = [
             ev("a", "Pod", "web-1", "Warning", "2026-01-01T01:30:00Z", 4),
             ev("b", "Pod", "web-1", "Warning", "2026-01-01T01:50:00Z", 1),
