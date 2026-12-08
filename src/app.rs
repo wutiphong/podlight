@@ -206,6 +206,11 @@ pub enum Source {
     McpTools,
     /// The built-in color themes; moving previews one, enter keeps it.
     Themes,
+    /// Deployments, statefulsets, daemonsets, jobs and cronjobs in one table
+    /// (`None` = all namespaces).
+    Workloads {
+        namespace: Option<String>,
+    },
     /// Pods that use a ConfigMap, Secret, PVC or ServiceAccount.
     UsedBy {
         ns: String,
@@ -328,6 +333,7 @@ impl TableView {
                 format!("Cost({}) {by}", namespace.as_deref().unwrap_or("all"))
             }
             Source::Helm { namespace } => format!("Helm({})", namespace.as_deref().unwrap_or("all")),
+            Source::Workloads { namespace } => format!("Workloads({})", namespace.as_deref().unwrap_or("all")),
             Source::HelmHistory { ns, name } => format!("History({ns}/{name})"),
             Source::UsedBy { ns, kind, name } => format!("UsedBy({kind} {ns}/{name})"),
             Source::Rbac(q) => q.title(),
@@ -362,6 +368,7 @@ impl TableView {
             Source::Doctor { .. } => "doctor".into(),
             Source::Cost { .. } => "cost".into(),
             Source::Helm { .. } => "helm".into(),
+            Source::Workloads { .. } => "workloads".into(),
             Source::HelmHistory { .. } => "history".into(),
             Source::UsedBy { .. } => "used-by".into(),
             Source::Events(_) => "events".into(),

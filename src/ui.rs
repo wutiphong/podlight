@@ -358,6 +358,11 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 h.extend([("enter", "history"), ("v", "values"), ("m", "manifest"), ("r", "rollback")]);
                 h.extend([("ctrl-d", "uninstall"), ("ctrl-r", "refresh"), ("esc", "back")]);
             }
+            Source::Workloads { .. } => {
+                h.extend([("enter", "pods"), ("l", "logs"), ("d", "describe"), ("y", "yaml"), ("r", "restart")]);
+                h.extend([("s", "scale/suspend"), ("t", "run cronjob"), ("X", "xray"), ("ctrl-d", "delete")]);
+                h.extend([("esc", "back")]);
+            }
             Source::UsedBy { .. } => {
                 h.extend([("enter", "containers"), ("l", "logs"), ("d", "describe"), ("esc", "back")])
             }
@@ -815,6 +820,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":doctor [ns|all]", "scan for problems and grade the cluster"),
                 (":cost [ns|all]", "monthly cost estimate, usage averaged over time"),
                 (":helm [ns|all]", "helm releases: history, values, manifest, rollback, uninstall"),
+                (":workloads [ns|all]", "deployments, statefulsets, daemonsets, jobs and cronjobs in one table"),
                 (":events [ns|all]", "events, newest first (:warnings for warnings only)"),
                 (":who-can V R [ns]", "who may do verb V on resource R, through which binding"),
                 (":pf", "active port-forwards"),

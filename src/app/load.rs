@@ -178,6 +178,16 @@ impl App {
                     Msg::Table { id, seq: 0, result: result.map_err(|e| e.to_string()) }
                 });
             }
+            Source::Workloads { namespace } => {
+                t.inflight = true;
+                let ns = namespace.clone();
+                let resources: Vec<Resource> =
+                    crate::workloads::KINDS.iter().filter_map(|(_, plural)| self.find_resource(plural)).collect();
+                self.spawn(async move {
+                    let result = crate::workloads::list(&kube, resources, ns).await.map_err(|e| format!("{e:#}"));
+                    Msg::Table { id, seq: 0, result }
+                });
+            }
             Source::Dir(path) => {
                 t.inflight = true;
                 let path = path.clone();

@@ -78,6 +78,7 @@ impl App {
                     Source::Doctor { namespace } => explain::scans(&c, namespace.as_deref(), "The doctor report"),
                     Source::Cost { namespace, .. } => explain::scans(&c, namespace.as_deref(), "Cost"),
                     Source::Helm { namespace } => explain::helm_list(&c, namespace.as_deref()),
+                    Source::Workloads { namespace } => explain::workloads(&c, namespace.as_deref()),
                     Source::HelmHistory { ns, name } => explain::helm_history(&c, ns, name),
                     Source::Events(q) => explain::events(&c, q),
                     Source::Rbac(q) => explain::rbac(&c, q),

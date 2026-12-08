@@ -244,6 +244,14 @@ pub fn helm_list(c: &Cmds, ns: Option<&str>) -> Vec<Item> {
     ]
 }
 
+/// The workloads view: one Table request per kind, merged by podlight.
+pub fn workloads(c: &Cmds, ns: Option<&str>) -> Vec<Item> {
+    vec![
+        note("Each kind is listed (as a Table, like kubectl get) and the rows are merged into one table:"),
+        c.kubectl(&format!("get deployments,statefulsets,daemonsets,jobs,cronjobs{}", ns_flag(true, ns))),
+    ]
+}
+
 /// One release's revisions.
 pub fn helm_history(c: &Cmds, ns: &str, name: &str) -> Vec<Item> {
     vec![

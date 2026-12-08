@@ -209,6 +209,11 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - CronJobs: run one now (creates a Job from its template, like `kubectl create job --from=cronjob/NAME`), and suspend or resume its schedule.
 - Secrets: show the decoded values. Multi-line values are shown as blocks, binary values as their size.
 
+**Workloads**
+- `:workloads [ns|all]` (or `:wl`) lists deployments, statefulsets, daemonsets, jobs and cronjobs in one table: KIND, NAME, READY, STATUS (`Running`, `NotReady`, `ScaledDown`, `Complete`, `Failed`, `Suspended`, `Active N`, `Scheduled`), INFO (up-to-date and available replicas, a job's duration, a cronjob's schedule and last run) and AGE.
+- Each row takes the keys of its kind: `enter` shows its pods, `l` its logs, `d`/`y`/`e` describe, YAML and edit, `r` restart, `s` scale (or suspend a cronjob), `t` runs a cronjob, `u` rolls a deployment back, `I`/`R` set images and resources, `X` xray, `ctrl-d` delete. Marking rows works only in single-kind lists.
+- `ctrl-z` keeps the faulty ones (`NotReady`, `Failed`, short of replicas), and `0` switches to all namespaces.
+
 **Helm**
 - `:helm [ns|all]` lists Helm 3 releases with their revision, status, chart and app version.
 - Enter shows a release's history. `v` shows the user-supplied values of a revision, and `m` its rendered manifest.
@@ -311,8 +316,8 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - It serves `http://127.0.0.1:7787/mcp` (Streamable HTTP; `--mcp-port N`, or `--port N` for `podlight mcp`). Connect Claude Code once with the command `i` shows (`c` copies it):
   `claude mcp add --transport http podlight http://127.0.0.1:7787/mcp --header "Authorization: Bearer TOKEN"`
 - Clients that start the server themselves use stdio: `podlight mcp --stdio [--context NAME] [--readonly]`.
-- Tools (51, grouped):
-  - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), get as YAML or JSON, describe, events, logs (merged across a workload's pods), containers, decoded Secrets, relations (owner, used-by, xray).
+- Tools (52, grouped):
+  - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), every workload in one table, get as YAML or JSON, describe, events, logs (merged across a workload's pods), containers, decoded Secrets, relations (owner, used-by, xray).
   - **Health and usage**: doctor, cost, top, pulses, Prometheus history.
   - **RBAC, Helm, images**: rules, subjects, policies and who-can; Helm releases, history, values and manifests; image vulnerability scans.
   - **Local manifests**: browse a directory, read a file, starter templates, diff against the cluster.
@@ -357,6 +362,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `:pf` | list active port-forwards (`enter` opens in the browser, `b` benchmarks, `ctrl-d` stops one) |
 | `:events` / `:warnings` | events, newest first / warnings only |
 | `:who-can VERB RESOURCE` | subjects allowed to do it |
+| `:workloads [ns\|all]` | deployments, statefulsets, daemonsets, jobs and cronjobs in one table, each row with its kind's keys |
 | `:helm [ns\|all]` | Helm releases (Enter history, `v` values, `m` manifest, `r` rollback, `ctrl-d` uninstall) |
 | `:top` | cluster CPU/MEM charts |
 | `:doctor [ns\|all]` | health scan. `v` cycles the levels shown; Enter or `d` describes the object, `y` shows its YAML; `ctrl-r` rescans |

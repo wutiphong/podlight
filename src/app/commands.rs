@@ -38,6 +38,8 @@ impl App {
             cmd("Doctor: scan all namespaces", "doctor all"),
             cmd("Cost: monthly estimate for this namespace", "cost"),
             cmd("Cost: monthly estimate by namespace", "cost all"),
+            cmd("Workloads: deployments, statefulsets, daemonsets, jobs, cronjobs", "workloads"),
+            cmd("Workloads in all namespaces", "workloads all"),
             cmd("Helm releases in this namespace", "helm"),
             cmd("Helm releases in all namespaces", "helm all"),
             cmd("Cluster CPU/MEM charts", "top"),
@@ -195,6 +197,47 @@ impl App {
                             a.push(k('C', "C", "Sort by CPU"));
                             a.push(k('M', "M", "Sort by memory"));
                         }
+                    }
+                    Source::Workloads { .. } => {
+                        let kind = t
+                            .data
+                            .columns
+                            .iter()
+                            .position(|c| c.name == "KIND")
+                            .and_then(|i| t.selected()?.cells.get(i).cloned())
+                            .unwrap_or_default();
+                        if !kind.is_empty() {
+                            a.push((KeyCode::Enter, none, "enter", format!("Show pods of {kind} {sel}")));
+                            a.push(k('l', "l", &format!("Logs of every pod of {sel}")));
+                            a.push(k('d', "d", &format!("Describe {kind} {sel}")));
+                            a.push(k('y', "y", &format!("YAML of {kind} {sel}")));
+                            a.push(k('e', "e", &format!("Edit {kind} {sel}")));
+                            if restartable(&kind) {
+                                a.push(k('r', "r", &format!("Rollout restart {sel}")));
+                            }
+                            if scalable(&kind) {
+                                a.push(k('s', "s", &format!("Scale {sel}")));
+                            }
+                            if kind == "Deployment" {
+                                a.push(k('u', "u", "Roll back to the previous revision"));
+                            }
+                            if kind == "CronJob" {
+                                a.push(k('t', "t", "Run the CronJob now"));
+                                a.push(k('s', "s", "Suspend or resume the schedule"));
+                            }
+                            if containers::editable(&kind) {
+                                a.push(k('I', "I", "Set container image"));
+                                a.push(k('V', "V", "Scan images for vulnerabilities"));
+                            }
+                            if relations::xrayable(&kind) {
+                                a.push(k('X', "X", "Xray: tree of pods, containers, configs, services"));
+                            }
+                            a.push(k('E', "E", &format!("Events of {sel}")));
+                            a.push((KeyCode::Char('d'), ctrl, "ctrl-d", format!("Delete {kind} {sel}")));
+                        }
+                        a.push(k('0', "0", "Show all namespaces"));
+                        a.push(k('>', ">", "Sort by the next column"));
+                        a.push(k('S', "S", "Reverse the sort order"));
                     }
                     Source::Containers { .. } if t.selected().is_some() => {
                         a.push((KeyCode::Enter, none, "enter", format!("Logs of {sel}")));
@@ -384,6 +427,7 @@ impl App {
             "web",
             "mcp",
             "kubectl",
+            "workloads",
         ];
         builtins
             .iter()
@@ -581,6 +625,15 @@ impl App {
                 let warnings_only = cmd.starts_with("warn");
                 self.views.truncate(1);
                 self.push_table(Source::Events(EventQuery { namespace, warnings_only, object: None }));
+            }
+            "workloads" | "workload" | "wl" => {
+                let namespace = match arg {
+                    Some("all" | "-A" | "*") => None,
+                    Some(ns) => Some(ns.to_string()),
+                    None => self.namespace.clone(),
+                };
+                self.views.truncate(1);
+                self.push_table(Source::Workloads { namespace });
             }
             "helm" | "releases" | "hr" => {
                 let namespace = match arg {

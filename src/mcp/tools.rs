@@ -113,6 +113,13 @@ fn all() -> Vec<Tool> {
             false,
         ),
         t(
+            "list_workloads",
+            "Deployments, statefulsets, daemonsets, jobs and cronjobs in one table: kind, name, ready, status (Running, NotReady, ScaledDown, Complete, Failed, Suspended...), info, age.",
+            json!({ "namespace": str_p(NS_ANY) }),
+            &[],
+            false,
+        ),
+        t(
             "get",
             "An object as YAML (managedFields left out) or JSON (kubectl get -o yaml).",
             object(json!({ "format": enum_p("yaml (default) or json", &["yaml", "json"]) })),
@@ -775,6 +782,15 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             }
             history::add(&k.context, history::Kind::Read, "mcp list", &res.plural, "", "ok");
             Ok(table_text(&t, a.int("limit").map(|l| l.max(1) as usize).unwrap_or(DEFAULT_ROWS)))
+        }
+        "list_workloads" => {
+            let mut resources = Vec::new();
+            for (_, plural) in crate::workloads::KINDS {
+                resources.push(resource(srv, plural).await?);
+            }
+            let t = crate::workloads::list(k, resources, a.ns_any()).await.map_err(e)?;
+            history::add(&k.context, history::Kind::Read, "mcp list", "workloads", "", "ok");
+            Ok(table_text(&t, DEFAULT_ROWS))
         }
         "get" => {
             let (res, ns, name) = target(srv, a).await?;

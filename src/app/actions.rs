@@ -6,6 +6,14 @@ impl App {
     /// The marked rows of a list, or else the selected one.
     pub(super) fn targets(&self) -> Vec<Target> {
         let Some(View::Table(t)) = self.views.last() else { return Vec::new() };
+        // The workloads view mixes kinds, so it acts on the selected row only.
+        if let Source::Workloads { namespace } = &t.source {
+            return t
+                .selected()
+                .map(|r| (r.namespace.clone().or_else(|| namespace.clone()), r.name.clone()))
+                .into_iter()
+                .collect();
+        }
         let Source::List(q) = &t.source else { return Vec::new() };
         let resolve = |(ns, name): (Option<String>, String)| (ns.or_else(|| q.namespace.clone()), name);
         if t.marked.is_empty() {

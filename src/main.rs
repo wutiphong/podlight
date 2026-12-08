@@ -22,6 +22,7 @@ mod theme;
 mod ui;
 mod vulns;
 mod web;
+mod workloads;
 
 use std::{io::stdout, time::Duration};
 
