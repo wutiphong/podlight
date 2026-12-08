@@ -90,7 +90,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Security | serde_yaml's time grows with the square of `[`/`{` nesting (64 KiB took seconds; the 2 MiB `PUT /api/config` accepts would take hours): the config refuses more than 1 MiB or 4096 brackets before parsing. Tests that alias bombs and deep JSON/YAML stay refused, the basis on which CodeQL's two `rust/unsafe-deserialization` alerts were dismissed | — | `e80bbcb` |
 | UI | Regex row filter: `/-r regex` and `/!-r regex` (any case) in the terminal UI and the web UI's filter box; a pattern that does not compile hides nothing and says why (TUI title, red box with a tooltip on the web). The regex crate runs in linear time, and the last pattern is cached since tables filter every frame | `/-r` | `9b76505` |
 | UI | The `/` filter is a regex by default, as in k9s (`/\b0/\d+`, `/!\b0/\d+`), any case, in the terminal and web UI; text that is not a valid regex is matched as written, so a half-typed pattern never blanks the table. Replaces `-r`, which was never released | `/` | `b896a29` |
-| Infra | jiff instead of chrono for every timestamp (chrono is marked unmaintained, RUSTSEC-2026-0543; kube and k8s-openapi already use jiff), so `deny.toml` ignores no advisory; ten crates fewer in `Cargo.lock`. History and MCP log files written before still read (a test pins it) | — | `TBD` |
+| Infra | jiff instead of chrono for every timestamp (chrono is marked unmaintained, RUSTSEC-2026-0543; kube and k8s-openapi already use jiff), so `deny.toml` ignores no advisory; ten crates fewer in `Cargo.lock`. History and MCP log files written before still read (a test pins it) | — | `bdda1ad` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
