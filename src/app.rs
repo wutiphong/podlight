@@ -300,7 +300,7 @@ impl TableView {
     /// (thousands of pods, a slow API server) waits several times as long as
     /// it took, so polling never keeps the API server or podlight busy.
     fn poll_due(&self) -> bool {
-        let Source::List(_) = self.source else { return true };
+        let (Source::List(_) | Source::Workloads { .. }) = self.source else { return true };
         self.load_started.is_none_or(|at| at.elapsed() >= (self.load_took * POLL_LOAD_FACTOR).max(POLL_MIN))
     }
 
@@ -406,6 +406,7 @@ impl TableView {
         if let Some((key, desc)) = &self.sort {
             let (rows, desc) = (&self.data.rows, *desc);
             let col = self.data.columns.iter().position(|c| c.name == key.column());
+            let mode = CellOrder::of(idx.iter().filter_map(|&i| col.and_then(|c| rows[i].cells.get(c))));
             idx.sort_by(|&a, &b| {
                 let o = match key {
                     SortKey::Name => rows[a].name.cmp(&rows[b].name),
@@ -416,7 +417,7 @@ impl TableView {
                     SortKey::Mem => rows[b].mem.partial_cmp(&rows[a].mem).unwrap_or(std::cmp::Ordering::Equal),
                     SortKey::Column(_) => {
                         let cell = |r: usize| col.and_then(|c| rows[r].cells.get(c)).map_or("", String::as_str);
-                        return compare_cells(cell(a), cell(b), desc);
+                        return compare_cells(mode, cell(a), cell(b), desc);
                     }
                 };
                 if desc { o.reverse() } else { o }
@@ -432,11 +433,22 @@ impl TableView {
         self.state.selected().and_then(|i| vis.get(i)).map(|&i| &self.data.rows[i])
     }
 
+    /// What keeps a row selected across reloads: its namespace and name, and
+    /// in the workloads view its kind too (a Deployment and a StatefulSet
+    /// may share a name).
+    pub fn row_key(&self, r: &Row) -> (Option<String>, String) {
+        match self.source {
+            Source::Workloads { .. } => {
+                let kind = self.data.columns.iter().position(|c| c.name == "KIND").and_then(|i| r.cells.get(i));
+                (r.namespace.clone(), format!("{}/{}", kind.map_or("", String::as_str), r.name))
+            }
+            _ => (r.namespace.clone(), r.name.clone()),
+        }
+    }
+
     fn select_by_key(&mut self, key: Option<(Option<String>, String)>) {
         let vis = self.visible();
-        let pos = key.and_then(|(ns, name)| {
-            vis.iter().position(|&i| self.data.rows[i].name == name && self.data.rows[i].namespace == ns)
-        });
+        let pos = key.and_then(|k| vis.iter().position(|&i| self.row_key(&self.data.rows[i]) == k));
         let cur = self.state.selected().unwrap_or(0);
         self.state.select(Some(pos.unwrap_or(cur.min(vis.len().saturating_sub(1)))));
     }
@@ -1447,7 +1459,6 @@ impl App {
         })
     }
 
-    /// Periodic refresh of the visible table.
     /// The namespaces on `1`–`9`: the config's `favorites`, or those visited.
     pub fn favorites(&self) -> Vec<String> {
         let favs = if self.config.favorites.is_empty() { &self.recent_ns } else { &self.config.favorites };
@@ -1467,6 +1478,7 @@ impl App {
         }
     }
 
+    /// Periodic refresh of the visible table.
     pub fn tick(&mut self) {
         self.remember_namespace();
         if self.flash.as_ref().is_some_and(|f| f.at.elapsed() > FLASH_TTL) {
@@ -1632,7 +1644,8 @@ fn add_metric_columns(m: &Metrics, kind: &str, data: &mut TableData) {
 
 fn toggle_sort(t: &mut TableView, key: SortKey) {
     t.sort = match t.sort.take() {
-        Some((k, desc)) if k == key => Some((key, !desc)),
+        // `N` after `>` landed on NAME reverses it too.
+        Some((k, desc)) if k.column() == key.column() => Some((key, !desc)),
         _ => Some((key, false)),
     };
 }
@@ -1662,23 +1675,52 @@ pub(crate) fn reverse_sort(t: &mut TableView) {
     };
 }
 
-/// Order two table cells: ages (`3d4h`), then quantities (`250m`, `64Mi`),
-/// then text with its numbers read as numbers (`pod-2` < `pod-10`, `1/2` <
-/// `2/2`, `3 (5m ago)` < `12`), any case. Empty cells (``, `<none>`, `n/a`)
-/// go last whichever way it sorts. The web UI sorts its columns the same way.
-pub fn compare_cells(a: &str, b: &str, desc: bool) -> std::cmp::Ordering {
+/// How a column's cells are ordered, chosen once for the whole column so
+/// the order is consistent (a mix like `1.9`, `1.10`, `1.9.1` read as
+/// numbers for some pairs and as text for others would have no order).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum CellOrder {
+    /// Every cell an age (`3d4h`).
+    Age,
+    /// Every cell a quantity (`250m`, `64Mi`, `1.5`).
+    Quantity,
+    /// Text with its numbers read as numbers (`pod-2` < `pod-10`), any case.
+    Natural,
+}
+
+impl CellOrder {
+    /// The order for a column, from its cells (empty ones do not count).
+    pub fn of<'a>(cells: impl Iterator<Item = &'a String> + Clone) -> Self {
+        let full = cells.filter(|c| !blank_cell(c));
+        if full.clone().all(|c| age_secs(c).is_some()) {
+            CellOrder::Age
+        } else if full.clone().all(|c| quantity(c).is_some()) {
+            CellOrder::Quantity
+        } else {
+            CellOrder::Natural
+        }
+    }
+}
+
+fn blank_cell(s: &str) -> bool {
+    matches!(s.trim(), "" | "<none>" | "n/a" | "<unknown>")
+}
+
+/// Order two cells of a column read as `mode` (see [`CellOrder::of`]). Empty
+/// cells (``, `<none>`, `n/a`) go last whichever way it sorts. The web UI
+/// sorts its columns the same way.
+pub fn compare_cells(mode: CellOrder, a: &str, b: &str, desc: bool) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let blank = |s: &str| matches!(s.trim(), "" | "<none>" | "n/a" | "<unknown>");
-    match (blank(a), blank(b)) {
+    match (blank_cell(a), blank_cell(b)) {
         (true, true) => return Ordering::Equal,
         (true, false) => return Ordering::Greater,
         (false, true) => return Ordering::Less,
         _ => {}
     }
-    let o = match ((age_secs(a), age_secs(b)), (quantity(a), quantity(b))) {
-        ((Some(x), Some(y)), _) => x.cmp(&y),
-        (_, (Some(x), Some(y))) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
-        _ => natural_cmp(a, b),
+    let o = match mode {
+        CellOrder::Age => age_secs(a).cmp(&age_secs(b)),
+        CellOrder::Quantity => quantity(a).partial_cmp(&quantity(b)).unwrap_or(Ordering::Equal),
+        CellOrder::Natural => natural_cmp(a, b),
     };
     if desc { o.reverse() } else { o }
 }
@@ -1831,7 +1873,11 @@ mod tests {
     #[test]
     fn cells_sort_by_value() {
         use std::cmp::Ordering::*;
-        let asc = |a: &str, b: &str| compare_cells(a, b, false);
+        // Two cells as a column of their own: the order is chosen from both.
+        let asc = |a: &str, b: &str| {
+            let cells = [a.to_string(), b.to_string()];
+            compare_cells(CellOrder::of(cells.iter()), a, b, false)
+        };
         assert_eq!(asc("3d4h", "15m"), Greater, "ages");
         assert_eq!(asc("2y30d", "400d"), Greater);
         assert_eq!(asc("250m", "1"), Less, "quantities");
@@ -1842,13 +1888,23 @@ mod tests {
         assert_eq!(asc("Running", "pending"), Greater, "any case");
         assert_eq!(asc("10.244.0.9", "10.244.0.10"), Less, "IPs");
         for desc in [false, true] {
-            assert_eq!(compare_cells("<none>", "a", desc), Greater, "empty cells last");
-            assert_eq!(compare_cells("", "n/a", desc), Equal);
+            assert_eq!(compare_cells(CellOrder::Natural, "<none>", "a", desc), Greater, "empty cells last");
+            assert_eq!(compare_cells(CellOrder::Natural, "", "n/a", desc), Equal);
         }
-        assert_eq!(compare_cells("pod-2", "pod-10", true), Greater);
+        assert_eq!(compare_cells(CellOrder::Natural, "pod-2", "pod-10", true), Greater);
         assert_eq!(age_secs("5m3h"), None, "units out of order are not an age");
         assert_eq!(age_secs("12"), None);
         assert_eq!(quantity("64Mx"), None);
+
+        // One order for the whole column, so versions sort and never cycle.
+        let col: Vec<String> = ["1.10", "1.9", "1.9.1", "<none>", "1.2"].map(String::from).to_vec();
+        let mode = CellOrder::of(col.iter());
+        assert_eq!(mode, CellOrder::Natural, "1.9.1 is not a number, so the column is text");
+        let mut v = col.clone();
+        v.sort_by(|a, b| compare_cells(mode, a, b, false));
+        assert_eq!(v, ["1.2", "1.9", "1.9.1", "1.10", "<none>"]);
+        let ages: Vec<String> = ["5d", "<none>", "40s"].map(String::from).to_vec();
+        assert_eq!(CellOrder::of(ages.iter()), CellOrder::Age, "empty cells do not count");
     }
 
     #[test]

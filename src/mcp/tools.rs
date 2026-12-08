@@ -778,7 +778,8 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                     return Err(format!("no column {by:?}; columns: {}", names.join(", ")));
                 };
                 let cell = |r: &crate::k8s::Row| r.cells.get(c).cloned().unwrap_or_default();
-                t.rows.sort_by(|x, y| crate::app::compare_cells(&cell(x), &cell(y), desc));
+                let mode = crate::app::CellOrder::of(t.rows.iter().filter_map(|r| r.cells.get(c)));
+                t.rows.sort_by(|x, y| crate::app::compare_cells(mode, &cell(x), &cell(y), desc));
             }
             history::add(&k.context, history::Kind::Read, "mcp list", &res.plural, "", "ok");
             Ok(table_text(&t, a.int("limit").map(|l| l.max(1) as usize).unwrap_or(DEFAULT_ROWS)))

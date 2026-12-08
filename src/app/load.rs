@@ -180,12 +180,16 @@ impl App {
             }
             Source::Workloads { namespace } => {
                 t.inflight = true;
+                // Numbered like a list, so an answer for the namespace before a switch is dropped.
+                t.load_seq += 1;
+                t.load_started = Some(Instant::now());
+                let seq = t.load_seq;
                 let ns = namespace.clone();
                 let resources: Vec<Resource> =
                     crate::workloads::KINDS.iter().filter_map(|(_, plural)| self.find_resource(plural)).collect();
                 self.spawn(async move {
                     let result = crate::workloads::list(&kube, resources, ns).await.map_err(|e| format!("{e:#}"));
-                    Msg::Table { id, seq: 0, result }
+                    Msg::Table { id, seq, result }
                 });
             }
             Source::Dir(path) => {

@@ -178,7 +178,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - `o` jumps to the object's owner (pod → ReplicaSet → Deployment, Job → CronJob).
   - `U` lists the pods that use a ConfigMap, Secret, PVC or ServiceAccount, and how (volume, env, envFrom, imagePullSecret).
   - `X` (xray) draws a tree from a deployment, statefulset, daemonset, replicaset, job, cronjob, service or pod down to its pods and containers. The tree includes the ConfigMaps, Secrets and PVCs they use, and the Services and Ingresses that reach them.
-- Switch namespaces with `1`–`9`: the config's `favorites`, or without them the namespaces you visited with this context, first seen first (up to nine). The header lists them beside the keys, and `0` shows all namespaces. A hotkey on a digit wins over its favorite.
+- Switch namespaces with `1`–`9`: the config's `favorites`, or without them the namespaces you visited with this context, first seen first (up to nine). The header lists the first eight beside the keys, and `0` shows all namespaces. A hotkey on a digit wins over its favorite.
 - Filter rows, sort by any column, wide columns, and switch between contexts. `N`, `A`, `C` and `M` sort by name, age, CPU and memory; `>` and `<` sort by the next or previous column on screen, and `S` reverses the order. The sorted column's header has an arrow. Ages (`3d4h`), quantities (`250m`, `64Mi`) and numbers inside text (`pod-2` before `pod-10`, `1/2` before `2/2`) sort by their value, and empty cells (`<none>`, `n/a`) go last either way. Filter forms:
   - `/text`: rows with a cell the text matches as a regular expression, any case: `/web`, `/^api-`, `/\b0/\d+` (a READY of 0). Text that is not a valid regex, such as a half-typed `web-(`, is matched as written; for a literal `.` in a valid one, write `\.`. The web UI's filter box works the same way.
   - `/!text`: rows without a match (`/!\b0/\d+`: deployments with a pod ready).
@@ -211,7 +211,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Secrets: show the decoded values. Multi-line values are shown as blocks, binary values as their size.
 
 **Workloads**
-- `:workloads [ns|all]` (or `:wl`) lists deployments, statefulsets, daemonsets, jobs and cronjobs in one table: KIND, NAME, READY, STATUS (`Running`, `NotReady`, `ScaledDown`, `Complete`, `Failed`, `Suspended`, `Active N`, `Scheduled`), INFO (up-to-date and available replicas, a job's duration, a cronjob's schedule and last run) and AGE.
+- `:workloads [ns|all]` (or `:wl`) lists deployments, statefulsets, daemonsets, jobs and cronjobs in one table: KIND, NAME, READY, STATUS (`Running`, `NotReady`, `ScaledDown`, `Complete`, `Failed`, `Suspended`, `Active N`, `Scheduled`), INFO (up-to-date and available replicas, a job's completions and duration, a cronjob's schedule and last run) and AGE.
 - Each row takes the keys of its kind: `enter` shows its pods, `l` its logs, `d`/`y`/`e` describe, YAML and edit, `r` restart, `s` scale (or suspend a cronjob), `t` runs a cronjob, `u` rolls a deployment back, `I`/`R` set images and resources, `X` xray, `ctrl-d` delete. Marking rows works only in single-kind lists.
 - `ctrl-z` keeps the faulty ones (`NotReady`, `Failed`, short of replicas), and `0` switches to all namespaces.
 
@@ -389,7 +389,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `ctrl-d` | delete (the marked rows, or the selected one) |
 | `space` | mark or unmark a row |
 | `0` | all namespaces |
-| `1`–`9` | favorite namespaces: the config's `favorites`, or else the namespaces visited with this context, in the order first seen (the header lists them) |
+| `1`–`9` | favorite namespaces: the config's `favorites`, or else the namespaces visited with this context, in the order first seen (the header lists the first eight) |
 | `N` `A` `C` `M` `w` | sort by name, age, CPU, memory; wide columns |
 | `<` `>` `S` | sort by the previous / next column; reverse the order |
 | `m` | CPU/MEM charts for a pod or node |

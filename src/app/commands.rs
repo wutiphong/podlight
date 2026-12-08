@@ -83,7 +83,6 @@ impl App {
         }
     }
 
-    /// What can be done in the current view, as (key, modifiers, key label, description).
     /// Palette entries for the namespaces on `1`–`9`.
     fn favorite_actions(&self, a: &mut Vec<(KeyCode, KeyModifiers, &'static str, String)>) {
         const KEYS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
@@ -93,6 +92,7 @@ impl App {
         }
     }
 
+    /// What can be done in the current view, as (key, modifiers, key label, description).
     /// Mirrors the key handlers, so the palette never offers something a key would refuse.
     pub(super) fn context_actions(&self) -> Vec<(KeyCode, KeyModifiers, &'static str, String)> {
         let none = KeyModifiers::NONE;
@@ -217,8 +217,11 @@ impl App {
                             .and_then(|i| t.selected()?.cells.get(i).cloned())
                             .unwrap_or_default();
                         if !kind.is_empty() {
-                            a.push((KeyCode::Enter, none, "enter", format!("Show pods of {kind} {sel}")));
-                            a.push(k('l', "l", &format!("Logs of every pod of {sel}")));
+                            let enter = if k8s::has_pod_selector(&kind) { "Show pods of" } else { "Show YAML of" };
+                            a.push((KeyCode::Enter, none, "enter", format!("{enter} {kind} {sel}")));
+                            if k8s::has_pod_selector(&kind) {
+                                a.push(k('l', "l", &format!("Logs of every pod of {sel}")));
+                            }
                             a.push(k('d', "d", &format!("Describe {kind} {sel}")));
                             a.push(k('y', "y", &format!("YAML of {kind} {sel}")));
                             a.push(k('e', "e", &format!("Edit {kind} {sel}")));
@@ -237,6 +240,7 @@ impl App {
                             }
                             if containers::editable(&kind) {
                                 a.push(k('I', "I", "Set container image"));
+                                a.push(k('R', "R", "CPU/memory requests and limits"));
                                 a.push(k('V', "V", "Scan images for vulnerabilities"));
                             }
                             if relations::xrayable(&kind) {
@@ -248,6 +252,7 @@ impl App {
                         a.push(k('0', "0", "Show all namespaces"));
                         self.favorite_actions(&mut a);
                         a.push(k('>', ">", "Sort by the next column"));
+                        a.push(k('<', "<", "Sort by the previous column"));
                         a.push(k('S', "S", "Reverse the sort order"));
                     }
                     Source::Containers { .. } if t.selected().is_some() => {

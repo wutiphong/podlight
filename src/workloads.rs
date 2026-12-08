@@ -84,7 +84,8 @@ fn row(kind: &str, t: &TableData, r: &Row) -> Row {
                     _ => "Running".into(),
                 },
             };
-            (done, status, format!("duration {}", cell("DURATION")))
+            // Completions go in INFO: a running job's 0/1 is not a fault, as READY 0/1 would be.
+            ("-".into(), status, format!("completions {done}, duration {}", cell("DURATION")))
         }
         "CronJob" => {
             let active = cell("ACTIVE");
@@ -96,7 +97,7 @@ fn row(kind: &str, t: &TableData, r: &Row) -> Row {
                 "Scheduled".into()
             };
             let last = cell("LAST SCHEDULE");
-            let last = if last.is_empty() { "never".into() } else { last };
+            let last = if last.is_empty() || last == "<none>" { "never".into() } else { last };
             ("-".into(), status, format!("{}, last {last}", cell("SCHEDULE")))
         }
         _ => (String::new(), String::new(), String::new()),
@@ -150,11 +151,11 @@ mod tests {
         let sts = table(&["NAME", "READY", "AGE"], &["x", "0/0", "1h"]);
         assert_eq!(row("StatefulSet", &sts, &sts.rows[0]).cells[3], "ScaledDown");
         let job = table(&["NAME", "COMPLETIONS", "DURATION", "AGE"], &["x", "1/1", "9s", "2m"]);
-        assert_eq!(row("Job", &job, &job.rows[0]).cells[2..5], ["1/1", "Complete", "duration 9s"]);
+        assert_eq!(row("Job", &job, &job.rows[0]).cells[2..5], ["-", "Complete", "completions 1/1, duration 9s"]);
         let job = table(&["NAME", "STATUS", "COMPLETIONS", "DURATION", "AGE"], &["x", "Failed", "0/1", "1m", "2m"]);
         assert_eq!(row("Job", &job, &job.rows[0]).cells[3], "Failed");
         let cols = ["NAME", "SCHEDULE", "TIMEZONE", "SUSPEND", "ACTIVE", "LAST SCHEDULE", "AGE"];
-        let cj = table(&cols, &["x", "*/5 * * * *", "<none>", "False", "0", "", "1d"]);
+        let cj = table(&cols, &["x", "*/5 * * * *", "<none>", "False", "0", "<none>", "1d"]);
         assert_eq!(row("CronJob", &cj, &cj.rows[0]).cells[2..5], ["-", "Scheduled", "*/5 * * * *, last never"]);
         let cj = table(&cols, &["x", "@daily", "<none>", "True", "0", "5h", "1d"]);
         assert_eq!(row("CronJob", &cj, &cj.rows[0]).cells[3], "Suspended");

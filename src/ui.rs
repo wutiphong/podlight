@@ -862,7 +862,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("ctrl-d", "delete (with confirmation)"),
                 ("space", "mark rows; ctrl-d / r / c / u act on all marked (esc clears)"),
                 ("0", "all namespaces"),
-                ("1-9", "favorite namespaces (config favorites, else the ones visited; shown in the header)"),
+                ("1-9", "favorite namespaces (config favorites, else the ones visited; the first 8 in the header)"),
                 ("N / A / w", "sort by name / age, toggle wide columns"),
                 ("C / M", "sort by CPU / memory (pods, nodes)"),
                 ("< / > / S", "sort by the previous / next column, reverse the order"),
