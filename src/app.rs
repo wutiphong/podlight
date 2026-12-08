@@ -359,15 +359,6 @@ impl TableView {
         (0..self.data.columns.len()).filter(|&i| self.wide || self.data.columns[i].priority == 0).collect()
     }
 
-    /// Why the `/` filter matches nothing it could: a `-r` pattern that does
-    /// not compile.
-    pub fn filter_problem(&self) -> Option<String> {
-        match RowFilter::parse(&self.filter) {
-            RowFilter::BadRegex(e) => Some(e),
-            _ => None,
-        }
-    }
-
     /// Indices of rows after filtering and sorting.
     pub fn visible(&self) -> Vec<usize> {
         let filter = RowFilter::parse(&self.filter);
@@ -375,13 +366,11 @@ impl TableView {
         let mut idx: Vec<usize> = (0..self.data.rows.len())
             .filter(|&i| {
                 let row = &self.data.rows[i];
-                let has = |f: &str| row.cells.iter().any(|c| c.to_lowercase().contains(f));
+                let has = |re: &regex::Regex| row.cells.iter().any(|c| re.is_match(c));
                 match &filter {
-                    RowFilter::None | RowFilter::Labels(_) | RowFilter::BadRegex(_) => true,
-                    RowFilter::Contains(f) => has(f),
-                    RowFilter::Not(f) => !has(f),
-                    RowFilter::Regex(re) => row.cells.iter().any(|c| re.is_match(c)),
-                    RowFilter::NotRegex(re) => !row.cells.iter().any(|c| re.is_match(c)),
+                    RowFilter::None | RowFilter::Labels(_) => true,
+                    RowFilter::Match(re) => has(re),
+                    RowFilter::NotMatch(re) => !has(re),
                     RowFilter::Fuzzy(f) => fuzzy_score(&row.name, f).map(|sc| scores.insert(i, sc)).is_some(),
                 }
             })
@@ -895,17 +884,11 @@ pub enum PaletteRun {
 #[derive(Debug)]
 enum RowFilter {
     None,
-    /// Rows with a cell containing the text (case-insensitive).
-    Contains(String),
-    /// `!text`: rows with no cell containing it.
-    Not(String),
-    /// `-r pattern`: rows with a cell the regex matches (case-insensitive).
-    Regex(regex::Regex),
-    /// `!-r pattern`: rows with no cell it matches.
-    NotRegex(regex::Regex),
-    /// A `-r` pattern that does not compile (yet, while typing): every row
-    /// stays, and the title shows why.
-    BadRegex(String),
+    /// `text`: rows with a cell the regex matches (case-insensitive), as in
+    /// k9s. Text that is not a valid regex (`web-(`) is matched as written.
+    Match(regex::Regex),
+    /// `!text`: rows with no cell it matches.
+    NotMatch(regex::Regex),
     /// `-f text`: rows whose name has the letters in order, best match first.
     Fuzzy(String),
     /// `-l selector`: a server-side label selector, applied on enter.
@@ -922,22 +905,17 @@ impl RowFilter {
             let f = f.trim().to_lowercase();
             return if f.is_empty() { RowFilter::None } else { RowFilter::Fuzzy(f) };
         }
-        for (prefix, not) in [("-r ", false), ("!-r ", true)] {
-            if let Some(p) = t.strip_prefix(prefix) {
-                let p = p.trim();
-                return match (p.is_empty(), compile_filter(p)) {
-                    (true, _) => RowFilter::None,
-                    (_, Ok(re)) if not => RowFilter::NotRegex(re),
-                    (_, Ok(re)) => RowFilter::Regex(re),
-                    (_, Err(e)) => RowFilter::BadRegex(e),
-                };
-            }
+        let (not, pattern) = match t.strip_prefix('!') {
+            Some(p) => (true, p),
+            None => (false, t),
+        };
+        if pattern.is_empty() {
+            RowFilter::None
+        } else if not {
+            RowFilter::NotMatch(compile_filter(pattern))
+        } else {
+            RowFilter::Match(compile_filter(pattern))
         }
-        if let Some(f) = t.strip_prefix('!') {
-            let f = f.to_lowercase();
-            return if f.is_empty() { RowFilter::None } else { RowFilter::Not(f) };
-        }
-        if t.is_empty() { RowFilter::None } else { RowFilter::Contains(text.to_lowercase()) }
     }
 }
 
@@ -949,21 +927,23 @@ impl PartialEq for RowFilter {
     }
 }
 
-/// Compile a `-r` filter, keeping the last one: the table is filtered on
-/// every frame. The regex crate runs in time linear in the text, so no
-/// pattern can make a frame hang, and the size limit bounds its memory.
-fn compile_filter(pattern: &str) -> Result<regex::Regex, String> {
-    type Compiled = Option<(String, Result<regex::Regex, String>)>;
-    thread_local!(static LAST: std::cell::RefCell<Compiled> = const { std::cell::RefCell::new(None) });
+/// Compile a filter as a case-insensitive regex, or as the literal text
+/// when it is not a valid one (half typed, or meant literally), keeping the
+/// last one: the table is filtered on every frame. The regex crate runs in
+/// time linear in the text, so no pattern can make a frame hang, and the size
+/// limit bounds its memory.
+fn compile_filter(pattern: &str) -> regex::Regex {
+    thread_local!(static LAST: std::cell::RefCell<Option<(String, regex::Regex)>> = const { std::cell::RefCell::new(None) });
+    let build = |p: &str| regex::RegexBuilder::new(p).case_insensitive(true).size_limit(1 << 20).build();
     LAST.with_borrow_mut(|last| {
         if let Some((p, re)) = last.as_ref()
             && p == pattern
         {
             return re.clone();
         }
-        let re = regex::RegexBuilder::new(pattern).case_insensitive(true).size_limit(1 << 20).build().map_err(|e| {
-            e.to_string().lines().last().unwrap_or("bad pattern").trim_start_matches("error: ").to_string()
-        });
+        let re = build(pattern)
+            .or_else(|_| build(&regex::escape(pattern)))
+            .unwrap_or_else(|_| regex::Regex::new("$^").expect("a regex that matches nothing"));
         *last = Some((pattern.to_string(), re.clone()));
         re
     })
@@ -1584,15 +1564,21 @@ mod tests {
 
     #[test]
     fn parses_row_filters() {
+        let hits = |f: &str, text: &str| match RowFilter::parse(f) {
+            RowFilter::Match(re) => re.is_match(text),
+            RowFilter::NotMatch(re) => !re.is_match(text),
+            other => panic!("{f:?} parsed as {other:?}"),
+        };
         assert_eq!(RowFilter::parse(""), RowFilter::None);
-        assert_eq!(RowFilter::parse("Web"), RowFilter::Contains("web".into()));
-        assert_eq!(RowFilter::parse("!Running"), RowFilter::Not("running".into()));
+        assert_eq!(RowFilter::parse("!"), RowFilter::None);
+        assert!(hits("Web", "my-web-1") && !hits("Web", "db"), "plain text, any case");
+        assert!(hits("!Running", "Pending") && !hits("!Running", "running"));
+        assert!(hits("^web-\\d+$", "WEB-12") && !hits("^web-\\d+$", "web-x"), "a regex");
+        assert!(hits("\\b0/\\d+", "0/2") && !hits("\\b0/\\d+", "10/12") && !hits("\\b0/\\d+", "3/3"));
+        assert!(hits("!\\b0/\\d+", "3/3") && !hits("!\\b0/\\d+", "0/2"));
+        assert!(hits("web-(", "web-(1)") && !hits("web-(", "web-1"), "not a regex: matched as written");
+        assert!(hits("a[", "data[0]"));
         assert_eq!(RowFilter::parse("-f wb"), RowFilter::Fuzzy("wb".into()));
-        assert!(matches!(RowFilter::parse("-r ^web-\\d+$"), RowFilter::Regex(re) if re.is_match("WEB-12")));
-        assert!(matches!(RowFilter::parse("!-r ^web"), RowFilter::NotRegex(re) if re.is_match("web-1")));
-        assert!(matches!(RowFilter::parse("-r web-("), RowFilter::BadRegex(e) if e.contains("unclosed group")));
-        assert_eq!(RowFilter::parse("-r "), RowFilter::None);
-        assert_eq!(RowFilter::parse("-r"), RowFilter::Contains("-r".into()), "a space starts the pattern");
         assert_eq!(RowFilter::parse("-l app=web,tier!=db"), RowFilter::Labels("app=web,tier!=db".into()));
         let cols: Vec<Column> = ["NAME", "READY", "STATUS"].map(|n| Column { name: n.into(), priority: 0 }).to_vec();
         let row = |ready: &str, status: &str| Row {

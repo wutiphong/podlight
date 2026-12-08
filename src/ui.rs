@@ -460,9 +460,6 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
     ];
     if !t.filter.is_empty() {
         title.push(Span::styled(format!("</{}> ", t.filter), Style::new().fg(label_color())));
-        if let Some(e) = t.filter_problem() {
-            title.push(Span::styled(format!("<regex: {e}> "), Style::new().fg(pal().error).bold()));
-        }
     }
     if t.faults {
         title.push(Span::styled("<faults> ", Style::new().fg(pal().error).bold()));
@@ -777,9 +774,8 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":mcp [ro|stop]", "MCP server for AI agents (127.0.0.1, token), and its live call log / stop it"),
                 (":mcp tools", "turn MCP tools on or off, and MCP read-only (saved in the config file)"),
                 (":q, ctrl-c", "quit"),
-                ("/", "filter rows / search text"),
-                ("/!x  /-f x", "rows without x / fuzzy match on name"),
-                ("/-r re  /!-r re", "rows with / without a cell the regex matches (any case)"),
+                ("/", "filter rows (a regex, any case; literal if not valid) / search text"),
+                ("/!x  /-f x", "rows without a match / fuzzy match on name"),
                 ("/-l sel", "reload with a label selector (esc restores)"),
                 ("ctrl-z", "toggle faults only"),
                 ("Y / ctrl-y", "copy the name / namespace/name (text views: Y copies it all)"),
