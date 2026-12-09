@@ -104,6 +104,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Edit data | Edit ConfigMap and Secret data as plain keys and values (Secrets decoded), sending only changed keys with the resourceVersion read; TUI, web UI and MCP `edit_data` ([spec](docs/specs/46-edit-data.md)) | `v`, Data tab | `0a3ddc0` |
 | Namespaces | Several namespaces at once, merged with a NAMESPACE column; TUI, web UI and MCP ([spec](docs/specs/47-several-namespaces.md)) | `:pods a,b`, `-n a,b` | `7962797` |
 | Contexts | Manage kubeconfig contexts without kubectl: rename, delete (with orphaned cluster and user), set kubectl's default, add another kubeconfig's contexts; TUI and web UI ([spec](docs/specs/48-contexts.md)) | `:ctx` `R` `ctrl-d` `D` `a` | `b381bab` |
+| Live lists | Resource lists watch the API server (`kubectl get -w`) instead of polling: changes show within a second, AGE keeps counting, polling stays for lists that cannot be watched or with `watch: false`; TUI and web UI ([spec](docs/specs/49-watch.md)) | `ctrl-r` | `30c95b6` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -114,11 +115,7 @@ Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15�
 
 ### Next features (2026-12-09)
 
-Items 39–48 are done (in the table above).
-
-| # | Feature | Priority | Status |
-|---|---|---|---|
-| 49 | Live lists with the watch API instead of polling ([spec](docs/specs/49-watch.md)) | P2 | doing |
+Items 39–49 are done (in the table above).
 
 ### Web UI: the rest of the terminal UI
 
@@ -156,4 +153,4 @@ Underway: `v0.1.0-alpha.1` is out. The release workflow (`release.yml`) and `pac
 - [x] `podlight doctor` graded A and exited 0 when it could not list anything (expired token, API server down). Fixed: it grades `?` and exits 2 (`0caa690`)
 - [ ] Tables filter and sort every row on each frame and key press (`TableView::visible`). Fine for hundreds of rows; with many thousands, typing a filter may lag. A cache keyed by the data, filter and sort would fix it.
 - [ ] Local manifests (`manifests::objects_in`, the files in the browsed folder) and the web UI's YAML edit (`web/act.rs` `put_yaml`) still hand YAML straight to serde_yaml, whose time grows with the square of `[`/`{` nesting, so a crafted file can stall the view. The config's bracket cap does not fit there (JSON manifests are full of `{`); they need parsing off the async threads with a size cap, or a parser without the slowdown.
-- [ ] List views load the whole collection (no `limit`/`continue` paging). Polling backs off on slow lists, but a namespace with tens of thousands of objects is still one large response per refresh.
+- [ ] List views load the whole collection (no `limit`/`continue` paging). Lists are watched (#49), so only the first list, a resync every 5 minutes and lists that cannot be watched are one large response; a namespace with tens of thousands of objects still waits for that.
