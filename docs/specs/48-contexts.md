@@ -13,7 +13,7 @@ All of it is in the contexts view (`:ctx`). The current context keeps its `(*)` 
 - **Rename (`R`)**: a prompt pre-filled with the name. On enter, the context entry is renamed in the file that defines it. If it is the kubeconfig's `current-context`, that line is renamed too. If podlight is on that context, it stays on it under the new name (header, history and favorites follow). Refused: an empty name, a name another context has, or the same name.
 - **Delete (`ctrl-d`)**: a confirm naming the context and its file: `Delete context NAME from ~/.kube/config? (its cluster CLUSTER and user USER are used by no other context and go too)`. Only the context entry goes, plus its cluster and user entries when no other context uses them (so no credentials are left behind with nothing pointing at them). Refused for the context podlight is on ("switch to another context first"). If it was the kubeconfig's `current-context`, that line is cleared.
 - **Set as default (`D`)**: writes `current-context: NAME`, as `kubectl config use-context` does, so kubectl and new shells use it. Switching with enter stays podlight-only, as today.
-- **Add from a file (`a`, or `:ctx add PATH`)**: a prompt for a path (with `~` and tab completion, as `:dir`). podlight reads the file as a kubeconfig and copies its contexts, clusters and users into the main kubeconfig:
+- **Add from a file (`a`, or `:ctx add PATH`)**: a prompt for a path (`~` works; no tab completion). podlight reads the file as a kubeconfig and copies its contexts, clusters and users into the main kubeconfig:
   - The confirm lists what comes in: `Add 1 context (kind-dev: cluster kind-dev, user kind-dev) from ~/Downloads/dev.yaml to ~/.kube/config?`
   - A name that is already there with different content is renamed by appending `-2`, `-3`... (contexts point at the renamed cluster and user), and the confirm says so. An entry identical to one already there is not copied twice.
   - File paths inside the added file (`certificate-authority`, `client-certificate`, `client-key`, `tokenFile`) are made absolute, relative to the added file, so they still work from `~/.kube/config`. `exec` credential plugins are copied as they are.
@@ -57,6 +57,8 @@ On kind with a throwaway `KUBECONFIG` (a copy of the real one in the scratchpad)
 - A context whose cluster or user entry is missing (a broken kubeconfig): rename and delete still work; the confirm leaves out what is not there.
 - Adding a file with `exec` plugins (EKS, GKE): copied as is; whether the plugin is installed is checked only on switching.
 - A path that is a folder, or a file over 1 MiB: refused.
+- A file whose sections are not lists of named entries (`users: [alice]`), or not a mapping at all: refused as not a kubeconfig, before anything is changed. The same check applies to the kubeconfig files themselves.
+- Changes from the terminal UI and the web UI in one process are made one at a time (a lock from reading the file to renaming the new one over it).
 - The web UI and the MCP server have their own connection: a rename or delete there does not move the terminal UI's, and vice versa. Each re-reads the kubeconfig when it lists contexts.
 
 ## Out of scope

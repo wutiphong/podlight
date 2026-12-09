@@ -22,10 +22,16 @@ fn err(e: anyhow::Error) -> ApiError {
     }
 }
 
+/// Run kubeconfig file work off the async threads: it reads, parses and
+/// fsyncs files, which can be slow (a network home folder, a busy disk).
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| bad(e.to_string()))?.map_err(err)
+}
+
 /// Every context, read from the files now, with the page's own marked.
 pub async fn list(State(srv): S) -> ApiResult {
     let current = srv.conn.read().await.kube.context.clone();
-    let entries = kubeconfig::list().map_err(err)?;
+    let entries = blocking(kubeconfig::list).await?;
     let several = kubeconfig::files().len() > 1;
     let items: Vec<_> = entries
         .iter()
@@ -83,11 +89,12 @@ impl Seen {
 pub async fn rename(State(srv): S, Json(b): Json<Seen>) -> ApiResult {
     act::writable(srv.readonly)?;
     let new = b.to.trim().to_string();
-    let message = kubeconfig::rename(&b.entry(), &new).map_err(err)?;
+    let (seen, to) = (b.entry(), new.clone());
+    let message = blocking(move || kubeconfig::rename(&seen, &to)).await?;
     // The page's own connection keeps going under the new name.
     let mut c = srv.conn.write().await;
     if c.kube.context == b.name {
-        c.kube.context = new.clone();
+        c.kube.rename_context(&new);
     }
     Ok(Json(json!({ "message": message, "name": new })))
 }
@@ -99,16 +106,17 @@ pub async fn delete(State(srv): S, Json(b): Json<Seen>) -> ApiResult {
     }
     let seen = b.entry();
     if b.plan {
-        let message = kubeconfig::delete_question(&seen).map_err(err)?;
+        let message = blocking(move || kubeconfig::delete_question(&seen)).await?;
         return Ok(Json(json!({ "message": message })));
     }
-    let message = kubeconfig::delete(&seen).map_err(err)?;
+    let message = blocking(move || kubeconfig::delete(&seen)).await?;
     Ok(Json(json!({ "message": message })))
 }
 
 pub async fn set_default(State(srv): S, Json(b): Json<Seen>) -> ApiResult {
     act::writable(srv.readonly)?;
-    let message = kubeconfig::set_default(&b.entry()).map_err(err)?;
+    let seen = b.entry();
+    let message = blocking(move || kubeconfig::set_default(&seen)).await?;
     Ok(Json(json!({ "message": message })))
 }
 
@@ -123,7 +131,8 @@ pub struct AddBody {
 pub async fn add(State(srv): S, Json(b): Json<AddBody>) -> ApiResult {
     act::writable(srv.readonly)?;
     if b.plan {
-        let a = kubeconfig::add_text_plan(&b.text).map_err(err)?;
+        let text = b.text.clone();
+        let a = blocking(move || kubeconfig::add_text_plan(&text)).await?;
         let main = kubeconfig::short(&kubeconfig::main_file());
         let message = if a.contexts.is_empty() {
             format!("Nothing to add: {}", a.summary())
@@ -132,7 +141,7 @@ pub async fn add(State(srv): S, Json(b): Json<AddBody>) -> ApiResult {
         };
         return Ok(Json(json!({ "message": message, "count": a.contexts.len() })));
     }
-    let (a, message) = kubeconfig::add_text(&b.text).map_err(err)?;
+    let (a, message) = blocking(move || kubeconfig::add_text(&b.text)).await?;
     let first = a.contexts.first().map(|c| c.0.clone());
     Ok(Json(json!({ "message": message, "first": first })))
 }

@@ -462,6 +462,8 @@ impl App {
             KeyCode::Char('i') if matches!(t.source, Source::Helm { .. }) => {
                 self.push_table(Source::Charts { term: String::new() })
             }
+            // Needs no row: an empty or filtered-out list can still add.
+            KeyCode::Char('a') if matches!(t.source, Source::Contexts) => self.context_add_prompt(),
             KeyCode::Char('a') if matches!(t.source, Source::Repos) => {
                 if !self.denied() {
                     self.mode = Mode::Input {

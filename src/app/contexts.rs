@@ -50,7 +50,6 @@ impl App {
                 let r = kubeconfig::set_default(&seen);
                 self.context_done(r, None);
             }
-            KeyCode::Char('a') => self.context_add_prompt(),
             _ => {}
         }
     }
@@ -93,7 +92,7 @@ impl App {
                 let new = input.unwrap_or_default().trim().to_string();
                 let r = kubeconfig::rename(&seen, &new);
                 if r.is_ok() && seen.name == self.kube.context {
-                    self.kube.context = new.clone();
+                    self.kube.rename_context(&new);
                 }
                 // The cursor stays on it, under its new name.
                 self.context_done(r, Some(new));

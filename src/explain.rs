@@ -118,7 +118,6 @@ pub fn list(c: &Cmds, l: &ListQuery, columns: &[String]) -> Vec<Item> {
     out
 }
 
-/// Commands for one object (the selected row).
 /// The contexts view (`:ctx`, the web UI's Manage contexts): the kubectl
 /// config commands its changes match. No API request: they edit local files.
 pub fn contexts(selected: Option<&str>) -> Vec<Item> {
@@ -141,6 +140,7 @@ pub fn contexts(selected: Option<&str>) -> Vec<Item> {
     ]
 }
 
+/// Commands for one object (the selected row).
 pub fn object(c: &Cmds, res: &Resource, ns: Option<&str>, name: &str) -> Vec<Item> {
     let nsf = ns_flag(res.namespaced, ns);
     let r = res.kubectl_name();

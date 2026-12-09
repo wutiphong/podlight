@@ -93,6 +93,7 @@ pub fn expand(path: &str) -> PathBuf {
 
 /// Rename `old` (as `seen`) to `new` in the file that defines it.
 pub fn rename(seen: &Entry, new: &str) -> Result<String> {
+    let _lock = edit_lock();
     let new = new.trim();
     if new.is_empty() {
         bail!("give the new name");
@@ -163,6 +164,7 @@ pub fn delete_question(seen: &Entry) -> Result<String> {
 
 /// Delete `seen`, with the cluster and user [`delete_plan`] gives.
 pub fn delete(seen: &Entry) -> Result<String> {
+    let _lock = edit_lock();
     let (cluster, user, _) = delete_plan(seen)?;
     let mut doc = fresh(seen)?;
     remove(&mut doc, "contexts", &seen.name);
@@ -175,7 +177,16 @@ pub fn delete(seen: &Entry) -> Result<String> {
     if str_of(&doc, "current-context").as_deref() == Some(seen.name.as_str()) {
         doc["current-context"] = Value::String(String::new());
     }
+    // kubectl reads current-context from the first file that sets it.
+    let current_elsewhere = current_file()?.filter(|f| *f != seen.file);
     write(&seen.file, &doc)?;
+    if let Some(f) = current_elsewhere {
+        let mut d = read(&f, MAX_MAIN)?;
+        if str_of(&d, "current-context").as_deref() == Some(seen.name.as_str()) {
+            d["current-context"] = Value::String(String::new());
+            write(&f, &d)?;
+        }
+    }
     let also: Vec<String> =
         [cluster.map(|c| format!("cluster {c}")), user.map(|u| format!("user {u}"))].into_iter().flatten().collect();
     let also = if also.is_empty() { String::new() } else { format!(" (and {})", also.join(", ")) };
@@ -184,9 +195,11 @@ pub fn delete(seen: &Entry) -> Result<String> {
 
 /// Make `seen` kubectl's `current-context`, in the file kubectl reads it from.
 pub fn set_default(seen: &Entry) -> Result<String> {
+    let _lock = edit_lock();
     fresh(seen)?;
     let file = current_file()?.unwrap_or_else(|| files().remove(0));
-    let mut doc = read(&file, MAX_MAIN)?;
+    // kubectl creates the first file when it does not exist yet; so does this.
+    let mut doc = if file.exists() { read(&file, MAX_MAIN)? } else { Value::Null };
     if !doc.is_mapping() {
         doc = Value::Mapping(Mapping::new());
     }
@@ -272,7 +285,9 @@ fn parse_pasted(text: &str) -> Result<Value> {
 }
 
 fn not_main(path: &Path) -> Result<()> {
-    if path.canonicalize().ok() == main_file().canonicalize().ok() {
+    if let (Ok(a), Ok(b)) = (path.canonicalize(), main_file().canonicalize())
+        && a == b
+    {
         bail!("{} is the kubeconfig itself", short(path));
     }
     Ok(())
@@ -284,6 +299,7 @@ fn add_doc(incoming: &Value) -> Result<Added> {
 }
 
 fn add_doc_write(incoming: &Value, from: &str) -> Result<(Added, String)> {
+    let _lock = edit_lock();
     let (mut doc, main) = add_docs()?;
     let added = add_into(&mut doc, incoming, &taken_elsewhere()?)?;
     if added.contexts.is_empty() {
@@ -307,7 +323,8 @@ fn add_docs() -> Result<(Value, PathBuf)> {
 /// The other files' names, which the first file must not shadow.
 fn taken_elsewhere() -> Result<[HashSet<String>; 3]> {
     let mut taken: [HashSet<String>; 3] = Default::default();
-    for (_, doc) in read_all()?.iter().skip(1) {
+    let main = main_file();
+    for (_, doc) in read_all()?.iter().filter(|(f, _)| *f != main) {
         for (i, s) in SECTIONS.iter().enumerate() {
             taken[i].extend(section(doc, s).iter().map(name_of));
         }
@@ -541,7 +558,38 @@ fn parse(text: &str, what: &str) -> Result<Value> {
     if text.trim().is_empty() {
         return Ok(Value::Null);
     }
-    serde_yaml::from_str(text).with_context(|| format!("{what} is not a kubeconfig"))
+    let doc: Value = serde_yaml::from_str(text).with_context(|| format!("{what} is not a kubeconfig"))?;
+    check_shape(&doc).map_err(|e| anyhow!("{what} is not a kubeconfig: {e}"))?;
+    Ok(doc)
+}
+
+/// Refuse shapes the edits below would index wrongly: the file a mapping,
+/// each section a list of mappings with a text name, and each entry's
+/// `cluster`/`user`/`context` (and a user's `exec`) a mapping when present.
+fn check_shape(doc: &Value) -> std::result::Result<(), String> {
+    if doc.is_null() {
+        return Ok(());
+    }
+    if !doc.is_mapping() {
+        return Err("not a mapping".into());
+    }
+    for (sec, inner) in [("clusters", "cluster"), ("users", "user"), ("contexts", "context")] {
+        let v = &doc[sec];
+        if v.is_null() {
+            continue;
+        }
+        let Some(list) = v.as_sequence() else { return Err(format!("{sec} is not a list")) };
+        for item in list {
+            let ok_inner = |v: &Value| v.is_null() || v.is_mapping();
+            if !item.is_mapping() || !item["name"].is_string() || !ok_inner(&item[inner]) {
+                return Err(format!("an entry of {sec} is not a name with its {inner}"));
+            }
+            if sec == "users" && !ok_inner(&item["user"]["exec"]) {
+                return Err(format!("user {}: exec is not a mapping", name_of(item)));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The context's file read now, refused if the context changed since `seen`.
@@ -557,6 +605,14 @@ fn fresh(seen: &Entry) -> Result<Value> {
 /// The first file that sets `current-context`, where kubectl reads it.
 fn current_file() -> Result<Option<PathBuf>> {
     Ok(read_all()?.into_iter().find(|(_, d)| str_of(d, "current-context").is_some()).map(|(f, _)| f))
+}
+
+/// Held from reading a file to writing it, so two changes in this process
+/// (the terminal UI and the web UI's handlers) cannot lose one another.
+static EDIT: Mutex<()> = Mutex::new(());
+
+fn edit_lock() -> std::sync::MutexGuard<'static, ()> {
+    EDIT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Files backed up in this run.
@@ -591,10 +647,12 @@ fn write(file: &Path, doc: &Value) -> Result<()> {
     } else if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = target.with_file_name(format!(
-        ".{}.podlight-{}",
+        ".{}.podlight-{}-{}",
         target.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     write_new(&tmp, text.as_bytes(), mode)?;
     std::fs::rename(&tmp, &target).inspect_err(|_| {
@@ -751,6 +809,20 @@ contexts: [{name: c, context: {cluster: x, user: u}}]
         assert!(e.contains("cluster x: certificate-authority"), "{e}");
         assert!(parse_pasted(&text.replace("ca.crt", "/etc/ca.crt")).is_ok());
         assert!(parse_pasted("foo: bar").is_err());
+    }
+
+    #[test]
+    fn odd_shapes_are_refused_not_indexed() {
+        for bad in [
+            "users: [alice]\ncontexts: [{name: c}]",
+            "- a\n- b",
+            "contexts: {a: 1}",
+            "users: [{name: u, user: {exec: x}}]",
+        ] {
+            assert!(parse(bad, "f").is_err(), "{bad}");
+        }
+        assert!(parse("contexts: [{name: c, context: {cluster: x}}]", "f").is_ok());
+        assert!(parse("", "f").unwrap().is_null());
     }
 
     #[test]
