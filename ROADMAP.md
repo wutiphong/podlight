@@ -111,7 +111,7 @@ Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15�
 
 | # | Feature | Priority | Status |
 |---|---|---|---|
-| 44 | Helm install and upgrade: install a chart from a repository, edit values and upgrade a release, manage repositories | P2 | todo |
+| 44 | Helm install and upgrade: install a chart from a repository, edit values and upgrade a release, manage repositories ([spec](docs/specs/44-helm-install.md)) | P2 | doing |
 
 
 ### Web UI: the rest of the terminal UI
