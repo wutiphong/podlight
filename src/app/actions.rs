@@ -470,11 +470,13 @@ impl App {
 
     pub(super) fn run_input(&mut self, action: Action, input: &str) {
         if !matches!(action, Action::PortForward { .. } | Action::Bench { .. } | Action::PromChart { .. })
+            && !action.local()
             && self.denied()
         {
             return;
         }
         match action {
+            Action::Context(op) => self.run_context_op(op, Some(input)),
             Action::HelmChart { ns, name, version, pick } => self.helm_chart_typed(ns, name, version, pick, input),
             Action::HelmInstall { chart } => self.helm_install_typed(chart, input),
             Action::HelmVersion { ns, name, chart } => self.helm_upgrade_to(ns, name, chart, input.trim().to_string()),
@@ -642,10 +644,11 @@ impl App {
 
     pub(super) fn run_action(&mut self, action: Action) {
         // Every action but a safe plugin changes something; confirm() already refused, this is a backstop.
-        if self.readonly && !matches!(action, Action::Plugin { .. }) {
+        if self.readonly && !matches!(action, Action::Plugin { .. }) && !action.local() {
             return;
         }
         match action {
+            Action::Context(op) => self.run_context_op(op, None),
             Action::Delete { res, targets } => {
                 let kind = res.kind.clone();
                 self.bulk("Deleting", kind, targets, move |k, ns, name| {

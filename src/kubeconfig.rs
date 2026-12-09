@@ -1,0 +1,685 @@
+//! Changing the kubeconfig's contexts: rename, delete, set kubectl's default,
+//! and add the contexts of another kubeconfig file (`:ctx`).
+//!
+//! Files are edited as YAML values, not rebuilt from kube-rs's typed
+//! `Kubeconfig`, so fields podlight does not know (`preferences`,
+//! `extensions`) and the order of entries stay as they are. Every change
+//! re-reads the file, checks the context is still what the view showed, saves
+//! a backup the first time a file changes in this run, and writes atomically.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use serde_yaml::{Mapping, Value};
+
+/// The biggest kubeconfig read. Real ones are a few KiB to a few hundred.
+const MAX_MAIN: u64 = 16 << 20;
+/// The biggest file `a` adds.
+const MAX_ADDED: u64 = 1 << 20;
+/// The most `[` and `{` accepted (serde_yaml slows with the square of their
+/// nesting); a YAML kubeconfig has almost none, a JSON one a few per entry.
+const MAX_BRACKETS: usize = 50_000;
+
+/// The kubeconfig files, in kubectl's order: `$KUBECONFIG`, else `~/.kube/config`.
+pub fn files() -> Vec<PathBuf> {
+    if let Some(v) = std::env::var_os("KUBECONFIG").filter(|v| !v.is_empty()) {
+        let list: Vec<PathBuf> = std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).collect();
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    vec![home.join(".kube").join("config")]
+}
+
+/// A context as the files define it now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    pub cluster: String,
+    pub user: String,
+    pub namespace: String,
+    /// The file that defines it (the first one, when several do).
+    pub file: PathBuf,
+    /// kubectl's `current-context`.
+    pub default: bool,
+}
+
+/// Every context of the kubeconfig files, read now.
+pub fn list() -> Result<Vec<Entry>> {
+    let docs = read_all()?;
+    let current = docs.iter().find_map(|(_, d)| str_of(d, "current-context")).unwrap_or_default();
+    let mut out: Vec<Entry> = Vec::new();
+    for (file, doc) in &docs {
+        for item in section(doc, "contexts") {
+            let name = name_of(item);
+            if name.is_empty() || out.iter().any(|e| e.name == name) {
+                continue;
+            }
+            let c = &item["context"];
+            out.push(Entry {
+                default: name == current,
+                name,
+                cluster: c["cluster"].as_str().unwrap_or_default().to_string(),
+                user: c["user"].as_str().unwrap_or_default().to_string(),
+                namespace: c["namespace"].as_str().unwrap_or_default().to_string(),
+                file: file.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The path as the user would write it (`~/.kube/config`).
+pub fn short(path: &Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// `~/x` → `$HOME/x`; other paths as they are.
+pub fn expand(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
+// ------------------------------------------------------------------ changes
+
+/// Rename `old` (as `seen`) to `new` in the file that defines it.
+pub fn rename(seen: &Entry, new: &str) -> Result<String> {
+    let new = new.trim();
+    if new.is_empty() {
+        bail!("give the new name");
+    }
+    if new == seen.name {
+        bail!("that is its name already");
+    }
+    if list()?.iter().any(|e| e.name == new) {
+        bail!("there is a context named {new} already");
+    }
+    let mut doc = fresh(seen)?;
+    rename_in(&mut doc, &seen.name, new)?;
+    // kubectl reads current-context from the first file that sets it.
+    let current_elsewhere = current_file()?.filter(|f| *f != seen.file);
+    write(&seen.file, &doc)?;
+    if let Some(f) = current_elsewhere {
+        let mut d = read(&f, MAX_MAIN)?;
+        if str_of(&d, "current-context").as_deref() == Some(seen.name.as_str()) {
+            d["current-context"] = Value::String(new.into());
+            write(&f, &d)?;
+        }
+    }
+    Ok(format!("Renamed context {} to {new} in {}{}", seen.name, short(&seen.file), backup_note(&seen.file)))
+}
+
+/// What deleting `seen` removes besides it: its cluster and user when no
+/// other context uses them and its file defines them.
+pub fn delete_plan(seen: &Entry) -> Result<(Option<String>, Option<String>, Vec<String>)> {
+    let doc = fresh(seen)?;
+    let others = list()?;
+    let users_of = |pick: fn(&Entry) -> &str, v: &str| -> Vec<String> {
+        others.iter().filter(|e| e.name != seen.name && pick(e) == v).map(|e| e.name.clone()).collect()
+    };
+    let mut kept = Vec::new();
+    let cluster = match users_of(|e| e.cluster.as_str(), &seen.cluster) {
+        u if u.is_empty() => Some(seen.cluster.clone()).filter(|c| has(&doc, "clusters", c)),
+        u => {
+            kept.push(format!("cluster {} stays: {} uses it", seen.cluster, u.join(", ")));
+            None
+        }
+    };
+    let user = match users_of(|e| e.user.as_str(), &seen.user) {
+        u if u.is_empty() => Some(seen.user.clone()).filter(|c| has(&doc, "users", c)),
+        u => {
+            kept.push(format!("user {} stays: {} uses it", seen.user, u.join(", ")));
+            None
+        }
+    };
+    Ok((cluster, user, kept))
+}
+
+/// Delete `seen`, with the cluster and user [`delete_plan`] gives.
+pub fn delete(seen: &Entry) -> Result<String> {
+    let (cluster, user, _) = delete_plan(seen)?;
+    let mut doc = fresh(seen)?;
+    remove(&mut doc, "contexts", &seen.name);
+    if let Some(c) = &cluster {
+        remove(&mut doc, "clusters", c);
+    }
+    if let Some(u) = &user {
+        remove(&mut doc, "users", u);
+    }
+    if str_of(&doc, "current-context").as_deref() == Some(seen.name.as_str()) {
+        doc["current-context"] = Value::String(String::new());
+    }
+    write(&seen.file, &doc)?;
+    let also: Vec<String> =
+        [cluster.map(|c| format!("cluster {c}")), user.map(|u| format!("user {u}"))].into_iter().flatten().collect();
+    let also = if also.is_empty() { String::new() } else { format!(" (and {})", also.join(", ")) };
+    Ok(format!("Deleted context {}{also} from {}{}", seen.name, short(&seen.file), backup_note(&seen.file)))
+}
+
+/// Make `seen` kubectl's `current-context`, in the file kubectl reads it from.
+pub fn set_default(seen: &Entry) -> Result<String> {
+    fresh(seen)?;
+    let file = current_file()?.unwrap_or_else(|| files().remove(0));
+    let mut doc = read(&file, MAX_MAIN)?;
+    if !doc.is_mapping() {
+        doc = Value::Mapping(Mapping::new());
+    }
+    doc["current-context"] = Value::String(seen.name.clone());
+    write(&file, &doc)?;
+    Ok(format!("kubectl now uses context {} ({}){}", seen.name, short(&file), backup_note(&file)))
+}
+
+/// What adding the kubeconfig at `path` brings in, read now.
+#[derive(Debug, Default, PartialEq)]
+pub struct Added {
+    /// New contexts as (name, cluster, user).
+    pub contexts: Vec<(String, String, String)>,
+    /// Entries renamed for a clash, as "kind old → new".
+    pub renamed: Vec<String>,
+    /// Contexts already there, identical.
+    pub same: Vec<String>,
+}
+
+impl Added {
+    pub fn summary(&self) -> String {
+        let mut s = match self.contexts.len() {
+            0 => "nothing new".to_string(),
+            n => format!(
+                "{n} context{} ({})",
+                if n == 1 { "" } else { "s" },
+                self.contexts
+                    .iter()
+                    .map(|(n, c, u)| format!("{n}: cluster {c}, user {u}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        };
+        if !self.renamed.is_empty() {
+            s.push_str(&format!(", renamed for clashes: {}", self.renamed.join(", ")));
+        }
+        if !self.same.is_empty() {
+            s.push_str(&format!(", already there: {}", self.same.join(", ")));
+        }
+        s
+    }
+}
+
+/// The file that `a` adds to: the first kubeconfig file.
+pub fn main_file() -> PathBuf {
+    files().remove(0)
+}
+
+/// Read the kubeconfig at `path` and work out what adding it does.
+pub fn add_plan(path: &Path) -> Result<Added> {
+    let (mut doc, _) = add_docs(path)?;
+    add_into(&mut doc, &read_added(path)?, &taken_elsewhere()?)
+}
+
+/// Add the kubeconfig at `path` to the first file.
+pub fn add(path: &Path) -> Result<(Added, String)> {
+    let (mut doc, main) = add_docs(path)?;
+    let added = add_into(&mut doc, &read_added(path)?, &taken_elsewhere()?)?;
+    if added.contexts.is_empty() {
+        let msg = format!("Nothing added from {}: {}", short(path), added.summary());
+        return Ok((added, msg));
+    }
+    write(&main, &doc)?;
+    let msg = format!("Added {} to {}{}", added.summary(), short(&main), backup_note(&main));
+    Ok((added, msg))
+}
+
+fn add_docs(path: &Path) -> Result<(Value, PathBuf)> {
+    let main = main_file();
+    if path.canonicalize().ok() == main.canonicalize().ok() {
+        bail!("{} is the kubeconfig itself", short(path));
+    }
+    let mut doc = if main.exists() { read(&main, MAX_MAIN)? } else { Value::Null };
+    if !doc.is_mapping() {
+        doc = serde_yaml::from_str("apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n")?;
+    }
+    Ok((doc, main))
+}
+
+/// The other files' names, which the first file must not shadow.
+fn taken_elsewhere() -> Result<[HashSet<String>; 3]> {
+    let mut taken: [HashSet<String>; 3] = Default::default();
+    for (_, doc) in read_all()?.iter().skip(1) {
+        for (i, s) in SECTIONS.iter().enumerate() {
+            taken[i].extend(section(doc, s).iter().map(name_of));
+        }
+    }
+    Ok(taken)
+}
+
+fn read_added(path: &Path) -> Result<Value> {
+    if path.is_dir() {
+        bail!("{} is a folder", short(path));
+    }
+    let mut doc = read(path, MAX_ADDED)?;
+    if SECTIONS.iter().all(|s| section(&doc, s).is_empty()) {
+        bail!("{} is not a kubeconfig: no contexts, clusters or users", short(path));
+    }
+    if section(&doc, "contexts").is_empty() {
+        bail!("{} has no contexts", short(path));
+    }
+    let dir = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    absolute_paths(&mut doc, dir.parent().unwrap_or(Path::new("/")));
+    Ok(doc)
+}
+
+// --------------------------------------------------------------- pure parts
+
+const SECTIONS: [&str; 3] = ["clusters", "users", "contexts"];
+
+fn section<'a>(doc: &'a Value, name: &str) -> &'a [Value] {
+    doc[name].as_sequence().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn section_mut<'a>(doc: &'a mut Value, name: &str) -> &'a mut Vec<Value> {
+    if !doc[name].is_sequence() {
+        doc[name] = Value::Sequence(Vec::new());
+    }
+    doc[name].as_sequence_mut().expect("just made a sequence")
+}
+
+fn name_of(item: &Value) -> String {
+    item["name"].as_str().unwrap_or_default().to_string()
+}
+
+fn str_of(doc: &Value, key: &str) -> Option<String> {
+    doc[key].as_str().filter(|s| !s.is_empty()).map(String::from)
+}
+
+fn has(doc: &Value, sec: &str, name: &str) -> bool {
+    section(doc, sec).iter().any(|i| name_of(i) == name)
+}
+
+fn remove(doc: &mut Value, sec: &str, name: &str) {
+    section_mut(doc, sec).retain(|i| name_of(i) != name);
+}
+
+fn rename_in(doc: &mut Value, old: &str, new: &str) -> Result<()> {
+    let item = section_mut(doc, "contexts")
+        .iter_mut()
+        .find(|i| name_of(i) == old)
+        .ok_or_else(|| anyhow!("context {old} is not in the file any more"))?;
+    item["name"] = Value::String(new.into());
+    if str_of(doc, "current-context").as_deref() == Some(old) {
+        doc["current-context"] = Value::String(new.into());
+    }
+    Ok(())
+}
+
+/// Copy `incoming`'s clusters, users and contexts into `doc`. A name `doc`
+/// (or `taken`, the other files' names per section) has with other content
+/// gets `-2`, `-3`...; an identical entry is not copied twice.
+fn add_into(doc: &mut Value, incoming: &Value, taken: &[HashSet<String>; 3]) -> Result<Added> {
+    let mut added = Added::default();
+    let mut maps: [Vec<(String, String)>; 2] = Default::default();
+    for (i, sec) in SECTIONS.iter().enumerate() {
+        for item in section(incoming, sec) {
+            let mut item = item.clone();
+            let name = name_of(&item);
+            if name.is_empty() {
+                continue;
+            }
+            if *sec == "contexts" {
+                // Point at the clusters and users as they were named here.
+                for (field, map) in [("cluster", &maps[0]), ("user", &maps[1])] {
+                    let r = item["context"][field].as_str().unwrap_or_default().to_string();
+                    if let Some((_, to)) = map.iter().find(|(from, _)| *from == r) {
+                        item["context"][field] = Value::String(to.clone());
+                    }
+                }
+            }
+            // Already there: under its name, or under a `-N` name an earlier add gave it.
+            let twin = section(doc, sec).iter().map(name_of).find(|n| {
+                (*n == name || n.strip_prefix(&format!("{name}-")).is_some_and(|d| d.parse::<u32>().is_ok()))
+                    && section(doc, sec).iter().find(|e| name_of(e) == *n).is_some_and(|e| {
+                        let mut renamed = item.clone();
+                        renamed["name"] = Value::String(n.clone());
+                        *e == renamed
+                    })
+            });
+            let existing = section(doc, sec).iter().find(|e| name_of(e) == name);
+            let final_name = match (twin, existing) {
+                (Some(t), _) => {
+                    if *sec == "contexts" {
+                        added.same.push(t.clone());
+                    } else {
+                        maps[i].push((name.clone(), t));
+                        continue;
+                    }
+                    None
+                }
+                (None, existing) => match existing {
+                    None if !taken[i].contains(&name) => Some(name.clone()),
+                    _ => {
+                        let new = (2..)
+                            .map(|n| format!("{name}-{n}"))
+                            .find(|n| !has(doc, sec, n) && !taken[i].contains(n) && !has(incoming, sec, n))
+                            .expect("a free name");
+                        added.renamed.push(format!("{} {name} → {new}", &sec[..sec.len() - 1]));
+                        Some(new)
+                    }
+                },
+            };
+            if *sec != "contexts" {
+                let to = final_name.clone().unwrap_or_else(|| name.clone());
+                maps[i].push((name.clone(), to));
+            }
+            if let Some(n) = final_name {
+                item["name"] = Value::String(n.clone());
+                if *sec == "contexts" {
+                    let c = &item["context"];
+                    let field = |f: &str| c[f].as_str().unwrap_or_default().to_string();
+                    added.contexts.push((n, field("cluster"), field("user")));
+                }
+                section_mut(doc, sec).push(item);
+            }
+        }
+    }
+    Ok(added)
+}
+
+/// File paths in an added kubeconfig, relative to it, made absolute.
+fn absolute_paths(doc: &mut Value, base: &Path) {
+    let fix = |v: &mut Value| {
+        if let Some(p) = v.as_str().filter(|p| !p.is_empty() && Path::new(p).is_relative()) {
+            *v = Value::String(base.join(p).display().to_string());
+        }
+    };
+    if let Some(list) = doc["clusters"].as_sequence_mut() {
+        for c in list {
+            fix(&mut c["cluster"]["certificate-authority"]);
+        }
+    }
+    if let Some(list) = doc["users"].as_sequence_mut() {
+        for u in list {
+            for f in ["client-certificate", "client-key", "tokenFile"] {
+                fix(&mut u["user"][f]);
+            }
+            // A command given as a relative path (`./bin/token`), not a name on PATH.
+            if u["user"]["exec"]["command"].as_str().is_some_and(|c| c.contains('/')) {
+                fix(&mut u["user"]["exec"]["command"]);
+            }
+        }
+    }
+    // Indexing a mapping with a missing key added nulls; drop them again.
+    for sec in ["clusters", "users"] {
+        if let Some(list) = doc[sec].as_sequence_mut() {
+            for item in list {
+                for inner in ["cluster", "user"] {
+                    if let Some(m) = item[inner].as_mapping_mut() {
+                        m.retain(|_, v| !v.is_null());
+                        if let Some(exec) = m.get_mut("exec").and_then(Value::as_mapping_mut) {
+                            exec.retain(|_, v| !v.is_null());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------- files
+
+fn read_all() -> Result<Vec<(PathBuf, Value)>> {
+    let mut out = Vec::new();
+    for f in files() {
+        if f.exists() {
+            out.push((f.clone(), read(&f, MAX_MAIN)?));
+        }
+    }
+    Ok(out)
+}
+
+fn read(path: &Path, max: u64) -> Result<Value> {
+    let size = std::fs::metadata(path).with_context(|| format!("reading {}", short(path)))?.len();
+    if size > max {
+        bail!("{} is {size} bytes; the limit is {max}", short(path));
+    }
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", short(path)))?;
+    if text.bytes().filter(|b| matches!(b, b'[' | b'{')).count() > MAX_BRACKETS {
+        bail!("{} has too many [ and {{ to read", short(path));
+    }
+    if text.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_yaml::from_str(&text).with_context(|| format!("{} is not a kubeconfig", short(path)))
+}
+
+/// The context's file read now, refused if the context changed since `seen`.
+fn fresh(seen: &Entry) -> Result<Value> {
+    let doc = read(&seen.file, MAX_MAIN)?;
+    let now = list()?.into_iter().find(|e| e.name == seen.name);
+    match now {
+        Some(e) if e.file == seen.file && e.cluster == seen.cluster && e.user == seen.user => Ok(doc),
+        _ => bail!("the kubeconfig changed meanwhile; look again"),
+    }
+}
+
+/// The first file that sets `current-context`, where kubectl reads it.
+fn current_file() -> Result<Option<PathBuf>> {
+    Ok(read_all()?.into_iter().find(|(_, d)| str_of(d, "current-context").is_some()).map(|(f, _)| f))
+}
+
+/// Files backed up in this run.
+static BACKED_UP: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn backup_path(file: &Path) -> PathBuf {
+    let mut name = file.file_name().unwrap_or_default().to_os_string();
+    name.push(".podlight-backup");
+    file.with_file_name(name)
+}
+
+fn backup_note(file: &Path) -> String {
+    let target = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    let p = backup_path(&target);
+    if p.exists() { format!(" (backup: {})", short(&p)) } else { String::new() }
+}
+
+/// Write `doc` over `file`: a backup first if this run has not made one,
+/// then a temporary file beside it renamed over it, with the file's mode.
+fn write(file: &Path, doc: &Value) -> Result<()> {
+    let text = serde_yaml::to_string(doc)?;
+    // A symlinked kubeconfig: write where it points, keeping the link.
+    let target = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    let mode = file_mode(&target);
+    if target.exists() {
+        let mut done = BACKED_UP.lock().unwrap();
+        if !done.contains(&target) {
+            let old = std::fs::read(&target)?;
+            write_new(&backup_path(&target), &old, 0o600)?;
+            done.push(target.clone());
+        }
+    } else if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = target.with_file_name(format!(
+        ".{}.podlight-{}",
+        target.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
+    write_new(&tmp, text.as_bytes(), mode)?;
+    std::fs::rename(&tmp, &target).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    Ok(())
+}
+
+fn file_mode(path: &Path) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(m) = std::fs::metadata(path) {
+            return m.permissions().mode() & 0o777;
+        }
+    }
+    let _ = path;
+    0o600
+}
+
+fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    use std::io::Write;
+    let _ = std::fs::remove_file(path);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, mode);
+    let _ = mode;
+    let mut f = opts.open(path).with_context(|| format!("writing {}", short(path)))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    #[cfg(unix)]
+    {
+        // The umask may have narrowed it.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAIN: &str = "apiVersion: v1
+kind: Config
+preferences: {colors: true}
+current-context: a
+clusters:
+- name: ca
+  cluster: {server: 'https://a'}
+- name: shared
+  cluster: {server: 'https://s'}
+users:
+- name: ua
+  user: {token: x}
+contexts:
+- name: a
+  context: {cluster: ca, user: ua}
+- name: b
+  context: {cluster: shared, user: ua}
+";
+
+    fn doc(s: &str) -> Value {
+        serde_yaml::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn renames_and_follows_current() {
+        let mut d = doc(MAIN);
+        rename_in(&mut d, "a", "prod").unwrap();
+        assert_eq!(str_of(&d, "current-context").as_deref(), Some("prod"));
+        assert!(has(&d, "contexts", "prod") && !has(&d, "contexts", "a"));
+        assert_eq!(d["preferences"]["colors"], Value::Bool(true), "unknown fields kept");
+        assert!(rename_in(&mut d, "gone", "x").is_err());
+    }
+
+    #[test]
+    fn adds_renaming_clashes_and_skipping_twins() {
+        let mut d = doc(MAIN);
+        let incoming = doc("clusters:
+- name: ca
+  cluster: {server: 'https://other'}
+- name: shared
+  cluster: {server: 'https://s'}
+users:
+- name: ua
+  user: {token: x}
+contexts:
+- name: a
+  context: {cluster: ca, user: ua}
+- name: b
+  context: {cluster: shared, user: ua}
+- name: new
+  context: {cluster: shared, user: ua}
+");
+        let added = add_into(&mut d, &incoming, &Default::default()).unwrap();
+        // ca differs, so it comes in as ca-2 and context a (now pointing at ca-2) as a-2.
+        assert_eq!(added.renamed, ["cluster ca → ca-2", "context a → a-2"]);
+        assert_eq!(added.same, ["b"]);
+        assert_eq!(
+            added.contexts,
+            [("a-2".into(), "ca-2".into(), "ua".into()), ("new".into(), "shared".into(), "ua".into())]
+        );
+        assert_eq!(section(&d, "clusters").len(), 3);
+        assert_eq!(section(&d, "users").len(), 1);
+        // Adding the same again changes nothing.
+        let again = add_into(&mut d, &incoming, &Default::default()).unwrap();
+        assert!(again.contexts.is_empty(), "{again:?}");
+    }
+
+    #[test]
+    fn names_in_other_files_count_as_taken() {
+        let mut d = doc(MAIN);
+        let incoming = doc("clusters: [{name: x, cluster: {server: 'https://x'}}]
+users: [{name: ux, user: {token: t}}]
+contexts: [{name: c, context: {cluster: x, user: ux}}]
+");
+        let mut taken: [HashSet<String>; 3] = Default::default();
+        taken[2].insert("c".into());
+        let added = add_into(&mut d, &incoming, &taken).unwrap();
+        assert_eq!(added.contexts[0].0, "c-2");
+    }
+
+    #[test]
+    fn relative_paths_made_absolute() {
+        let mut d = doc("clusters: [{name: x, cluster: {server: s, certificate-authority: ca.crt}}]
+users:
+- name: u
+  user:
+    client-key: /abs/key
+    client-certificate: certs/c.crt
+    exec: {command: ./bin/tok, args: [a]}
+- name: v
+  user: {exec: {command: aws}}
+");
+        absolute_paths(&mut d, Path::new("/home/me/dl"));
+        assert_eq!(d["clusters"][0]["cluster"]["certificate-authority"], Value::String("/home/me/dl/ca.crt".into()));
+        let u = &d["users"][0]["user"];
+        assert_eq!(u["client-key"], Value::String("/abs/key".into()));
+        assert_eq!(u["client-certificate"], Value::String("/home/me/dl/certs/c.crt".into()));
+        assert_eq!(u["exec"]["command"], Value::String("/home/me/dl/./bin/tok".into()));
+        assert_eq!(d["users"][1]["user"]["exec"]["command"], Value::String("aws".into()));
+        assert!(d["users"][1]["user"].as_mapping().unwrap().get("client-key").is_none(), "no null fields added");
+    }
+
+    #[test]
+    fn writes_atomically_with_a_backup() {
+        let dir = std::env::temp_dir().join(format!("podlight-kc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config");
+        std::fs::write(&file, MAIN).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let mut d = doc(MAIN);
+        rename_in(&mut d, "b", "c").unwrap();
+        write(&file, &d).unwrap();
+        let back = std::fs::read_to_string(backup_path(&file.canonicalize().unwrap())).unwrap();
+        assert_eq!(back, MAIN);
+        let now = doc(&std::fs::read_to_string(&file).unwrap());
+        assert!(has(&now, "contexts", "c"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(file_mode(&file), 0o640);
+            let b = std::fs::metadata(backup_path(&file.canonicalize().unwrap())).unwrap();
+            assert_eq!(b.permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

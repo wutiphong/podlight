@@ -72,7 +72,21 @@ impl App {
                         )),
                         c.kubectl(&format!("top pod {} -n {} --containers", explain::q(pod), explain::q(ns))),
                     ],
-                    Source::Contexts => vec![note("Contexts are read from your kubeconfig:"), Item::Cmd("kubectl config get-contexts".into())],
+                    Source::Contexts => {
+                        let sel = t.selected().map(|r| explain::q(&r.name)).unwrap_or_else(|| "NAME".into());
+                        vec![
+                            note("Contexts are read from your kubeconfig files ($KUBECONFIG, else ~/.kube/config):"),
+                            Item::Cmd("kubectl config get-contexts".into()),
+                            note("R, ctrl-d, D and a edit those files (no API request; a backup is kept as FILE.podlight-backup). The same with kubectl:"),
+                            Item::Cmd(format!("kubectl config rename-context {sel} NEW")),
+                            Item::Cmd(format!("kubectl config delete-context {sel}")),
+                            note("ctrl-d also removes its cluster and user when no other context uses them:"),
+                            Item::Cmd("kubectl config delete-cluster CLUSTER; kubectl config delete-user USER".into()),
+                            Item::Cmd(format!("kubectl config use-context {sel}")),
+                            note("a adds another kubeconfig's contexts, clusters and users:"),
+                            Item::Cmd("KUBECONFIG=~/.kube/config:FILE kubectl config view --flatten > merged && mv merged ~/.kube/config".into()),
+                        ]
+                    }
                     Source::PortForwards => {
                         let mut items = vec![note("Forwards run inside podlight. Each one is the same as:")];
                         for r in &t.data.rows {

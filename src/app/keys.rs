@@ -616,6 +616,8 @@ impl App {
             Source::Contexts => {
                 if key.code == KeyCode::Enter {
                     self.switch_context(row.name);
+                } else {
+                    self.on_context_key(key, row.name);
                 }
             }
             Source::Themes => {

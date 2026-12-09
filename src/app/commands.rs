@@ -278,8 +278,19 @@ impl App {
                         a.push(k('d', "d", "Describe the pod"));
                         a.push(k('y', "y", "YAML of the pod"));
                     }
-                    Source::Contexts if t.selected().is_some() => {
-                        a.push((KeyCode::Enter, none, "enter", format!("Switch to {sel}")));
+                    Source::Contexts => {
+                        if t.selected().is_some() {
+                            a.push((KeyCode::Enter, none, "enter", format!("Switch to {sel}")));
+                            a.push(k('R', "R", &format!("Rename context {sel}")));
+                            a.push((
+                                KeyCode::Char('d'),
+                                ctrl,
+                                "ctrl-d",
+                                format!("Delete context {sel} from the kubeconfig"),
+                            ));
+                            a.push(k('D', "D", &format!("Set {sel} as kubectl's default context")));
+                        }
+                        a.push(k('a', "a", "Add contexts from a kubeconfig file"));
                     }
                     Source::Themes if t.selected().is_some() => {
                         a.push((KeyCode::Enter, none, "enter", format!("Use the {sel} theme and save it")));
@@ -682,6 +693,12 @@ impl App {
                 None => self.push_table(Source::Themes),
             },
             "ctx" | "context" | "contexts" => match arg {
+                Some("add") if input.split_whitespace().nth(2).is_some() => {
+                    let path = input.split_whitespace().skip(2).collect::<Vec<_>>().join(" ");
+                    self.views.truncate(1);
+                    self.push_table(Source::Contexts);
+                    self.context_add_ask(&path);
+                }
                 Some(name) => self.switch_context(name.to_string()),
                 None => {
                     self.views.truncate(1);

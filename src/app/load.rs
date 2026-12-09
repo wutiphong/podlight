@@ -68,8 +68,12 @@ impl App {
             }
             return;
         }
+        if let Some(View::Table(t)) = self.views.get(i)
+            && matches!(t.source, Source::Contexts)
+        {
+            return self.load_contexts(i);
+        }
         let kube = self.kube.clone();
-        let current_ctx = self.kube.context.clone();
         let Some(View::Table(t)) = self.views.get_mut(i) else { return };
         let id = t.id;
         match &t.source {
@@ -121,29 +125,7 @@ impl App {
                     Msg::Table { id, seq: 0, result }
                 });
             }
-            Source::Contexts => {
-                let rows = kube
-                    .contexts()
-                    .into_iter()
-                    .map(|c| Row {
-                        cells: vec![
-                            if c.name == current_ctx { format!("{}(*)", c.name) } else { c.name.clone() },
-                            c.cluster,
-                            c.user,
-                            c.namespace,
-                        ],
-                        name: c.name,
-                        ..Default::default()
-                    })
-                    .collect();
-                let columns = ["NAME", "CLUSTER", "USER", "NAMESPACE"]
-                    .iter()
-                    .map(|n| Column { name: n.to_string(), priority: 0 })
-                    .collect();
-                t.data = TableData { columns, rows };
-                t.loaded = true;
-                t.select_by_key(Some((None, current_ctx)));
-            }
+            Source::Contexts => {}
             Source::Themes => {
                 let current = crate::theme::current_name();
                 let rows = crate::theme::THEMES
