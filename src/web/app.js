@@ -3017,7 +3017,7 @@ async function explain() {
     params = { what: 'events', ns: d.ns, kind: d.kind, name: d.name };
   } else if (v.type === 'res') {
     const r = selectedRow();
-    params = { what: 'list', res: v.res, ns: nsParam(), name: r ? r.name : '' };
+    params = { what: 'list', res: v.res, ns: nsParam(), name: r ? r.name : '', live: state.live ? '1' : '' };
     if (r && r.namespace) params.ns = r.namespace;
   } else {
     params = { what: v.tool, ns: nsParam(), warnings: state.extra.warnings };
@@ -3104,6 +3104,11 @@ function bindUI() {
   $('filter').addEventListener('input', renderTable);
   $('wide').addEventListener('change', renderTable);
   $('refresh').addEventListener('click', () => load(false));
+  // A hidden tab stops its stream (as it stops polling) and lists again when shown.
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) stopLive();
+    else if ($('auto').checked && state.view?.type === 'res' && !state.live) load(false);
+  });
   $('auto').addEventListener('change', () => {
     if (!$('auto').checked) stopLive();
     else if (state.view?.type === 'res') startLive(state.view);

@@ -87,8 +87,11 @@ impl App {
         if seq != t.load_seq {
             return;
         }
-        // One watch ending ends them all: the list is read again as a whole.
+        // One watch ending ends them all: the list is read again as a whole. The
+        // others' ends, already sent for this load (one network drop ends them
+        // all), are not counted again.
         t.watches = Watches::default();
+        t.load_seq += 1;
         match end {
             End::Closed | End::Gone => {
                 t.watch_fails = 0;
@@ -115,13 +118,23 @@ impl App {
         }
     }
 
-    pub(super) fn on_warnings(&mut self, id: u64, warnings: std::collections::HashMap<(Option<String>, String), i64>) {
+    pub(super) fn on_warnings(
+        &mut self,
+        id: u64,
+        seq: u64,
+        warnings: Option<std::collections::HashMap<(Option<String>, String), i64>>,
+    ) {
         let metrics = &self.metrics;
         if let Some(t) = self.views.iter_mut().find_map(|v| match v {
             View::Table(t) if t.id == id => Some(t),
             _ => None,
         }) {
-            t.warnings = Some(warnings);
+            t.warnings_inflight = false;
+            // For an older list (another namespace or selector): not these rows.
+            if seq != t.load_seq {
+                return;
+            }
+            t.warnings = warnings;
             // Applied at once only to a watched list; a polled one gets them with its rows.
             if t.live == Live::Watching {
                 t.decorate(metrics);
@@ -162,16 +175,18 @@ impl App {
         crate::watch::refresh_ages(&mut t.data);
         if t.decorated_at.is_none_or(|at| at.elapsed() >= DECORATE_EVERY) {
             t.decorate(&self.metrics);
+            // One events list at a time: a slow one is not stacked with more.
             if let Source::List(q) = &t.source
                 && q.resource.kind == "Pod"
                 && q.resource.group.is_empty()
+                && !t.warnings_inflight
             {
-                let (id, ns, kube) = (t.id, q.namespace.clone(), self.kube.clone());
+                t.warnings_inflight = true;
+                let (id, seq, ns, kube) = (t.id, t.load_seq, q.namespace.clone(), self.kube.clone());
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
-                    if let Ok(warnings) = events::pod_warnings(&kube, ns.as_deref()).await {
-                        let _ = tx.send(Msg::Warnings { id, warnings });
-                    }
+                    let warnings = events::pod_warnings(&kube, ns.as_deref()).await.ok();
+                    let _ = tx.send(Msg::Warnings { id, seq, warnings });
                 });
             }
         }

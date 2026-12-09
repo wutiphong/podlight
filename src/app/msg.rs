@@ -75,7 +75,14 @@ impl App {
                             t.replace_data(data);
                             t.error = None;
                         }
-                        Err(e) => t.error = Some(e),
+                        Err(e) => {
+                            // A watched list whose list failed tries again soon, as a dropped watch does.
+                            if t.live == Live::Watching {
+                                t.live = Live::Reconnecting;
+                                t.retry_at = Some(Instant::now() + std::time::Duration::from_secs(2));
+                            }
+                            t.error = Some(e)
+                        }
                     }
                 }
             }
@@ -226,7 +233,7 @@ impl App {
             Msg::Watch { id, seq, targets, shape } => self.start_watches(id, seq, targets, shape),
             Msg::WatchRows { id, seq, kind, changes } => self.on_watch_rows(id, seq, kind, changes),
             Msg::WatchEnd { id, seq, end } => self.on_watch_end(id, seq, end),
-            Msg::Warnings { id, warnings } => self.on_warnings(id, warnings),
+            Msg::Warnings { id, seq, warnings } => self.on_warnings(id, seq, warnings),
             Msg::LeftOut { id, seq, failed } => {
                 // Said once, not on every poll (it would hide other messages).
                 let view = self.views.iter_mut().find_map(|v| match v {

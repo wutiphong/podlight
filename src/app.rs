@@ -123,7 +123,6 @@ pub enum Msg {
     },
     /// Open helm values in the editor, then install or upgrade with them.
     HelmEdit(Box<HelmEdit>),
-    /// A list of several namespaces left these out (`ns: error`; empty = none).
     /// A list was read; watch it from these versions ([`crate::watch`]).
     Watch {
         id: u64,
@@ -146,8 +145,11 @@ pub enum Msg {
     /// Pods' recent warning events, for a pod list's WARN column.
     Warnings {
         id: u64,
-        warnings: std::collections::HashMap<(Option<String>, String), i64>,
+        seq: u64,
+        /// `None`: the events could not be listed (WARN is left out).
+        warnings: Option<std::collections::HashMap<(Option<String>, String), i64>>,
     },
+    /// A list of several namespaces left these out (`ns: error`; empty = none).
     LeftOut {
         id: u64,
         /// The load this answers ([`TableView::load_seq`]).
@@ -349,6 +351,8 @@ pub struct TableView {
     /// when WARN and CPU/MEM were last refreshed.
     watched_at: Option<Instant>,
     decorated_at: Option<Instant>,
+    /// A WARN refresh is running (one at a time).
+    warnings_inflight: bool,
     /// Why this list polls instead of watching (the server refused).
     no_watch: Option<String>,
     /// Its watches were stopped under another view: list again when on top.
@@ -423,6 +427,7 @@ impl TableView {
             retry_at: None,
             watched_at: None,
             decorated_at: None,
+            warnings_inflight: false,
             no_watch: None,
             resume: false,
         }
@@ -2050,7 +2055,7 @@ pub fn compare_cells(mode: CellOrder, a: &str, b: &str, desc: bool) -> std::cmp:
 }
 
 /// `3d4h`, `15m`, `20s`, `2y30d` as seconds.
-fn age_secs(s: &str) -> Option<u64> {
+pub(crate) fn age_secs(s: &str) -> Option<u64> {
     let (mut total, mut num, mut any) = (0u64, None::<u64>, false);
     let mut last_unit = 0; // units must come in order: y d h m s
     for c in s.trim().chars() {

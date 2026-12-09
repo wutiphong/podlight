@@ -800,7 +800,7 @@ async fn explain_view(
             let q = t.list_query(&c.resources)?;
             let mut items = explain::list(&cmds, &q, &[]);
             // The page watches the lists it can (`/api/list/watch`).
-            if crate::watch::watchable(&q.resource) && srv.settings.config().watch != Some(false) {
+            if raw.get("live").is_some_and(|l| l == "1") {
                 items.extend(explain::watch(&cmds, &q));
             }
             if let Some(name) = t.name.as_deref().filter(|n| !n.is_empty()) {

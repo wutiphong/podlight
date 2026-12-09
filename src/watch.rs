@@ -210,8 +210,6 @@ fn same_columns(got: &[Column], listed: &[Column], shape: &Shape, workload: Opti
             if shape.ns_column && want.first().is_some_and(|n| n == "NAMESPACE") {
                 want.remove(0);
             }
-            // Columns podlight adds (WARN, CPU, MEM) are not the server's.
-            want.retain(|n| !matches!(n.as_str(), "WARN" | "CPU" | "MEM"));
             names(got) == want
         }
     }
@@ -274,14 +272,26 @@ fn kind_order(r: &Row, kind_at: usize) -> usize {
     crate::workloads::KINDS.iter().position(|(k, _)| *k == kind).unwrap_or(crate::workloads::KINDS.len())
 }
 
-/// AGE worked out from each row's creation time, so a quiet live list keeps counting.
+/// AGE worked out from each row's creation time, so a quiet live list keeps
+/// counting. Only a cell that already says the time since creation: a CRD's
+/// Age column may read another field.
 pub fn refresh_ages(table: &mut TableData) {
     let Some(i) = table.columns.iter().position(|c| c.name == "AGE") else { return };
     for r in &mut table.rows {
         if let (Some(t), Some(cell)) = (r.created, r.cells.get_mut(i)) {
-            *cell = human_duration(jiff::Timestamp::now().duration_since(t).as_secs());
+            let secs = jiff::Timestamp::now().duration_since(t).as_secs();
+            if is_age(cell, secs) {
+                *cell = human_duration(secs);
+            }
         }
     }
+}
+
+/// Whether `cell` reads about `secs` (as printed, rounded down to its units).
+fn is_age(cell: &str, secs: i64) -> bool {
+    let Some(shown) = crate::app::age_secs(cell) else { return false };
+    let secs = secs.max(0) as u64;
+    shown.abs_diff(secs) <= secs / 5 + 120
 }
 
 /// A duration as kubectl prints ages (`45s`, `5m30s`, `3h12m`, `5d20h`, `2y30d`).
@@ -428,6 +438,10 @@ mod tests {
                 ..Default::default()
             }],
         };
+        t.rows[0].cells[1] = "5m".into();
+        refresh_ages(&mut t);
+        assert_eq!(t.rows[0].cells[1], "5m", "a cell that is not the age since creation is kept");
+        t.rows[0].cells[1] = "119m".into();
         refresh_ages(&mut t);
         assert_eq!(t.rows[0].cells[1], "120m");
         for (s, want) in [(45, "45s"), (330, "5m30s"), (600, "10m"), (3 * 3600 + 720, "3h12m"), (30 * 3600, "30h")] {
