@@ -760,6 +760,16 @@ impl App {
                 });
             }
             Action::HelmChange(change) => self.helm_change(*change),
+            Action::EditData { data, new } => {
+                let k = self.kube.clone();
+                self.flash(Level::Info, format!("Updating {} {}...", data.kind(), data.name));
+                self.spawn(async move {
+                    match crate::data::apply(&k, &data, &new).await {
+                        Ok(done) => Msg::Flash(Level::Info, done),
+                        Err(e) => Msg::Flash(Level::Error, format!("Not saved: {e}")),
+                    }
+                });
+            }
             Action::HelmRepoRemove { name } => self.helm_repo_remove(name),
             Action::Scale { .. }
             | Action::HelmChart { .. }

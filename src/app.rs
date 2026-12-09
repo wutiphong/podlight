@@ -6,6 +6,7 @@
 mod actions;
 mod charts;
 mod commands;
+mod edit;
 mod how;
 mod keys;
 mod load;
@@ -119,6 +120,8 @@ pub enum Msg {
     },
     /// Open helm values in the editor, then install or upgrade with them.
     HelmEdit(Box<HelmEdit>),
+    /// Open ConfigMap or Secret data in the editor.
+    DataEdit(Box<crate::data::Data>),
     /// A helm command ended: flash this and reload the helm views
     /// (and close the versions view of the release it changed, if on top).
     HelmDone(Level, String, Option<(String, String)>),
@@ -154,6 +157,7 @@ impl Msg {
                 | Msg::Resources(_)
                 | Msg::ConfirmExternal { .. }
                 | Msg::HelmEdit(_)
+                | Msg::DataEdit(_)
                 | Msg::PushTable(_)
                 | Msg::RunExternal(_)
                 | Msg::AutoForward { .. }
@@ -793,6 +797,11 @@ pub enum Action {
         ns: String,
         name: String,
     },
+    /// Send the changed keys of a ConfigMap's or Secret's data.
+    EditData {
+        data: Box<crate::data::Data>,
+        new: std::collections::BTreeMap<String, String>,
+    },
     /// `helm install` / `helm upgrade`, values and all.
     HelmChange(Box<helm::Change>),
     /// The chart reference of a release, typed in: then edit its values
@@ -1298,6 +1307,8 @@ pub struct App {
     after_external: Option<(String, Action)>,
     /// Helm values being edited, and the file the editor has open.
     helm_edit: Option<(HelmEdit, std::path::PathBuf)>,
+    /// ConfigMap or Secret data being edited (`v`), and the editor's file.
+    data_edit: Option<(crate::data::Data, std::path::PathBuf)>,
     /// Commands that opened views, oldest first, for `[` `]` `-` and up/down at `:`.
     pub history: Vec<String>,
     /// The entry the current view came from.
@@ -1360,6 +1371,7 @@ impl App {
             help_scroll: 0,
             after_external: None,
             helm_edit: None,
+            data_edit: None,
             conn_gen: Arc::new(AtomicU64::new(0)),
             config_path: None,
             theme_before: None,

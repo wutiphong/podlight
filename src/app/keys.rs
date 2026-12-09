@@ -1045,6 +1045,9 @@ impl App {
                     Msg::Text { id, result }
                 });
             }
+            KeyCode::Char('v') if matches!(res.kind.as_str(), "ConfigMap" | "Secret") => {
+                self.edit_data(res.kind == "Secret", ns.unwrap_or_default(), name)
+            }
             KeyCode::Char('x') if res.kind == "Secret" => {
                 let ns = ns.unwrap_or_default();
                 let id = self.open_text(format!("Secret(decoded) {ns}/{name}"), TextKind::Yaml);

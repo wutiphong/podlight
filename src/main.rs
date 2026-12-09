@@ -4,6 +4,7 @@ mod clipboard;
 mod config;
 mod containers;
 mod cost;
+mod data;
 mod describe;
 mod doctor;
 mod events;

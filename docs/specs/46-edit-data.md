@@ -56,7 +56,7 @@ config.json: |
 
 ## Edge cases
 
-- **Numbers and booleans in the file** (`port: 5432`, `debug: true`) are taken as their text (`"5432"`, `"true"`), since ConfigMap and Secret values are strings. A list or a mapping as a value is refused.
+- **Numbers and booleans in the file** (`port: 5432`, `debug: true`) are taken as their text (`"5432"`, `"true"`), since ConfigMap and Secret values are strings; as YAML reads them, so an unquoted `1.10` becomes `1.1`. Values that YAML would read as something else are written quoted, so existing values keep their exact text, and the file's header says to quote new ones. A list or a mapping as a value is refused.
 - **Key names** must be valid data keys (letters, digits, `-`, `_`, `.`); others are refused with the key named.
 - **A Secret's `stringData`** is not used: everything is written to `data`.
 - **Service-account token Secrets** are edited like others; the token controller may write them back, which is the cluster's behavior, not podlight's.

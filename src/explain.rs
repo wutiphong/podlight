@@ -136,6 +136,17 @@ pub fn object(c: &Cmds, res: &Resource, ns: Option<&str>, name: &str) -> Vec<Ite
         ))),
         _ => {}
     }
+    if matches!(res.kind.as_str(), "ConfigMap" | "Secret") {
+        out.push(note(
+            "v sends only the changed keys as a merge patch, with the resourceVersion read (refused if the object changed meanwhile); the nearest kubectl:",
+        ));
+        let value = if res.kind == "Secret" { "BASE64" } else { "VALUE" };
+        out.push(c.kubectl(&format!(
+            "patch {r} {}{nsf} --type merge -p {}",
+            q(name),
+            q(&format!(r#"{{"data":{{"KEY":"{value}","REMOVED":null}}}}"#))
+        )));
+    }
     out
 }
 

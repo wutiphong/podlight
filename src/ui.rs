@@ -362,7 +362,8 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 match kind {
                     "Node" => h.extend([("s", "node shell"), ("c", "cordon"), ("u", "uncordon"), ("n", "drain")]),
                     "CronJob" => h.extend([("t", "trigger"), ("s", "suspend/resume")]),
-                    "Secret" => h.push(("x", "decode")),
+                    "Secret" => h.extend([("x", "decode"), ("v", "edit data")]),
+                    "ConfigMap" => h.push(("v", "edit data")),
                     _ => {}
                 }
                 if crate::relations::xrayable(kind) {
@@ -948,6 +949,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("c / u / n", "node: cordon / uncordon / drain"),
                 ("s", "node: root shell through a temporary privileged pod"),
                 ("x", "secret: show decoded values"),
+                ("v", "configmap/secret: edit the data as keys and values in $EDITOR (only changed keys are sent)"),
                 ("K", "serviceaccount: write a kubeconfig with a fresh token"),
                 ("E", "events of the selected object"),
                 ("o / X / U", "jump to owner / xray tree / pods using a cm, secret, pvc, sa"),

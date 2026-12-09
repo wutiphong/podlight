@@ -320,7 +320,7 @@ impl Kube {
         Ok(out)
     }
 
-    async fn get_text(&self, path: &str, accept: &str) -> Result<String> {
+    pub async fn get_text(&self, path: &str, accept: &str) -> Result<String> {
         let req = http::Request::get(path).header(http::header::ACCEPT, accept).body(Vec::new())?;
         Ok(self.client.request_text(req).await?)
     }
@@ -1052,7 +1052,7 @@ pub fn age_string(t: Timestamp) -> String {
     }
 }
 
-fn encode(s: &str) -> String {
+pub fn encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),

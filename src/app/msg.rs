@@ -115,6 +115,7 @@ impl App {
             Msg::PushList(q) => self.push_table(Source::List(q)),
             Msg::PushTable(source) => self.push_table(source),
             Msg::HelmEdit(edit) => self.helm_edit_values(*edit),
+            Msg::DataEdit(d) => self.data_edit_open(*d),
             Msg::HelmDone(level, text, release) => {
                 // The versions view picked the version; its marks are out of date now.
                 if let (Some((rns, rname)), Some(View::Table(t))) = (&release, self.views.last())
@@ -159,6 +160,9 @@ impl App {
                 }
                 self.after_external = None;
                 if let Some((_, path)) = self.helm_edit.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+                if let Some((_, path)) = self.data_edit.take() {
                     let _ = std::fs::remove_file(path);
                 }
                 let cancelled = if pending { " (pending action cancelled)" } else { "" };
@@ -215,12 +219,12 @@ impl App {
             Msg::AutoForward { ns, pod, target, pairs } => self.forward_all(ns, pod, target, &pairs),
             Msg::RunExternal(cmd) => {
                 // Not over a values edit (or another command) about to run.
-                if matches!(self.mode, Mode::Normal) && self.external.is_none() && self.helm_edit.is_none() {
+                if matches!(self.mode, Mode::Normal) && !self.editing() {
                     self.external = Some(cmd);
                 }
             }
             Msg::ConfirmExternal { message, cmd } => {
-                if matches!(self.mode, Mode::Normal) && self.external.is_none() && self.helm_edit.is_none() {
+                if matches!(self.mode, Mode::Normal) && !self.editing() {
                     self.confirm(message, Action::External { cmd });
                 }
             }

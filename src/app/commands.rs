@@ -166,7 +166,11 @@ impl App {
                                     a.push(k('t', "t", "Run the CronJob now"));
                                     a.push(k('s', "s", "Suspend or resume the schedule"));
                                 }
-                                "Secret" => a.push(k('x', "x", "Show decoded values")),
+                                "Secret" => {
+                                    a.push(k('x', "x", "Show decoded values"));
+                                    a.push(k('v', "v", "Edit data: keys and values (decoded)"));
+                                }
+                                "ConfigMap" => a.push(k('v', "v", "Edit data: keys and values")),
                                 "Pod" if q.resource.can("delete") => {
                                     a.push(k('K', "K", "Kill: delete at once (grace period 0)"))
                                 }
@@ -559,6 +563,9 @@ impl App {
     pub fn external_done(&mut self, ok: bool) {
         if self.helm_edit.is_some() {
             return self.helm_edited(ok);
+        }
+        if self.data_edit.is_some() {
+            return self.data_edited(ok);
         }
         if let Some((message, action)) = self.after_external.take()
             && ok
