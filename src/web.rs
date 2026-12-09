@@ -635,7 +635,7 @@ async fn object(State(srv): S, Query(t): Query<Target>) -> ApiResult {
         "yaml" => (json!(c.kube.get_yaml(&res, ns, name).await?), explain::yaml(&cmds, &res, ns, name)),
         "describe" => (json!(c.kube.describe(&res, ns, name).await?), explain::describe(&cmds, &res, ns, name)),
         // Reading decoded values works in read-only mode, as in the terminal UI.
-        "decoded" if res.kind == "Secret" => {
+        "decoded" if res.kind == "Secret" && res.group.is_empty() => {
             let ns = ns.ok_or_else(|| bad("missing namespace"))?;
             (json!(c.kube.decoded_secret(ns, name).await?), decoded_explain(&cmds, &res, ns, name))
         }

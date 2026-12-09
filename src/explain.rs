@@ -142,7 +142,7 @@ pub fn object(c: &Cmds, res: &Resource, ns: Option<&str>, name: &str) -> Vec<Ite
             out.push(c.kubectl(&format!("logs {}/{}{nsf} --all-pods --prefix --tail 500 -f", res.singular, q(name))));
         }
         "Node" => out.push(c.kubectl(&format!("top node {}", q(name)))),
-        "Secret" => out.push(c.kubectl(&format!(
+        "Secret" if res.group.is_empty() => out.push(c.kubectl(&format!(
             "get secret {}{nsf} -o go-template={}",
             q(name),
             q(r#"{{range $k, $v := .data}}{{$k}}: {{$v | base64decode}}{{"\n"}}{{end}}"#)

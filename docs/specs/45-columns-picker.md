@@ -25,15 +25,15 @@ The config file is rewritten only in its `columns:` block (like `:mcp tools` rew
 
 ## Surfaces
 
-- [ ] Terminal UI: `O` in resource lists (free there; user hotkeys still win)
-- [ ] `ctrl-p` palette entry "Choose columns"
-- [ ] `draw_help` line and the picker's own key hints
-- [ ] `ctrl-k` explain: a note that columns come from the API server's Table, and the config entry saved (no kubectl equivalent for picking columns; `kubectl get -o custom-columns=` named as the nearest)
-- [ ] Read-only mode: allowed (it changes only the local config file, like `:theme` and `/api/config/theme`)
-- [ ] Web UI: Columns… dialog and `PUT /api/config/columns`
-- [ ] MCP tool: none (a display preference; MCP `list_resources` gives kubectl's columns, as an agent expects)
-- [ ] README Features/Keys sections and the config section
-- [ ] Config file: the existing `columns:` section, now written by podlight too
+- [x] Terminal UI: `O` in resource lists (free there; user hotkeys still win)
+- [x] `ctrl-p` palette entry "Choose columns"
+- [x] `draw_help` line and the picker's own key hints
+- [x] `ctrl-k` explain: a note that columns come from the API server's Table, and the config entry saved (no kubectl equivalent for picking columns; `kubectl get -o custom-columns=` named as the nearest)
+- [x] Read-only mode: allowed (it changes only the local config file, like `:theme` and `/api/config/theme`)
+- [x] Web UI: Columns… dialog and `PUT /api/config/columns`
+- [x] MCP tool: none (a display preference; MCP `list_resources` gives kubectl's columns, as an agent expects)
+- [x] README Features/Keys sections and the config section
+- [x] Config file: the existing `columns:` section, now written by podlight too
 
 ## Acceptance criteria
 

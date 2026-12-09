@@ -17,22 +17,25 @@ A namespace argument may be a comma-separated list: `:pods shop,shop-db`, `:depl
 - Spaces around commas are ignored, duplicates dropped, order kept. At most 20 namespaces; more is refused with a message (use all namespaces instead).
 - `0` (all namespaces) and the favorites `1`–`9` replace the set; a favorite may itself be a set (`favorites: ["shop,shop-db"]`).
 - Polling backs off on the slowest of the requests, as lists do now.
+- The flash about namespaces left out comes when that list changes, not on every poll. `:workloads` names the kind too (`b (statefulsets): forbidden`), since other kinds of that namespace may show.
+- Pod warnings (WARN) and metrics (CPU, MEM) are read one namespace at a time too, so a user allowed only in those namespaces keeps them.
+- Where one namespace is needed (`:new`, the Helm install default, MCP tools on one object), a set in use means its first namespace. Views and MCP tools that take one namespace or all refuse a set given to them.
 
 **Web UI.** The namespace box accepts the same comma-separated text (`shop,shop-db`), typed after its **several…** entry or in Find (`pods shop,shop-db`); the list endpoint takes `ns=a,b` (made plain as above, 400 on a bad one) and answers with the namespaces left out, shown as a message. The dropdown keeps single namespaces, plus the set in use. Pages that take one namespace or all (events, doctor, cost, overview, pulses, Helm, who-can) say so instead of loading.
 
-**MCP.** `list_resources` and `list_workloads` accept a comma-separated `namespace`; `list_resources` ends with the namespaces left out.
+**MCP.** `list_resources` and `list_workloads` accept a comma-separated `namespace`; both end with the namespaces left out. Tools that take one namespace or all (events, doctor, cost, pulses, Helm, who-can, top) and tools on one object refuse a set; a server started with `-n a,b` uses `a` where one namespace is needed.
 
 ## Surfaces
 
-- [ ] Terminal UI: `:RESOURCE a,b`, `:workloads a,b`, `-n a,b`, favorites; header and title
-- [ ] `ctrl-p` palette: nothing new (namespace commands already listed); the help line for `:<resource> [ns]` mentions `a,b`
-- [ ] `draw_help` line
-- [ ] `ctrl-k` explain: one `kubectl get ... -n NS` per namespace (kubectl has no multi-namespace flag), and the API request per namespace
-- [ ] Read-only mode: nothing changes (reads only)
-- [ ] Web UI: namespace box and `ns=a,b` on the list endpoint
-- [ ] MCP: comma-separated `namespace` in `list_resources` and `list_workloads`
-- [ ] README Features/Keys sections
-- [ ] Config file: favorites may hold a set (documented)
+- [x] Terminal UI: `:RESOURCE a,b`, `:workloads a,b`, `-n a,b`, favorites; header and title
+- [x] `ctrl-p` palette: nothing new (namespace commands already listed); the help line for `:<resource> [ns]` mentions `a,b`
+- [x] `draw_help` line
+- [x] `ctrl-k` explain: one `kubectl get ... -n NS` per namespace (kubectl has no multi-namespace flag), and the API request per namespace
+- [x] Read-only mode: nothing changes (reads only)
+- [x] Web UI: namespace box and `ns=a,b` on the list endpoint
+- [x] MCP: comma-separated `namespace` in `list_resources` and `list_workloads`
+- [x] README Features/Keys sections
+- [x] Config file: favorites may hold a set (documented)
 
 ## Acceptance criteria
 

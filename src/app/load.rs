@@ -83,8 +83,8 @@ impl App {
                 tokio::spawn(async move {
                     let result = if q.resource.kind == "Pod" && q.resource.group.is_empty() {
                         // Mark pods with recent warning events; a failed event list just skips it.
-                        // Several namespaces read the events of all (one request, not one each).
-                        let ns = q.namespace.as_deref().filter(|n| !n.contains(','));
+                        // A set (`a,b`) is read one namespace at a time by pod_warnings.
+                        let ns = q.namespace.as_deref();
                         let (table, warnings) =
                             tokio::join!(kube.list_table_parts(&q), events::pod_warnings(&kube, ns));
                         table.map(|(mut t, failed)| {
@@ -101,7 +101,7 @@ impl App {
                         Err(e) => (Err(e.to_string()), Vec::new()),
                     };
                     let _ = tx.send(Msg::Table { id, seq, result });
-                    let _ = tx.send(Msg::LeftOut { id, failed });
+                    let _ = tx.send(Msg::LeftOut { id, seq, failed });
                 });
             }
             Source::Containers { ns, pod } => {
@@ -201,7 +201,7 @@ impl App {
                         Err(e) => (Err(format!("{e:#}")), Vec::new()),
                     };
                     let _ = tx.send(Msg::Table { id, seq, result });
-                    let _ = tx.send(Msg::LeftOut { id, failed });
+                    let _ = tx.send(Msg::LeftOut { id, seq, failed });
                 });
             }
             Source::Dir(path) => {

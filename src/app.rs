@@ -123,6 +123,8 @@ pub enum Msg {
     /// A list of several namespaces left these out (`ns: error`; empty = none).
     LeftOut {
         id: u64,
+        /// The load this answers ([`TableView::load_seq`]).
+        seq: u64,
         failed: Vec<String>,
     },
     /// Open ConfigMap or Secret data in the editor.

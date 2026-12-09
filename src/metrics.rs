@@ -245,28 +245,22 @@ pub async fn fetch(kube: &Kube, scope: &PodScope) -> Result<Snapshot> {
                 .collect(),
             PodScope::All => vec!["/apis/metrics.k8s.io/v1beta1/pods".to_string()],
         };
-        let lists = futures::future::join_all(paths.iter().map(|p| get(kube, p))).await;
-        if paths.len() == 1 {
-            return lists.into_iter().next().unwrap_or(Ok(Value::Null));
+        let mut lists = futures::future::join_all(paths.iter().map(|p| get(kube, p))).await;
+        if lists.len() == 1 || lists.iter().all(|l| l.is_err()) {
+            return lists.swap_remove(0);
         }
         let items: Vec<Value> = lists.iter().flatten().flat_map(|v| items(v).cloned()).collect();
         Ok(serde_json::json!({ "items": items }))
     };
     let (nodes, pods, alloc) = tokio::join!(get(kube, "/apis/metrics.k8s.io/v1beta1/nodes"), pods, node_alloc(kube));
-    let nodes = match nodes {
-        Ok(n) => n,
-        // A user who may read only some namespaces is refused node metrics,
-        // yet gets their pods' usage.
-        Err(_) if pods.as_ref().is_ok_and(|p| !p.is_null()) => Value::Null,
-        Err(e) => {
-            let e = e.to_string();
-            return Err(if e.contains("404") {
-                anyhow!("metrics-server is not installed (metrics.k8s.io API not found)")
-            } else {
-                anyhow!("metrics-server unavailable: {e}")
-            });
+    let nodes = nodes.map_err(|e| {
+        let e = e.to_string();
+        if e.contains("404") {
+            anyhow!("metrics-server is not installed (metrics.k8s.io API not found)")
+        } else {
+            anyhow!("metrics-server unavailable: {e}")
         }
-    };
+    })?;
     let mut snap = Snapshot::default();
     for n in items(&nodes) {
         snap.nodes.insert(meta(n, "name"), usage_of(&n["usage"]));

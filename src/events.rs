@@ -105,7 +105,10 @@ pub async fn pod_warnings(kube: &Kube, ns: Option<&str>) -> Result<HashMap<(Opti
     }
     // Several namespaces: each one's events (a user may read only these), merged;
     // a namespace that fails just has no marks.
-    let all = futures::future::join_all(set.iter().map(|n| pod_warnings_one(kube, Some(n)))).await;
+    let mut all = futures::future::join_all(set.iter().map(|n| pod_warnings_one(kube, Some(n)))).await;
+    if all.iter().all(|w| w.is_err()) {
+        return all.swap_remove(0);
+    }
     let mut out = HashMap::new();
     for w in all.into_iter().flatten() {
         out.extend(w);

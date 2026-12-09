@@ -31,12 +31,10 @@ pub async fn list(k: &Kube, resources: Vec<Resource>, ns: Option<String>) -> Res
         match list {
             Ok((t, failed)) => {
                 rows.extend(t.rows.iter().map(|r| row(&res.kind, &t, r)));
-                // One line per namespace, though every kind failed there.
+                // Named with the kind: other kinds of that namespace may be shown.
                 for f in failed {
-                    let ns = f.split(':').next().unwrap_or_default().to_string();
-                    if !left_out.iter().any(|l| l.split(':').next() == Some(ns.as_str())) {
-                        left_out.push(f);
-                    }
+                    let (ns, err) = f.split_once(": ").unwrap_or((&f, ""));
+                    left_out.push(format!("{ns} ({}): {err}", res.plural));
                 }
             }
             Err(e) => errors.push(format!("{}: {e:#}", res.plural)),

@@ -216,13 +216,15 @@ impl App {
             }
             Msg::Connected(Err(e)) => self.flash(Level::Error, e),
             Msg::Flash(level, text) => self.flash(level, text),
-            Msg::LeftOut { id, failed } => {
+            Msg::LeftOut { id, seq, failed } => {
                 // Said once, not on every poll (it would hide other messages).
                 let view = self.views.iter_mut().find_map(|v| match v {
                     View::Table(t) if t.id == id => Some(t),
                     _ => None,
                 });
+                // Not for an older load than the one shown (a namespace switch reloads).
                 if let Some(t) = view
+                    && seq == t.load_seq
                     && t.left_out != failed
                 {
                     t.left_out = failed;

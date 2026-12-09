@@ -32,15 +32,15 @@ config.json: |
 
 ## Surfaces
 
-- [ ] Terminal UI: `v` on ConfigMap and Secret rows (free on those rows; user hotkeys still win)
-- [ ] `ctrl-p` palette entry "Edit data (keys and values)"
-- [ ] `draw_help` line and the row hints
-- [ ] `ctrl-k` explain: the GET, and the PATCH it sends; the nearest kubectl (`kubectl create secret generic ... --dry-run=client -o yaml | kubectl apply -f -` or `kubectl patch`)
-- [ ] Read-only mode: refused (`denied()`), and in the README `--readonly` list
-- [ ] Web UI: the Data tab, through `/api/action` with a new verb, refused read-only (`act::writable`)
-- [ ] MCP tool `edit_data` (write)
-- [ ] README Features/Keys sections
-- [ ] Config file: none
+- [x] Terminal UI: `v` on ConfigMap and Secret rows (free on those rows; user hotkeys still win)
+- [x] `ctrl-p` palette entry "Edit data (keys and values)"
+- [x] `draw_help` line and the row hints
+- [x] `ctrl-k` explain: the GET, and the PATCH it sends; the nearest kubectl (`kubectl create secret generic ... --dry-run=client -o yaml | kubectl apply -f -` or `kubectl patch`)
+- [x] Read-only mode: refused (`denied()`), and in the README `--readonly` list
+- [x] Web UI: the Data tab, through `/api/action` with a new verb, refused read-only (`act::writable`)
+- [x] MCP tool `edit_data` (write)
+- [x] README Features/Keys sections
+- [x] Config file: none
 
 ## Acceptance criteria
 

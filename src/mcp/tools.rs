@@ -659,8 +659,9 @@ fn api_err(err: crate::web::ApiError) -> String {
 }
 
 /// The namespace an object tool works in: the argument, else podlight's.
-async fn ns_one(srv: &Srv, a: &Args<'_>) -> String {
-    match a.opt("namespace").filter(|n| n != "all") {
+async fn ns_one(srv: &Srv, a: &Args<'_>) -> Result<String, String> {
+    Ok(match a.opt("namespace").filter(|n| n != "all") {
+        Some(n) if n.contains(',') => return Err("one namespace here, not several".into()),
         Some(n) => n,
         // The server's namespace may be a set (`-n a,b`): its first one.
         None => srv
@@ -668,7 +669,7 @@ async fn ns_one(srv: &Srv, a: &Args<'_>) -> String {
             .as_deref()
             .and_then(|n| k8s::namespaces(Some(n)).first().map(|f| f.to_string()))
             .unwrap_or(srv.kube.read().await.default_ns.clone()),
-    }
+    })
 }
 
 async fn resource(srv: &Srv, name: &str) -> Result<Resource, String> {
@@ -679,7 +680,7 @@ async fn resource(srv: &Srv, name: &str) -> Result<Resource, String> {
 /// The object an object tool names: (resource, namespace if namespaced, name).
 async fn target(srv: &Srv, a: &Args<'_>) -> Result<(Resource, Option<String>, String), String> {
     let res = resource(srv, &a.req("resource")?).await?;
-    let ns = if res.namespaced { Some(ns_one(srv, a).await) } else { None };
+    let ns = if res.namespaced { Some(ns_one(srv, a).await?) } else { None };
     Ok((res, ns, a.req("name")?))
 }
 
@@ -828,7 +829,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             if matches!(res.kind.as_str(), "Pod" | "Node") {
                 let scope = match (res.kind.as_str(), &namespace) {
                     ("Node", _) => metrics::PodScope::None,
-                    // Several namespaces: every pod's usage, matched by namespace and name.
+                    // A set (`a,b`) is fetched one namespace at a time by metrics::fetch.
                     (_, Some(ns)) => metrics::PodScope::Namespace(ns.clone()),
                     _ => metrics::PodScope::All,
                 };
@@ -899,7 +900,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(table_text(&t, a.int("limit").map(|l| l.max(1) as usize).unwrap_or(DEFAULT_ROWS)))
         }
         "logs" => {
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let target = match (a.opt("pod"), a.opt("resource"), a.opt("name")) {
                 (Some(pod), _, _) => LogTarget::Pod { pod, container: a.opt("container") },
                 (None, Some(r), Some(name)) => {
@@ -939,13 +940,13 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             })
         }
         "containers" => {
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let pods = resource(srv, "pods").await?;
             let pod = k.get_json(&pods, Some(&ns), &a.req("pod")?).await.map_err(e)?;
             Ok(table_text(&k8s::container_rows(&pod), DEFAULT_ROWS))
         }
         "decode_secret" => {
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             k.decoded_secret(&ns, &a.req("name")?).await.map_err(e)
         }
         "relations" => {
@@ -1046,7 +1047,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         "prometheus" => {
             let kind = a.req("kind")?;
             let name = a.req("name")?;
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let queries = prom::queries(&kind, &ns, &name).ok_or_else(|| format!("no Prometheus charts for {kind}"))?;
             let range = prom::parse_range(a.opt("range").as_deref().unwrap_or("1h")).map_err(e)?;
             let ep = prom::locate(k).await.map_err(e)?;
@@ -1111,12 +1112,12 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(table_text(&helm::list_table(helm::latest(revs)), DEFAULT_ROWS))
         }
         "helm_history" => {
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let revs = helm::revisions(k, Some(&ns), Some(&a.req("name")?)).await.map_err(e)?;
             Ok(table_text(&helm::history_table(revs), DEFAULT_ROWS))
         }
         "helm_get" => {
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let name = a.req("name")?;
             let rel = match a.int("revision") {
                 Some(r) => helm::revision(k, &ns, &name, r).await.map_err(e)?,
@@ -1153,7 +1154,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "manifest_template" => {
             let kind = a.req("kind")?;
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             manifests::template(&kind, &ns).ok_or_else(|| format!("no template for {kind:?}"))
         }
         "diff_manifest" | "apply_manifest" => {
@@ -1197,7 +1198,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "port_forward" => {
             let kind = if a.req("kind")? == "service" { "Service" } else { "Pod" };
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let started = srv
                 .forwards
                 .start(k, kind, &ns, &a.req("name")?, &a.opt("ports").unwrap_or_default())
@@ -1342,7 +1343,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 "secret" | "secrets" => true,
                 other => return Err(format!("kind must be configmap or secret, not {other:?}")),
             };
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let name = a.req("name")?;
             let set = match a.0.get("set") {
                 Some(Value::Object(m)) => Value::Object(m.clone()).to_string(),
@@ -1380,7 +1381,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let body = act::ActionBody {
                 verb: "kill".into(),
                 res: res.kubectl_name(),
-                ns: Some(ns_one(srv, a).await),
+                ns: Some(ns_one(srv, a).await?),
                 name: a.req("name")?,
                 ..Default::default()
             };
@@ -1401,7 +1402,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let body = act::ActionBody {
                 verb: a.req("action")?,
                 res: res.kubectl_name(),
-                ns: Some(ns_one(srv, a).await),
+                ns: Some(ns_one(srv, a).await?),
                 name: a.req("name")?,
                 ..Default::default()
             };
@@ -1412,7 +1413,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let body = act::ActionBody {
                 verb: "kubeconfig".into(),
                 res: res.kubectl_name(),
-                ns: Some(ns_one(srv, a).await),
+                ns: Some(ns_one(srv, a).await?),
                 name: a.req("name")?,
                 hours: Some(a.int("hours").unwrap_or(1)),
                 ..Default::default()
@@ -1446,7 +1447,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(format!("Added repository {repo}"))
         }
         "helm_install" | "helm_upgrade" => {
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let release = a.req("name")?;
             // Values keep their indentation: not trimmed like other arguments.
             // Blank counts as omitted, as for every other argument.
@@ -1496,7 +1497,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             change.run(k).await.map_err(e)
         }
         "helm_rollback" | "helm_uninstall" => {
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let release = a.req("name")?;
             if !helm::valid_release_name(&release) {
                 return Err(format!("{release:?} is not a Helm release name"));
@@ -1515,7 +1516,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(if out.trim().is_empty() { format!("{name} {release}: done") } else { out })
         }
         "exec" => {
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let pod = a.req("pod")?;
             let command: Vec<String> =
                 a.0.get("command")
@@ -1528,7 +1529,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "read_pod_file" | "write_pod_file" => {
             let f = files::FileQuery {
-                ns: ns_one(srv, a).await,
+                ns: ns_one(srv, a).await?,
                 pod: a.req("pod")?,
                 container: a.opt("container"),
                 path: a.req("path")?,
