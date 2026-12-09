@@ -128,6 +128,7 @@ impl App {
                     action,
                     Action::Scale { .. }
                         | Action::HelmChart { .. }
+                        | Action::HelmVersion { .. }
                         | Action::EditContainers { .. }
                         | Action::SaKubeconfig { .. }
                         | Action::CopyFiles { .. }
@@ -204,12 +205,13 @@ impl App {
             Msg::Flash(level, text) => self.flash(level, text),
             Msg::AutoForward { ns, pod, target, pairs } => self.forward_all(ns, pod, target, &pairs),
             Msg::RunExternal(cmd) => {
-                if matches!(self.mode, Mode::Normal) {
+                // Not over a values edit (or another command) about to run.
+                if matches!(self.mode, Mode::Normal) && self.external.is_none() && self.helm_edit.is_none() {
                     self.external = Some(cmd);
                 }
             }
             Msg::ConfirmExternal { message, cmd } => {
-                if matches!(self.mode, Mode::Normal) {
+                if matches!(self.mode, Mode::Normal) && self.external.is_none() && self.helm_edit.is_none() {
                     self.confirm(message, Action::External { cmd });
                 }
             }

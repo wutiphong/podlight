@@ -258,7 +258,7 @@ pub async fn local(kube: &Kube, args: &[String]) -> Result<String> {
     run(kube, args, None, false).await
 }
 
-const NOT_ON_PATH: &str = "helm is not on PATH";
+pub const NOT_ON_PATH: &str = "helm is not on PATH";
 
 async fn run(kube: &Kube, args: &[String], input: Option<&str>, cluster: bool) -> Result<String> {
     use tokio::io::AsyncWriteExt as _;
@@ -439,6 +439,10 @@ impl Change {
         if self.install {
             // Harmless when the namespace exists.
             a.push("--create-namespace".into());
+        } else {
+            // The values given are complete: without this, helm keeps the old
+            // ones when the new ones are empty.
+            a.push("--reset-values".into());
         }
         if !self.version.is_empty() {
             a.extend(["--version".into(), self.version.clone()]);
@@ -451,11 +455,11 @@ impl Change {
     /// The command as a person would type it (for confirms and ctrl-k).
     pub fn command(&self, context: &str) -> String {
         let args = self.args().unwrap_or_default();
-        let mut line = format!("helm --kube-context {context} ");
+        let mut line = format!("helm --kube-context {} ", crate::explain::q(context));
         line.push_str(
             &args
                 .iter()
-                .map(|a| if a == "-" { "values.yaml".to_string() } else { a.clone() })
+                .map(|a| if a == "-" { "values.yaml".to_string() } else { crate::explain::q(a) })
                 .collect::<Vec<_>>()
                 .join(" "),
         );
@@ -580,7 +584,7 @@ mod tests {
         );
         assert_eq!(
             change(false, "web", "oci://r.io/c/nginx", "").args().unwrap(),
-            ["upgrade", "-n", "apps", "-f", "-", "--", "web", "oci://r.io/c/nginx"]
+            ["upgrade", "-n", "apps", "--reset-values", "-f", "-", "--", "web", "oci://r.io/c/nginx"]
         );
         assert!(change(true, "--set=x", "bitnami/nginx", "").args().is_err());
         assert!(change(true, "Web", "bitnami/nginx", "").args().is_err());
@@ -590,7 +594,7 @@ mod tests {
         assert!(c.args().is_err());
         assert_eq!(
             change(false, "web", "a/b", "1").command("kind"),
-            "helm --kube-context kind upgrade -n apps --version 1 -f values.yaml -- web a/b"
+            "helm --kube-context kind upgrade -n apps --reset-values --version 1 -f values.yaml -- web a/b"
         );
     }
 

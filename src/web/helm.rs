@@ -156,7 +156,11 @@ pub async fn release_chart(State(srv): S, Query(q): Query<HelmQuery>) -> ApiResu
         .find(|r| r.name == name)
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no release {name} in {ns}")))?;
     // Without helm or repositories the page still lets a chart reference be typed.
-    let refs = helm::find_chart(&kube, &rel.chart).await.unwrap_or_default();
+    let refs = match helm::find_chart(&kube, &rel.chart).await {
+        Ok(r) => r,
+        Err(e) if e.to_string() == helm::NOT_ON_PATH => return Err(bad(helm::NOT_ON_PATH)),
+        Err(_) => Vec::new(),
+    };
     Ok(Json(json!({
         "refs": refs,
         "chart": rel.chart,
@@ -222,6 +226,7 @@ async fn release_action(kube: &crate::k8s::Kube, b: HelmAction) -> Result<String
         "install" | "upgrade" => {
             let install = b.verb == "install";
             let mut version = b.version.unwrap_or_default().trim().to_string();
+            let mut values = b.values;
             if !install {
                 let busy = helm::releases(&kube, Some(&ns)).await?.into_iter().find(|r| r.name == name);
                 match busy {
@@ -229,9 +234,16 @@ async fn release_action(kube: &crate::k8s::Kube, b: HelmAction) -> Result<String
                     Some(r) if helm::busy(&r.status) => {
                         return Err(bad(format!("{name} has an operation in progress ({})", r.status)));
                     }
-                    // No version given: stay on the current one, not the newest.
-                    Some(r) if version.is_empty() => version = r.chart_version,
-                    Some(_) => {}
+                    Some(r) => {
+                        // No version given: stay on the current one, not the newest;
+                        // no values: keep the current ones (they replace, so must be complete).
+                        if version.is_empty() {
+                            version = r.chart_version.clone();
+                        }
+                        if values.is_none() {
+                            values = Some(r.values_yaml());
+                        }
+                    }
                 }
             }
             let change = helm::Change {
@@ -240,7 +252,7 @@ async fn release_action(kube: &crate::k8s::Kube, b: HelmAction) -> Result<String
                 name,
                 chart: b.chart.unwrap_or_default(),
                 version,
-                values: b.values.unwrap_or_default(),
+                values: values.unwrap_or_default(),
             };
             change.args().map_err(|e| bad(e.to_string()))?;
             helm::check_values(&change.values).map_err(|e| bad(e.to_string()))?;

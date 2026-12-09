@@ -231,6 +231,15 @@ async fn helm_next(k: &Kube, ns: String, name: String, chart: String, version: S
     };
     let Some(rel) = rel else { return Msg::Flash(Level::Error, format!("Release {name} is gone from {ns}")) };
     if pick {
+        // Only a `repo/chart` has versions to list; for anything else (oci://, a path) the version is typed.
+        let listed = chart.split('/').count() == 2 && !chart.contains(':') && !chart.starts_with('.');
+        if !listed {
+            return Msg::Prompt {
+                prompt: format!("Chart version of {chart} to upgrade {name} to"),
+                initial: rel.chart_version,
+                action: Action::HelmVersion { ns, name, chart },
+            };
+        }
         return Msg::PushTable(Source::HelmVersions { ns, name, chart, current: rel.chart_version });
     }
     let original = rel.values_yaml();

@@ -788,6 +788,13 @@ pub enum Action {
         version: String,
         pick: bool,
     },
+    /// Upgrade a release to the chart version typed in (a chart outside the
+    /// added repositories, whose versions cannot be listed).
+    HelmVersion {
+        ns: String,
+        name: String,
+        chart: String,
+    },
     /// Install `chart`: release name, namespace and version typed in.
     HelmInstall {
         chart: String,

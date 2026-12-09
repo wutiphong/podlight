@@ -476,6 +476,7 @@ impl App {
         match action {
             Action::HelmChart { ns, name, version, pick } => self.helm_chart_typed(ns, name, version, pick, input),
             Action::HelmInstall { chart } => self.helm_install_typed(chart, input),
+            Action::HelmVersion { ns, name, chart } => self.helm_upgrade_to(ns, name, chart, input.trim().to_string()),
             Action::HelmRepoAdd => self.helm_repo_add(input),
             Action::Scale { res, ns, name } => {
                 let Ok(n) = input.parse::<i64>().map_err(|_| ()).and_then(|n| if n >= 0 { Ok(n) } else { Err(()) })
@@ -763,6 +764,7 @@ impl App {
             Action::Scale { .. }
             | Action::HelmChart { .. }
             | Action::HelmInstall { .. }
+            | Action::HelmVersion { .. }
             | Action::HelmRepoAdd
             | Action::PortForward { .. }
             | Action::EditContainers { .. }

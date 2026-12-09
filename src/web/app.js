@@ -167,8 +167,15 @@ function modal(title, body, buttons) {
     foot.append(el('button', {
       class: b.class || (b.primary ? '' : 'ghost'),
       text: b.label,
-      onclick: async () => {
-        if (b.run && (await b.run()) === false) return;
+      onclick: async (e) => {
+        // One run at a time: a slow action (helm install) must not start twice.
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          if (b.run && (await b.run()) === false) return;
+        } finally {
+          btn.disabled = false;
+        }
         close();
       },
     }));
@@ -1713,7 +1720,7 @@ function runCommand(input) {
     events: 'events', event: 'events', ev: 'events', warnings: 'events', warn: 'events',
     doctor: 'doctor', dr: 'doctor', cost: 'cost', costs: 'cost', history: 'history', hist: 'history', audit: 'history',
     pf: 'forwards', forwards: 'forwards', 'port-forwards': 'forwards', helm: 'helm', releases: 'helm', hr: 'helm',
-    charts: 'helm', chart: 'helm', repos: 'helmrepos', repo: 'helmrepos',
+    repos: 'helmrepos', repo: 'helmrepos',
     top: 'metrics', 'who-can': 'whocan', whocan: 'whocan', can: 'whocan', dir: 'local', config: 'config',
     theme: 'config', themes: 'config', settings: 'config',
   };
@@ -1727,6 +1734,12 @@ function runCommand(input) {
       // The Config page's picker shows the theme just chosen.
       if (state.view && state.view.tool === 'config') navigate({ type: 'tool', tool: 'config' });
     }, (e) => toast(e.message, 'error'));
+    return true;
+  }
+  // `charts [term]` searches the repositories, as in the terminal.
+  if (cmd === 'charts' || cmd === 'chart') {
+    if (state.info.readonly) navigate({ type: 'tool', tool: 'helm' });
+    else chartSearchDialog(arg || '');
     return true;
   }
   if (tools[cmd]) {
@@ -2170,7 +2183,9 @@ async function upgradeDialog(d) {
       const t = await api('/api/helm/versions', { chart: chart.value.trim(), current: rel.version });
       if (!t.rows.length) throw new Error('no versions');
       const sel = el('select', {}, ...t.rows.map((r) => el('option', { value: r.cells[1], text: `${r.cells[1]} (app ${r.cells[2]})${r.cells[3] ? ' · current' : ''}` })));
-      sel.value = t.rows.some((r) => r.cells[1] === rel.version) ? rel.version : t.rows[0].cells[1];
+      // Never preselect another version: a current one the index lacks is added.
+      if (!t.rows.some((r) => r.cells[1] === rel.version)) sel.prepend(el('option', { value: rel.version, text: `${rel.version} · current` }));
+      sel.value = rel.version;
       ver = sel;
     } catch {
       // Not in a repository (oci://, a path): the version is typed.

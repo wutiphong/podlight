@@ -989,9 +989,11 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
 }
 
 fn draw_confirm(f: &mut Frame, message: &str) {
-    // A second line, if any, is the command it runs.
-    let width = message.lines().map(|l| l.chars().count()).max().unwrap_or(0) as u16;
-    let r = centered(f.area(), (width + 8).max(30), message.lines().count().max(1) as u16 + 4);
+    // A second line, if any, is the command it runs; long lines wrap.
+    let width = (message.lines().map(|l| l.chars().count()).max().unwrap_or(0) as u16 + 8).max(30).min(f.area().width);
+    let inner = width.saturating_sub(2).max(1) as usize;
+    let rows: usize = message.lines().map(|l| l.chars().count().max(1).div_ceil(inner)).sum();
+    let r = centered(f.area(), width, rows.max(1) as u16 + 4);
     clear(f, r);
     let block = Block::new()
         .borders(Borders::ALL)
@@ -1010,7 +1012,7 @@ fn draw_confirm(f: &mut Frame, message: &str) {
         ])
         .alignment(Alignment::Center),
     ]);
-    f.render_widget(Paragraph::new(lines).block(block), r);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), r);
 }
 
 fn usage_color(p: f64) -> Color {
