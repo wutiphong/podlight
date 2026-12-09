@@ -12,6 +12,7 @@ mod explain;
 mod helm;
 mod history;
 mod k8s;
+mod kubeconfig;
 mod manifests;
 mod mcp;
 mod metrics;

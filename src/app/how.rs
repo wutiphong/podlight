@@ -72,7 +72,7 @@ impl App {
                         )),
                         c.kubectl(&format!("top pod {} -n {} --containers", explain::q(pod), explain::q(ns))),
                     ],
-                    Source::Contexts => vec![note("Contexts are read from your kubeconfig:"), Item::Cmd("kubectl config get-contexts".into())],
+                    Source::Contexts => explain::contexts(t.selected().map(|r| r.name.as_str())),
                     Source::PortForwards => {
                         let mut items = vec![note("Forwards run inside podlight. Each one is the same as:")];
                         for r in &t.data.rows {

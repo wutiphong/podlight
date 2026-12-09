@@ -16,6 +16,7 @@
 
 mod access;
 pub(crate) mod act;
+mod contexts;
 pub(crate) mod files;
 pub(crate) mod forward;
 mod helm;
@@ -194,6 +195,11 @@ fn router(srv: Arc<Srv>) -> Router {
         )
         .route("/api/info", get(info))
         .route("/api/context", post(switch_context))
+        .route("/api/contexts", get(contexts::list))
+        .route("/api/contexts/rename", post(contexts::rename))
+        .route("/api/contexts/delete", post(contexts::delete))
+        .route("/api/contexts/default", post(contexts::set_default))
+        .route("/api/contexts/add", post(contexts::add))
         .route("/api/resources", get(resources))
         .route("/api/namespaces", get(namespaces))
         .route("/api/list", get(list))
@@ -494,7 +500,15 @@ struct ContextBody {
 }
 
 async fn switch_context(State(srv): S, Json(body): Json<ContextBody>) -> ApiResult {
-    let kube = Kube::connect(Some(body.name.clone())).await?;
+    connect_to(&srv, &body.name).await?;
+    history::add(&body.name, history::Kind::Command, "web: context", &body.name, "switch context", "ok");
+    Ok(Json(json!({ "context": body.name })))
+}
+
+/// Point the page's connection at context `name` (a switch, or its own
+/// context renamed in the kubeconfig: a new client records history under it).
+pub(crate) async fn connect_to(srv: &Srv, name: &str) -> anyhow::Result<()> {
+    let kube = Kube::connect(Some(name.to_string())).await?;
     let (resources, version) = tokio::join!(kube.discover(), kube.server_version());
     let mut c = srv.conn.write().await;
     *c = Conn {
@@ -503,8 +517,7 @@ async fn switch_context(State(srv): S, Json(body): Json<ContextBody>) -> ApiResu
         server_version: version.unwrap_or_else(|_| "n/a".into()),
     };
     srv.live.reset();
-    history::add(&body.name, history::Kind::Command, "web: context", &body.name, "switch context", "ok");
-    Ok(Json(json!({ "context": body.name })))
+    Ok(())
 }
 
 async fn resources(State(srv): S) -> Json<Value> {
@@ -922,6 +935,9 @@ async fn explain_view(
             (format!("relations of {} {name}", res.kind), explain::relations(&cmds, &res, ns, name, used_by, xray))
         }
         "cost" => ("cost".into(), explain::scans(&cmds, ns.as_deref(), "Cost")),
+        "contexts" => {
+            ("contexts".into(), explain::contexts(raw.get("name").map(String::as_str).filter(|n| !n.is_empty())))
+        }
         "history" => (
             "history".into(),
             vec![explain::note(format!(

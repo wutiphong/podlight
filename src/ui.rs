@@ -388,7 +388,14 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 h.push(("F", "port-fwd"));
                 h.extend([("d", "describe pod"), ("y", "pod yaml"), ("esc", "back")]);
             }
-            Source::Contexts => h.extend([("enter", "switch"), ("esc", "back")]),
+            Source::Contexts => h.extend([
+                ("enter", "switch"),
+                ("R", "rename"),
+                ("ctrl-d", "delete"),
+                ("D", "kubectl default"),
+                ("a", "add file"),
+                ("esc", "back"),
+            ]),
             Source::History(_) => {
                 h.extend([("t", "all/read/write/command"), ("enter", "details"), ("/", "filter"), ("esc", "back")])
             }
@@ -876,7 +883,11 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
             "GENERAL",
             &[
                 (":<resource> [ns]", "open resource (e.g. :deploy, :po kube-system, :svc all, :po a,b for several)"),
-                (":ctx [name]", "list / switch contexts"),
+                (
+                    ":ctx [name]",
+                    "list / switch contexts (in the list: R rename, ctrl-d delete, D kubectl's default, a add)",
+                ),
+                (":ctx add PATH", "add the contexts of a kubeconfig file to yours"),
                 (":theme [name]", "color themes with a sample screen: j/k previews, enter uses and saves"),
                 (":overview [ns]", "home: health grade, cost, nodes, problems (D/$ for full reports)"),
                 (":pulses [ns]", "live dashboard: health per kind, fault trends, cluster CPU/MEM"),

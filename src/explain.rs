@@ -118,6 +118,28 @@ pub fn list(c: &Cmds, l: &ListQuery, columns: &[String]) -> Vec<Item> {
     out
 }
 
+/// The contexts view (`:ctx`, the web UI's Manage contexts): the kubectl
+/// config commands its changes match. No API request: they edit local files.
+pub fn contexts(selected: Option<&str>) -> Vec<Item> {
+    let sel = selected.map(q).unwrap_or_else(|| "NAME".into());
+    vec![
+        note("Contexts are read from your kubeconfig files ($KUBECONFIG, else ~/.kube/config):"),
+        Item::Cmd("kubectl config get-contexts".into()),
+        note(
+            "Rename, delete, set as default and add edit those files (no API request; a backup is kept as FILE.podlight-backup). The same with kubectl:",
+        ),
+        Item::Cmd(format!("kubectl config rename-context {sel} NEW")),
+        Item::Cmd(format!("kubectl config delete-context {sel}")),
+        note("Delete also removes its cluster and user when no other context uses them:"),
+        Item::Cmd("kubectl config delete-cluster CLUSTER; kubectl config delete-user USER".into()),
+        Item::Cmd(format!("kubectl config use-context {sel}")),
+        note("Add copies another kubeconfig's contexts, clusters and users in:"),
+        Item::Cmd(
+            "KUBECONFIG=~/.kube/config:FILE kubectl config view --flatten > merged && mv merged ~/.kube/config".into(),
+        ),
+    ]
+}
+
 /// Commands for one object (the selected row).
 pub fn object(c: &Cmds, res: &Resource, ns: Option<&str>, name: &str) -> Vec<Item> {
     let nsf = ns_flag(res.namespaced, ns);

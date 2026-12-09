@@ -6,7 +6,9 @@
 mod actions;
 mod charts;
 mod commands;
+mod contexts;
 mod edit;
+pub use contexts::CtxOp;
 mod how;
 mod keys;
 mod load;
@@ -807,6 +809,8 @@ pub enum Action {
         ns: String,
         name: String,
     },
+    /// Change the kubeconfig's contexts (local files only).
+    Context(CtxOp),
     /// Send the changed keys of a ConfigMap's or Secret's data.
     EditData {
         data: Box<crate::data::Data>,
@@ -882,6 +886,13 @@ pub enum Action {
         pod: String,
         target: String,
     },
+}
+
+impl Action {
+    /// Changes only local files (the kubeconfig), so read-only mode allows it.
+    fn local(&self) -> bool {
+        matches!(self, Action::Context(_))
+    }
 }
 
 /// Kinds `kubectl rollout restart` works on.
@@ -1317,6 +1328,8 @@ pub struct App {
     after_external: Option<(String, Action)>,
     /// Helm values being edited, and the file the editor has open.
     helm_edit: Option<(HelmEdit, std::path::PathBuf)>,
+    /// The contexts as the contexts view last showed them, for its changes.
+    contexts_seen: Vec<crate::kubeconfig::Entry>,
     /// ConfigMap or Secret data being edited (`v`), and the editor's file.
     data_edit: Option<(crate::data::Data, std::path::PathBuf)>,
     /// Commands that opened views, oldest first, for `[` `]` `-` and up/down at `:`.
@@ -1382,6 +1395,7 @@ impl App {
             after_external: None,
             helm_edit: None,
             data_edit: None,
+            contexts_seen: Vec::new(),
             conn_gen: Arc::new(AtomicU64::new(0)),
             config_path: None,
             theme_before: None,
@@ -1457,13 +1471,14 @@ impl App {
     /// Copy text to the clipboard and say what was copied.
     fn copy(&mut self, text: String) {
         match clipboard::copy(&text) {
-            Ok(()) => {
+            Ok(via) => {
                 let what = if text.contains('\n') {
                     format!("{} lines", text.lines().count())
                 } else {
                     text.chars().take(60).collect()
                 };
-                self.flash(Level::Info, format!("Copied {what}"));
+                let level = if matches!(via, clipboard::Via::Terminal(Some(_))) { Level::Warn } else { Level::Info };
+                self.flash(level, via.message(&what));
             }
             Err(e) => self.flash(Level::Error, format!("Copy failed: {e}")),
         }
@@ -1699,7 +1714,7 @@ impl App {
 
     /// Ask before running `action`.
     fn confirm(&mut self, message: String, action: Action) {
-        if self.denied() {
+        if !action.local() && self.denied() {
             return;
         }
         self.mode = Mode::Confirm { message, action, since: Instant::now() };

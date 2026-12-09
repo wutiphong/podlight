@@ -103,6 +103,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Columns | Show, hide and order a list's columns from the screen, saved to the config's `columns:`; TUI and web UI ([spec](docs/specs/45-columns-picker.md)) | `O`, Columns… | `8847a36` |
 | Edit data | Edit ConfigMap and Secret data as plain keys and values (Secrets decoded), sending only changed keys with the resourceVersion read; TUI, web UI and MCP `edit_data` ([spec](docs/specs/46-edit-data.md)) | `v`, Data tab | `0a3ddc0` |
 | Namespaces | Several namespaces at once, merged with a NAMESPACE column; TUI, web UI and MCP ([spec](docs/specs/47-several-namespaces.md)) | `:pods a,b`, `-n a,b` | `7962797` |
+| Contexts | Manage kubeconfig contexts without kubectl: rename, delete (with orphaned cluster and user), set kubectl's default, add another kubeconfig's contexts; TUI and web UI ([spec](docs/specs/48-contexts.md)) | `:ctx` `R` `ctrl-d` `D` `a` | `b381bab` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -113,7 +114,7 @@ Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15�
 
 ### Next features (2026-12-09)
 
-Items 39–47 are done (in the table above).
+Items 39–48 are done (in the table above).
 
 ### Web UI: the rest of the terminal UI
 

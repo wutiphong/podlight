@@ -4,7 +4,7 @@
 
 use std::io::Write;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use base64::Engine as _;
 
 /// The OSC 52 sequence that sets the system clipboard to `text`.
@@ -12,13 +12,38 @@ pub fn osc52(text: &str) -> String {
     format!("\x1b]52;c;{}\x07", base64::engine::general_purpose::STANDARD.encode(text))
 }
 
-pub fn copy(text: &str) -> Result<()> {
+/// How the text reached the clipboard.
+#[derive(Debug, PartialEq)]
+pub enum Via {
+    /// A local clipboard tool took it (and OSC 52 was sent too).
+    Tool(&'static str),
+    /// Only the OSC 52 sequence: the terminal sets the clipboard if it allows
+    /// it, and says nothing either way. `Some(tool)` when a local tool failed.
+    Terminal(Option<&'static str>),
+}
+
+impl Via {
+    /// The flash after copying `what` ("12 lines", a name).
+    pub fn message(&self, what: &str) -> String {
+        match self {
+            Via::Tool(tool) => format!("Copied {what} ({tool})"),
+            Via::Terminal(None) => format!(
+                "Sent {what} to the terminal's clipboard (OSC 52; if pasting fails, the terminal or tmux does not allow it)"
+            ),
+            Via::Terminal(Some(tool)) => {
+                format!("{tool} failed; sent {what} to the terminal's clipboard instead (OSC 52)")
+            }
+        }
+    }
+}
+
+pub fn copy(text: &str) -> Result<Via> {
     let mut out = std::io::stdout();
     out.write_all(osc52(text).as_bytes())?;
     out.flush()?;
     // Over SSH a local tool would fill the remote machine's clipboard: rely on OSC 52 there.
     if std::env::var_os("SSH_CONNECTION").is_some() {
-        return Ok(());
+        return Ok(Via::Terminal(None));
     }
     let tools: &[(&str, &[&str])] = &[
         ("pbcopy", &[]),
@@ -34,15 +59,13 @@ pub fn copy(text: &str) -> Result<()> {
             .stderr(std::process::Stdio::null())
             .spawn();
         let Ok(mut child) = child else { continue };
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(text.as_bytes())?;
-        }
-        return match child.wait()?.success() {
-            true => Ok(()),
-            false => Err(anyhow!("{tool} failed")),
-        };
+        // Dropped after writing, so the tool sees the end of its input.
+        let wrote = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+        // OSC 52 went out already, so a failed tool still leaves that.
+        let ok = child.wait().is_ok_and(|s| s.success()) && wrote;
+        return Ok(if ok { Via::Tool(tool) } else { Via::Terminal(Some(tool)) });
     }
-    Ok(())
+    Ok(Via::Terminal(None))
 }
 
 #[cfg(test)]
@@ -50,5 +73,13 @@ mod tests {
     #[test]
     fn encodes_osc52() {
         assert_eq!(super::osc52("web"), "\x1b]52;c;d2Vi\x07");
+    }
+
+    #[test]
+    fn says_how_it_copied() {
+        use super::Via;
+        assert_eq!(Via::Tool("pbcopy").message("web"), "Copied web (pbcopy)");
+        assert!(Via::Terminal(None).message("3 lines").starts_with("Sent 3 lines to the terminal's clipboard (OSC 52"));
+        assert!(Via::Terminal(Some("xclip")).message("web").starts_with("xclip failed; sent web"));
     }
 }

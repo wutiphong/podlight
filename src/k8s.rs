@@ -277,7 +277,15 @@ impl Kube {
         })
     }
 
+    /// The kubeconfig's contexts, read from its files now (`:ctx` may have
+    /// changed them); what was read at connect when they cannot be read.
     pub fn contexts(&self) -> Vec<ContextInfo> {
+        if let Ok(list) = crate::kubeconfig::list() {
+            return list
+                .into_iter()
+                .map(|e| ContextInfo { name: e.name, cluster: e.cluster, user: e.user, namespace: e.namespace })
+                .collect();
+        }
         self.kubeconfig
             .contexts
             .iter()
