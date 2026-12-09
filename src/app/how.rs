@@ -77,9 +77,28 @@ impl App {
                     }
                     Source::Doctor { namespace } => explain::scans(&c, namespace.as_deref(), "The doctor report"),
                     Source::Cost { namespace, .. } => explain::scans(&c, namespace.as_deref(), "Cost"),
-                    Source::Helm { namespace } => explain::helm_list(&c, namespace.as_deref()),
+                    Source::Helm { namespace } => {
+                        let mut items = explain::helm_list(&c, namespace.as_deref());
+                        if let Some(r) = row {
+                            let ns = r.namespace.as_deref().unwrap_or_default();
+                            items.push(note("e (or U, with a version picked) upgrades the release with the values you edit:"));
+                            items.push(c.helm(&format!(
+                                "upgrade {} REPO/CHART --version VERSION -n {} -f values.yaml",
+                                explain::q(&r.name),
+                                explain::q(ns)
+                            )));
+                        }
+                        items
+                    }
                     Source::Workloads { namespace } => explain::workloads(&c, namespace.as_deref()),
                     Source::HelmHistory { ns, name } => explain::helm_history(&c, ns, name),
+                    Source::Charts { term } => {
+                        explain::charts(&c, term, row.map(|r| (r.name.as_str(), r.cells.get(1).map(String::as_str).unwrap_or(""))))
+                    }
+                    Source::Repos => explain::repos(&c),
+                    Source::HelmVersions { ns, name, chart, .. } => {
+                        explain::helm_versions(&c, ns, name, chart, row.and_then(|r| r.cells.get(1)).map(String::as_str))
+                    }
                     Source::Events(q) => explain::events(&c, q),
                     Source::Rbac(q) => explain::rbac(&c, q),
                     Source::Dir(path) => {

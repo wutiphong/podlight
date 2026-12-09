@@ -42,6 +42,8 @@ impl App {
             cmd("Workloads in all namespaces", "workloads all"),
             cmd("Helm releases in this namespace", "helm"),
             cmd("Helm releases in all namespaces", "helm all"),
+            cmd("Helm charts: search the added repositories, install one", "charts"),
+            cmd("Helm repositories: add, update, remove", "repos"),
             cmd("Cluster CPU/MEM charts", "top"),
             cmd("Contexts: list and switch", "ctx"),
             cmd("Themes: preview and pick a color theme", "theme"),
@@ -305,7 +307,24 @@ impl App {
                         a.push(k('v', "v", "User-supplied values"));
                         a.push(k('m', "m", "Rendered manifest"));
                         a.push(k('r', "r", "Roll back to the previous revision (helm)"));
+                        a.push(k('e', "e", &format!("Edit the values of {sel} and upgrade (helm)")));
+                        a.push(k('U', "U", &format!("Upgrade {sel} to another chart version (helm)")));
+                        a.push(k('i', "i", "Install a chart (helm)"));
                         a.push((KeyCode::Char('d'), ctrl, "ctrl-d", format!("Uninstall {sel} (helm)")));
+                    }
+                    Source::Charts { .. } if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", format!("Install {sel} (helm)")));
+                        a.push(k('v', "v", "Default values of the chart"));
+                    }
+                    Source::Repos => {
+                        a.push(k('a', "a", "Add a repository"));
+                        a.push(k('u', "u", "Update the indexes of all repositories"));
+                        if t.selected().is_some() {
+                            a.push((KeyCode::Char('d'), ctrl, "ctrl-d", format!("Remove repository {sel}")));
+                        }
+                    }
+                    Source::HelmVersions { name, .. } if t.selected().is_some() => {
+                        a.push((KeyCode::Enter, none, "enter", format!("Upgrade {name} to version {sel} (helm)")));
                     }
                     Source::Dir(_) if t.selected().is_some() => {
                         a.push((KeyCode::Enter, none, "enter", "Open the directory or show the file".into()));
@@ -446,6 +465,8 @@ impl App {
             "mcp",
             "kubectl",
             "workloads",
+            "charts",
+            "repos",
         ];
         builtins
             .iter()
@@ -535,6 +556,9 @@ impl App {
 
     /// Called when an interactive command has exited.
     pub fn external_done(&mut self, ok: bool) {
+        if self.helm_edit.is_some() {
+            return self.helm_edited(ok);
+        }
         if let Some((message, action)) = self.after_external.take()
             && ok
         {
@@ -653,6 +677,15 @@ impl App {
                 };
                 self.views.truncate(1);
                 self.push_table(Source::Workloads { namespace });
+            }
+            // A cluster resource of that name keeps the command, as for :workloads.
+            "charts" | "chart" if self.find_resource(cmd).is_none() => {
+                self.views.truncate(1);
+                self.push_table(Source::Charts { term: arg.unwrap_or_default().to_string() });
+            }
+            "repos" | "repo" if self.find_resource(cmd).is_none() => {
+                self.views.truncate(1);
+                self.push_table(Source::Repos);
             }
             "helm" | "releases" | "hr" => {
                 let namespace = match arg {

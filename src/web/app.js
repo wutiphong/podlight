@@ -19,6 +19,7 @@ const TOOLS = [
   ['history', 'History'],
   ['forwards', 'Port-forwards'],
   ['helm', 'Helm releases'],
+  ['helmrepos', 'Helm repositories'],
   ['metrics', 'Cluster metrics'],
   ['whocan', 'Who can'],
   ['local', 'Manifests'],
@@ -166,8 +167,15 @@ function modal(title, body, buttons) {
     foot.append(el('button', {
       class: b.class || (b.primary ? '' : 'ghost'),
       text: b.label,
-      onclick: async () => {
-        if (b.run && (await b.run()) === false) return;
+      onclick: async (e) => {
+        // One run at a time: a slow action (helm install) must not start twice.
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          if (b.run && (await b.run()) === false) return;
+        } finally {
+          btn.disabled = false;
+        }
         close();
       },
     }));
@@ -387,6 +395,9 @@ async function load(quiet) {
       table = forwardsTable(await api('/api/forwards'));
     } else if (v.tool === 'helm') {
       table = await api('/api/helm', { ns: nsParam(), quiet });
+    } else if (v.tool === 'helmrepos') {
+      table = await api('/api/helm/repos');
+      if (!table.rows.length) summary.push(el('div', { class: 'note', text: 'No repositories yet: Add repository… adds one (helm repo add).' }));
     } else if (v.tool === 'config') {
       table = null;
       await loadConfig();
@@ -486,6 +497,15 @@ function renderExtra() {
     const path = el('input', { type: 'text', placeholder: 'directory', value: state.extra.dir || '', class: 'path' });
     path.addEventListener('keydown', (e) => { if (e.key === 'Enter') { state.extra.dir = path.value.trim(); load(false); } });
     x.append(path, el('button', { class: 'small', text: 'New from template…', onclick: newFromTemplate }));
+    return;
+  }
+  if (v.tool === 'helm' && !state.info.readonly) {
+    x.append(el('button', { class: 'small', text: 'Install chart…', onclick: () => chartSearchDialog('') }));
+    return;
+  }
+  if (v.tool === 'helmrepos') {
+    if (!state.info.readonly) x.append(el('button', { class: 'small', text: 'Add repository…', onclick: repoAddDialog }));
+    x.append(el('button', { class: 'small ghost', text: 'Update indexes', onclick: () => helmAction({ verb: 'repo-update' }, 'Repository indexes updated') }));
     return;
   }
   if (v.tool === 'events') {
@@ -655,6 +675,8 @@ function openRow(r) {
     if (cell('OBJECTS') === 'dir') { state.extra.dir = r.name; load(false); } else openLocal({ path: r.name });
   } else if (v.tool === 'helm') {
     openHelm({ ns: r.namespace, name: r.name, revision: Number(cell('REVISION')) });
+  } else if (v.tool === 'helmrepos') {
+    repoDialog(r.name, cell('URL'));
   } else if (v.tool === 'doctor' || v.tool === 'overview') {
     const res = resourceOfKind(cell('KIND'));
     if (res) openDetail({ res: res.name, ns: r.namespace || '', name: r.name });
@@ -1698,6 +1720,7 @@ function runCommand(input) {
     events: 'events', event: 'events', ev: 'events', warnings: 'events', warn: 'events',
     doctor: 'doctor', dr: 'doctor', cost: 'cost', costs: 'cost', history: 'history', hist: 'history', audit: 'history',
     pf: 'forwards', forwards: 'forwards', 'port-forwards': 'forwards', helm: 'helm', releases: 'helm', hr: 'helm',
+    repos: 'helmrepos', repo: 'helmrepos',
     top: 'metrics', 'who-can': 'whocan', whocan: 'whocan', can: 'whocan', dir: 'local', config: 'config',
     theme: 'config', themes: 'config', settings: 'config',
   };
@@ -1711,6 +1734,12 @@ function runCommand(input) {
       // The Config page's picker shows the theme just chosen.
       if (state.view && state.view.tool === 'config') navigate({ type: 'tool', tool: 'config' });
     }, (e) => toast(e.message, 'error'));
+    return true;
+  }
+  // `charts [term]` searches the repositories, as in the terminal.
+  if (cmd === 'charts' || cmd === 'chart') {
+    if (state.info.readonly) navigate({ type: 'tool', tool: 'helm' });
+    else chartSearchDialog(arg || '');
     return true;
   }
   if (tools[cmd]) {
@@ -1993,6 +2022,7 @@ function renderHelmActions() {
   a.replaceChildren();
   const d = state.drawer;
   if (state.info.readonly) return;
+  a.append(el('button', { class: 'ghost small', text: 'Edit values / upgrade', onclick: () => upgradeDialog(d) }));
   if (d.latest > 1) {
     a.append(el('button', { class: 'ghost small', text: 'Roll back', onclick: () => helmRollback(d, d.latest - 1) }));
   }
@@ -2053,6 +2083,160 @@ function helmHistoryPane(body, d, t) {
   body.replaceChildren(el('div', { class: 'tablewrap' }, el('table', { class: 'helmrevs' },
     el('thead', {}, el('tr', {}, el('th'), ...t.columns.map((c) => el('th', { text: c.name })))),
     el('tbody', {}, ...rows))));
+}
+
+// Install and upgrade: the values are edited in the dialog, then the confirm
+// shows the helm command the server will run (values passed on its stdin).
+// Returns false, so the dialog stays: it now holds the confirm, or, on an
+// error, the form to fix.
+async function helmChange(body, label) {
+  let command;
+  try {
+    command = (await post('/api/helm/action', { ...body, preview: true })).message;
+  } catch (e) {
+    toast(e.message, 'error');
+    return false;
+  }
+  const extra = body.verb === 'upgrade' ? ' The values replace the current ones.' : '';
+  confirmAction(`${command}${extra}`, label, async () => {
+    toast(`${label === 'Install' ? 'Installing' : 'Upgrading'} ${body.name}…`);
+    if (await helmAction(body) && state.drawer && state.drawer.helm && state.drawer.name === body.name) showHelmTab();
+  });
+  return false;
+}
+
+function chartSearchDialog(term) {
+  const q = el('input', { type: 'text', placeholder: 'search charts (name or description)', value: term, class: 'path' });
+  const list = el('div', { class: 'tablewrap' }, el('div', { class: 'muted', text: 'Searching…' }));
+  const search = async () => {
+    list.replaceChildren(el('div', { class: 'muted', text: 'Searching…' }));
+    try {
+      const t = await api('/api/helm/charts', { term: q.value.trim() });
+      const rows = t.rows.map((r) => el('tr', { class: 'click', onclick: () => { $('modal').close(); installDialog(r.name, r.cells[1]); } },
+        ...r.cells.map((v, i) => el('td', { class: i === 3 ? 'wrap' : '', text: v }))));
+      list.replaceChildren(el('table', {},
+        el('thead', {}, el('tr', {}, ...t.columns.map((c) => el('th', { text: c.name })))),
+        el('tbody', {}, ...rows)));
+    } catch (e) {
+      list.replaceChildren(el('div', { class: 'err', text: e.message }));
+    }
+  };
+  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); search(); } });
+  modal('Install a chart', el('div', {}, el('div', { class: 'form' }, q, el('button', { class: 'small', text: 'Search', onclick: search })), list), [
+    { label: 'Repositories…', run: () => { navigate({ type: 'tool', tool: 'helmrepos' }); } },
+    { label: 'Close', primary: true },
+  ]);
+  search();
+}
+
+function installDialog(chart, version) {
+  const short = chart.split('/').pop();
+  const name = el('input', { type: 'text', value: short });
+  const ns = el('input', { type: 'text', value: state.ns && state.ns !== 'all' ? state.ns : (state.info.namespace || 'default') });
+  const ver = el('input', { type: 'text', value: version, class: 'short' });
+  const values = el('textarea', { class: 'mono', rows: '18', spellcheck: 'false' });
+  values.value = '# loading the chart\'s default values…';
+  // Values left as the chart's defaults are sent empty, so the release records no user-supplied values.
+  let defaults = null;
+  const loadValues = async () => {
+    try {
+      defaults = (await api('/api/helm/chart-values', { chart, version: ver.value.trim() })).text;
+      values.value = defaults;
+    } catch (e) {
+      defaults = null;
+      values.value = `# ${e.message}`;
+    }
+  };
+  ver.addEventListener('change', loadValues);
+  loadValues();
+  modal(`Install ${chart}`, el('div', {},
+    el('div', { class: 'form' }, el('label', {}, 'release ', name), el('label', {}, 'namespace ', ns), el('label', {}, 'version ', ver)),
+    el('p', { class: 'muted', text: 'Values (the chart\'s defaults; edit what you need). The namespace is created if missing.' }),
+    values), [
+    { label: 'Cancel' },
+    {
+      label: 'Install…',
+      primary: true,
+      run: () => helmChange({ verb: 'install', ns: ns.value.trim(), name: name.value.trim(), chart, version: ver.value.trim(), values: values.value === defaults ? '' : values.value }, 'Install'),
+    },
+  ]);
+}
+
+async function upgradeDialog(d) {
+  let rel;
+  try {
+    rel = await api('/api/helm/release-chart', { ns: d.ns, name: d.name });
+  } catch (e) {
+    toast(e.message, 'error');
+    return;
+  }
+  if (/^pending-/.test(rel.status)) {
+    toast(`${d.name} has an operation in progress (${rel.status})`, 'error');
+    return;
+  }
+  const chart = el('input', { type: 'text', value: rel.refs.length === 1 ? rel.refs[0] : (rel.refs[0] || rel.chart), class: 'path' });
+  const verBox = el('span', {});
+  let ver = el('input', { type: 'text', value: rel.version, class: 'short' });
+  verBox.append(ver);
+  const loadVersions = async () => {
+    try {
+      const t = await api('/api/helm/versions', { chart: chart.value.trim(), current: rel.version });
+      if (!t.rows.length) throw new Error('no versions');
+      const sel = el('select', {}, ...t.rows.map((r) => el('option', { value: r.cells[1], text: `${r.cells[1]} (app ${r.cells[2]})${r.cells[3] ? ' · current' : ''}` })));
+      // Never preselect another version: a current one the index lacks is added.
+      if (!t.rows.some((r) => r.cells[1] === rel.version)) sel.prepend(el('option', { value: rel.version, text: `${rel.version} · current` }));
+      sel.value = rel.version;
+      ver = sel;
+    } catch {
+      // Not in a repository (oci://, a path): the version is typed.
+      ver = el('input', { type: 'text', value: rel.version, class: 'short' });
+    }
+    verBox.replaceChildren(ver);
+  };
+  chart.addEventListener('change', loadVersions);
+  loadVersions();
+  const values = el('textarea', { class: 'mono', rows: '18', spellcheck: 'false' });
+  values.value = rel.values;
+  const why = rel.refs.length === 1 ? '' : rel.refs.length ? ` (found in several repositories: ${rel.refs.join(', ')})` : ' (in no added repository: give its reference)';
+  modal(`Upgrade ${d.name}`, el('div', {},
+    el('div', { class: 'form' }, el('label', {}, 'chart ', chart), el('label', {}, 'version ', verBox)),
+    el('p', { class: 'muted', text: `Chart ${rel.chart} ${rel.version}${why}. The values below replace the release's user-supplied values.` }),
+    values), [
+    { label: 'Cancel' },
+    {
+      label: 'Upgrade…',
+      primary: true,
+      run: () => {
+        const version = ver.value.trim();
+        if (values.value === rel.values && version === rel.version) {
+          toast('No change');
+          return false;
+        }
+        return helmChange({ verb: 'upgrade', ns: d.ns, name: d.name, chart: chart.value.trim(), version, values: values.value }, 'Upgrade');
+      },
+    },
+  ]);
+}
+
+function repoAddDialog() {
+  const name = el('input', { type: 'text', placeholder: 'name' });
+  const url = el('input', { type: 'text', placeholder: 'https://…', class: 'path' });
+  modal('Add a chart repository', el('div', { class: 'form' }, el('label', {}, 'name ', name), el('label', {}, 'URL ', url)), [
+    { label: 'Cancel' },
+    { label: 'Add', primary: true, run: () => helmAction({ verb: 'repo-add', name: name.value.trim(), url: url.value.trim() }, 'Added') },
+  ]);
+}
+
+function repoDialog(name, url) {
+  const buttons = [{ label: 'Close', primary: true }];
+  if (!state.info.readonly) {
+    buttons.unshift({
+      label: 'Remove',
+      class: 'danger',
+      run: () => { confirmAction(`Remove repository ${name}? This runs helm repo remove.`, 'Remove', () => helmAction({ verb: 'repo-remove', name }, 'Removed')); return false; },
+    });
+  }
+  modal(`Repository ${name}`, el('p', { text: url }), buttons);
 }
 
 // ---------- logs ----------
@@ -2466,6 +2650,7 @@ async function explain() {
     if (v.tool === 'whocan') params = { what: 'rbac', view: 'who-can', verb: state.extra.verb, resource: state.extra.resource, ns: nsParam() };
     if (v.tool === 'local') params = { what: 'local', verb: 'apply', path: state.extra.dir };
     if (v.tool === 'config') params = { what: 'config' };
+    if (v.tool === 'helmrepos') params = { what: 'helm', view: 'repos' };
   }
   try {
     const out = await api('/api/explain', params);
@@ -2509,7 +2694,8 @@ function help() {
       el('dt', { text: 'Terminal' }), el('dd', { text: 'a pod\'s Terminal tab: shell, attach, or an ephemeral debug container (not in read-only mode)' }),
       el('dt', { text: 'Port-forwards' }), el('dd', { text: 'Port-forward on a pod or service; the Port-forwards page opens, benchmarks and stops them' }),
       el('dt', { text: 'Relations' }), el('dd', { text: 'an object\'s Relations tab: its owner, the pods that use a config, secret, claim or service account, and the xray tree of a workload' }),
-      el('dt', { text: 'Helm releases' }), el('dd', { text: 'releases read from helm\'s storage Secrets: history, values, manifest; rollback and uninstall run helm (not in read-only mode)' }),
+      el('dt', { text: 'Helm releases' }), el('dd', { text: 'releases read from helm\'s storage Secrets: history, values, manifest; rollback, uninstall, Edit values / upgrade and Install chart… run helm (not in read-only mode)' }),
+      el('dt', { text: 'Helm repositories' }), el('dd', { text: 'the chart repositories helm knows: add, remove (not in read-only mode) and update their indexes' }),
       el('dt', { text: 'Theme' }), el('dd', { text: 'the Config page\'s theme picker, and its samples of every theme (click one), shows a theme at once and saves it as theme: in the config file (the terminal UI\'s :theme uses the same file); allowed in read-only mode' }),
       el('dt', { text: 'Config' }), el('dd', { text: 'the config file: aliases (type one in Find a resource, Enter), hotkeys, plugins (Plugins… in the panel, or their key on a row), theme and skin colours, and columns; the Config page shows and edits it' }),
       el('dt', { text: 'RBAC' }), el('dd', { text: 'a role\'s Rules, a binding\'s Subjects, a ServiceAccount\'s Policies; Who can lists the subjects allowed a verb on a resource' }),

@@ -427,6 +427,45 @@ fn all() -> Vec<Tool> {
             true,
         ),
         t(
+            "helm_charts",
+            "Charts in the added Helm repositories (helm search repo): name, chart version, app version, description.",
+            json!({ "term": str_p("Search term (name or description); omit for every chart") }),
+            &[],
+            false,
+        ),
+        t("helm_repos", "The added Helm chart repositories (helm repo list).", json!({}), &[], false),
+        t(
+            "helm_install",
+            "helm install of a chart as a new release (namespace created if missing). Values are YAML text.",
+            json!({
+                "namespace": str_p(NS_ONE), "name": str_p("Release name"),
+                "chart": str_p("Chart: repo/chart (see helm_charts), oci://..., a path or a URL"),
+                "version": str_p("Chart version (default: the newest)"),
+                "values": str_p("Values as YAML (default: the chart's defaults)"),
+            }),
+            &["name", "chart"],
+            true,
+        ),
+        t(
+            "helm_upgrade",
+            "helm upgrade of a release. The values given replace the current ones (no --reuse-values); omit values to keep the current user-supplied values.",
+            json!({
+                "namespace": str_p(NS_ONE), "name": str_p("Release"),
+                "chart": str_p("Chart reference (default: the release's chart, when exactly one added repository has it)"),
+                "version": str_p("Chart version (default: the release's current one)"),
+                "values": str_p("Values as YAML (default: the current user-supplied values)"),
+            }),
+            &["name"],
+            true,
+        ),
+        t(
+            "helm_repo_add",
+            "helm repo add: add a chart repository.",
+            json!({ "name": str_p("Repository name"), "url": str_p("Repository URL (https://...)") }),
+            &["name", "url"],
+            true,
+        ),
+        t(
             "helm_rollback",
             "helm rollback of a release (to the previous revision, or one given).",
             json!({ "namespace": str_p(NS_ONE), "name": str_p("Release"), "revision": int_p("Revision") }),
@@ -1309,6 +1348,81 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             };
             let out = act::run(k, &res, &body).await.map_err(api_err)?;
             Ok(format!("{}\n\n{}", out["message"].as_str().unwrap_or(""), out["yaml"].as_str().unwrap_or("")))
+        }
+        "helm_charts" => {
+            let term = a.opt("term").unwrap_or_default();
+            let charts = helm::search(k, &term, false).await.map_err(e)?;
+            if charts.is_empty() {
+                let repos = helm::repos(k).await.map_err(e)?;
+                return Ok(if repos.is_empty() {
+                    "No repositories: add one with helm_repo_add".into()
+                } else {
+                    format!("No chart matches {term:?} (the repository index may be old: helm repo update)")
+                });
+            }
+            Ok(table_text(&helm::charts_table(charts), DEFAULT_ROWS))
+        }
+        "helm_repos" => {
+            let repos = helm::repos(k).await.map_err(e)?;
+            if repos.is_empty() {
+                return Ok("No repositories".into());
+            }
+            Ok(table_text(&helm::repos_table(repos), DEFAULT_ROWS))
+        }
+        "helm_repo_add" => {
+            let (repo, url) = (a.req("name")?, a.req("url")?);
+            helm::repo_add(k, &repo, &url).await.map_err(e)?;
+            Ok(format!("Added repository {repo}"))
+        }
+        "helm_install" | "helm_upgrade" => {
+            let ns = ns_one(srv, a).await;
+            let release = a.req("name")?;
+            // Values keep their indentation: not trimmed like other arguments.
+            // Blank counts as omitted, as for every other argument.
+            let values = a.0.get("values").and_then(Value::as_str).filter(|v| !v.trim().is_empty()).map(str::to_string);
+            let change = if name == "helm_install" {
+                helm::Change {
+                    install: true,
+                    ns,
+                    name: release,
+                    chart: a.req("chart")?,
+                    version: a.opt("version").unwrap_or_default(),
+                    values: values.unwrap_or_default(),
+                }
+            } else {
+                let rel = helm::releases(k, Some(&ns))
+                    .await
+                    .map_err(e)?
+                    .into_iter()
+                    .find(|r| r.name == release)
+                    .ok_or_else(|| format!("no release {release:?} in {ns}"))?;
+                if helm::busy(&rel.status) {
+                    return Err(format!("{release} has an operation in progress ({})", rel.status));
+                }
+                let chart = match a.opt("chart") {
+                    Some(c) => c,
+                    None => match helm::find_chart(k, &rel.chart).await.map_err(e)?.as_slice() {
+                        [one] => one.clone(),
+                        [] => return Err(format!("chart {} is in no added repository: give chart", rel.chart)),
+                        many => {
+                            return Err(format!(
+                                "chart {} is in several repositories ({}): give chart",
+                                rel.chart,
+                                many.join(", ")
+                            ));
+                        }
+                    },
+                };
+                helm::Change {
+                    install: false,
+                    ns,
+                    name: release,
+                    chart,
+                    version: a.opt("version").unwrap_or(rel.chart_version.clone()),
+                    values: values.unwrap_or_else(|| rel.values_yaml()),
+                }
+            };
+            change.run(k).await.map_err(e)
         }
         "helm_rollback" | "helm_uninstall" => {
             let ns = ns_one(srv, a).await;

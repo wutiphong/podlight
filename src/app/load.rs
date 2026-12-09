@@ -227,6 +227,41 @@ impl App {
                     Msg::Table { id, seq: 0, result }
                 });
             }
+            Source::Charts { term } => {
+                t.inflight = true;
+                let term = term.clone();
+                self.spawn(async move {
+                    let result = match helm::search(&kube, &term, false).await {
+                        Ok(c) if c.is_empty() => match helm::repos(&kube).await {
+                            Ok(r) if r.is_empty() => Err("No repositories: add one in :repos".to_string()),
+                            Ok(_) => Err(format!("No chart matches {term:?} (an old index? u in :repos updates it)")),
+                            Err(e) => Err(e.to_string()),
+                        },
+                        Ok(c) => Ok(helm::charts_table(c)),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    Msg::Table { id, seq: 0, result }
+                });
+            }
+            Source::Repos => {
+                t.inflight = true;
+                self.spawn(async move {
+                    let result = helm::repos(&kube).await.map(helm::repos_table).map_err(|e| e.to_string());
+                    Msg::Table { id, seq: 0, result }
+                });
+            }
+            Source::HelmVersions { chart, current, .. } => {
+                t.inflight = true;
+                let (chart, current) = (chart.clone(), current.clone());
+                self.spawn(async move {
+                    let result = match helm::versions(&kube, &chart).await {
+                        Ok(v) if v.is_empty() => Err(format!("No versions of {chart} in the added repositories")),
+                        Ok(v) => Ok(helm::versions_table(v, &current)),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    Msg::Table { id, seq: 0, result }
+                });
+            }
             Source::HelmHistory { ns, name } => {
                 t.inflight = true;
                 let (ns, name) = (ns.clone(), name.clone());
@@ -236,6 +271,24 @@ impl App {
                 });
             }
         }
+    }
+
+    /// Show a chart's default values (`v` in the charts view).
+    pub(super) fn open_chart_values(&mut self, chart: String, version: String) {
+        let id = self.open_text(format!("Values {chart} {version}"), TextKind::Yaml);
+        self.set_how(
+            id,
+            vec![self.cmds().helm_local(&format!(
+                "show values {} --version {}",
+                explain::q(&chart),
+                explain::q(&version)
+            ))],
+        );
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let result = helm::show_values(&k, &chart, Some(&version)).await.map_err(|e| e.to_string());
+            Msg::Text { id, result }
+        });
     }
 
     /// Show a Helm revision's user-supplied values or its rendered manifest.

@@ -1,6 +1,7 @@
 //! Helm 3 releases, read straight from the Secrets Helm stores them in, so
-//! browsing needs no `helm` binary. Rollback and uninstall change cluster
-//! state the way only Helm knows how, so those shell out to `helm`.
+//! browsing needs no `helm` binary. Install, upgrade, rollback, uninstall and
+//! the chart repositories change state the way only Helm knows how, so those
+//! shell out to `helm`.
 
 use std::io::Read;
 
@@ -242,20 +243,306 @@ pub fn history_table(mut revs: Vec<Release>) -> TableData {
 
 /// Run `helm` against this context and return its output.
 pub async fn cli(kube: &Kube, args: &[String]) -> Result<String> {
-    let out = tokio::process::Command::new("helm")
-        .args(["--kube-context", &kube.context])
-        .args(args)
-        .output()
-        .await
-        .context("running helm (is it on PATH?)")?;
-    let line: Vec<String> =
-        ["helm", "--kube-context", &kube.context].iter().map(|s| s.to_string()).chain(args.iter().cloned()).collect();
+    run(kube, args, None, true).await
+}
+
+/// [`cli`] with `input` on helm's stdin (values passed as `-f -`, so they
+/// never sit in a file).
+pub async fn cli_input(kube: &Kube, args: &[String], input: &str) -> Result<String> {
+    run(kube, args, Some(input), true).await
+}
+
+/// Run `helm` on its local state only (repositories, chart search), without
+/// `--kube-context`. Writes (`repo add`) are still recorded in the context's history.
+pub async fn local(kube: &Kube, args: &[String]) -> Result<String> {
+    run(kube, args, None, false).await
+}
+
+pub const NOT_ON_PATH: &str = "helm is not on PATH";
+
+async fn run(kube: &Kube, args: &[String], input: Option<&str>, cluster: bool) -> Result<String> {
+    use tokio::io::AsyncWriteExt as _;
+    let mut line = vec!["helm".to_string()];
+    if cluster {
+        line.extend(["--kube-context".to_string(), kube.context.clone()]);
+    }
+    line.extend(args.iter().cloned());
+    let mut cmd = tokio::process::Command::new(&line[0]);
+    cmd.args(&line[1..])
+        .stdin(if input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        // Only reads may be cut short: a write killed halfway leaves the
+        // release pending (when a web request or an MCP call is dropped).
+        .kill_on_drop(matches!(args.first().map(String::as_str), Some("search" | "show")));
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(anyhow!(NOT_ON_PATH)),
+        Err(e) => return Err(anyhow!("running helm: {e}")),
+    };
+    // Fed alongside the wait: helm may fail (a wrong chart) before it reads
+    // stdin, and its own error matters more than the broken pipe.
+    let feed = match (input, child.stdin.take()) {
+        (Some(text), Some(mut stdin)) => {
+            let text = text.to_string();
+            Some(tokio::spawn(async move {
+                let _ = stdin.write_all(text.as_bytes()).await;
+            }))
+        }
+        _ => None,
+    };
+    let out = child.wait_with_output().await.context("running helm")?;
+    if let Some(f) = feed {
+        let _ = f.await;
+    }
     let result = if out.status.success() { "ok".to_string() } else { out.status.to_string() };
-    crate::history::add_command(&kube.context, &line, &result);
+    // Reads of the local state are not worth a history line; everything else is.
+    if cluster
+        || !matches!(args.first().map(String::as_str), Some("search" | "show"))
+            && args.get(1).map(String::as_str) != Some("list")
+    {
+        crate::history::add_command(&kube.context, &line, &result);
+    }
     if !out.status.success() {
         return Err(anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A chart in one of the added repositories (`helm search repo -o json`).
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct Chart {
+    /// `repo/chart`.
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// An added chart repository (`helm repo list -o json`).
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct Repo {
+    pub name: String,
+    pub url: String,
+}
+
+/// helm says this, and fails, when there is nothing to list or search.
+fn no_repos(e: &anyhow::Error) -> bool {
+    let e = e.to_string();
+    e.contains("no repositories")
+}
+
+/// The added repositories (none is an empty list, not an error).
+pub async fn repos(kube: &Kube) -> Result<Vec<Repo>> {
+    match local(kube, &["repo", "list", "-o", "json"].map(String::from)).await {
+        Ok(out) => parse_json_list(&out),
+        Err(e) if no_repos(&e) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Charts whose name or description holds `term` (every chart when empty),
+/// newest version of each; with `versions`, every version.
+pub async fn search(kube: &Kube, term: &str, versions: bool) -> Result<Vec<Chart>> {
+    let mut args = vec!["search".to_string(), "repo".into(), "-o".into(), "json".into()];
+    if versions {
+        args.push("--versions".into());
+    }
+    if !term.is_empty() {
+        args.extend(["--".into(), term.into()]);
+    }
+    match local(kube, &args).await {
+        Ok(out) => parse_json_list(&out),
+        Err(e) if no_repos(&e) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Every version of `chart` (`repo/chart`), newest first, as helm lists them.
+pub async fn versions(kube: &Kube, chart: &str) -> Result<Vec<Chart>> {
+    let short = chart.rsplit('/').next().unwrap_or(chart);
+    Ok(search(kube, short, true).await?.into_iter().filter(|c| c.name == chart).collect())
+}
+
+/// A chart's default values.
+pub async fn show_values(kube: &Kube, chart: &str, version: Option<&str>) -> Result<String> {
+    let mut args = vec!["show".to_string(), "values".into()];
+    if let Some(v) = version.filter(|v| !v.is_empty()) {
+        args.extend(["--version".into(), v.into()]);
+    }
+    args.extend(["--".into(), chart.into()]);
+    local(kube, &args).await
+}
+
+fn parse_json_list<T: serde::de::DeserializeOwned>(out: &str) -> Result<Vec<T>> {
+    if out.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(out).context("reading helm's JSON output")
+}
+
+/// The `repo/chart` references for a release's chart: one per added
+/// repository that has a chart of that name (the release does not record
+/// which repository it came from).
+pub fn chart_refs(hits: &[Chart], chart: &str) -> Vec<String> {
+    let mut refs: Vec<String> = Vec::new();
+    for c in hits.iter().filter(|c| c.name.rsplit_once('/').is_some_and(|(_, n)| n == chart)) {
+        if !refs.contains(&c.name) {
+            refs.push(c.name.clone());
+        }
+    }
+    refs
+}
+
+/// The repositories that have `chart`, as `repo/chart`.
+pub async fn find_chart(kube: &Kube, chart: &str) -> Result<Vec<String>> {
+    Ok(chart_refs(&search(kube, chart, false).await?, chart))
+}
+
+/// A release status during which helm refuses another operation.
+pub fn busy(status: &str) -> bool {
+    status.starts_with("pending-")
+}
+
+/// What `helm install` / `helm upgrade` is asked to do.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub install: bool,
+    pub ns: String,
+    pub name: String,
+    /// `repo/chart`, `oci://...`, a path or a URL.
+    pub chart: String,
+    /// Empty: the newest (install) or helm's default.
+    pub version: String,
+    /// The values, in full (they replace the release's current ones).
+    pub values: String,
+}
+
+impl Change {
+    /// The arguments after `helm --kube-context X`; values come on stdin (`-f -`).
+    pub fn args(&self) -> Result<Vec<String>> {
+        if !valid_release_name(&self.name) {
+            return Err(anyhow!(
+                "{:?} is not a valid release name (lowercase letters, digits, - and ., at most 53)",
+                self.name
+            ));
+        }
+        if self.ns.is_empty() || self.ns.starts_with('-') {
+            return Err(anyhow!("a namespace is needed"));
+        }
+        if self.chart.trim().is_empty() {
+            return Err(anyhow!("a chart is needed"));
+        }
+        let mut a = vec![if self.install { "install" } else { "upgrade" }.to_string(), "-n".into(), self.ns.clone()];
+        if self.install {
+            // Harmless when the namespace exists.
+            a.push("--create-namespace".into());
+        } else {
+            // The values given are complete: without this, helm keeps the old
+            // ones when the new ones are empty.
+            a.push("--reset-values".into());
+        }
+        if !self.version.is_empty() {
+            a.extend(["--version".into(), self.version.clone()]);
+        }
+        // `--` ends the flags, so neither the name nor the chart can be read as one.
+        a.extend(["-f".into(), "-".into(), "--".into(), self.name.clone(), self.chart.trim().to_string()]);
+        Ok(a)
+    }
+
+    /// The command as a person would type it (for confirms and ctrl-k).
+    pub fn command(&self, context: &str) -> String {
+        let args = self.args().unwrap_or_default();
+        let mut line = format!("helm --kube-context {} ", crate::explain::q(context));
+        line.push_str(
+            &args
+                .iter()
+                .map(|a| if a == "-" { "values.yaml".to_string() } else { crate::explain::q(a) })
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        line
+    }
+
+    /// Run it: the flash text on success.
+    pub async fn run(&self, kube: &Kube) -> Result<String> {
+        let values = check_values(&self.values)?;
+        cli_input(kube, &self.args()?, &values).await?;
+        let verb = if self.install { "Installed" } else { "Upgraded" };
+        Ok(format!("{verb} {} in {}", self.name, self.ns))
+    }
+}
+
+/// Values must parse as a YAML mapping (or be empty); returns them as given.
+pub fn check_values(text: &str) -> Result<String> {
+    match serde_yaml::from_str::<serde_yaml::Value>(text) {
+        Ok(serde_yaml::Value::Mapping(_) | serde_yaml::Value::Null) => Ok(text.to_string()),
+        Ok(_) => Err(anyhow!("the values must be a YAML mapping (key: value)")),
+        Err(e) => Err(anyhow!("the values are not valid YAML: {e}")),
+    }
+}
+
+/// Add a chart repository.
+pub async fn repo_add(kube: &Kube, name: &str, url: &str) -> Result<()> {
+    if name.is_empty() || name.starts_with('-') || name.contains('/') {
+        return Err(anyhow!("{name:?} is not a repository name"));
+    }
+    // OCI registries are not repositories: their charts are used as `oci://` references.
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(anyhow!("{url:?} is not a repository URL (http:// or https://)"));
+    }
+    local(kube, &["repo", "add", "--", name, url].map(String::from)).await.map(|_| ())
+}
+
+/// Remove a chart repository.
+pub async fn repo_remove(kube: &Kube, name: &str) -> Result<()> {
+    local(kube, &["repo", "remove", "--", name].map(String::from)).await.map(|_| ())
+}
+
+/// Fetch the newest index of every repository.
+pub async fn repo_update(kube: &Kube) -> Result<()> {
+    local(kube, &["repo", "update"].map(String::from)).await.map(|_| ())
+}
+
+/// The charts view.
+pub fn charts_table(charts: Vec<Chart>) -> TableData {
+    let rows = charts
+        .into_iter()
+        .map(|c| Row {
+            cells: vec![c.name.clone(), c.version, c.app_version, c.description],
+            name: c.name,
+            ..Default::default()
+        })
+        .collect();
+    TableData { columns: columns(&["NAME", "CHART VERSION", "APP VERSION", "DESCRIPTION"]), rows }
+}
+
+/// The versions view; the release's current version is marked.
+pub fn versions_table(charts: Vec<Chart>, current: &str) -> TableData {
+    let rows = charts
+        .into_iter()
+        .map(|c| {
+            let mark = if c.version == current { "current" } else { "" };
+            // Every row has the same chart, so the version names it.
+            Row {
+                cells: vec![c.name, c.version.clone(), c.app_version, mark.into()],
+                name: c.version,
+                ..Default::default()
+            }
+        })
+        .collect();
+    TableData { columns: columns(&["CHART", "VERSION", "APP VERSION", "NOW"]), rows }
+}
+
+/// The repositories view.
+pub fn repos_table(repos: Vec<Repo>) -> TableData {
+    let rows = repos
+        .into_iter()
+        .map(|r| Row { cells: vec![r.name.clone(), r.url], name: r.name, ..Default::default() })
+        .collect();
+    TableData { columns: columns(&["NAME", "URL"]), rows }
 }
 
 #[cfg(test)]
@@ -265,6 +552,76 @@ mod tests {
     use flate2::{Compression, write::GzEncoder};
 
     use super::*;
+
+    fn change(install: bool, name: &str, chart: &str, version: &str) -> Change {
+        Change {
+            install,
+            ns: "apps".into(),
+            name: name.into(),
+            chart: chart.into(),
+            version: version.into(),
+            values: String::new(),
+        }
+    }
+
+    #[test]
+    fn install_and_upgrade_arguments() {
+        assert_eq!(
+            change(true, "web", "bitnami/nginx", "15.0.0").args().unwrap(),
+            [
+                "install",
+                "-n",
+                "apps",
+                "--create-namespace",
+                "--version",
+                "15.0.0",
+                "-f",
+                "-",
+                "--",
+                "web",
+                "bitnami/nginx"
+            ]
+        );
+        assert_eq!(
+            change(false, "web", "oci://r.io/c/nginx", "").args().unwrap(),
+            ["upgrade", "-n", "apps", "--reset-values", "-f", "-", "--", "web", "oci://r.io/c/nginx"]
+        );
+        assert!(change(true, "--set=x", "bitnami/nginx", "").args().is_err());
+        assert!(change(true, "Web", "bitnami/nginx", "").args().is_err());
+        assert!(change(true, "web", " ", "").args().is_err());
+        let mut c = change(false, "web", "a/b", "1");
+        c.ns = "-n".into();
+        assert!(c.args().is_err());
+        assert_eq!(
+            change(false, "web", "a/b", "1").command("kind"),
+            "helm --kube-context kind upgrade -n apps --reset-values --version 1 -f values.yaml -- web a/b"
+        );
+    }
+
+    #[test]
+    fn values_must_be_a_mapping() {
+        assert!(check_values("replicaCount: 2\nimage:\n  tag: x\n").is_ok());
+        assert!(check_values("# no user-supplied values\n").is_ok());
+        assert!(check_values("").is_ok());
+        assert!(check_values("- a\n- b\n").is_err());
+        assert!(check_values("a: [1\n").is_err());
+    }
+
+    #[test]
+    fn finds_the_repositories_of_a_chart() {
+        let out = r#"[{"name":"bitnami/nginx","version":"15.0.0","app_version":"1.25","description":"NGINX"},
+            {"name":"other/nginx","version":"1.0.0","app_version":"","description":""},
+            {"name":"bitnami/nginx-ingress","version":"2.0.0","app_version":"","description":"no"}]"#;
+        let hits: Vec<Chart> = parse_json_list(out).unwrap();
+        assert_eq!(chart_refs(&hits, "nginx"), ["bitnami/nginx", "other/nginx"]);
+        assert_eq!(chart_refs(&hits[..1], "nginx"), ["bitnami/nginx"]);
+        assert!(chart_refs(&hits, "redis").is_empty());
+        let repos: Vec<Repo> =
+            parse_json_list(r#"[{"name":"bitnami","url":"https://charts.bitnami.com/bitnami"}]"#).unwrap();
+        assert_eq!(repos[0].name, "bitnami");
+        assert!(parse_json_list::<Repo>("").unwrap().is_empty());
+        assert!(busy("pending-upgrade") && !busy("deployed"));
+    }
 
     fn encode(v: &Value) -> Vec<u8> {
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());

@@ -39,6 +39,11 @@ impl Cmds<'_> {
         Item::Cmd(format!("helm --kube-context {} {args}", q(self.context)))
     }
 
+    /// `helm` on its local state (repositories, charts), without a context.
+    pub fn helm_local(&self, args: &str) -> Item {
+        Item::Cmd(format!("helm {args}"))
+    }
+
     /// `kubectl get --raw` for an API path.
     pub fn raw(&self, path: &str) -> Item {
         self.kubectl(&format!("get --raw {}", q(path)))
@@ -250,6 +255,47 @@ pub fn workloads(c: &Cmds, ns: Option<&str>) -> Vec<Item> {
         note("Each kind is listed (as a Table, like kubectl get) and the rows are merged into one table:"),
         c.kubectl(&format!("get deployments,statefulsets,daemonsets,jobs,cronjobs{}", ns_flag(true, ns))),
     ]
+}
+
+/// The charts view: a search of the added repositories' local indexes.
+pub fn charts(c: &Cmds, term: &str, row: Option<(&str, &str)>) -> Vec<Item> {
+    let mut out = vec![
+        note("Charts come from the indexes of the added repositories (local files; no cluster request):"),
+        c.helm_local(format!("search repo {}", if term.is_empty() { String::new() } else { q(term) }).trim_end()),
+    ];
+    if let Some((chart, version)) = row {
+        out.push(note("Enter installs the selected chart, with the values you edit, as:"));
+        out.push(c.helm(&format!(
+            "install RELEASE {} --version {} -n NAMESPACE --create-namespace -f values.yaml",
+            q(chart),
+            q(version)
+        )));
+    }
+    out
+}
+
+/// The repositories view.
+pub fn repos(c: &Cmds) -> Vec<Item> {
+    vec![
+        note("Repositories are helm's local configuration:"),
+        c.helm_local("repo list"),
+        note("a, u and ctrl-d run:"),
+        c.helm_local("repo add NAME URL"),
+        c.helm_local("repo update"),
+        c.helm_local("repo remove NAME"),
+    ]
+}
+
+/// The versions of a release's chart, and the upgrade enter runs.
+pub fn helm_versions(c: &Cmds, ns: &str, name: &str, chart: &str, version: Option<&str>) -> Vec<Item> {
+    let mut out = vec![c.helm_local(&format!("search repo {} --versions", q(chart)))];
+    if let Some(v) = version {
+        out.push(note(
+            "Enter upgrades the release to this version, with the values you edit (they replace the current ones):",
+        ));
+        out.push(c.helm(&format!("upgrade {} {} --version {} -n {} -f values.yaml", q(name), q(chart), q(v), q(ns))));
+    }
+    out
 }
 
 /// One release's revisions.

@@ -104,6 +104,18 @@ impl App {
                 }
             }
             Msg::PushList(q) => self.push_table(Source::List(q)),
+            Msg::PushTable(source) => self.push_table(source),
+            Msg::HelmEdit(edit) => self.helm_edit_values(*edit),
+            Msg::HelmDone(level, text, release) => {
+                // The versions view picked the version; its marks are out of date now.
+                if let (Some((rns, rname)), Some(View::Table(t))) = (&release, self.views.last())
+                    && matches!(&t.source, Source::HelmVersions { ns, name, .. } if ns == rns && name == rname)
+                {
+                    self.pop();
+                }
+                self.flash(level, text);
+                self.reload_helm_views();
+            }
             Msg::JumpTo { kind, ns, name } => self.jump_to(kind, ns, name),
             Msg::Resources(form) => {
                 if !self.denied() && matches!(self.mode, Mode::Normal) {
@@ -115,6 +127,8 @@ impl App {
                 if matches!(
                     action,
                     Action::Scale { .. }
+                        | Action::HelmChart { .. }
+                        | Action::HelmVersion { .. }
                         | Action::EditContainers { .. }
                         | Action::SaKubeconfig { .. }
                         | Action::CopyFiles { .. }
@@ -135,6 +149,9 @@ impl App {
                     self.mode = Mode::Normal;
                 }
                 self.after_external = None;
+                if let Some((_, path)) = self.helm_edit.take() {
+                    let _ = std::fs::remove_file(path);
+                }
                 let cancelled = if pending { " (pending action cancelled)" } else { "" };
                 self.flash(Level::Info, format!("Switched to context {}{cancelled}", kube.context));
                 // The MCP server and the web UI keep their own connections
@@ -188,12 +205,13 @@ impl App {
             Msg::Flash(level, text) => self.flash(level, text),
             Msg::AutoForward { ns, pod, target, pairs } => self.forward_all(ns, pod, target, &pairs),
             Msg::RunExternal(cmd) => {
-                if matches!(self.mode, Mode::Normal) {
+                // Not over a values edit (or another command) about to run.
+                if matches!(self.mode, Mode::Normal) && self.external.is_none() && self.helm_edit.is_none() {
                     self.external = Some(cmd);
                 }
             }
             Msg::ConfirmExternal { message, cmd } => {
-                if matches!(self.mode, Mode::Normal) {
+                if matches!(self.mode, Mode::Normal) && self.external.is_none() && self.helm_edit.is_none() {
                     self.confirm(message, Action::External { cmd });
                 }
             }

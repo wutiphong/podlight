@@ -367,8 +367,16 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             }
             Source::Helm { .. } => {
                 h.extend([("enter", "history"), ("v", "values"), ("m", "manifest"), ("r", "rollback")]);
+                h.extend([("e", "edit values"), ("U", "upgrade"), ("i", "install")]);
                 h.extend([("ctrl-d", "uninstall"), ("ctrl-r", "refresh"), ("esc", "back")]);
             }
+            Source::Charts { .. } => {
+                h.extend([("enter", "install"), ("v", "values"), ("ctrl-r", "refresh"), ("esc", "back")])
+            }
+            Source::Repos => {
+                h.extend([("a", "add"), ("u", "update"), ("ctrl-d", "remove"), ("ctrl-r", "refresh"), ("esc", "back")])
+            }
+            Source::HelmVersions { .. } => h.extend([("enter", "upgrade to"), ("esc", "back")]),
             Source::Workloads { .. } => {
                 h.extend([("enter", "pods/yaml"), ("l", "logs"), ("d", "describe"), ("y", "yaml"), ("r", "restart")]);
                 h.extend([("s", "scale/suspend"), ("t", "run cronjob"), ("X", "xray"), ("ctrl-d", "delete")]);
@@ -831,6 +839,8 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":doctor [ns|all]", "scan for problems and grade the cluster"),
                 (":cost [ns|all]", "monthly cost estimate, usage averaged over time"),
                 (":helm [ns|all]", "helm releases: history, values, manifest, rollback, uninstall"),
+                (":charts [term]", "charts in the added helm repositories; enter installs one"),
+                (":repos", "helm chart repositories: a add, u update, ctrl-d remove"),
                 (":workloads [ns|all]", "deployments, statefulsets, daemonsets, jobs and cronjobs in one table"),
                 (":events [ns|all]", "events, newest first (:warnings for warnings only)"),
                 (":who-can V R [ns]", "who may do verb V on resource R, through which binding"),
@@ -908,6 +918,8 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":cost", "b group by namespace or workload, C / M sort by cost / idle"),
                 (":events", "enter jumps to the object, W warnings only on/off"),
                 (":helm", "enter history; v values, m manifest, r roll back to a revision"),
+                (":helm", "e edit values and upgrade, U upgrade to another version, i install a chart"),
+                (":charts", "enter install (release, namespace, version, then values in $EDITOR), v values"),
                 (":dir", "enter opens, d diff, a apply, e edit then apply"),
                 (":pulses", "arrows pick a card, enter opens that kind's faults"),
                 (":history", "t all / reads / writes / commands, enter the full request"),
@@ -977,15 +989,20 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
 }
 
 fn draw_confirm(f: &mut Frame, message: &str) {
-    let r = centered(f.area(), (message.len() as u16 + 8).max(30), 5);
+    // A second line, if any, is the command it runs; long lines wrap.
+    let width = (message.lines().map(|l| l.chars().count()).max().unwrap_or(0) as u16 + 8).max(30).min(f.area().width);
+    let inner = width.saturating_sub(2).max(1) as usize;
+    let rows: usize = message.lines().map(|l| l.chars().count().max(1).div_ceil(inner)).sum();
+    let r = centered(f.area(), width, rows.max(1) as u16 + 4);
     clear(f, r);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
         .border_style(Style::new().fg(pal().error))
         .title(Line::from(" Confirm ").alignment(Alignment::Center).bold());
-    let lines = vec![
-        Line::from(message.to_string()).alignment(Alignment::Center),
+    let mut lines: Vec<Line> =
+        message.lines().map(|l| Line::from(l.to_string()).alignment(Alignment::Center)).collect();
+    lines.extend([
         Line::raw(""),
         Line::from(vec![
             Span::styled("<y>", Style::new().fg(key_color()).bold()),
@@ -994,8 +1011,8 @@ fn draw_confirm(f: &mut Frame, message: &str) {
             Span::raw(" no"),
         ])
         .alignment(Alignment::Center),
-    ];
-    f.render_widget(Paragraph::new(lines).block(block), r);
+    ]);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), r);
 }
 
 fn usage_color(p: f64) -> Color {
