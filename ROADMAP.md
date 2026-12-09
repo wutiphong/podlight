@@ -116,6 +116,10 @@ Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15�
 
 Items 39–48 are done (in the table above).
 
+| # | Feature | Priority | Status |
+|---|---|---|---|
+| 49 | Live lists with the watch API instead of polling ([spec](docs/specs/49-watch.md)) | P2 | doing |
+
 ### Web UI: the rest of the terminal UI
 
 Done: phases 1–7 (items 30–38) are in the table above, and the page now covers the terminal UI's features.
