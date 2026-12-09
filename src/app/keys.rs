@@ -523,7 +523,14 @@ impl App {
                 };
                 t.state.select(Some(0));
             }
-            KeyCode::Char('r') if ctrl => self.load(i),
+            KeyCode::Char('r') if ctrl => {
+                // Lists again, and tries watching again after it failed.
+                if let Some(View::Table(t)) = self.views.get_mut(i) {
+                    t.no_watch = None;
+                    t.watch_fails = 0;
+                }
+                self.load(i)
+            }
             KeyCode::Char('Y') | KeyCode::Char('y') if key.code == KeyCode::Char('Y') || ctrl => {
                 let Some(r) = t.selected() else { return };
                 let text = match (&r.namespace, ctrl) {

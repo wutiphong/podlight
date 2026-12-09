@@ -30,6 +30,8 @@ pub struct Config {
     /// Namespaces for the keys `1`–`9`, in order. Without them, those keys
     /// switch to the namespaces visited in this session.
     pub favorites: Vec<String>,
+    /// `false`: lists poll instead of watching the API server (default true).
+    pub watch: Option<bool>,
 }
 
 /// The MCP server (`:mcp`, `--mcp`, `podlight mcp`).

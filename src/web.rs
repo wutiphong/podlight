@@ -20,6 +20,7 @@ mod contexts;
 pub(crate) mod files;
 pub(crate) mod forward;
 mod helm;
+mod listwatch;
 mod live;
 pub(crate) mod local;
 mod relate;
@@ -203,6 +204,7 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/resources", get(resources))
         .route("/api/namespaces", get(namespaces))
         .route("/api/list", get(list))
+        .route("/api/list/watch", get(listwatch::list))
         .route("/api/object", get(object))
         .route("/api/events", get(events_list))
         .route("/api/logs", get(logs))
@@ -610,8 +612,25 @@ impl Target {
 async fn list(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let c = srv.current().await;
     let q = t.list_query(&c.resources)?;
-    let (mut table, failed) = c.kube.list_table_parts(&q).await?;
-    srv.live.add_columns(&c.kube, &q.resource.kind, q.namespace.as_deref(), &mut table).await;
+    let (table, failed) = c.kube.list_table_parts(&q).await?;
+    let (out, cols) = list_json(&srv, &c.kube, &q, table, failed).await;
+    if !t.quiet.unwrap_or(false) {
+        let items = explain::list(&explain::Cmds { context: &c.kube.context }, &q, &cols);
+        note_read(&c.kube.context, &q.resource.plural, &items);
+    }
+    Ok(Json(out))
+}
+
+/// A list as the page shows it: CPU/MEM added, the config's columns picked;
+/// and the columns shown, for the explain note.
+async fn list_json(
+    srv: &Srv,
+    kube: &Kube,
+    q: &ListQuery,
+    mut table: TableData,
+    failed: Vec<String>,
+) -> (Value, Vec<String>) {
+    srv.live.add_columns(kube, &q.resource.kind, q.namespace.as_deref(), &mut table).await;
     // Every column, before the config picks some, for the page's Columns… dialog.
     let all: Vec<Value> = table
         .columns
@@ -622,18 +641,14 @@ async fn list(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let cfg = srv.settings.config();
     let saved = cfg.columns_for(&q.resource).map(|(k, _)| k.clone());
     cfg.apply_columns(&q.resource, &mut table);
-    if !t.quiet.unwrap_or(false) {
-        let cols: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
-        let items = explain::list(&explain::Cmds { context: &c.kube.context }, &q, &cols);
-        note_read(&c.kube.context, &q.resource.plural, &items);
-    }
+    let cols: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
     let mut out = table_json(&table);
     out["all_columns"] = json!(all);
     out["columns_key"] = json!(saved.clone().unwrap_or_else(|| q.resource.plural.clone()));
     out["columns_saved"] = json!(saved.is_some());
     // Namespaces of a set that could not be listed (forbidden...), as `ns: error`.
     out["failed"] = json!(failed);
-    Ok(Json(out))
+    (out, cols)
 }
 
 async fn object(State(srv): S, Query(t): Query<Target>) -> ApiResult {
@@ -784,6 +799,10 @@ async fn explain_view(
         "list" => {
             let q = t.list_query(&c.resources)?;
             let mut items = explain::list(&cmds, &q, &[]);
+            // The page watches the lists it can (`/api/list/watch`).
+            if raw.get("live").is_some_and(|l| l == "1") {
+                items.extend(explain::watch(&cmds, &q));
+            }
             if let Some(name) = t.name.as_deref().filter(|n| !n.is_empty()) {
                 items.push(explain::note(""));
                 items.extend(explain::object(&cmds, &q.resource, ns.as_deref(), name));

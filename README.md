@@ -154,7 +154,8 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - `ctrl-k` (or `:kubectl`) shows how the view on screen gets its data: the API request, and the kubectl (or helm) commands that print the same thing, for the list and for the selected row. Views podlight computes itself (doctor, cost, overview) list the reads they are built from.
 - Lists any resource the cluster serves, CRDs included. It uses the API server's Table format, so columns match `kubectl get`.
 - Resources are found through API discovery, so short names work: `:po`, `:deploy`, `:svc`, `:ns`, `:no`, `:cm`.
-- Refreshes every 2 seconds and keeps your selection. A list that takes long to load (thousands of pods, a slow API server) refreshes less often: no sooner than five times as long as its last load took.
+- Lists are live: after the first list, podlight watches it (as `kubectl get -w` does), so a change shows within a second and only the changed rows travel. The title says `live`, or `reconnecting` after the connection drops. AGE keeps counting, CPU/MEM and WARN refresh every 5 seconds, and the list is read again every 5 minutes and whenever the watch ends. Only the view on top watches; a list you come back to is read again.
+- A list that cannot be watched (the server or your RBAC refuses `watch`, or `watch: false` in the config) refreshes every 2 seconds instead, and keeps your selection; the title says `every 2s`. A list that takes long to load (thousands of pods, a slow API server) refreshes less often: no sooner than five times as long as its last load took.
 - Drill down with Enter: namespace → pods, deployment/sts/ds/rs/job/service → its pods (by selector), node → pods on it, pod → containers.
 - A details pane beside every list (on terminals 120+ columns wide; `i` toggles it). For the selected row it shows:
   - key facts: owner, node, IP, images, replicas, ports, schedule
@@ -296,7 +297,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - It opens on the **Overview**: health grade and weakest kinds, nodes, pods, cluster CPU/MEM, every node's usage, monthly and idle cost, and the problems to fix (click one to open its object).
   - **Pulses**: health per kind every 5 seconds, with fault trend lines and cluster CPU/MEM.
   - A sidebar with workload kinds, tools and every resource the cluster serves (CRDs included). Pick a context and namespace at the top; **several…** in the namespace box (or `pods shop,shop-db` in **Find a resource**) lists several namespaces together, with a NAMESPACE column and a message naming any that could not be listed; Events, Doctor, Cost, Overview, Pulses, Helm and Who can take one namespace or all.
-  - Sortable, filterable tables with live refresh. Click a row for its YAML, describe, events and logs. Logs stream and merge several pods by time, with container, since, previous, timestamps and filter options.
+  - Sortable, filterable tables, kept live by watching the API server (the title says `● live`; lists that cannot be watched, or with auto off, poll every 5 seconds). Click a row for its YAML, describe, events and logs. Logs stream and merge several pods by time, with container, since, previous, timestamps and filter options.
   - Restart, scale and delete, each confirmed first. **More…** has the rest of the terminal UI's actions for the kind: roll back a Deployment (or its owner to a ReplicaSet), set images, CPU/memory requests and limits in a form: a card per container with a stepper for each request and limit (− and +, or ↑ and ↓ in the field), common values to click, **= request** for a limit, the value it opened with next to a changed one, problems shown in place and the kubectl command for the new values (a pod is resized in place), cordon, uncordon and drain a node, trigger, suspend and resume a CronJob, kill a pod (grace period 0), force-finalize an object stuck deleting, and download a kubeconfig for a ServiceAccount with a short-lived token. Every confirm shows the kubectl command that does the same.
   - The **Edit** tab edits an object's YAML in the page and saves it whole; if the object changed since it was loaded, the save is refused (resourceVersion), so nothing is overwritten.
   - A ConfigMap's or Secret's **Data** tab shows its keys and values (a Secret's base64-decoded, also in `--readonly`) and edits them: change a value, **Add key**, delete a row, then **Save…** lists what changed and sends only those keys with the resourceVersion read, so a change made meanwhile is refused (as `v` does). Binary keys are shown as read-only rows; in `--readonly` the tab only reads.
@@ -409,7 +410,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `O` | choose, order and save the list's columns |
 | `m` | CPU/MEM charts for a pod or node |
 | `i` | show or hide the details pane |
-| `ctrl-r` | refresh now |
+| `ctrl-r` | refresh now (lists again and restarts the watch) |
 
 **By resource**
 
@@ -538,6 +539,7 @@ columns:                 # which columns a resource shows, in order
 doctor:
   weight: objects        # overall score: kinds (default) or objects
 favorites: [prod, staging, "shop,shop-db"]   # namespaces (or sets) on the keys 1-9 (default: the ones visited)
+watch: false             # lists poll every 2s instead of watching the API server (default true)
 mcp:                     # the MCP server for AI agents
   readonly: true         # always read-only, as with --readonly (default false)
   port: 7787             # --mcp-port wins

@@ -49,6 +49,9 @@ impl App {
                 let mut items = match &t.source {
                     Source::List(q) => {
                         let mut items = explain::list(&c, q, &columns);
+                        if t.live != crate::app::Live::Poll {
+                            items.extend(explain::watch(&c, q));
+                        }
                         if let Some(chosen) = &t.columns {
                             items.push(note(format!(
                                 "Shown: {} (O, config columns:); kubectl's nearest is -o custom-columns=NAME:.metadata.name,...",
@@ -96,7 +99,19 @@ impl App {
                         }
                         items
                     }
-                    Source::Workloads { namespace } => explain::workloads(&c, namespace.as_deref()),
+                    Source::Workloads { namespace } => {
+                        let mut items = explain::workloads(&c, namespace.as_deref());
+                        if t.live != crate::app::Live::Poll {
+                            items.extend(explain::watch_intro());
+                            for (_, plural) in crate::workloads::KINDS {
+                                if let Some(resource) = self.find_resource(plural) {
+                                    let q = ListQuery { resource, namespace: namespace.clone(), label_selector: None, field_selector: None };
+                                    items.extend(explain::watch_requests(&c, &q));
+                                }
+                            }
+                        }
+                        items
+                    }
                     Source::HelmHistory { ns, name } => explain::helm_history(&c, ns, name),
                     Source::Charts { term } => {
                         explain::charts(&c, term, row.map(|r| (r.name.as_str(), r.cells.get(1).map(String::as_str).unwrap_or(""))))

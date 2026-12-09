@@ -45,6 +45,7 @@ const state = {
   resources: [],
   ns: 'all',
   view: null, // {type: 'res', res} | {type: 'tool', tool}
+  live: null, // the list's watch stream: {src, mode: 'live' | 'reconnecting'}
   table: null,
   sort: null, // {col, dir}
   selected: null, // row key
@@ -520,6 +521,11 @@ function mergeLogLines(lines, batch) {
 async function load(quiet) {
   const v = state.view;
   if (!v || (quiet && state.inflight)) return;
+  // A new list (another view, namespace, or r) replaces the watch of the last one.
+  if (!quiet) {
+    stopLive();
+    state.resumeLive = false;
+  }
   const seq = ++state.seq;
   const current = () => state.seq === seq && state.view === v;
   state.inflight = true;
@@ -538,6 +544,11 @@ async function load(quiet) {
     } else if (v.type === 'res') {
       table = await api('/api/list', { res: v.res, ns: nsParam(), quiet });
       if (!quiet && table.failed && table.failed.length) toast(`Left out ${table.failed.join('; ')}`, 'error');
+      // A hidden tab starts it when shown again.
+      if (!quiet && current()) {
+        if (document.hidden) state.resumeLive = true;
+        else startLive(v);
+      }
     } else if (v.tool === 'events') {
       table = await api('/api/events', { ns: nsParam(), warnings: state.extra.warnings, quiet });
     } else if (v.tool === 'history') {
@@ -614,6 +625,57 @@ async function load(quiet) {
   } finally {
     if (state.seq === seq) state.inflight = false;
   }
+}
+
+// ---------- live lists ----------
+// A resource list is kept live by /api/list/watch: the server watches it and
+// sends the rows again when they change. When it cannot, the 5-second poll does.
+
+function stopLive() {
+  if (state.live) state.live.src.close();
+  state.live = null;
+  liveBadge();
+}
+
+function startLive(v) {
+  stopLive();
+  if (!$('auto').checked) return;
+  const ns = nsParam();
+  const src = new EventSource(`/api/list/watch?${qs({ res: v.res, ns })}`);
+  const live = { src, mode: 'live' };
+  state.live = live;
+  const mine = () => state.live === live && state.view === v && nsParam() === ns;
+  src.addEventListener('table', (e) => {
+    if (!mine()) return;
+    live.mode = 'live';
+    state.table = JSON.parse(e.data);
+    renderTable();
+    liveBadge();
+  });
+  src.addEventListener('reconnecting', () => {
+    if (!mine()) return;
+    live.mode = 'reconnecting';
+    liveBadge();
+  });
+  const toPoll = (why) => {
+    if (!mine()) return;
+    stopLive();
+    if (why) toast(`Not live (${why}): refreshing every 5 seconds instead`, 'error');
+  };
+  src.addEventListener('poll', (e) => toPoll(e.data));
+  src.addEventListener('failed', (e) => toPoll(e.data));
+  // Refused (it cannot be watched) or dropped: EventSource would retry forever; poll instead.
+  src.onerror = () => toPoll('');
+  liveBadge();
+}
+
+function liveBadge() {
+  const b = $('live');
+  const mode = state.live?.mode;
+  b.hidden = !mode;
+  b.textContent = mode === 'reconnecting' ? 'reconnecting…' : '● live';
+  b.className = `live ${mode || ''}`;
+  b.title = mode ? 'Kept up to date by watching the API server (kubectl get -w)' : '';
 }
 
 function doctorSummary(r) {
@@ -2962,7 +3024,7 @@ async function explain() {
     params = { what: 'events', ns: d.ns, kind: d.kind, name: d.name };
   } else if (v.type === 'res') {
     const r = selectedRow();
-    params = { what: 'list', res: v.res, ns: nsParam(), name: r ? r.name : '' };
+    params = { what: 'list', res: v.res, ns: nsParam(), name: r ? r.name : '', live: state.live ? '1' : '' };
     if (r && r.namespace) params.ns = r.namespace;
   } else {
     params = { what: v.tool, ns: nsParam(), warnings: state.extra.warnings };
@@ -3049,6 +3111,21 @@ function bindUI() {
   $('filter').addEventListener('input', renderTable);
   $('wide').addEventListener('change', renderTable);
   $('refresh').addEventListener('click', () => load(false));
+  // A hidden tab stops its stream (as it stops polling) and lists again when shown.
+  document.addEventListener('visibilitychange', () => {
+    // Only a stream hiding stopped comes back: a page that polls on purpose stays polling.
+    if (document.hidden) {
+      if (state.live) state.resumeLive = true;
+      stopLive();
+    } else if (state.resumeLive) {
+      state.resumeLive = false;
+      if ($('auto').checked && state.view?.type === 'res') load(false);
+    }
+  });
+  $('auto').addEventListener('change', () => {
+    if (!$('auto').checked) stopLive();
+    else if (state.view?.type === 'res') startLive(state.view);
+  });
   $('explainBtn').addEventListener('click', explain);
   $('helpBtn').addEventListener('click', help);
   $('dclose').addEventListener('click', closeDetail);
@@ -3134,7 +3211,8 @@ function bindUI() {
   state.timer = setInterval(() => {
     const v = state.view;
     const cheap = v && (v.type === 'res' || ['events', 'history', 'pulses', 'forwards', 'metrics'].includes(v.tool));
-    if ($('auto').checked && cheap && !document.hidden) load(true);
+    // A watched list needs no poll.
+    if ($('auto').checked && cheap && !document.hidden && !state.live) load(true);
   }, REFRESH_MS);
 }
 

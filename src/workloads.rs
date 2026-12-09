@@ -5,6 +5,7 @@
 use anyhow::{Result, bail};
 
 use crate::k8s::{Column, Kube, ListQuery, Resource, Row, TableData};
+use crate::watch::Target;
 
 /// The kinds the view lists, with their plural resource names, in the order shown.
 pub const KINDS: [(&str, &str); 5] = [
@@ -20,19 +21,34 @@ pub const KINDS: [(&str, &str); 5] = [
 /// The workloads, and what a set (`a,b`) left out: `ns: error` when every kind
 /// failed in that namespace, else `ns (kind): error` for each kind that did.
 pub async fn list(k: &Kube, resources: Vec<Resource>, ns: Option<String>) -> Result<(TableData, Vec<String>)> {
+    let (t, _, left_out) = list_watched(k, resources, ns).await?;
+    Ok((t, left_out))
+}
+
+/// [`list`], and the watches that keep it live: one per kind and namespace listed.
+pub async fn list_watched(
+    k: &Kube,
+    resources: Vec<Resource>,
+    ns: Option<String>,
+) -> Result<(TableData, Vec<Target>, Vec<String>)> {
     let lists = futures::future::join_all(resources.iter().map(|r| {
         let q = ListQuery { resource: r.clone(), namespace: ns.clone(), label_selector: None, field_selector: None };
-        async move { k.list_table_parts(&q).await }
+        async move { k.list_table_versions(&q).await.map(|(t, versions, failed)| (t, q, versions, failed)) }
     }))
     .await;
+    let mut targets = Vec::new();
     let mut rows = Vec::new();
     let mut errors = Vec::new();
     // Per namespace of a set, the kinds that failed there, with their errors.
     let mut failed_in: Vec<(String, Vec<(String, String)>)> = Vec::new();
     for (res, list) in resources.iter().zip(lists) {
         match list {
-            Ok((t, failed)) => {
+            Ok((t, q, versions, failed)) => {
                 rows.extend(t.rows.iter().map(|r| row(&res.kind, &t, r)));
+                for mut target in Target::for_list(&q, versions) {
+                    target.workload = Some((res.kind.clone(), t.columns.clone()));
+                    targets.push(target);
+                }
                 for f in failed {
                     let (ns, err) = f.split_once(": ").unwrap_or((&f, ""));
                     let i = failed_in.iter().position(|(n, _)| n == ns).unwrap_or_else(|| {
@@ -76,12 +92,12 @@ pub async fn list(k: &Kube, resources: Vec<Resource>, ns: Option<String>) -> Res
         }
     }
     let columns = names.into_iter().map(|n| Column { name: n.into(), priority: 0 }).collect();
-    Ok((TableData { columns, rows }, left_out))
+    Ok((TableData { columns, rows }, targets, left_out))
 }
 
 /// One workload as a row: KIND, NAME, READY, STATUS, INFO, AGE, read from
 /// the columns the API server gave its kind.
-fn row(kind: &str, t: &TableData, r: &Row) -> Row {
+pub(crate) fn row(kind: &str, t: &TableData, r: &Row) -> Row {
     let cell = |name: &str| {
         t.columns.iter().position(|c| c.name == name).and_then(|i| r.cells.get(i)).cloned().unwrap_or_default()
     };
