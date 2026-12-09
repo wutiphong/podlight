@@ -18,10 +18,9 @@ use serde_yaml::{Mapping, Value};
 const MAX_MAIN: u64 = 16 << 20;
 /// The biggest file `a` adds.
 const MAX_ADDED: u64 = 1 << 20;
-/// The most `[` and `{` accepted, wherever they are: serde_yaml slows with
-/// the square of their nesting, and 8192 nested parse in about 60 ms. A YAML
-/// kubeconfig has a few, a JSON one about four per entry (2000 entries).
-const MAX_BRACKETS: usize = 8192;
+/// The most `[` and `{` accepted (serde_yaml slows with the square of their
+/// nesting); a YAML kubeconfig has almost none, a JSON one a few per entry.
+const MAX_BRACKETS: usize = 50_000;
 
 /// The kubeconfig files, in kubectl's order: `$KUBECONFIG`, else `~/.kube/config`.
 pub fn files() -> Vec<PathBuf> {
@@ -562,8 +561,9 @@ fn read(path: &Path, max: u64) -> Result<Value> {
 }
 
 fn parse(text: &str, what: &str) -> Result<Value> {
-    if text.bytes().filter(|b| matches!(b, b'[' | b'{')).count() > MAX_BRACKETS {
-        bail!("{what} has too many [ and {{ to read");
+    let brackets = text.bytes().filter(|b| matches!(b, b'[' | b'{')).count();
+    if brackets > MAX_BRACKETS {
+        bail!("{what} has {brackets} [ and {{; the limit is {MAX_BRACKETS}");
     }
     if text.trim().is_empty() {
         return Ok(Value::Null);

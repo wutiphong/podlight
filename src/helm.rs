@@ -5,7 +5,7 @@
 
 use std::io::Read;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow};
 use base64::Engine as _;
 use flate2::read::GzDecoder;
 use jiff::Timestamp;
@@ -475,23 +475,8 @@ impl Change {
     }
 }
 
-/// The biggest values text accepted (the API server takes 1 MiB per release
-/// Secret, compressed, so real ones are far smaller).
-const MAX_VALUES: usize = 4 << 20;
-/// The most `[` and `{` in a values text.
-const MAX_VALUE_BRACKETS: usize = 8192;
-
 /// Values must parse as a YAML mapping (or be empty); returns them as given.
 pub fn check_values(text: &str) -> Result<String> {
-    // serde_yaml slows with the square of `[`/`{` nesting: cap the text and
-    // every bracket in it before it parses (real values files have hundreds).
-    if text.len() > MAX_VALUES {
-        bail!("the values are {} bytes; the limit is {MAX_VALUES}", text.len());
-    }
-    let brackets = text.bytes().filter(|b| matches!(b, b'[' | b'{')).count();
-    if brackets > MAX_VALUE_BRACKETS {
-        bail!("the values have {brackets} [ and {{; the limit is {MAX_VALUE_BRACKETS}");
-    }
     match serde_yaml::from_str::<serde_yaml::Value>(text) {
         Ok(serde_yaml::Value::Mapping(_) | serde_yaml::Value::Null) => Ok(text.to_string()),
         Ok(_) => Err(anyhow!("the values must be a YAML mapping (key: value)")),
