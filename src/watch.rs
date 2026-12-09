@@ -279,7 +279,8 @@ pub fn refresh_ages(table: &mut TableData) {
     let Some(i) = table.columns.iter().position(|c| c.name == "AGE") else { return };
     for r in &mut table.rows {
         if let (Some(t), Some(cell)) = (r.created, r.cells.get_mut(i)) {
-            let secs = jiff::Timestamp::now().duration_since(t).as_secs();
+            // A clock behind the API server's makes a new object's age negative: 0s.
+            let secs = jiff::Timestamp::now().duration_since(t).as_secs().max(0);
             if is_age(cell, secs) {
                 *cell = human_duration(secs);
             }
@@ -289,6 +290,10 @@ pub fn refresh_ages(table: &mut TableData) {
 
 /// Whether `cell` reads about `secs` (as printed, rounded down to its units).
 fn is_age(cell: &str, secs: i64) -> bool {
+    // Written by the server for a creation time ahead of its clock.
+    if cell == "<invalid>" {
+        return true;
+    }
     let Some(shown) = crate::app::age_secs(cell) else { return false };
     let secs = secs.max(0) as u64;
     shown.abs_diff(secs) <= secs / 5 + 120

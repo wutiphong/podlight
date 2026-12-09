@@ -121,6 +121,22 @@ pub fn list(c: &Cmds, l: &ListQuery, columns: &[String]) -> Vec<Item> {
 /// How a live list keeps up: a watch from the list's `resourceVersion`
 /// (one per namespace of a set), as `kubectl get -w` does.
 pub fn watch(c: &Cmds, l: &ListQuery) -> Vec<Item> {
+    let mut out = watch_intro();
+    out.extend(watch_requests(c, l));
+    out
+}
+
+/// The note that opens [`watch`].
+pub fn watch_intro() -> Vec<Item> {
+    vec![
+        note(""),
+        note("Live: after the list, podlight watches it from the list's resourceVersion (RV), so each change"),
+        note("updates one row; it lists again every 5 minutes and when the watch ends:"),
+    ]
+}
+
+/// [`watch`]'s requests and kubectl commands, without the note.
+pub fn watch_requests(c: &Cmds, l: &ListQuery) -> Vec<Item> {
     let res = &l.resource;
     let set = crate::k8s::namespaces(l.namespace.as_deref());
     let one: Vec<ListQuery> = if res.namespaced && set.len() > 1 {
@@ -128,11 +144,7 @@ pub fn watch(c: &Cmds, l: &ListQuery) -> Vec<Item> {
     } else {
         vec![l.clone()]
     };
-    let mut out = vec![
-        note(""),
-        note("Live: after the list, podlight watches it from the list's resourceVersion (RV), so each change"),
-        note("updates one row; it lists again every 5 minutes and when the watch ends:"),
-    ];
+    let mut out = Vec::new();
     for q in &one {
         out.push(note(format!("GET {}", crate::watch::explain_path(q))));
     }

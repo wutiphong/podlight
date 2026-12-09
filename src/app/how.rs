@@ -102,10 +102,11 @@ impl App {
                     Source::Workloads { namespace } => {
                         let mut items = explain::workloads(&c, namespace.as_deref());
                         if t.live != crate::app::Live::Poll {
+                            items.extend(explain::watch_intro());
                             for (_, plural) in crate::workloads::KINDS {
                                 if let Some(resource) = self.find_resource(plural) {
                                     let q = ListQuery { resource, namespace: namespace.clone(), label_selector: None, field_selector: None };
-                                    items.extend(explain::watch(&c, &q));
+                                    items.extend(explain::watch_requests(&c, &q));
                                 }
                             }
                         }

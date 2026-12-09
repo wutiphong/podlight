@@ -146,8 +146,10 @@ pub enum Msg {
     Warnings {
         id: u64,
         seq: u64,
-        /// `None`: the events could not be listed (WARN is left out).
+        /// `None`: the events could not be listed.
         warnings: Option<std::collections::HashMap<(Option<String>, String), i64>>,
+        /// From a watched list's 5s refresh (not from a list).
+        refresh: bool,
     },
     /// A list of several namespaces left these out (`ns: error`; empty = none).
     LeftOut {

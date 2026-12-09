@@ -123,18 +123,27 @@ impl App {
         id: u64,
         seq: u64,
         warnings: Option<std::collections::HashMap<(Option<String>, String), i64>>,
+        refresh: bool,
     ) {
         let metrics = &self.metrics;
         if let Some(t) = self.views.iter_mut().find_map(|v| match v {
             View::Table(t) if t.id == id => Some(t),
             _ => None,
         }) {
-            t.warnings_inflight = false;
+            // Only the refresh's own answer ends it (a list sends its own too).
+            if refresh {
+                t.warnings_inflight = false;
+            }
             // For an older list (another namespace or selector): not these rows.
             if seq != t.load_seq {
                 return;
             }
-            t.warnings = warnings;
+            // A refresh that failed keeps the last counts; a list that failed has none.
+            match warnings {
+                Some(w) => t.warnings = Some(w),
+                None if refresh => return,
+                None => t.warnings = None,
+            }
             // Applied at once only to a watched list; a polled one gets them with its rows.
             if t.live == Live::Watching {
                 t.decorate(metrics);
@@ -186,7 +195,7 @@ impl App {
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     let warnings = events::pod_warnings(&kube, ns.as_deref()).await.ok();
-                    let _ = tx.send(Msg::Warnings { id, seq, warnings });
+                    let _ = tx.send(Msg::Warnings { id, seq, warnings, refresh: true });
                 });
             }
         }

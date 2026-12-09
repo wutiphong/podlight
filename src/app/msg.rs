@@ -233,7 +233,7 @@ impl App {
             Msg::Watch { id, seq, targets, shape } => self.start_watches(id, seq, targets, shape),
             Msg::WatchRows { id, seq, kind, changes } => self.on_watch_rows(id, seq, kind, changes),
             Msg::WatchEnd { id, seq, end } => self.on_watch_end(id, seq, end),
-            Msg::Warnings { id, seq, warnings } => self.on_warnings(id, seq, warnings),
+            Msg::Warnings { id, seq, warnings, refresh } => self.on_warnings(id, seq, warnings, refresh),
             Msg::LeftOut { id, seq, failed } => {
                 // Said once, not on every poll (it would hide other messages).
                 let view = self.views.iter_mut().find_map(|v| match v {
@@ -274,7 +274,8 @@ impl App {
                     && matches!(&t.source, Source::List(q) if q.resource.kind == "Pod")
                 {
                     // A watched list only needs the new numbers; a polled one lists again.
-                    if t.live == Live::Watching {
+                    // Reconnecting waits for its retry rather than listing on each sample.
+                    if t.live != Live::Poll {
                         t.decorate(metrics);
                     } else {
                         self.load(i);

@@ -101,7 +101,7 @@ impl App {
                         let ns = q.namespace.as_deref();
                         let (table, warnings) = tokio::join!(list, events::pod_warnings(&kube, ns));
                         // Before the rows, so they are shown with them.
-                        let _ = tx.send(Msg::Warnings { id, seq, warnings: warnings.ok() });
+                        let _ = tx.send(Msg::Warnings { id, seq, warnings: warnings.ok(), refresh: false });
                         table
                     } else {
                         list.await

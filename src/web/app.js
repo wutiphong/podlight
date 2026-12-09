@@ -522,7 +522,10 @@ async function load(quiet) {
   const v = state.view;
   if (!v || (quiet && state.inflight)) return;
   // A new list (another view, namespace, or r) replaces the watch of the last one.
-  if (!quiet) stopLive();
+  if (!quiet) {
+    stopLive();
+    state.resumeLive = false;
+  }
   const seq = ++state.seq;
   const current = () => state.seq === seq && state.view === v;
   state.inflight = true;
@@ -541,7 +544,11 @@ async function load(quiet) {
     } else if (v.type === 'res') {
       table = await api('/api/list', { res: v.res, ns: nsParam(), quiet });
       if (!quiet && table.failed && table.failed.length) toast(`Left out ${table.failed.join('; ')}`, 'error');
-      if (!quiet && current()) startLive(v);
+      // A hidden tab starts it when shown again.
+      if (!quiet && current()) {
+        if (document.hidden) state.resumeLive = true;
+        else startLive(v);
+      }
     } else if (v.tool === 'events') {
       table = await api('/api/events', { ns: nsParam(), warnings: state.extra.warnings, quiet });
     } else if (v.tool === 'history') {
@@ -3106,8 +3113,14 @@ function bindUI() {
   $('refresh').addEventListener('click', () => load(false));
   // A hidden tab stops its stream (as it stops polling) and lists again when shown.
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) stopLive();
-    else if ($('auto').checked && state.view?.type === 'res' && !state.live) load(false);
+    // Only a stream hiding stopped comes back: a page that polls on purpose stays polling.
+    if (document.hidden) {
+      if (state.live) state.resumeLive = true;
+      stopLive();
+    } else if (state.resumeLive) {
+      state.resumeLive = false;
+      if ($('auto').checked && state.view?.type === 'res') load(false);
+    }
   });
   $('auto').addEventListener('change', () => {
     if (!$('auto').checked) stopLive();
