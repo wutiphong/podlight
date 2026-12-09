@@ -507,9 +507,10 @@ pub fn versions_table(charts: Vec<Chart>, current: &str) -> TableData {
         .into_iter()
         .map(|c| {
             let mark = if c.version == current { "current" } else { "" };
+            // Every row has the same chart, so the version names it.
             Row {
-                cells: vec![c.name.clone(), c.version, c.app_version, mark.into()],
-                name: c.name,
+                cells: vec![c.name, c.version.clone(), c.app_version, mark.into()],
+                name: c.version,
                 ..Default::default()
             }
         })

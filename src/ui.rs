@@ -370,13 +370,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 h.extend([("e", "edit values"), ("U", "upgrade"), ("i", "install")]);
                 h.extend([("ctrl-d", "uninstall"), ("ctrl-r", "refresh"), ("esc", "back")]);
             }
-            Source::Charts { .. } => h.extend([
-                ("enter", "install"),
-                ("v", "values"),
-                ("/", "filter"),
-                ("ctrl-r", "refresh"),
-                ("esc", "back"),
-            ]),
+            Source::Charts { .. } => {
+                h.extend([("enter", "install"), ("v", "values"), ("ctrl-r", "refresh"), ("esc", "back")])
+            }
             Source::Repos => {
                 h.extend([("a", "add"), ("u", "update"), ("ctrl-d", "remove"), ("ctrl-r", "refresh"), ("esc", "back")])
             }

@@ -130,7 +130,8 @@ impl App {
         if let Err(e) = helm::check_values(&text) {
             return self.flash(Level::Error, e.to_string());
         }
-        edit.change.values = text;
+        // Defaults left as they are go in empty, so the release records no user-supplied values.
+        edit.change.values = if edit.change.install && text == edit.original { String::new() } else { text };
         let c = &edit.change;
         let message = if c.install {
             let version = if c.version.is_empty() { String::new() } else { format!(" {}", c.version) };

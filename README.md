@@ -323,7 +323,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - It serves `http://127.0.0.1:7787/mcp` (Streamable HTTP; `--mcp-port N`, or `--port N` for `podlight mcp`). Connect Claude Code once with the command `i` shows (`c` copies it):
   `claude mcp add --transport http podlight http://127.0.0.1:7787/mcp --header "Authorization: Bearer TOKEN"`
 - Clients that start the server themselves use stdio: `podlight mcp --stdio [--context NAME] [--readonly]`.
-- Tools (57, grouped):
+- Tools (59, grouped):
   - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), every workload in one table, get as YAML or JSON, describe, events, logs (merged across a workload's pods), containers, decoded Secrets, relations (owner, used-by, xray).
   - **Health and usage**: doctor, cost, top, pulses, Prometheus history.
   - **RBAC, Helm, images**: rules, subjects, policies and who-can; Helm releases, history, values and manifests, charts in the added repositories and the repositories themselves; image vulnerability scans.

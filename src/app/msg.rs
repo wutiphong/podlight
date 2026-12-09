@@ -107,6 +107,12 @@ impl App {
             Msg::PushTable(source) => self.push_table(source),
             Msg::HelmEdit(edit) => self.helm_edit_values(*edit),
             Msg::HelmDone(level, text) => {
+                // The versions view picked the version; its marks are out of date now.
+                if level == Level::Info
+                    && matches!(self.views.last(), Some(View::Table(t)) if matches!(t.source, Source::HelmVersions { .. }))
+                {
+                    self.pop();
+                }
                 self.flash(level, text);
                 self.reload_helm_views();
             }

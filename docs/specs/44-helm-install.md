@@ -22,7 +22,7 @@ All writes run the `helm` CLI with `--kube-context` of the current context, like
 **Charts view (`:charts [term]`)**
 
 - Lists charts from the added repositories (`helm search repo [term]`): NAME (`repo/chart`), CHART VERSION, APP VERSION, DESCRIPTION. `/` filters as in every table.
-- `enter` install: one prompt line asks for the release name, the namespace and the chart version, prefilled with the chart name, the current namespace and the latest version (the version may be left out). `--create-namespace` is always passed (harmless when the namespace exists), so there is no question for it. Then the editor opens on the chart's default values (`helm show values`); on exit the confirm shows what runs, and `helm install -n NS --create-namespace --version V -f - -- NAME CHART` gets the values on stdin. Leaving the editor without changes installs with the defaults, after the same confirm.
+- `enter` install: one prompt line asks for the release name, the namespace and the chart version, prefilled with the chart name, the current namespace and the latest version (the version may be left out). `--create-namespace` is always passed (harmless when the namespace exists), so there is no question for it. Then the editor opens on the chart's default values (`helm show values`); on exit the confirm shows what runs, and `helm install -n NS --create-namespace --version V -f - -- NAME CHART` gets the values on stdin. Leaving the editor without changes installs with the defaults, after the same confirm; the values then go in empty, so the release records no user-supplied values.
 - `v` shows the chart's default values, read-only.
 
 **Repositories view (`:repos`)**

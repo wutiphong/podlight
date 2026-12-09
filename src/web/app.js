@@ -2123,10 +2123,14 @@ function installDialog(chart, version) {
   const ver = el('input', { type: 'text', value: version, class: 'short' });
   const values = el('textarea', { class: 'mono', rows: '18', spellcheck: 'false' });
   values.value = '# loading the chart\'s default values…';
+  // Values left as the chart's defaults are sent empty, so the release records no user-supplied values.
+  let defaults = null;
   const loadValues = async () => {
     try {
-      values.value = (await api('/api/helm/chart-values', { chart, version: ver.value.trim() })).text;
+      defaults = (await api('/api/helm/chart-values', { chart, version: ver.value.trim() })).text;
+      values.value = defaults;
     } catch (e) {
+      defaults = null;
       values.value = `# ${e.message}`;
     }
   };
@@ -2140,7 +2144,7 @@ function installDialog(chart, version) {
     {
       label: 'Install…',
       primary: true,
-      run: () => helmChange({ verb: 'install', ns: ns.value.trim(), name: name.value.trim(), chart, version: ver.value.trim(), values: values.value }, 'Install'),
+      run: () => helmChange({ verb: 'install', ns: ns.value.trim(), name: name.value.trim(), chart, version: ver.value.trim(), values: values.value === defaults ? '' : values.value }, 'Install'),
     },
   ]);
 }
