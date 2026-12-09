@@ -188,7 +188,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - `/-f text`: fuzzy match on the name, best match first.
   - `/-l app=web`: list again with that label selector, on the server. `esc` restores the previous selector.
   - `ctrl-z`: only rows that look unhealthy (a bad or stuck status, unready containers, a doctor warning).
-- Copy a name (`Y`), a namespace/name (`ctrl-y`), or a whole YAML, describe or log view (`Y`) to the clipboard. This works over SSH through OSC 52.
+- Copy a name (`Y`), a namespace/name (`ctrl-y`), or a whole YAML, describe or log view (`Y`) to the clipboard. This works over SSH through OSC 52. The message says how: `Copied 12 lines (pbcopy)` when a local clipboard tool took it, or `Sent ... to the terminal's clipboard (OSC 52 ...)` when only the terminal can set it (over SSH, or with no tool), since terminals do not say whether they did; inside tmux that needs `set-clipboard on`.
 - Rows are colored by status: red for errors, yellow for pending, gray for completed.
 
 **Actions**

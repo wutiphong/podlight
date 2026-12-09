@@ -1471,13 +1471,14 @@ impl App {
     /// Copy text to the clipboard and say what was copied.
     fn copy(&mut self, text: String) {
         match clipboard::copy(&text) {
-            Ok(()) => {
+            Ok(via) => {
                 let what = if text.contains('\n') {
                     format!("{} lines", text.lines().count())
                 } else {
                     text.chars().take(60).collect()
                 };
-                self.flash(Level::Info, format!("Copied {what}"));
+                let level = if matches!(via, clipboard::Via::Terminal(Some(_))) { Level::Warn } else { Level::Info };
+                self.flash(level, via.message(&what));
             }
             Err(e) => self.flash(Level::Error, format!("Copy failed: {e}")),
         }
