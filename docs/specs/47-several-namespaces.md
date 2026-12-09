@@ -18,9 +18,9 @@ A namespace argument may be a comma-separated list: `:pods shop,shop-db`, `:depl
 - `0` (all namespaces) and the favorites `1`–`9` replace the set; a favorite may itself be a set (`favorites: ["shop,shop-db"]`).
 - Polling backs off on the slowest of the requests, as lists do now.
 
-**Web UI.** The namespace box accepts the same comma-separated text (`shop,shop-db`), typed in the box or in Find (`pods shop,shop-db`); the list endpoint takes `ns=a,b`. The dropdown keeps single namespaces.
+**Web UI.** The namespace box accepts the same comma-separated text (`shop,shop-db`), typed after its **several…** entry or in Find (`pods shop,shop-db`); the list endpoint takes `ns=a,b` (made plain as above, 400 on a bad one) and answers with the namespaces left out, shown as a message. The dropdown keeps single namespaces, plus the set in use. Pages that take one namespace or all (events, doctor, cost, overview, pulses, Helm, who-can) say so instead of loading.
 
-**MCP.** `list_resources` and `list_workloads` accept a comma-separated `namespace`.
+**MCP.** `list_resources` and `list_workloads` accept a comma-separated `namespace`; `list_resources` ends with the namespaces left out.
 
 ## Surfaces
 

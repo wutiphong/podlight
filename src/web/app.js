@@ -123,6 +123,50 @@ function nsParam() {
   return state.ns === 'all' ? '' : state.ns;
 }
 
+const MAX_NAMESPACES = 20;
+// Pages that take one namespace or all, not several (as in the terminal UI).
+const ONE_NS_TOOLS = ['events', 'doctor', 'cost', 'overview', 'pulses', 'helm', 'whocan'];
+
+// Several namespaces as typed (`a, b ,a`) made plain (`a,b`); throws on a bad one.
+function nsSet(text) {
+  const set = [];
+  for (const n of text.split(',').map((x) => x.trim()).filter(Boolean)) if (!set.includes(n)) set.push(n);
+  if (!set.length) throw new Error('no namespace given');
+  if (set.length > MAX_NAMESPACES) throw new Error(`${set.length} namespaces; at most ${MAX_NAMESPACES} at once (or all of them)`);
+  const bad = set.find((n) => n.startsWith('-') || /[/\s?#]/.test(n));
+  if (bad) throw new Error(`"${bad}" is not a namespace`);
+  return set.join(',');
+}
+
+// Show state.ns in the namespace box, adding it (a set, or one not listed) when missing.
+function showNs() {
+  const sel = $('ns');
+  if (![...sel.options].some((o) => o.value === state.ns)) {
+    sel.insertBefore(el('option', { value: state.ns, text: state.ns }), sel.options[1] || null);
+  }
+  sel.value = state.ns;
+}
+
+// The namespace box's "several…": a comma-separated set, listed together.
+function severalNsDialog() {
+  const input = el('input', { type: 'text', value: state.ns.includes(',') ? state.ns : '', placeholder: 'shop, shop-db' });
+  const go = () => {
+    let set;
+    try { set = nsSet(input.value); } catch (e) { toast(e.message, 'error'); return false; }
+    state.ns = set;
+    showNs();
+    state.pulses = [];
+    writeHash();
+    closeDetail();
+    load(false);
+  };
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && go() !== false) $('modal').close(); });
+  modal('Several namespaces', el('div', {},
+    el('p', { class: 'muted', text: `Namespaces separated by commas (at most ${MAX_NAMESPACES}): lists show their objects together, with a NAMESPACE column. Events, Doctor, Cost, Overview, Pulses, Helm and Who can take one namespace or all.` }),
+    input), [{ label: 'Cancel' }, { label: 'List them', primary: true, run: go }]);
+  $('modal').addEventListener('close', showNs, { once: true });
+}
+
 function resource(name) {
   return state.resources.find((r) => r.name === name);
 }
@@ -240,6 +284,7 @@ async function loadNamespaces() {
   sel.replaceChildren(
     el('option', { value: 'all', text: 'all namespaces', selected: state.ns === 'all' }),
     ...names.map((n) => el('option', { value: n, text: n, selected: n === state.ns })),
+    el('option', { value: '__several', text: 'several…' }),
   );
 }
 
@@ -366,8 +411,12 @@ async function load(quiet) {
   try {
     let table;
     const summary = [];
-    if (v.type === 'res') {
+    if (v.type === 'tool' && ONE_NS_TOOLS.includes(v.tool) && state.ns.includes(',')) {
+      table = null;
+      summary.push(el('div', { class: 'note', text: `One namespace or all here, not several (${state.ns}): pick one in Namespace.` }));
+    } else if (v.type === 'res') {
       table = await api('/api/list', { res: v.res, ns: nsParam(), quiet });
+      if (!quiet && table.failed && table.failed.length) toast(`Left out ${table.failed.join('; ')}`, 'error');
     } else if (v.tool === 'events') {
       table = await api('/api/events', { ns: nsParam(), warnings: state.extra.warnings, quiet });
     } else if (v.tool === 'history') {
@@ -738,7 +787,7 @@ function openRow(r) {
     if (res && name) openDetail({ res: res.name, ns: cell('NAMESPACE'), name });
     else if (cell('NAMESPACE') && !kind) {
       state.ns = cell('NAMESPACE');
-      $('ns').value = state.ns;
+      showNs();
       state.extra.byNs = '';
       renderExtra();
       writeHash();
@@ -1852,12 +1901,16 @@ const NS_ALL = ['all', '-A', '*'];
 function runCommand(input) {
   const first = input.trim().split(/\s+/)[0];
   const target = state.config.aliases[first];
-  const line = target ? `${target}${input.trim().slice(first.length)}` : input.trim();
+  // `pods a, b` is the set `a,b`: spaces around commas are dropped.
+  const line = (target ? `${target}${input.trim().slice(first.length)}` : input.trim()).replace(/\s*,\s*/g, ',');
   const [cmd, arg, ...rest] = line.split(/\s+/);
   const setNs = (ns) => {
     if (!ns) return;
-    state.ns = NS_ALL.includes(ns) ? 'all' : ns;
-    $('ns').value = state.ns;
+    if (NS_ALL.includes(ns)) state.ns = 'all';
+    else if (ns.includes(',')) {
+      try { state.ns = nsSet(ns); } catch (e) { toast(e.message, 'error'); return; }
+    } else state.ns = ns;
+    showNs();
   };
   const tools = {
     overview: 'overview', home: 'overview', o: 'overview', pulses: 'pulses', pulse: 'pulses',
@@ -1955,7 +2008,7 @@ function pluginVars(res, obj, row) {
   const t = state.table;
   if (row && t) t.columns.forEach((c, i) => { vars[c.name.replace(/[ -]/g, '_')] = row.cells[i] ?? ''; });
   Object.assign(vars, {
-    NAME: obj.name, NAMESPACE: obj.ns || (state.ns !== 'all' ? state.ns : ''), KIND: res.kind, RESOURCE: res.plural,
+    NAME: obj.name, NAMESPACE: obj.ns || (state.ns !== 'all' && !state.ns.includes(',') ? state.ns : ''), KIND: res.kind, RESOURCE: res.plural,
     POD: obj.name, CONTAINER: '',
   });
   return vars;
@@ -2821,6 +2874,7 @@ function help() {
     ['g then o / p / d / s / e / f / h', 'go to overview / pods / deployments / services / events / port-forwards / helm'],
     ['?', 'this help'],
     ['theme [name]', 'in Find a resource: open the theme picker, or use and save a theme (e.g. theme nord)'],
+    ['pods a,b', 'in Find a resource (or several… in Namespace): list several namespaces together'],
   ];
   const body = el('div', { class: 'help' },
     el('p', { text: 'The web UI talks to the same API as the terminal UI, through a server on 127.0.0.1 that only answers requests carrying its token.' }),
@@ -2877,6 +2931,10 @@ function bindUI() {
   $('helpBtn').addEventListener('click', help);
   $('dclose').addEventListener('click', closeDetail);
   $('ns').addEventListener('change', (e) => {
+    if (e.target.value === '__several') {
+      severalNsDialog();
+      return;
+    }
     state.ns = e.target.value;
     state.pulses = [];
     writeHash();
@@ -2903,7 +2961,7 @@ function bindUI() {
     const h = parseHash();
     if (h.ns && h.ns !== state.ns) {
       state.ns = h.ns;
-      $('ns').value = h.ns;
+      showNs();
     }
     if (h.view) navigate(h.view);
   });

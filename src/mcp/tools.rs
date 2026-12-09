@@ -62,6 +62,7 @@ fn enum_p(d: &str, values: &[&str]) -> Value {
 }
 
 const NS_ANY: &str = "Namespace; omit or \"all\" for every namespace";
+const NS_SET: &str = "Namespace, or several comma-separated (a,b: listed one by one and merged, at most 20); omit or \"all\" for every namespace";
 const NS_ONE: &str = "Namespace (defaults to podlight's namespace)";
 const RES: &str = "Resource as kubectl names it: pods, deploy, deployments.apps, svc, nodes, a CRD plural...";
 
@@ -104,7 +105,7 @@ fn all() -> Vec<Tool> {
             "list_resources",
             "List objects with kubectl's columns (kubectl get). Pods and nodes also get live CPU/MEM from metrics-server.",
             json!({
-                "resource": str_p(RES), "namespace": str_p(NS_ANY),
+                "resource": str_p(RES), "namespace": str_p(NS_SET),
                 "label_selector": str_p("e.g. app=web,tier!=db"), "field_selector": str_p("e.g. status.phase=Running"),
                 "limit": int_p("Rows to show (default 500)"),
                 "sort": str_p("Sort by this column, e.g. RESTARTS, AGE, CPU (`-` in front: descending; empty cells go last)"),
@@ -115,7 +116,7 @@ fn all() -> Vec<Tool> {
         t(
             "list_workloads",
             "Deployments, statefulsets, daemonsets, jobs and cronjobs in one table: kind, name, ready, status (Running, NotReady, ScaledDown, Complete, Failed, Suspended...), info, age.",
-            json!({ "namespace": str_p(NS_ANY) }),
+            json!({ "namespace": str_p(NS_SET) }),
             &[],
             false,
         ),
@@ -629,6 +630,10 @@ impl Args<'_> {
     fn flag(&self, k: &str) -> bool {
         matches!(self.0.get(k), Some(Value::Bool(true))) || self.opt(k).is_some_and(|v| v == "true")
     }
+    /// Like [`Self::ns_any`], and several comma-separated (`a,b`) made plain.
+    fn ns_set(&self) -> Result<Option<String>, String> {
+        self.ns_any().map(|n| k8s::namespace_set(&n)).transpose()
+    }
     /// A namespace where "all" or none means every namespace.
     fn ns_any(&self) -> Option<String> {
         self.opt("namespace").filter(|n| n != "all" && n != "*")
@@ -802,18 +807,19 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "list_resources" => {
             let res = resource(srv, &a.req("resource")?).await?;
-            let namespace = if res.namespaced { a.ns_any() } else { None };
+            let namespace = if res.namespaced { a.ns_set()? } else { None };
             let q = ListQuery {
                 resource: res.clone(),
                 namespace: namespace.clone(),
                 label_selector: a.opt("label_selector"),
                 field_selector: a.opt("field_selector"),
             };
-            let mut t = k.list_table(&q).await.map_err(e)?;
+            let (mut t, failed) = k.list_table_parts(&q).await.map_err(e)?;
             if matches!(res.kind.as_str(), "Pod" | "Node") {
                 let scope = match (res.kind.as_str(), &namespace) {
                     ("Node", _) => metrics::PodScope::None,
-                    (_, Some(ns)) => metrics::PodScope::Namespace(ns.clone()),
+                    // Several namespaces: every pod's usage, matched by namespace and name.
+                    (_, Some(ns)) if !ns.contains(',') => metrics::PodScope::Namespace(ns.clone()),
                     _ => metrics::PodScope::All,
                 };
                 if let Ok(snap) = metrics::fetch(k, &scope).await {
@@ -834,7 +840,8 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 t.rows.sort_by(|x, y| crate::app::compare_cells(mode, &cell(x), &cell(y), desc));
             }
             history::add(&k.context, history::Kind::Read, "mcp list", &res.plural, "", "ok");
-            Ok(table_text(&t, a.int("limit").map(|l| l.max(1) as usize).unwrap_or(DEFAULT_ROWS)))
+            let text = table_text(&t, a.int("limit").map(|l| l.max(1) as usize).unwrap_or(DEFAULT_ROWS));
+            Ok(if failed.is_empty() { text } else { format!("{text}\nLeft out: {}", failed.join("; ")) })
         }
         "list_workloads" => {
             // Like the TUI, a kind the cluster does not serve is left out.
@@ -847,7 +854,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             if resources.is_empty() {
                 return Err("no workload kind is served by this cluster".into());
             }
-            let t = crate::workloads::list(k, resources, a.ns_any()).await.map_err(e)?;
+            let t = crate::workloads::list(k, resources, a.ns_set()?).await.map_err(e)?;
             history::add(&k.context, history::Kind::Read, "mcp list", "workloads", "", "ok");
             Ok(table_text(&t, DEFAULT_ROWS))
         }

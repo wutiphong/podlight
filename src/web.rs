@@ -555,7 +555,12 @@ impl Target {
 
     fn list_query(&self, list: &[Resource]) -> Result<ListQuery, ApiError> {
         let resource = self.resource(list)?;
-        let namespace = ns_param(&self.ns).filter(|_| resource.namespaced);
+        // `a,b`: several namespaces, listed one by one and merged.
+        let namespace = ns_param(&self.ns)
+            .filter(|_| resource.namespaced)
+            .map(|n| k8s::namespace_set(&n))
+            .transpose()
+            .map_err(bad)?;
         let label_selector = self.label.clone().filter(|l| !l.is_empty());
         Ok(ListQuery { resource, namespace, label_selector, field_selector: None })
     }
@@ -592,7 +597,7 @@ impl Target {
 async fn list(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let c = srv.current().await;
     let q = t.list_query(&c.resources)?;
-    let mut table = c.kube.list_table(&q).await?;
+    let (mut table, failed) = c.kube.list_table_parts(&q).await?;
     srv.live.add_columns(&c.kube, &q.resource.kind, q.namespace.as_deref(), &mut table).await;
     // Every column, before the config picks some, for the page's Columns… dialog.
     let all: Vec<Value> = table
@@ -613,6 +618,8 @@ async fn list(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     out["all_columns"] = json!(all);
     out["columns_key"] = json!(saved.clone().unwrap_or_else(|| q.resource.plural.clone()));
     out["columns_saved"] = json!(saved.is_some());
+    // Namespaces of a set that could not be listed (forbidden...), as `ns: error`.
+    out["failed"] = json!(failed);
     Ok(Json(out))
 }
 
