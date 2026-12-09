@@ -639,6 +639,15 @@ What is done, what is planned and known limitations: [ROADMAP.md](ROADMAP.md).
 
 </details>
 
+## Disclaimer
+
+podlight is provided "as is", without warranty of any kind, as the [LICENSE](LICENSE) says. You use it at your own risk.
+
+- It acts on your cluster with your kubeconfig's permissions. Deletes, kills, drains, rollbacks, scaling, Helm upgrades and uninstalls, and the actions of the web UI and the MCP server really change the cluster. Check the context and namespace before confirming, and use `--readonly` (or `PODLIGHT_READONLY=1`) on clusters you must not touch.
+- The MCP server lets an AI agent call these tools. What the agent does is your responsibility: start it read-only unless you need writes, and review what it asks to run.
+- The doctor's grades and findings are heuristics, not a security audit or a compliance check. The cost view is an estimate from default or configured prices and sampled usage, not a bill.
+- podlight is an independent project. It is not affiliated with or endorsed by the Kubernetes project, the CNCF, Helm or any cloud provider; their names are used only to say what podlight works with.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
