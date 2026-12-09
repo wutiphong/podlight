@@ -106,10 +106,10 @@ impl App {
             Msg::PushList(q) => self.push_table(Source::List(q)),
             Msg::PushTable(source) => self.push_table(source),
             Msg::HelmEdit(edit) => self.helm_edit_values(*edit),
-            Msg::HelmDone(level, text) => {
+            Msg::HelmDone(level, text, release) => {
                 // The versions view picked the version; its marks are out of date now.
-                if level == Level::Info
-                    && matches!(self.views.last(), Some(View::Table(t)) if matches!(t.source, Source::HelmVersions { .. }))
+                if let (Some((rns, rname)), Some(View::Table(t))) = (&release, self.views.last())
+                    && matches!(&t.source, Source::HelmVersions { ns, name, .. } if ns == rns && name == rname)
                 {
                     self.pop();
                 }

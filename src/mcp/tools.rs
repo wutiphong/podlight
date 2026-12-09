@@ -1378,7 +1378,8 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let ns = ns_one(srv, a).await;
             let release = a.req("name")?;
             // Values keep their indentation: not trimmed like other arguments.
-            let values = a.0.get("values").and_then(Value::as_str).map(str::to_string);
+            // Blank counts as omitted, as for every other argument.
+            let values = a.0.get("values").and_then(Value::as_str).filter(|v| !v.trim().is_empty()).map(str::to_string);
             let change = if name == "helm_install" {
                 helm::Change {
                     install: true,

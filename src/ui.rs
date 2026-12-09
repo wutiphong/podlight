@@ -989,15 +989,18 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
 }
 
 fn draw_confirm(f: &mut Frame, message: &str) {
-    let r = centered(f.area(), (message.len() as u16 + 8).max(30), 5);
+    // A second line, if any, is the command it runs.
+    let width = message.lines().map(|l| l.chars().count()).max().unwrap_or(0) as u16;
+    let r = centered(f.area(), (width + 8).max(30), message.lines().count().max(1) as u16 + 4);
     clear(f, r);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
         .border_style(Style::new().fg(pal().error))
         .title(Line::from(" Confirm ").alignment(Alignment::Center).bold());
-    let lines = vec![
-        Line::from(message.to_string()).alignment(Alignment::Center),
+    let mut lines: Vec<Line> =
+        message.lines().map(|l| Line::from(l.to_string()).alignment(Alignment::Center)).collect();
+    lines.extend([
         Line::raw(""),
         Line::from(vec![
             Span::styled("<y>", Style::new().fg(key_color()).bold()),
@@ -1006,7 +1009,7 @@ fn draw_confirm(f: &mut Frame, message: &str) {
             Span::raw(" no"),
         ])
         .alignment(Alignment::Center),
-    ];
+    ]);
     f.render_widget(Paragraph::new(lines).block(block), r);
 }
 

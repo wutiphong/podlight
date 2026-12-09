@@ -99,8 +99,14 @@ impl App {
 
     /// Open the values in the editor; [`Self::helm_edited`] runs when it exits.
     pub(super) fn helm_edit_values(&mut self, edit: HelmEdit) {
-        if self.denied() || !matches!(self.mode, Mode::Normal) {
+        if self.denied() {
             return;
+        }
+        if !matches!(self.mode, Mode::Normal) || self.helm_edit.is_some() || self.external.is_some() {
+            return self.flash(
+                Level::Warn,
+                format!("Values of {} not opened: something else is open; try again", edit.change.name),
+            );
         }
         let path = match values_file(&edit.change.values) {
             Ok(p) => p,
@@ -133,7 +139,7 @@ impl App {
         // Defaults left as they are go in empty, so the release records no user-supplied values.
         edit.change.values = if edit.change.install && text == edit.original { String::new() } else { text };
         let c = &edit.change;
-        let message = if c.install {
+        let what = if c.install {
             let version = if c.version.is_empty() { String::new() } else { format!(" {}", c.version) };
             format!("Install {}{version} as {} in {}?", c.chart, c.name, c.ns)
         } else {
@@ -142,6 +148,7 @@ impl App {
                 c.name, c.ns, c.chart, c.version
             )
         };
+        let message = format!("{what}\n{}", c.command(&self.kube.context));
         self.confirm(message, Action::HelmChange(Box::new(edit.change)));
     }
 
@@ -152,10 +159,11 @@ impl App {
         let k = self.kube.clone();
         self.spawn(async move {
             match change.run(&k).await {
-                Ok(done) => Msg::HelmDone(Level::Info, done),
+                Ok(done) => Msg::HelmDone(Level::Info, done, Some((change.ns.clone(), change.name.clone()))),
                 Err(e) => Msg::HelmDone(
                     Level::Error,
                     format!("helm {}: {e}", if change.install { "install" } else { "upgrade" }),
+                    None,
                 ),
             }
         });
@@ -172,7 +180,7 @@ impl App {
         let k = self.kube.clone();
         self.spawn(async move {
             match helm::repo_add(&k, &name, &url).await {
-                Ok(()) => Msg::HelmDone(Level::Info, format!("Added repository {name}")),
+                Ok(()) => Msg::HelmDone(Level::Info, format!("Added repository {name}"), None),
                 Err(e) => Msg::Flash(Level::Error, format!("helm repo add: {e}")),
             }
         });
@@ -182,7 +190,7 @@ impl App {
         let k = self.kube.clone();
         self.spawn(async move {
             match helm::repo_remove(&k, &name).await {
-                Ok(()) => Msg::HelmDone(Level::Info, format!("Removed repository {name}")),
+                Ok(()) => Msg::HelmDone(Level::Info, format!("Removed repository {name}"), None),
                 Err(e) => Msg::Flash(Level::Error, format!("helm repo remove: {e}")),
             }
         });
@@ -194,7 +202,7 @@ impl App {
         let k = self.kube.clone();
         self.spawn(async move {
             match helm::repo_update(&k).await {
-                Ok(()) => Msg::HelmDone(Level::Info, "Repository indexes updated".into()),
+                Ok(()) => Msg::HelmDone(Level::Info, "Repository indexes updated".into(), None),
                 Err(e) => Msg::Flash(Level::Error, format!("helm repo update: {e}")),
             }
         });
@@ -244,6 +252,9 @@ fn values_file(text: &str) -> std::io::Result<std::path::PathBuf> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     let mut f = opts.open(&path)?;
-    f.write_all(text.as_bytes())?;
+    if let Err(e) = f.write_all(text.as_bytes()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
     Ok(path)
 }

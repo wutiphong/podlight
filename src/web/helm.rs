@@ -221,6 +221,7 @@ async fn release_action(kube: &crate::k8s::Kube, b: HelmAction) -> Result<String
     let message = match b.verb.as_str() {
         "install" | "upgrade" => {
             let install = b.verb == "install";
+            let mut version = b.version.unwrap_or_default().trim().to_string();
             if !install {
                 let busy = helm::releases(&kube, Some(&ns)).await?.into_iter().find(|r| r.name == name);
                 match busy {
@@ -228,6 +229,8 @@ async fn release_action(kube: &crate::k8s::Kube, b: HelmAction) -> Result<String
                     Some(r) if helm::busy(&r.status) => {
                         return Err(bad(format!("{name} has an operation in progress ({})", r.status)));
                     }
+                    // No version given: stay on the current one, not the newest.
+                    Some(r) if version.is_empty() => version = r.chart_version,
                     Some(_) => {}
                 }
             }
@@ -236,7 +239,7 @@ async fn release_action(kube: &crate::k8s::Kube, b: HelmAction) -> Result<String
                 ns,
                 name,
                 chart: b.chart.unwrap_or_default(),
-                version: b.version.unwrap_or_default().trim().to_string(),
+                version,
                 values: b.values.unwrap_or_default(),
             };
             change.args().map_err(|e| bad(e.to_string()))?;

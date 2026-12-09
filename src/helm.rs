@@ -272,16 +272,29 @@ async fn run(kube: &Kube, args: &[String], input: Option<&str>, cluster: bool) -
         .stdin(if input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        // Only reads may be cut short: a write killed halfway leaves the
+        // release pending (when a web request or an MCP call is dropped).
+        .kill_on_drop(matches!(args.first().map(String::as_str), Some("search" | "show")));
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(anyhow!(NOT_ON_PATH)),
         Err(e) => return Err(anyhow!("running helm: {e}")),
     };
-    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-        stdin.write_all(text.as_bytes()).await.context("writing values to helm")?;
-    }
+    // Fed alongside the wait: helm may fail (a wrong chart) before it reads
+    // stdin, and its own error matters more than the broken pipe.
+    let feed = match (input, child.stdin.take()) {
+        (Some(text), Some(mut stdin)) => {
+            let text = text.to_string();
+            Some(tokio::spawn(async move {
+                let _ = stdin.write_all(text.as_bytes()).await;
+            }))
+        }
+        _ => None,
+    };
     let out = child.wait_with_output().await.context("running helm")?;
+    if let Some(f) = feed {
+        let _ = f.await;
+    }
     let result = if out.status.success() { "ok".to_string() } else { out.status.to_string() };
     // Reads of the local state are not worth a history line; everything else is.
     if cluster
@@ -472,7 +485,8 @@ pub async fn repo_add(kube: &Kube, name: &str, url: &str) -> Result<()> {
     if name.is_empty() || name.starts_with('-') || name.contains('/') {
         return Err(anyhow!("{name:?} is not a repository name"));
     }
-    if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("oci://")) {
+    // OCI registries are not repositories: their charts are used as `oci://` references.
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err(anyhow!("{url:?} is not a repository URL (http:// or https://)"));
     }
     local(kube, &["repo", "add", "--", name, url].map(String::from)).await.map(|_| ())

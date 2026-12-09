@@ -119,8 +119,9 @@ pub enum Msg {
     },
     /// Open helm values in the editor, then install or upgrade with them.
     HelmEdit(Box<HelmEdit>),
-    /// A helm command ended: flash this and reload the helm views.
-    HelmDone(Level, String),
+    /// A helm command ended: flash this and reload the helm views
+    /// (and close the versions view of the release it changed, if on top).
+    HelmDone(Level, String, Option<(String, String)>),
     /// Open a view found in the background.
     PushTable(Source),
     /// Ask before running an interactive command (resolved in the background).

@@ -42,6 +42,8 @@ impl App {
             cmd("Workloads in all namespaces", "workloads all"),
             cmd("Helm releases in this namespace", "helm"),
             cmd("Helm releases in all namespaces", "helm all"),
+            cmd("Helm charts: search the added repositories, install one", "charts"),
+            cmd("Helm repositories: add, update, remove", "repos"),
             cmd("Cluster CPU/MEM charts", "top"),
             cmd("Contexts: list and switch", "ctx"),
             cmd("Themes: preview and pick a color theme", "theme"),
@@ -307,6 +309,7 @@ impl App {
                         a.push(k('r', "r", "Roll back to the previous revision (helm)"));
                         a.push(k('e', "e", &format!("Edit the values of {sel} and upgrade (helm)")));
                         a.push(k('U', "U", &format!("Upgrade {sel} to another chart version (helm)")));
+                        a.push(k('i', "i", "Install a chart (helm)"));
                         a.push((KeyCode::Char('d'), ctrl, "ctrl-d", format!("Uninstall {sel} (helm)")));
                     }
                     Source::Charts { .. } if t.selected().is_some() => {
