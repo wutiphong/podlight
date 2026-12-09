@@ -561,8 +561,9 @@ fn read(path: &Path, max: u64) -> Result<Value> {
 }
 
 fn parse(text: &str, what: &str) -> Result<Value> {
-    if text.bytes().filter(|b| matches!(b, b'[' | b'{')).count() > MAX_BRACKETS {
-        bail!("{what} has too many [ and {{ to read");
+    let brackets = text.bytes().filter(|b| matches!(b, b'[' | b'{')).count();
+    if brackets > MAX_BRACKETS {
+        bail!("{what} has {brackets} [ and {{; the limit is {MAX_BRACKETS}");
     }
     if text.trim().is_empty() {
         return Ok(Value::Null);

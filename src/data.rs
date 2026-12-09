@@ -246,7 +246,7 @@ mod tests {
         assert_eq!(d.binary["jks"], 3);
         let text = d.editor_text();
         assert!(text.contains("# not shown, binary: jks (3 bytes)"));
-        assert!(text.contains("conf: |"), "multi-line values are blocks: {text}");
+        assert!(text.contains("conf: |"), "multi-line values are blocks");
         assert_eq!(parse(&text).unwrap(), d.text, "unchanged text, unchanged values");
         assert!(d.changes(&parse(&text).unwrap()).unwrap().is_empty());
     }
