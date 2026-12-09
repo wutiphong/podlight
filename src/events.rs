@@ -99,6 +99,21 @@ pub fn table(items: &[Value], all_namespaces: bool) -> TableData {
 
 /// Warning events per pod in the last hour: (namespace, pod) → how many.
 pub async fn pod_warnings(kube: &Kube, ns: Option<&str>) -> Result<HashMap<(Option<String>, String), i64>> {
+    let set = crate::k8s::namespaces(ns);
+    if set.len() < 2 {
+        return pod_warnings_one(kube, ns).await;
+    }
+    // Several namespaces: each one's events (a user may read only these), merged;
+    // a namespace that fails just has no marks.
+    let all = futures::future::join_all(set.iter().map(|n| pod_warnings_one(kube, Some(n)))).await;
+    let mut out = HashMap::new();
+    for w in all.into_iter().flatten() {
+        out.extend(w);
+    }
+    Ok(out)
+}
+
+async fn pod_warnings_one(kube: &Kube, ns: Option<&str>) -> Result<HashMap<(Option<String>, String), i64>> {
     let key = ns.map(str::to_string);
     if let Some((at, w)) = kube.pod_warnings.lock().unwrap().get(&key)
         && at.elapsed() < WARN_TTL

@@ -151,6 +151,11 @@ impl Changes {
 }
 
 /// A valid data key: letters, digits, `-`, `_` and `.`.
+/// A core v1 ConfigMap or Secret (not a CRD of the same kind in another group).
+pub fn editable(res: &crate::k8s::Resource) -> bool {
+    res.group.is_empty() && matches!(res.kind.as_str(), "ConfigMap" | "Secret")
+}
+
 pub fn valid_key(k: &str) -> bool {
     !k.is_empty() && k.len() <= 253 && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }

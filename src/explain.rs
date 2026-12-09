@@ -149,7 +149,7 @@ pub fn object(c: &Cmds, res: &Resource, ns: Option<&str>, name: &str) -> Vec<Ite
         ))),
         _ => {}
     }
-    if matches!(res.kind.as_str(), "ConfigMap" | "Secret") {
+    if crate::data::editable(res) {
         out.push(note(
             "v sends only the changed keys as a merge patch, with the resourceVersion read (refused if the object changed meanwhile); the nearest kubectl:",
         ));

@@ -216,6 +216,22 @@ impl App {
             }
             Msg::Connected(Err(e)) => self.flash(Level::Error, e),
             Msg::Flash(level, text) => self.flash(level, text),
+            Msg::LeftOut { id, failed } => {
+                // Said once, not on every poll (it would hide other messages).
+                let view = self.views.iter_mut().find_map(|v| match v {
+                    View::Table(t) if t.id == id => Some(t),
+                    _ => None,
+                });
+                if let Some(t) = view
+                    && t.left_out != failed
+                {
+                    t.left_out = failed;
+                    if !t.left_out.is_empty() {
+                        let text = format!("Left out {}", t.left_out.join("; "));
+                        self.flash(Level::Warn, text);
+                    }
+                }
+            }
             Msg::AutoForward { ns, pod, target, pairs } => self.forward_all(ns, pod, target, &pairs),
             Msg::RunExternal(cmd) => {
                 // Not over a values edit (or another command) about to run.

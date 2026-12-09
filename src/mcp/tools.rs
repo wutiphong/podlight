@@ -632,11 +632,16 @@ impl Args<'_> {
     }
     /// Like [`Self::ns_any`], and several comma-separated (`a,b`) made plain.
     fn ns_set(&self) -> Result<Option<String>, String> {
-        self.ns_any().map(|n| k8s::namespace_set(&n)).transpose()
+        self.opt("namespace").filter(|n| n != "all" && n != "*").map(|n| k8s::namespace_set(&n)).transpose()
     }
     /// A namespace where "all" or none means every namespace.
-    fn ns_any(&self) -> Option<String> {
-        self.opt("namespace").filter(|n| n != "all" && n != "*")
+    /// Refuses several (`a,b`): only lists take a set.
+    fn ns_any(&self) -> Result<Option<String>, String> {
+        let ns = self.opt("namespace").filter(|n| n != "all" && n != "*");
+        if ns.as_deref().is_some_and(|n| n.contains(',')) {
+            return Err("one namespace or all here, not several".into());
+        }
+        Ok(ns)
     }
 }
 
@@ -657,7 +662,12 @@ fn api_err(err: crate::web::ApiError) -> String {
 async fn ns_one(srv: &Srv, a: &Args<'_>) -> String {
     match a.opt("namespace").filter(|n| n != "all") {
         Some(n) => n,
-        None => srv.namespace.clone().unwrap_or(srv.kube.read().await.default_ns.clone()),
+        // The server's namespace may be a set (`-n a,b`): its first one.
+        None => srv
+            .namespace
+            .as_deref()
+            .and_then(|n| k8s::namespaces(Some(n)).first().map(|f| f.to_string()))
+            .unwrap_or(srv.kube.read().await.default_ns.clone()),
     }
 }
 
@@ -819,7 +829,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 let scope = match (res.kind.as_str(), &namespace) {
                     ("Node", _) => metrics::PodScope::None,
                     // Several namespaces: every pod's usage, matched by namespace and name.
-                    (_, Some(ns)) if !ns.contains(',') => metrics::PodScope::Namespace(ns.clone()),
+                    (_, Some(ns)) => metrics::PodScope::Namespace(ns.clone()),
                     _ => metrics::PodScope::All,
                 };
                 if let Ok(snap) = metrics::fetch(k, &scope).await {
@@ -854,9 +864,10 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             if resources.is_empty() {
                 return Err("no workload kind is served by this cluster".into());
             }
-            let t = crate::workloads::list(k, resources, a.ns_set()?).await.map_err(e)?;
+            let (t, failed) = crate::workloads::list(k, resources, a.ns_set()?).await.map_err(e)?;
             history::add(&k.context, history::Kind::Read, "mcp list", "workloads", "", "ok");
-            Ok(table_text(&t, DEFAULT_ROWS))
+            let text = table_text(&t, DEFAULT_ROWS);
+            Ok(if failed.is_empty() { text } else { format!("{text}\nLeft out: {}", failed.join("; ")) })
         }
         "get" => {
             let (res, ns, name) = target(srv, a).await?;
@@ -883,7 +894,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 }
                 _ => None,
             };
-            let q = EventQuery { namespace: a.ns_any(), warnings_only: a.flag("warnings_only"), object };
+            let q = EventQuery { namespace: a.ns_any()?, warnings_only: a.flag("warnings_only"), object };
             let t = events::list(k, &q).await.map_err(e)?;
             Ok(table_text(&t, a.int("limit").map(|l| l.max(1) as usize).unwrap_or(DEFAULT_ROWS)))
         }
@@ -970,7 +981,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(out.join("\n"))
         }
         "doctor" => {
-            let mut r = doctor::run(k, a.ns_any().as_deref()).await;
+            let mut r = doctor::run(k, a.ns_any()?.as_deref()).await;
             r.weigh(srv.weight);
             if a.opt("format").as_deref() == Some("json") {
                 serde_json::to_string_pretty(&r).map_err(e)
@@ -979,7 +990,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             }
         }
         "cost" => {
-            let r = cost::run(k, a.ns_any().as_deref(), srv.prices.clone(), None).await;
+            let r = cost::run(k, a.ns_any()?.as_deref(), srv.prices.clone(), None).await;
             if a.opt("format").as_deref() == Some("json") {
                 serde_json::to_string_pretty(&r).map_err(e)
             } else {
@@ -989,7 +1000,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         "top" => {
             let pods = a.req("kind")? == "pods";
             let res = resource(srv, if pods { "pods" } else { "nodes" }).await?;
-            let namespace = if pods { a.ns_any() } else { None };
+            let namespace = if pods { a.ns_any()? } else { None };
             let scope = match (&namespace, pods) {
                 (_, false) => metrics::PodScope::None,
                 (Some(ns), true) => metrics::PodScope::Namespace(ns.clone()),
@@ -1020,7 +1031,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(table_text(&t, DEFAULT_ROWS))
         }
         "pulses" => {
-            let s = pulses::sample(k, a.ns_any().as_deref()).await;
+            let s = pulses::sample(k, a.ns_any()?.as_deref()).await;
             let lines: Vec<String> = pulses::KINDS
                 .iter()
                 .zip(&s.counts)
@@ -1078,12 +1089,12 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let view = a.req("view")?;
             let q = match view.as_str() {
                 "who_can" => {
-                    rbac::Query::WhoCan { verb: a.req("verb")?, resource: a.req("verb_resource")?, ns: a.ns_any() }
+                    rbac::Query::WhoCan { verb: a.req("verb")?, resource: a.req("verb_resource")?, ns: a.ns_any()? }
                 }
                 v => {
                     let kind = a.req("kind")?;
                     let name = a.req("name")?;
-                    let ns = a.ns_any();
+                    let ns = a.ns_any()?;
                     match v {
                         "rules" => rbac::Query::Rules { ns: ns.filter(|_| kind == "Role"), kind, name },
                         "binding" => rbac::Query::Binding { ns: ns.filter(|_| kind == "RoleBinding"), kind, name },
@@ -1096,7 +1107,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(format!("{}\n{}", q.title(), table_text(&t, DEFAULT_ROWS)))
         }
         "helm_releases" => {
-            let revs = helm::releases(k, a.ns_any().as_deref()).await.map_err(e)?;
+            let revs = helm::releases(k, a.ns_any()?.as_deref()).await.map_err(e)?;
             Ok(table_text(&helm::list_table(helm::latest(revs)), DEFAULT_ROWS))
         }
         "helm_history" => {

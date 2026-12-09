@@ -120,6 +120,11 @@ pub enum Msg {
     },
     /// Open helm values in the editor, then install or upgrade with them.
     HelmEdit(Box<HelmEdit>),
+    /// A list of several namespaces left these out (`ns: error`; empty = none).
+    LeftOut {
+        id: u64,
+        failed: Vec<String>,
+    },
     /// Open ConfigMap or Secret data in the editor.
     DataEdit(Box<crate::data::Data>),
     /// A helm command ended: flash this and reload the helm views
@@ -299,6 +304,8 @@ pub struct TableView {
     /// When the newest list request was sent, and how long the last one took.
     load_started: Option<Instant>,
     load_took: Duration,
+    /// Namespaces of a set that the last load left out (`ns: error`), flashed when this changes.
+    left_out: Vec<String>,
 }
 
 impl TableView {
@@ -333,6 +340,7 @@ impl TableView {
             load_seq: 0,
             load_started: None,
             load_took: Duration::ZERO,
+            left_out: Vec::new(),
         }
     }
 

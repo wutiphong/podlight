@@ -166,11 +166,13 @@ impl App {
                                     a.push(k('t', "t", "Run the CronJob now"));
                                     a.push(k('s', "s", "Suspend or resume the schedule"));
                                 }
-                                "Secret" => {
+                                "Secret" if q.resource.group.is_empty() => {
                                     a.push(k('x', "x", "Show decoded values"));
                                     a.push(k('v', "v", "Edit data: keys and values (decoded)"));
                                 }
-                                "ConfigMap" => a.push(k('v', "v", "Edit data: keys and values")),
+                                "ConfigMap" if q.resource.group.is_empty() => {
+                                    a.push(k('v', "v", "Edit data: keys and values"))
+                                }
                                 "Pod" if q.resource.can("delete") => {
                                     a.push(k('K', "K", "Kill: delete at once (grace period 0)"))
                                 }
@@ -620,10 +622,6 @@ impl App {
         }
     }
 
-    /// Run a command; true when it opened a view worth remembering.
-    /// The namespace a command argument names: all (`None`), a namespace or a
-    /// set (`a,b`, made plain), or without one the current namespace. A set is
-    /// refused (flashed) where only one namespace works (`several` false).
     /// One namespace to create things in: the current one, the first of a
     /// set, or the context's default with all namespaces.
     pub(super) fn one_namespace(&self) -> String {
@@ -631,6 +629,9 @@ impl App {
         set.first().map(|s| s.to_string()).unwrap_or_else(|| self.kube.default_ns.clone())
     }
 
+    /// The namespace a command argument names: all (`None`), a namespace or a
+    /// set (`a,b`, made plain), or without one the current namespace. A set is
+    /// refused (flashed) where only one namespace works (`several` false).
     fn ns_arg(&mut self, arg: Option<&str>, several: bool) -> Option<Option<String>> {
         let ns = match arg {
             Some("all" | "-A" | "*") => return Some(None),
@@ -650,6 +651,7 @@ impl App {
         Some(ns)
     }
 
+    /// Run a command; true when it opened a view worth remembering.
     pub(super) fn run_command(&mut self, input: &str) -> bool {
         // An alias expands once, so an alias naming itself cannot loop.
         let expanded = self.config.expand_alias(input);

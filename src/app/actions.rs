@@ -264,9 +264,9 @@ impl App {
     /// Pods whose metrics the current view needs.
     pub(super) fn wanted_metrics_scope(&self) -> PodScope {
         let ns_scope = |ns: &Option<String>| match ns {
-            // Several namespaces: metrics of all, filtered by the rows shown.
-            Some(ns) if !ns.contains(',') => PodScope::Namespace(ns.clone()),
-            _ => PodScope::All,
+            // A set (`a,b`) is fetched one namespace at a time by metrics::fetch.
+            Some(ns) => PodScope::Namespace(ns.clone()),
+            None => PodScope::All,
         };
         match self.views.iter().rev().find(|v| !matches!(v, View::Help)) {
             Some(View::Table(t)) => match &t.source {

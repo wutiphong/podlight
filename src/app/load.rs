@@ -101,9 +101,7 @@ impl App {
                         Err(e) => (Err(e.to_string()), Vec::new()),
                     };
                     let _ = tx.send(Msg::Table { id, seq, result });
-                    if !failed.is_empty() {
-                        let _ = tx.send(Msg::Flash(Level::Warn, format!("Left out {}", failed.join("; "))));
-                    }
+                    let _ = tx.send(Msg::LeftOut { id, failed });
                 });
             }
             Source::Containers { ns, pod } => {
@@ -196,9 +194,14 @@ impl App {
                 let ns = namespace.clone();
                 let resources: Vec<Resource> =
                     crate::workloads::KINDS.iter().filter_map(|(_, plural)| self.find_resource(plural)).collect();
-                self.spawn(async move {
-                    let result = crate::workloads::list(&kube, resources, ns).await.map_err(|e| format!("{e:#}"));
-                    Msg::Table { id, seq, result }
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let (result, failed) = match crate::workloads::list(&kube, resources, ns).await {
+                        Ok((t, failed)) => (Ok(t), failed),
+                        Err(e) => (Err(format!("{e:#}")), Vec::new()),
+                    };
+                    let _ = tx.send(Msg::Table { id, seq, result });
+                    let _ = tx.send(Msg::LeftOut { id, failed });
                 });
             }
             Source::Dir(path) => {

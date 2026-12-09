@@ -25,7 +25,7 @@ pub fn scalable(kind: &str) -> bool {
 
 /// ConfigMaps and Secrets: the kinds whose data the Data tab edits.
 pub fn data_kind(res: &Resource) -> bool {
-    res.group.is_empty() && matches!(res.kind.as_str(), "ConfigMap" | "Secret")
+    crate::data::editable(res)
 }
 
 /// Refuse a change in read-only mode.
@@ -235,7 +235,9 @@ pub async fn run(k: &Kube, res: &Resource, b: &ActionBody) -> Result<Value, ApiE
             // The whole data as the page has it now (a YAML or JSON mapping), sent
             // as changes to what the page read: an empty mapping removes every key.
             let version = b.version.as_deref().filter(|v| !v.is_empty()).ok_or_else(|| bad("missing version"))?;
-            let new = crate::data::parse(b.text.as_deref().unwrap_or_default()).map_err(|e| bad(e.to_string()))?;
+            // No text is not "remove every key": the page always sends a mapping (`{}` for none).
+            let text = b.text.as_deref().filter(|t| !t.trim().is_empty()).ok_or_else(|| bad("missing text"))?;
+            let new = crate::data::parse(text).map_err(|e| bad(e.to_string()))?;
             let mut d = crate::data::load(k, res.kind == "Secret", ns.unwrap_or_default(), name).await?;
             if d.resource_version != version {
                 return Err(ApiError(

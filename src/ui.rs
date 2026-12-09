@@ -362,8 +362,8 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 match kind {
                     "Node" => h.extend([("s", "node shell"), ("c", "cordon"), ("u", "uncordon"), ("n", "drain")]),
                     "CronJob" => h.extend([("t", "trigger"), ("s", "suspend/resume")]),
-                    "Secret" => h.extend([("x", "decode"), ("v", "edit data")]),
-                    "ConfigMap" => h.push(("v", "edit data")),
+                    "Secret" if q.resource.group.is_empty() => h.extend([("x", "decode"), ("v", "edit data")]),
+                    "ConfigMap" if q.resource.group.is_empty() => h.push(("v", "edit data")),
                     _ => {}
                 }
                 if crate::relations::xrayable(kind) {

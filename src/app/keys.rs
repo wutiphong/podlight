@@ -1049,10 +1049,11 @@ impl App {
                     Msg::Text { id, result }
                 });
             }
-            KeyCode::Char('v') if matches!(res.kind.as_str(), "ConfigMap" | "Secret") => {
+            // Core v1 only: a CRD of kind Secret in another group is not one.
+            KeyCode::Char('v') if crate::data::editable(&res) => {
                 self.edit_data(res.kind == "Secret", ns.unwrap_or_default(), name)
             }
-            KeyCode::Char('x') if res.kind == "Secret" => {
+            KeyCode::Char('x') if res.kind == "Secret" && res.group.is_empty() => {
                 let ns = ns.unwrap_or_default();
                 let id = self.open_text(format!("Secret(decoded) {ns}/{name}"), TextKind::Yaml);
                 let how = explain::object(&self.cmds(), &res, Some(&ns), &name).split_off(4);

@@ -17,17 +17,28 @@ pub const KINDS: [(&str, &str); 5] = [
 
 /// List every workload kind in `ns` (`None`: all namespaces) at once. A kind
 /// that cannot be listed (RBAC) is left out; only when none can is it an error.
-pub async fn list(k: &Kube, resources: Vec<Resource>, ns: Option<String>) -> Result<TableData> {
+/// The workloads, and the namespaces of a set (`a,b`) that failed (`ns: error`).
+pub async fn list(k: &Kube, resources: Vec<Resource>, ns: Option<String>) -> Result<(TableData, Vec<String>)> {
     let lists = futures::future::join_all(resources.iter().map(|r| {
         let q = ListQuery { resource: r.clone(), namespace: ns.clone(), label_selector: None, field_selector: None };
-        async move { k.list_table(&q).await }
+        async move { k.list_table_parts(&q).await }
     }))
     .await;
     let mut rows = Vec::new();
     let mut errors = Vec::new();
+    let mut left_out: Vec<String> = Vec::new();
     for (res, list) in resources.iter().zip(lists) {
         match list {
-            Ok(t) => rows.extend(t.rows.iter().map(|r| row(&res.kind, &t, r))),
+            Ok((t, failed)) => {
+                rows.extend(t.rows.iter().map(|r| row(&res.kind, &t, r)));
+                // One line per namespace, though every kind failed there.
+                for f in failed {
+                    let ns = f.split(':').next().unwrap_or_default().to_string();
+                    if !left_out.iter().any(|l| l.split(':').next() == Some(ns.as_str())) {
+                        left_out.push(f);
+                    }
+                }
+            }
             Err(e) => errors.push(format!("{}: {e:#}", res.plural)),
         }
     }
@@ -51,7 +62,7 @@ pub async fn list(k: &Kube, resources: Vec<Resource>, ns: Option<String>) -> Res
         }
     }
     let columns = names.into_iter().map(|n| Column { name: n.into(), priority: 0 }).collect();
-    Ok(TableData { columns, rows })
+    Ok((TableData { columns, rows }, left_out))
 }
 
 /// One workload as a row: KIND, NAME, READY, STATUS, INFO, AGE, read from

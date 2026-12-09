@@ -123,6 +123,11 @@ function nsParam() {
   return state.ns === 'all' ? '' : state.ns;
 }
 
+// One namespace to create things in: the current one, the first of a set, or ''.
+function oneNs() {
+  return nsParam().split(',')[0].trim();
+}
+
 const MAX_NAMESPACES = 20;
 // Pages that take one namespace or all, not several (as in the terminal UI).
 const ONE_NS_TOOLS = ['events', 'doctor', 'cost', 'overview', 'pulses', 'helm', 'whocan'];
@@ -1331,7 +1336,8 @@ async function dataPane(body, d, res) {
   const status = el('span', { class: 'muted' });
   const why = state.info.readonly ? 'read-only mode' : out.immutable ? `this ${d.kind} is immutable` : !canEdit ? 'no patch permission' : '';
   const current = () => {
-    const map = {};
+    // No prototype, so keys like `constructor` or `__proto__` are plain keys.
+    const map = Object.create(null);
     for (const r of rows) if (!r.gone) map[r.key.trim()] = r.value;
     return map;
   };
@@ -1339,10 +1345,10 @@ async function dataPane(body, d, res) {
     const now = current();
     const c = { changed: [], added: [], removed: [] };
     for (const k of Object.keys(now).sort()) {
-      if (!(k in out.text)) c.added.push(k);
+      if (!Object.hasOwn(out.text, k)) c.added.push(k);
       else if (out.text[k] !== now[k]) c.changed.push(k);
     }
-    c.removed = Object.keys(out.text).filter((k) => !(k in now)).sort();
+    c.removed = Object.keys(out.text).filter((k) => !Object.hasOwn(now, k)).sort();
     return c;
   };
   const refresh = () => {
@@ -1375,7 +1381,7 @@ async function dataPane(body, d, res) {
     for (const r of rows.filter((x) => !x.gone)) {
       const k = r.key.trim();
       if (!/^[A-Za-z0-9._-]+$/.test(k) || k.length > 253) { toast(`${k ? `"${k}"` : 'An empty key'} is not a valid key (letters, digits, -, _ and .)`, 'error'); return; }
-      if (seen.has(k) || k in out.binary) { toast(`${k} is there twice`, 'error'); return; }
+      if (seen.has(k) || Object.hasOwn(out.binary, k)) { toast(`${k} is there twice`, 'error'); return; }
       seen.add(k);
     }
     const c = changes();
@@ -1759,7 +1765,7 @@ async function newFromTemplate() {
       primary: true,
       run: async () => {
         try {
-          const ns = nsParam() || state.info.default_namespace || 'default';
+          const ns = oneNs() || state.info.default_namespace || 'default';
           const out = await api('/api/local/template', { kind: sel.value, ns });
           openLocal({ text: out.text, kind: sel.value });
         } catch (e) {
@@ -2329,7 +2335,7 @@ function chartSearchDialog(term) {
 function installDialog(chart, version) {
   const short = chart.split('/').pop();
   const name = el('input', { type: 'text', value: short });
-  const ns = el('input', { type: 'text', value: state.ns && state.ns !== 'all' ? state.ns : (state.info.namespace || 'default') });
+  const ns = el('input', { type: 'text', value: oneNs() || state.info.namespace || 'default' });
   const ver = el('input', { type: 'text', value: version, class: 'short' });
   const values = el('textarea', { class: 'mono', rows: '18', spellcheck: 'false' });
   values.value = '# loading the chart\'s default values…';

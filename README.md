@@ -403,6 +403,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `1`–`9` | favorite namespaces: the config's `favorites`, or else the namespaces visited with this context, in the order first seen (the header lists the first eight) |
 | `N` `A` `C` `M` `w` | sort by name, age, CPU, memory; wide columns |
 | `<` `>` `S` | sort by the previous / next column; reverse the order |
+| `O` | choose, order and save the list's columns |
 | `m` | CPU/MEM charts for a pod or node |
 | `i` | show or hide the details pane |
 | `ctrl-r` | refresh now |
@@ -429,6 +430,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | Node | `s` | root shell (temporary privileged pod) |
 | CronJob | `t` `s` | run now, suspend or resume |
 | Secret | `x` | show decoded values |
+| ConfigMap, Secret | `v` | edit the data as keys and values in `$EDITOR` |
 | any | `o` | jump to the owner |
 | any | `E` | events of the object |
 | any | `ctrl-x` | force finalize (only while it is being deleted) |
