@@ -115,6 +115,10 @@ Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15�
 
 Items 39–47 are done (in the table above).
 
+| # | Feature | Priority | Status |
+|---|---|---|---|
+| 48 | Manage kubeconfig contexts: rename, delete, set kubectl's default, add from a kubeconfig file ([spec](docs/specs/48-contexts.md)) | P2 | doing |
+
 ### Web UI: the rest of the terminal UI
 
 Done: phases 1–7 (items 30–38) are in the table above, and the page now covers the terminal UI's features.
