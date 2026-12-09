@@ -100,8 +100,12 @@ impl App {
                         Ok((t, failed)) => (Ok(t), failed),
                         Err(e) => (Err(e.to_string()), Vec::new()),
                     };
+                    // A failed load says nothing about what was left out.
+                    let ok = result.is_ok();
                     let _ = tx.send(Msg::Table { id, seq, result });
-                    let _ = tx.send(Msg::LeftOut { id, seq, failed });
+                    if ok {
+                        let _ = tx.send(Msg::LeftOut { id, seq, failed });
+                    }
                 });
             }
             Source::Containers { ns, pod } => {
@@ -200,8 +204,12 @@ impl App {
                         Ok((t, failed)) => (Ok(t), failed),
                         Err(e) => (Err(format!("{e:#}")), Vec::new()),
                     };
+                    // A failed load says nothing about what was left out.
+                    let ok = result.is_ok();
                     let _ = tx.send(Msg::Table { id, seq, result });
-                    let _ = tx.send(Msg::LeftOut { id, seq, failed });
+                    if ok {
+                        let _ = tx.send(Msg::LeftOut { id, seq, failed });
+                    }
                 });
             }
             Source::Dir(path) => {

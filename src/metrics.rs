@@ -246,8 +246,8 @@ pub async fn fetch(kube: &Kube, scope: &PodScope) -> Result<Snapshot> {
             PodScope::All => vec!["/apis/metrics.k8s.io/v1beta1/pods".to_string()],
         };
         let mut lists = futures::future::join_all(paths.iter().map(|p| get(kube, p))).await;
-        if lists.len() == 1 || lists.iter().all(|l| l.is_err()) {
-            return lists.swap_remove(0);
+        if lists.len() <= 1 || lists.iter().all(|l| l.is_err()) {
+            return lists.pop().unwrap_or(Ok(Value::Null));
         }
         let items: Vec<Value> = lists.iter().flatten().flat_map(|v| items(v).cloned()).collect();
         Ok(serde_json::json!({ "items": items }))

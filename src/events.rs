@@ -107,7 +107,7 @@ pub async fn pod_warnings(kube: &Kube, ns: Option<&str>) -> Result<HashMap<(Opti
     // a namespace that fails just has no marks.
     let mut all = futures::future::join_all(set.iter().map(|n| pod_warnings_one(kube, Some(n)))).await;
     if all.iter().all(|w| w.is_err()) {
-        return all.swap_remove(0);
+        return all.pop().unwrap_or_else(|| Ok(HashMap::new()));
     }
     let mut out = HashMap::new();
     for w in all.into_iter().flatten() {

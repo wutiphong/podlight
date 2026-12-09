@@ -18,7 +18,7 @@ A namespace argument may be a comma-separated list: `:pods shop,shop-db`, `:depl
 - `0` (all namespaces) and the favorites `1`–`9` replace the set; a favorite may itself be a set (`favorites: ["shop,shop-db"]`).
 - Polling backs off on the slowest of the requests, as lists do now.
 - The flash about namespaces left out comes when that list changes, not on every poll. `:workloads` names the kind too (`b (statefulsets): forbidden`), since other kinds of that namespace may show.
-- Pod warnings (WARN) and metrics (CPU, MEM) are read one namespace at a time too, so a user allowed only in those namespaces keeps them.
+- Pod warnings (WARN) and pod metrics (CPU, MEM) are read one namespace at a time too, so a user allowed only in those namespaces keeps WARN. CPU and MEM still need node metrics (cluster-wide), as for one namespace.
 - Where one namespace is needed (`:new`, the Helm install default, MCP tools on one object), a set in use means its first namespace. Views and MCP tools that take one namespace or all refuse a set given to them.
 
 **Web UI.** The namespace box accepts the same comma-separated text (`shop,shop-db`), typed after its **several…** entry or in Find (`pods shop,shop-db`); the list endpoint takes `ns=a,b` (made plain as above, 400 on a bad one) and answers with the namespaces left out, shown as a message. The dropdown keeps single namespaces, plus the set in use. Pages that take one namespace or all (events, doctor, cost, overview, pulses, Helm, who-can) say so instead of loading.

@@ -660,7 +660,7 @@ fn api_err(err: crate::web::ApiError) -> String {
 
 /// The namespace an object tool works in: the argument, else podlight's.
 async fn ns_one(srv: &Srv, a: &Args<'_>) -> Result<String, String> {
-    Ok(match a.opt("namespace").filter(|n| n != "all") {
+    Ok(match a.opt("namespace").filter(|n| n != "all" && n != "*") {
         Some(n) if n.contains(',') => return Err("one namespace here, not several".into()),
         Some(n) => n,
         // The server's namespace may be a set (`-n a,b`): its first one.
