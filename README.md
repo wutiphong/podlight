@@ -393,7 +393,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `Y` / `ctrl-y` | copy the name / namespace/name (in text views `Y` copies everything) |
 | `esc` | clear the filter, then the marks, or go back |
 | `?` | help |
-| `:mouse` | mouse on or off for this session (wheel, click, header click sorts, double click opens, right click: action menu) |
+| `:mouse [on\|off]` | mouse on or off for this session (no argument toggles) (wheel, click, header click sorts, double click opens, right click: action menu) |
 | `:q`, `ctrl-c` | quit |
 
 **Tables**
@@ -412,6 +412,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `O` | choose, order and save the list's columns |
 | `m` | CPU/MEM charts for a pod or node |
 | `i` | show or hide the details pane |
+| `shift-↓` / `shift-↑` | scroll the details pane |
 | `ctrl-r` | refresh now (lists again and restarts the watch) |
 
 **By resource**

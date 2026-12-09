@@ -8,14 +8,14 @@ Everything in the terminal UI is done from the keyboard. Someone who has just st
 
 ## Behavior
 
-The mouse is off by default, so the terminal's plain drag-to-select keeps working as it does now. `mouse: true` in the config turns it on, and `:mouse` turns it on or off for this session (the flash says which, and how to select text while it is on). What the pointer does depends on where it is:
+The mouse is off by default, so the terminal's plain drag-to-select keeps working as it does now. `mouse: true` in the config turns it on, and `:mouse` turns it on or off for this session (`:mouse on`, `:mouse off`, or no argument to toggle; a cluster kind named `mouse` keeps the name) (the flash says which, and how to select text while it is on). What the pointer does depends on where it is:
 
 **Wheel** (any view): scrolls by 3 lines, like pressing `↓`/`↑` three times.
 - Tables (resource lists, `:workloads`, `:helm`, `:doctor`, `:cost`, `:pf`...): moves the cursor.
 - Text views (YAML, describe, logs, explain): scrolls the text. In a followed log the wheel stops following, as `↑`/`↓` do (`G` follows again).
 - Help overlay, palette (`ctrl-p`), `:theme` list, column picker: moves the selection or scrolls.
 - Overview and pulses: move the selection, as `↓`/`↑` do there.
-- Over the details pane (`i`): scrolls the pane, not the table.
+- Over the details pane (`i`): scrolls the pane, not the table (the keyboard scrolls it with `shift-↓`/`shift-↑`, added for this). Scrolling counts wrapped lines and stops when the last line reaches the bottom of the pane.
 
 **Left click:**
 - On a table row: moves the cursor to it. A double click (the same row twice within 400ms) does what `enter` does on that row (drill down, open, describe; whatever `enter` does in that view).
@@ -64,7 +64,7 @@ On kind, with `mouse: true` (or after `:mouse`):
 - A double click whose second click lands on another row (the table moved under it, e.g. a live update): only selects that row, so a moving list never opens the wrong object.
 - A live list update between the two clicks of a double click on the same object: still opens that object (the double click is matched by row identity, namespace/name, not by screen line).
 - A click while a background load is running: acts on the rows shown.
-- Header click on a column that is cut off at the right edge: sorts by it if any of its header text is visible.
+- Header click on a column that is cut off at the right edge: sorts by it if any of its header text is visible. When the columns do not fit, the click ranges are worked out with the same layout the table is drawn with, so a squeezed header sorts its own column.
 - Very wide wheel bursts (trackpads send many events): each is 3 lines; no acceleration.
 - Terminals without mouse support ignore the request to enable it; keys work as before.
 

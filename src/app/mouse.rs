@@ -4,7 +4,7 @@
 //! hotkeys and plugin keys, so those keep their meaning.
 
 use crossterm::event::{KeyEventKind, KeyEventState, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::{Constraint, Flex, Layout, Position, Rect};
 
 use super::*;
 
@@ -37,18 +37,19 @@ pub enum TableSpot {
 
 impl TableHit {
     /// Lay out a table drawn in `inner` (inside its border): a header line,
-    /// then one line per row, the columns `widths` wide with two spaces between.
+    /// then one line per row, the columns `widths` wide with two spaces
+    /// between, placed (and squeezed when they do not fit) as ratatui's
+    /// `Table` places them.
     pub fn new(inner: Rect, offset: usize, names: Vec<String>, widths: &[u16]) -> Self {
-        let mut x = inner.x;
-        let right = inner.right();
-        let mut cols = Vec::new();
-        for (name, &w) in names.into_iter().zip(widths) {
-            if x >= right {
-                break;
-            }
-            cols.push((x, x.saturating_add(w).min(right), name));
-            x = x.saturating_add(w).saturating_add(2);
-        }
+        let line = Rect { height: 1, ..inner };
+        let rects =
+            Layout::horizontal(widths.iter().map(|&w| Constraint::Length(w))).flex(Flex::Start).spacing(2).split(line);
+        let cols = names
+            .into_iter()
+            .zip(rects.iter())
+            .filter(|(_, r)| r.width > 0)
+            .map(|(name, r)| (r.x, r.right(), name))
+            .collect();
         let header = Rect { height: inner.height.min(1), ..inner };
         let rows = Rect { y: inner.y.saturating_add(1), height: inner.height.saturating_sub(1), ..inner };
         TableHit { header, rows, offset, cols }
@@ -118,13 +119,10 @@ impl App {
                 }
             }
             Mode::Normal => {
-                if self.details_area.is_some_and(|a| a.contains(p))
-                    && matches!(self.views.last(), Some(View::Table(_)))
-                    && let Some(d) = &mut self.details
+                if self.details_area.is_some_and(|a| a.contains(p)) && matches!(self.views.last(), Some(View::Table(_)))
                 {
-                    let step = WHEEL_STEP as u16;
-                    d.scroll = if down { d.scroll.saturating_add(step) } else { d.scroll.saturating_sub(step) };
-                    return;
+                    let step = WHEEL_STEP as i32;
+                    return self.scroll_details(if down { step } else { -step });
                 }
                 for _ in 0..WHEEL_STEP {
                     self.on_view_key(key(code));
@@ -189,9 +187,24 @@ impl App {
         t.hit.as_ref()?.at(p.x, p.y, t.visible().len())
     }
 
-    /// `:mouse`: turn the mouse on or off for this session.
-    pub(super) fn toggle_mouse(&mut self) {
-        self.mouse = !self.mouse;
+    /// Scroll the details pane (`shift-↓`/`shift-↑`, or the wheel over it);
+    /// drawing keeps it within the text.
+    pub(super) fn scroll_details(&mut self, delta: i32) {
+        if let Some(d) = &mut self.details {
+            d.scroll = (i32::from(d.scroll) + delta).clamp(0, i32::from(u16::MAX)) as u16;
+        }
+    }
+
+    /// `:mouse [on|off]`: turn the mouse on or off for this session (no
+    /// argument toggles it).
+    pub(super) fn set_mouse(&mut self, arg: Option<&str>) {
+        let on = match arg {
+            None => !self.mouse,
+            Some("on" | "true") => true,
+            Some("off" | "false") => false,
+            Some(other) => return self.flash(Level::Error, format!("Usage: :mouse [on|off], not {other:?}")),
+        };
+        self.mouse = on;
         self.last_click = None;
         if self.mouse {
             self.flash(
@@ -212,17 +225,18 @@ mod tests {
     fn hit() -> TableHit {
         // A bordered table at (0,0) 40x10: inner (1,1) 38x8.
         let inner = Rect { x: 1, y: 1, width: 38, height: 8 };
-        TableHit::new(inner, 5, vec!["NAME".into(), "STATUS".into(), "AGE".into()], &[10, 8, 30])
+        TableHit::new(inner, 5, vec!["NAME".into(), "STATUS".into(), "AGE".into()], &[10, 8, 10])
     }
 
     #[test]
     fn clicks_find_header_and_rows() {
         let h = hit();
-        // NAME at x 1..11, gap 11..13, STATUS 13..21, gap, AGE 23..39 (cut at the edge).
+        // NAME at x 1..11, gap 11..13, STATUS 13..21, gap, AGE 23..33, then empty.
         assert_eq!(h.at(1, 1, 50), Some(TableSpot::Header("NAME".into())));
         assert_eq!(h.at(11, 1, 50), None);
         assert_eq!(h.at(20, 1, 50), Some(TableSpot::Header("STATUS".into())));
-        assert_eq!(h.at(38, 1, 50), Some(TableSpot::Header("AGE".into())));
+        assert_eq!(h.at(30, 1, 50), Some(TableSpot::Header("AGE".into())));
+        assert_eq!(h.at(36, 1, 50), None);
         // Rows start under the header, shifted by the scroll offset.
         assert_eq!(h.at(3, 2, 50), Some(TableSpot::Row(5)));
         assert_eq!(h.at(30, 8, 50), Some(TableSpot::Row(11)));
@@ -233,11 +247,21 @@ mod tests {
     }
 
     #[test]
-    fn columns_past_the_edge_are_left_out() {
-        let inner = Rect { x: 1, y: 1, width: 12, height: 3 };
-        let h = TableHit::new(inner, 0, vec!["A".into(), "B".into(), "C".into()], &[8, 8, 8]);
-        assert_eq!(h.cols.len(), 2);
-        assert_eq!(h.cols[1], (11, 13, "B".into()));
+    fn columns_that_do_not_fit_are_squeezed_as_drawn() {
+        // 3 columns of 8 and two gaps of 2 in 20 cells: the table squeezes
+        // them; the recorded ranges must be where they are drawn.
+        let inner = Rect { x: 1, y: 1, width: 20, height: 3 };
+        let names = vec!["A".to_string(), "B".into(), "C".into()];
+        let h = TableHit::new(inner, 0, names.clone(), &[8, 8, 8]);
+        let drawn = Layout::horizontal([Constraint::Length(8); 3])
+            .flex(Flex::Start)
+            .spacing(2)
+            .split(Rect { height: 1, ..inner });
+        assert_eq!(h.cols.len(), 3);
+        for ((a, b, n), r) in h.cols.iter().zip(drawn.iter()) {
+            assert_eq!((*a, *b), (r.x, r.right()), "{n}");
+        }
+        assert!(h.cols.iter().all(|(_, b, _)| *b <= inner.right()));
     }
 
     #[test]

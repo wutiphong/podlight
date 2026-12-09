@@ -447,6 +447,12 @@ impl App {
                     Err(e) => self.flash(Level::Error, format!("Saving: {e}")),
                 }
             }
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) && self.details_visible => {
+                self.scroll_details(1)
+            }
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) && self.details_visible => {
+                self.scroll_details(-1)
+            }
             KeyCode::Down | KeyCode::Char('j') => t.move_by(1),
             KeyCode::Up | KeyCode::Char('k') => t.move_by(-1),
             KeyCode::PageDown => t.move_by(20),

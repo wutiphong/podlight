@@ -209,6 +209,11 @@ impl App {
                             }
                         }
                         a.push(k('i', "i", "Show or hide the details pane"));
+                        if self.details_visible {
+                            let shift = KeyModifiers::SHIFT;
+                            a.push((KeyCode::Down, shift, "shift-↓", "Scroll the details pane down".into()));
+                            a.push((KeyCode::Up, shift, "shift-↑", "Scroll the details pane up".into()));
+                        }
                         a.push(k('0', "0", "Show all namespaces"));
                         self.favorite_actions(&mut a);
                         a.push(k('w', "w", "Toggle wide columns"));
@@ -842,8 +847,8 @@ impl App {
                 self.views.push(View::Help);
                 return false;
             }
-            "mouse" => {
-                self.toggle_mouse();
+            "mouse" if self.find_resource(cmd).is_none() => {
+                self.set_mouse(arg);
                 return false;
             }
             _ => match self.find_resource(cmd) {

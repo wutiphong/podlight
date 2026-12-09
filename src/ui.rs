@@ -934,7 +934,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("Y / ctrl-y", "copy the name / namespace/name (text views: Y copies it all)"),
                 ("esc", "clear filter, go back"),
                 ("?", "toggle help (j/k scrolls it)"),
-                (":mouse", "mouse on/off (config mouse: true): wheel scrolls, click selects, click a header sorts"),
+                (":mouse [on|off]", "mouse (config mouse: true): wheel scrolls, click selects, click a header sorts"),
                 (
                     "",
                     "double click opens, right click: action menu; shift-drag selects text (iTerm2 option, Terminal fn)",
@@ -956,6 +956,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("< / > / S", "sort by the previous / next column, reverse the order"),
                 ("m", "CPU/MEM charts for the pod or node"),
                 ("i", "show or hide the details pane (wide terminals)"),
+                ("shift-↓/↑", "scroll the details pane"),
                 ("ctrl-s", "save the table as CSV"),
                 ("ctrl-r", "refresh now (lists again; lists are live: they watch the API server)"),
                 ("[ / ] / -", "back / forward through commands, previous command"),
@@ -1811,9 +1812,13 @@ fn draw_details(f: &mut Frame, d: Option<&mut DetailsPane>, m: &Metrics, report:
         }
     }
 
-    // Scrolled by the mouse wheel; never past the last line.
-    d.scroll = d.scroll.min(lines.len().saturating_sub(1) as u16);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((d.scroll, 0)).block(block), area);
+    // Scrolled by shift-↓/↑ or the wheel, counted in wrapped lines; no
+    // further than the last line at the bottom of the pane.
+    let inner = block.inner(area);
+    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let max = p.line_count(inner.width).saturating_sub(inner.height as usize);
+    d.scroll = d.scroll.min(max.min(u16::MAX as usize) as u16);
+    f.render_widget(p.scroll((d.scroll, 0)).block(block), area);
 }
 
 #[cfg(test)]
