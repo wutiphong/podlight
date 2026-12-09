@@ -320,6 +320,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - `--readonly` refuses changes here too (actions, edits, Helm install, upgrade, rollback and uninstall, adding and removing Helm repositories, applying manifests, plugins marked `dangerous`, saving the config file, terminals and file copies), and the page hides their buttons and tabs.
 - Reads from the page go to the history tagged `web:`. Writes are recorded like any other.
 - The web UI keeps its own connection: switching context on the page does not switch the terminal UI.
+- **Manage…** beside the context box lists the kubeconfig's contexts (kubectl's default and the page's own marked) to rename, delete (with the cluster and user no other context uses), set as kubectl's default, or add from pasted kubeconfig text (file paths in it must be absolute), as `:ctx` does, with the same backup. Read-only mode only lists them.
 - Stopping it (`:web stop`, or ctrl-c for `podlight web`) also ends its log streams, terminals and port-forwards.
 
 **MCP server** (for AI agents)

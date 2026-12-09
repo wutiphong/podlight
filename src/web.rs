@@ -16,6 +16,7 @@
 
 mod access;
 pub(crate) mod act;
+mod contexts;
 pub(crate) mod files;
 pub(crate) mod forward;
 mod helm;
@@ -194,6 +195,11 @@ fn router(srv: Arc<Srv>) -> Router {
         )
         .route("/api/info", get(info))
         .route("/api/context", post(switch_context))
+        .route("/api/contexts", get(contexts::list))
+        .route("/api/contexts/rename", post(contexts::rename))
+        .route("/api/contexts/delete", post(contexts::delete))
+        .route("/api/contexts/default", post(contexts::set_default))
+        .route("/api/contexts/add", post(contexts::add))
         .route("/api/resources", get(resources))
         .route("/api/namespaces", get(namespaces))
         .route("/api/list", get(list))
@@ -922,6 +928,9 @@ async fn explain_view(
             (format!("relations of {} {name}", res.kind), explain::relations(&cmds, &res, ns, name, used_by, xray))
         }
         "cost" => ("cost".into(), explain::scans(&cmds, ns.as_deref(), "Cost")),
+        "contexts" => {
+            ("contexts".into(), explain::contexts(raw.get("name").map(String::as_str).filter(|n| !n.is_empty())))
+        }
         "history" => (
             "history".into(),
             vec![explain::note(format!(

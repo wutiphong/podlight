@@ -231,7 +231,8 @@ function modal(title, body, buttons) {
     }));
   }
   d.append(el('div', { class: 'dlg' }, el('h3', { text: title }), el('div', { class: 'body' }, body), foot));
-  d.showModal();
+  // A dialog opened from another one's button replaces it in place.
+  if (!d.open) d.showModal();
   const first = d.querySelector('input, .foot button:last-child');
   if (first) first.focus();
 }
@@ -240,6 +241,121 @@ function confirmAction(message, label, run) {
   modal('Confirm', el('p', { text: message }), [
     { label: 'Cancel' },
     { label, class: 'danger', run },
+  ]);
+}
+
+// ---------- kubeconfig contexts ----------
+
+// Rename, delete, set kubectl's default and add contexts. These edit the
+// kubeconfig files (a backup is kept); read-only mode only lists them.
+async function manageContexts() {
+  let out;
+  try {
+    out = await api('/api/contexts');
+  } catch (e) {
+    toast(e.message, 'error');
+    return;
+  }
+  const ro = out.readonly;
+  const seen = (c) => ({ name: c.name, cluster: c.cluster, user: c.user, file: c.file });
+  const back = () => { manageContexts(); return false; };
+  // After a change: the server's message, the header's dropdown, this list again.
+  const done = async (r) => {
+    toast(r.message, 'ok');
+    try {
+      state.info = await api('/api/info');
+      renderHeader();
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+    return back();
+  };
+  const run = (path, body) => async () => {
+    try {
+      return await done(await post(path, body));
+    } catch (e) {
+      toast(e.message, 'error');
+      return back();
+    }
+  };
+  const rename = (c) => {
+    const input = el('input', { type: 'text', value: c.name, 'aria-label': 'New name' });
+    modal(`Rename context ${c.name}`, el('div', {}, el('p', { class: 'muted', text: `In ${c.file_short}` }), input), [
+      { label: 'Cancel', run: back },
+      { label: 'Rename', primary: true, run: () => run('/api/contexts/rename', { ...seen(c), to: input.value.trim() })() },
+    ]);
+  };
+  const del = async (c) => {
+    let plan;
+    try {
+      plan = await post('/api/contexts/delete', { ...seen(c), plan: true });
+    } catch (e) {
+      toast(e.message, 'error');
+      return;
+    }
+    modal('Delete context', el('p', { text: plan.message }), [
+      { label: 'Cancel', run: back },
+      { label: 'Delete', class: 'danger', run: run('/api/contexts/delete', seen(c)) },
+    ]);
+  };
+  const add = () => {
+    const text = el('textarea', { class: 'mono', rows: '16', spellcheck: 'false', placeholder: 'apiVersion: v1\nkind: Config\nclusters: …\nusers: …\ncontexts: …' });
+    modal('Add contexts from a kubeconfig', el('div', {},
+      el('p', { class: 'muted', text: `Paste a kubeconfig: its contexts, clusters and users are copied into ${out.main_file}. A name already there with other content gets -2; file paths must be absolute.` }),
+      text), [
+      { label: 'Cancel', run: back },
+      { label: 'Add…', primary: true, run: async () => {
+        let plan;
+        try {
+          plan = await post('/api/contexts/add', { text: text.value, plan: true });
+        } catch (e) {
+          toast(e.message, 'error');
+          return false;
+        }
+        if (!plan.count) { toast(plan.message, 'info'); return false; }
+        const pasted = text.value;
+        modal('Add contexts', el('p', { text: plan.message }), [
+          { label: 'Cancel', run: back },
+          { label: 'Add', primary: true, run: run('/api/contexts/add', { text: pasted }) },
+        ]);
+        return false;
+      } },
+    ]);
+  };
+  const how = async () => {
+    try {
+      const ex = await api('/api/explain', { what: 'contexts' });
+      modal(`How: ${ex.title}`, el('div', {}, ...ex.items.map((i) => (i.cmd
+        ? el('div', { class: 'cmd' }, el('code', { text: i.cmd }), el('button', { class: 'ghost small', text: 'Copy', onclick: () => copy(i.cmd) }))
+        : el('p', { class: 'muted', text: i.note })))), [{ label: 'Back', run: back }]);
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+    return false;
+  };
+  const head = ['NAME', 'CLUSTER', 'USER', 'NAMESPACE', 'DEFAULT', ...(out.several_files ? ['FILE'] : []), ...(ro ? [] : [''])];
+  const rows = out.contexts.map((c) => el('tr', {},
+    el('td', {}, el('b', { text: c.name }), c.current ? el('span', { class: 'badge ok', text: 'this page', title: 'The context this page is on' }) : null),
+    el('td', { text: c.cluster }),
+    el('td', { text: c.user }),
+    el('td', { text: c.namespace }),
+    el('td', {}, c.default ? el('span', { class: 'badge', text: 'kubectl', title: "kubectl's current-context" }) : null),
+    ...(out.several_files ? [el('td', { class: 'muted', text: c.file_short })] : []),
+    ...(ro ? [] : [el('td', { class: 'ctxbtns' },
+      el('button', { class: 'ghost small', text: 'Rename', onclick: () => rename(c) }),
+      c.current ? null : el('button', { class: 'ghost small', text: 'Delete', onclick: () => del(c) }),
+      c.default ? null : el('button', { class: 'ghost small', text: 'Set as default', title: 'kubectl config use-context', onclick: () => run('/api/contexts/default', seen(c))() }))]),
+  ));
+  modal('Contexts', el('div', {},
+    el('p', { class: 'muted', text: ro
+      ? 'Read-only mode: the page lists the contexts but does not change the kubeconfig (the terminal UI\'s :ctx can).'
+      : `From your kubeconfig${out.several_files ? ' files' : ` (${out.main_file})`}. Changes keep a backup of the file as it was (FILE.podlight-backup).` }),
+    el('div', { class: 'tablewrap' }, el('table', { class: 'ctxtable' },
+      el('thead', {}, el('tr', {}, ...head.map((h) => el('th', { text: h })))),
+      el('tbody', {}, ...rows)))), [
+    { label: 'How', run: how },
+    ...(ro ? [] : [{ label: 'Add from kubeconfig…', run: () => { add(); return false; } }]),
+    { label: 'Close' },
   ]);
 }
 
@@ -2947,6 +3063,7 @@ function bindUI() {
     closeDetail();
     load(false);
   });
+  $('ctxManage').addEventListener('click', manageContexts);
   $('ctx').addEventListener('change', async (e) => {
     const name = e.target.value;
     $('empty').textContent = `Switching to ${name}…`;

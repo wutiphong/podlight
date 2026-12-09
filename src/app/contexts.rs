@@ -38,25 +38,10 @@ impl App {
                 if name == self.kube.context {
                     return self.flash(Level::Warn, format!("podlight is on {name}: switch to another context first"));
                 }
-                match kubeconfig::delete_plan(&seen) {
-                    Ok((cluster, user, kept)) => {
-                        let also: Vec<String> =
-                            [cluster.map(|c| format!("cluster {c}")), user.map(|u| format!("user {u}"))]
-                                .into_iter()
-                                .flatten()
-                                .collect();
-                        let mut msg = format!("Delete context {name} from {}?", kubeconfig::short(&seen.file));
-                        if !also.is_empty() {
-                            msg.push_str(&format!(" Its {} go too (no other context uses them).", also.join(" and ")));
-                        }
-                        for k in kept {
-                            msg.push_str(&format!(" The {k}."));
-                        }
-                        self.mode = Mode::Confirm {
-                            message: msg,
-                            action: Action::Context(CtxOp::Delete(Box::new(seen))),
-                            since: Instant::now(),
-                        };
+                match kubeconfig::delete_question(&seen) {
+                    Ok(message) => {
+                        let action = Action::Context(CtxOp::Delete(Box::new(seen)));
+                        self.mode = Mode::Confirm { message, action, since: Instant::now() };
                     }
                     Err(e) => self.flash(Level::Error, format!("{e:#}")),
                 }

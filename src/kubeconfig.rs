@@ -144,6 +144,23 @@ pub fn delete_plan(seen: &Entry) -> Result<(Option<String>, Option<String>, Vec<
     Ok((cluster, user, kept))
 }
 
+/// The question before deleting `seen`: what goes with it, and what stays.
+pub fn delete_question(seen: &Entry) -> Result<String> {
+    let (cluster, user, kept) = delete_plan(seen)?;
+    let also: Vec<String> =
+        [cluster.map(|c| format!("cluster {c}")), user.map(|u| format!("user {u}"))].into_iter().flatten().collect();
+    let mut msg = format!("Delete context {} from {}?", seen.name, short(&seen.file));
+    match also.len() {
+        0 => {}
+        1 => msg.push_str(&format!(" Its {} goes too (no other context uses it).", also[0])),
+        _ => msg.push_str(&format!(" Its {} go too (no other context uses them).", also.join(" and "))),
+    }
+    for k in kept {
+        msg.push_str(&format!(" The {k}."));
+    }
+    Ok(msg)
+}
+
 /// Delete `seen`, with the cluster and user [`delete_plan`] gives.
 pub fn delete(seen: &Entry) -> Result<String> {
     let (cluster, user, _) = delete_plan(seen)?;
@@ -220,16 +237,57 @@ pub fn main_file() -> PathBuf {
 
 /// Read the kubeconfig at `path` and work out what adding it does.
 pub fn add_plan(path: &Path) -> Result<Added> {
-    let (mut doc, _) = add_docs(path)?;
-    add_into(&mut doc, &read_added(path)?, &taken_elsewhere()?)
+    not_main(path)?;
+    add_doc(&read_added(path)?)
 }
 
 /// Add the kubeconfig at `path` to the first file.
 pub fn add(path: &Path) -> Result<(Added, String)> {
-    let (mut doc, main) = add_docs(path)?;
-    let added = add_into(&mut doc, &read_added(path)?, &taken_elsewhere()?)?;
+    not_main(path)?;
+    add_doc_write(&read_added(path)?, &short(path))
+}
+
+/// What adding pasted kubeconfig text does (the web UI).
+pub fn add_text_plan(text: &str) -> Result<Added> {
+    add_doc(&parse_pasted(text)?)
+}
+
+/// Add pasted kubeconfig text to the first file (the web UI).
+pub fn add_text(text: &str) -> Result<(Added, String)> {
+    add_doc_write(&parse_pasted(text)?, "the pasted kubeconfig")
+}
+
+/// Pasted text, checked as [`read_added`] checks a file. Its relative file
+/// paths have nothing to be relative to, so they are refused.
+fn parse_pasted(text: &str) -> Result<Value> {
+    if text.len() as u64 > MAX_ADDED {
+        bail!("the text is {} bytes; the limit is {MAX_ADDED}", text.len());
+    }
+    let doc = parse(text, "the pasted text")?;
+    check_kubeconfig(&doc, "the pasted text")?;
+    if let Some(field) = relative_path(&doc) {
+        bail!("{field} is a relative file path, which pasted text cannot resolve: make it absolute, or embed the data");
+    }
+    Ok(doc)
+}
+
+fn not_main(path: &Path) -> Result<()> {
+    if path.canonicalize().ok() == main_file().canonicalize().ok() {
+        bail!("{} is the kubeconfig itself", short(path));
+    }
+    Ok(())
+}
+
+fn add_doc(incoming: &Value) -> Result<Added> {
+    let (mut doc, _) = add_docs()?;
+    add_into(&mut doc, incoming, &taken_elsewhere()?)
+}
+
+fn add_doc_write(incoming: &Value, from: &str) -> Result<(Added, String)> {
+    let (mut doc, main) = add_docs()?;
+    let added = add_into(&mut doc, incoming, &taken_elsewhere()?)?;
     if added.contexts.is_empty() {
-        let msg = format!("Nothing added from {}: {}", short(path), added.summary());
+        let msg = format!("Nothing added from {from}: {}", added.summary());
         return Ok((added, msg));
     }
     write(&main, &doc)?;
@@ -237,11 +295,8 @@ pub fn add(path: &Path) -> Result<(Added, String)> {
     Ok((added, msg))
 }
 
-fn add_docs(path: &Path) -> Result<(Value, PathBuf)> {
+fn add_docs() -> Result<(Value, PathBuf)> {
     let main = main_file();
-    if path.canonicalize().ok() == main.canonicalize().ok() {
-        bail!("{} is the kubeconfig itself", short(path));
-    }
     let mut doc = if main.exists() { read(&main, MAX_MAIN)? } else { Value::Null };
     if !doc.is_mapping() {
         doc = serde_yaml::from_str("apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n")?;
@@ -265,15 +320,20 @@ fn read_added(path: &Path) -> Result<Value> {
         bail!("{} is a folder", short(path));
     }
     let mut doc = read(path, MAX_ADDED)?;
-    if SECTIONS.iter().all(|s| section(&doc, s).is_empty()) {
-        bail!("{} is not a kubeconfig: no contexts, clusters or users", short(path));
-    }
-    if section(&doc, "contexts").is_empty() {
-        bail!("{} has no contexts", short(path));
-    }
+    check_kubeconfig(&doc, &short(path))?;
     let dir = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     absolute_paths(&mut doc, dir.parent().unwrap_or(Path::new("/")));
     Ok(doc)
+}
+
+fn check_kubeconfig(doc: &Value, what: &str) -> Result<()> {
+    if SECTIONS.iter().all(|s| section(doc, s).is_empty()) {
+        bail!("{what} is not a kubeconfig: no contexts, clusters or users");
+    }
+    if section(doc, "contexts").is_empty() {
+        bail!("{what} has no contexts");
+    }
+    Ok(())
 }
 
 // --------------------------------------------------------------- pure parts
@@ -391,6 +451,28 @@ fn add_into(doc: &mut Value, incoming: &Value, taken: &[HashSet<String>; 3]) -> 
     Ok(added)
 }
 
+/// The first relative file path in a kubeconfig, as "cluster NAME: field".
+fn relative_path(doc: &Value) -> Option<String> {
+    let rel = |v: &Value| v.as_str().is_some_and(|p| !p.is_empty() && Path::new(p).is_relative());
+    for c in section(doc, "clusters") {
+        if rel(&c["cluster"]["certificate-authority"]) {
+            return Some(format!("cluster {}: certificate-authority", name_of(c)));
+        }
+    }
+    for u in section(doc, "users") {
+        for f in ["client-certificate", "client-key", "tokenFile"] {
+            if rel(&u["user"][f]) {
+                return Some(format!("user {}: {f}", name_of(u)));
+            }
+        }
+        let cmd = &u["user"]["exec"]["command"];
+        if rel(cmd) && cmd.as_str().is_some_and(|c| c.contains('/')) {
+            return Some(format!("user {}: exec command", name_of(u)));
+        }
+    }
+    None
+}
+
 /// File paths in an added kubeconfig, relative to it, made absolute.
 fn absolute_paths(doc: &mut Value, base: &Path) {
     let fix = |v: &mut Value| {
@@ -449,13 +531,17 @@ fn read(path: &Path, max: u64) -> Result<Value> {
         bail!("{} is {size} bytes; the limit is {max}", short(path));
     }
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", short(path)))?;
+    parse(&text, &short(path))
+}
+
+fn parse(text: &str, what: &str) -> Result<Value> {
     if text.bytes().filter(|b| matches!(b, b'[' | b'{')).count() > MAX_BRACKETS {
-        bail!("{} has too many [ and {{ to read", short(path));
+        bail!("{what} has too many [ and {{ to read");
     }
     if text.trim().is_empty() {
         return Ok(Value::Null);
     }
-    serde_yaml::from_str(&text).with_context(|| format!("{} is not a kubeconfig", short(path)))
+    serde_yaml::from_str(text).with_context(|| format!("{what} is not a kubeconfig"))
 }
 
 /// The context's file read now, refused if the context changed since `seen`.
@@ -653,6 +739,18 @@ users:
         assert_eq!(u["exec"]["command"], Value::String("/home/me/dl/./bin/tok".into()));
         assert_eq!(d["users"][1]["user"]["exec"]["command"], Value::String("aws".into()));
         assert!(d["users"][1]["user"].as_mapping().unwrap().get("client-key").is_none(), "no null fields added");
+    }
+
+    #[test]
+    fn pasted_text_refuses_relative_paths() {
+        let text = "clusters: [{name: x, cluster: {server: s, certificate-authority: ca.crt}}]
+users: [{name: u, user: {token: t}}]
+contexts: [{name: c, context: {cluster: x, user: u}}]
+";
+        let e = parse_pasted(text).unwrap_err().to_string();
+        assert!(e.contains("cluster x: certificate-authority"), "{e}");
+        assert!(parse_pasted(&text.replace("ca.crt", "/etc/ca.crt")).is_ok());
+        assert!(parse_pasted("foo: bar").is_err());
     }
 
     #[test]
