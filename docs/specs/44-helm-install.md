@@ -1,6 +1,6 @@
 # 44. Helm install and upgrade
 
-Status: approved · Roadmap: #44 · Branch: `feat/helm-install`
+Status: done · Roadmap: #44 · Branch: `feat/helm-install`
 
 ## Goal
 

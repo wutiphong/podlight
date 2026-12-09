@@ -99,6 +99,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Actions | Kill pods: `K` deletes the marked or selected pods at once (grace period 0) after a confirmation, for pods stuck in Terminating; web UI More… → Kill, MCP `kill_pod` | `K` | `b9681cf` |
 | Browsing | Workloads view: deployments, statefulsets, daemonsets, jobs and cronjobs in one table (READY, STATUS, INFO), each row with its kind's keys; MCP `list_workloads` | `:workloads` `:wl` | `b0eebf8` |
 | Browsing | Favorite namespaces on `1`–`9`: the config's `favorites`, or the namespaces visited with this context; listed in the header and `ctrl-p` | `1`–`9` | `a679536` |
+| Helm | Install a chart from the added repositories, edit a release's values and upgrade it (same or another chart version), manage repositories; TUI, web UI and MCP ([spec](docs/specs/44-helm-install.md)) | `:charts` `:repos` `e` `U` `i` | `e1228b1` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -109,10 +110,7 @@ Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15�
 
 ### Next features (2026-12-09)
 
-| # | Feature | Priority | Status |
-|---|---|---|---|
-| 44 | Helm install and upgrade: install a chart from a repository, edit values and upgrade a release, manage repositories ([spec](docs/specs/44-helm-install.md)) | P2 | doing |
-
+All done (items 39–44 are in the table above).
 
 ### Web UI: the rest of the terminal UI
 
