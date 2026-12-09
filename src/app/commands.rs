@@ -47,6 +47,10 @@ impl App {
             cmd("Cluster CPU/MEM charts", "top"),
             cmd("Contexts: list and switch", "ctx"),
             cmd("Themes: preview and pick a color theme", "theme"),
+            cmd(
+                if self.mouse { "Mouse: turn it off" } else { "Mouse: turn it on (wheel, click, right click)" },
+                "mouse",
+            ),
             cmd("Port-forwards: list and stop", "pf"),
             cmd("Web UI: open it in the browser", "web"),
             cmd("Web UI: stop its server", "web stop"),
@@ -485,6 +489,7 @@ impl App {
             "workloads",
             "charts",
             "repos",
+            "mouse",
         ];
         builtins
             .iter()
@@ -835,6 +840,10 @@ impl App {
             }
             "help" | "h" | "?" => {
                 self.views.push(View::Help);
+                return false;
+            }
+            "mouse" => {
+                self.toggle_mouse();
                 return false;
             }
             _ => match self.find_resource(cmd) {

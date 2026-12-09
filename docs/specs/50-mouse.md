@@ -1,6 +1,6 @@
 # 50. Mouse in the terminal UI
 
-Status: approved · Roadmap: #50 · Branch: `feat/mouse`
+Status: done · Roadmap: #50 · Branch: `feat/mouse`
 
 ## Goal
 
@@ -33,15 +33,15 @@ The mouse is off by default, so the terminal's plain drag-to-select keeps workin
 
 ## Surfaces
 
-- [ ] Terminal UI: mouse events as above, off by default; `:mouse` toggles it for the session. No new keys, so no hotkey or plugin key collisions. Clicks map to the same methods the keys call, so user hotkeys keep their meaning.
-- [ ] `ctrl-p` palette: "mouse on/off" entry (runs `:mouse`)
-- [ ] `draw_help` line: wheel, click, double click, right click, header click, and Shift-drag to select text; `:mouse`
-- [ ] `ctrl-k` explain: none. The mouse sends no API request; what a click runs has its own explain.
-- [ ] Read-only mode: nothing new. A click runs the same actions as keys, through the same `denied()` checks.
-- [ ] Web UI: none; the page already uses the mouse.
-- [ ] MCP: none (not a cluster feature).
-- [ ] README Features and Keys sections (a "Mouse" row, saying it is off until turned on), config example `mouse: true`
-- [ ] Config file: `mouse: true` (default false)
+- [x] Terminal UI: mouse events as above, off by default; `:mouse` toggles it for the session. No new keys, so no hotkey or plugin key collisions. Clicks map to the same methods the keys call, so user hotkeys keep their meaning.
+- [x] `ctrl-p` palette: "mouse on/off" entry (runs `:mouse`)
+- [x] `draw_help` line: wheel, click, double click, right click, header click, and Shift-drag to select text; `:mouse`
+- [x] `ctrl-k` explain: none. The mouse sends no API request; what a click runs has its own explain.
+- [x] Read-only mode: nothing new. A click runs the same actions as keys, through the same `denied()` checks.
+- [x] Web UI: none; the page already uses the mouse.
+- [x] MCP: none (not a cluster feature).
+- [x] README Features and Keys sections (a "Mouse" row, saying it is off until turned on), config example `mouse: true`
+- [x] Config file: `mouse: true` (default false)
 
 ## Acceptance criteria
 
@@ -78,6 +78,6 @@ On kind, with `mouse: true` (or after `:mouse`):
 
 ## Notes
 
-- crossterm's `EnableMouseCapture` / `DisableMouseCapture`; `Event::Mouse` with `MouseEventKind::{Down, ScrollUp, ScrollDown}`. `ratatui::restore()` does not release the mouse, so the exit, panic hook and child-process paths call `DisableMouseCapture` themselves.
-- Hit testing needs the areas drawn last: `ui::draw` records the table area, its first visible row offset, the column x ranges and the details pane area in the view (the same way scroll offsets are kept now), and the click handler reads them.
+- The mouse is taken with modes 1000 (clicks and the wheel) and 1006 (SGR encoding) only, not crossterm's `EnableMouseCapture`, which also asks for every move and would redraw the screen on each one; `DisableMouseCapture` gives it back. Events arrive as `Event::Mouse` (`MouseEventKind::{Down, ScrollUp, ScrollDown}`). `ratatui::restore()` does not release the mouse, so the exit, panic hook and child-process paths do it themselves.
+- Hit testing uses the areas drawn last: `draw_table` records the header line, the rows, the first visible row and each column's x range in the view (`TableHit`), and `ui::draw` records the details pane and the palette's items in `App`. The wheel and clicks send the matching key to the view (`on_view_key`, after hotkeys and plugin keys).
 - Off by default (decided with the maintainer): turning it on changes how text selection works in the terminal, so it is opt-in. The help line and README tell people it exists.

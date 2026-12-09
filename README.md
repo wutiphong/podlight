@@ -156,6 +156,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Resources are found through API discovery, so short names work: `:po`, `:deploy`, `:svc`, `:ns`, `:no`, `:cm`.
 - Lists are live: after the first list, podlight watches it (as `kubectl get -w` does), so a change shows within a second and only the changed rows travel. The title says `live`, or `reconnecting` after the connection drops. AGE keeps counting, CPU/MEM and WARN refresh every 5 seconds, and the list is read again every 5 minutes and whenever the watch ends. Only the view on top watches; a list you come back to is read again.
 - A list that cannot be watched (the server or your RBAC refuses `watch`, or `watch: false` in the config) refreshes every 2 seconds instead, and keeps your selection; the title says `every 2s`. A list that takes long to load (thousands of pods, a slow API server) refreshes less often: no sooner than five times as long as its last load took.
+- The mouse, when turned on (`mouse: true` in the config, or `:mouse` for the session; off by default so the terminal's own text selection keeps working): the wheel scrolls any view (over the details pane, the pane), a click selects a row, a click on a column header sorts by it (again to reverse), a double click opens the row as Enter does, and a right click opens the action menu for the row. While it is on, select text with Shift-drag (Option-drag in iTerm2, Fn-drag in macOS Terminal).
 - Drill down with Enter: namespace → pods, deployment/sts/ds/rs/job/service → its pods (by selector), node → pods on it, pod → containers.
 - A details pane beside every list (on terminals 120+ columns wide; `i` toggles it). For the selected row it shows:
   - key facts: owner, node, IP, images, replicas, ports, schedule
@@ -392,6 +393,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `Y` / `ctrl-y` | copy the name / namespace/name (in text views `Y` copies everything) |
 | `esc` | clear the filter, then the marks, or go back |
 | `?` | help |
+| `:mouse` | mouse on or off for this session (wheel, click, header click sorts, double click opens, right click: action menu) |
 | `:q`, `ctrl-c` | quit |
 
 **Tables**
@@ -540,6 +542,7 @@ doctor:
   weight: objects        # overall score: kinds (default) or objects
 favorites: [prod, staging, "shop,shop-db"]   # namespaces (or sets) on the keys 1-9 (default: the ones visited)
 watch: false             # lists poll every 2s instead of watching the API server (default true)
+mouse: true              # the terminal UI takes the mouse (default false; :mouse toggles it)
 mcp:                     # the MCP server for AI agents
   readonly: true         # always read-only, as with --readonly (default false)
   port: 7787             # --mcp-port wins

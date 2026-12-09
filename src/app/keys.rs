@@ -254,6 +254,12 @@ impl App {
             }
             _ => {}
         }
+        self.on_view_key(key);
+    }
+
+    /// A key for the view on top, after `:`, hotkeys, plugins and the global
+    /// keys (the mouse sends its keys here, so a hotkey cannot take them).
+    pub(super) fn on_view_key(&mut self, key: KeyEvent) {
         match self.views.last() {
             Some(View::Table(_)) => self.on_table_key(key),
             Some(View::Text(_)) => self.on_text_key(key),

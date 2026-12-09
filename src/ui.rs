@@ -65,6 +65,8 @@ const DETAILS_MIN_WIDTH: u16 = 120;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.details_visible = false;
+    app.details_area = None;
+    app.palette_area = None;
     // A theme with its own background paints the whole screen first; text
     // drawn without a color then takes the theme's.
     let p = pal();
@@ -114,7 +116,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     let w = (main.width * 2 / 5).clamp(44, 72);
                     let [left, right] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(w)]).areas(main);
                     draw_table(f, t, left);
-                    draw_details(f, app.details.as_ref(), &app.metrics, app.last_report.as_ref(), right);
+                    app.details_area = Some(right);
+                    draw_details(f, app.details.as_mut(), &app.metrics, app.last_report.as_ref(), right);
                 }
                 _ => draw_table(f, t, main),
             },
@@ -134,7 +137,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_confirm(f, message);
     }
     if let Mode::Palette { query, selected } = &app.mode {
-        draw_palette(f, app, query, *selected, main);
+        app.palette_area = draw_palette(f, app, query, *selected, main);
     }
     if let Mode::Resources(form) = &app.mode {
         draw_resources(f, form);
@@ -537,6 +540,7 @@ fn status_color(cols: &[usize], t: &TableView, row: &crate::k8s::Row) -> Color {
 }
 
 fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
+    t.hit = None;
     let vis = t.visible();
     let cols = t.visible_columns();
     let mut title = vec![
@@ -616,12 +620,16 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
         };
         Row::new(cols.iter().map(|&c| Cell::from(row.cells.get(c).cloned().unwrap_or_default()))).style(style)
     });
+    let inner = block.inner(area);
     let table = Table::new(rows, widths.iter().map(|&w| Constraint::Length(w as u16)))
         .header(header)
         .column_spacing(2)
         .block(block)
         .row_highlight_style(Style::new().bg(accent()).fg(pal().on_light).add_modifier(Modifier::BOLD));
     f.render_stateful_widget(table, area, &mut t.state);
+    let names = cols.iter().map(|&i| t.data.columns[i].name.clone()).collect();
+    let widths: Vec<u16> = widths.iter().map(|&w| w as u16).collect();
+    t.hit = Some(crate::app::TableHit::new(inner, t.state.offset(), names, &widths));
 }
 
 /// Narrow the widest columns first until they fit in `room`, so a long
@@ -926,6 +934,11 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("Y / ctrl-y", "copy the name / namespace/name (text views: Y copies it all)"),
                 ("esc", "clear filter, go back"),
                 ("?", "toggle help (j/k scrolls it)"),
+                (":mouse", "mouse on/off (config mouse: true): wheel scrolls, click selects, click a header sorts"),
+                (
+                    "",
+                    "double click opens, right click: action menu; shift-drag selects text (iTerm2 option, Terminal fn)",
+                ),
             ],
         ),
         (
@@ -1382,7 +1395,8 @@ fn draw_cost_summary(f: &mut Frame, r: &CostReport, by_ns: bool, area: Rect) {
 }
 
 /// The action menu: a search box over the current view's actions and all commands.
-fn draw_palette(f: &mut Frame, app: &App, query: &str, selected: usize, area: Rect) {
+/// Returns where its items were drawn and the index of the first one shown.
+fn draw_palette(f: &mut Frame, app: &App, query: &str, selected: usize, area: Rect) -> Option<(Rect, usize)> {
     let items = app.palette_items(query);
     let w = area.width.saturating_sub(4).min(76);
     let list_h = (items.len() as u16).clamp(1, area.height.saturating_sub(5).max(3));
@@ -1410,7 +1424,8 @@ fn draw_palette(f: &mut Frame, app: &App, query: &str, selected: usize, area: Re
     f.render_widget(Paragraph::new(input_line), input);
     f.render_widget(Paragraph::new("─".repeat(sep.width as usize)).fg(pal().dim), sep);
     if items.is_empty() {
-        return f.render_widget(Paragraph::new(" No matching action").fg(pal().dim), list);
+        f.render_widget(Paragraph::new(" No matching action").fg(pal().dim), list);
+        return None;
     }
     let height = list.height as usize;
     let first = selected.saturating_sub(height.saturating_sub(1));
@@ -1431,7 +1446,9 @@ fn draw_palette(f: &mut Frame, app: &App, query: &str, selected: usize, area: Re
             if i == selected { line.style(Style::new().bg(accent()).fg(pal().on_light).bold()) } else { line }
         })
         .collect();
+    let shown = Rect { height: list.height.min(lines.len() as u16), ..list };
     f.render_widget(Paragraph::new(lines), list);
+    Some((shown, first))
 }
 
 fn card(title: &str) -> Block<'static> {
@@ -1670,7 +1687,7 @@ fn draw_overview(f: &mut Frame, m: &Metrics, context: &str, o: &mut OverviewView
 
 /// The pane beside a list: facts, usage, conditions, containers, findings and events
 /// for the selected object.
-fn draw_details(f: &mut Frame, d: Option<&DetailsPane>, m: &Metrics, report: Option<&Report>, area: Rect) {
+fn draw_details(f: &mut Frame, d: Option<&mut DetailsPane>, m: &Metrics, report: Option<&Report>, area: Rect) {
     let hint = || Line::from(" i hide ").fg(pal().dim);
     let Some(d) = d else {
         return f.render_widget(card("Details").title_bottom(hint()), area);
@@ -1794,7 +1811,9 @@ fn draw_details(f: &mut Frame, d: Option<&DetailsPane>, m: &Metrics, report: Opt
         }
     }
 
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
+    // Scrolled by the mouse wheel; never past the last line.
+    d.scroll = d.scroll.min(lines.len().saturating_sub(1) as u16);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((d.scroll, 0)).block(block), area);
 }
 
 #[cfg(test)]
