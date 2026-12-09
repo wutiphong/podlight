@@ -110,7 +110,13 @@ Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15�
 
 ### Next features (2026-12-09)
 
-All done (items 39–44 are in the table above).
+Items 39–44 are done (in the table above).
+
+| # | Feature | Priority | Status |
+|---|---|---|---|
+| 45 | Show, hide and order a list's columns from the screen, saved to the config ([spec](docs/specs/45-columns-picker.md)) | P2 | doing |
+| 46 | Edit ConfigMap and Secret data as plain keys and values ([spec](docs/specs/46-edit-data.md)) | P2 | doing |
+| 47 | Several namespaces at once: `:pods a,b` ([spec](docs/specs/47-several-namespaces.md)) | P2 | doing |
 
 ### Web UI: the rest of the terminal UI
 

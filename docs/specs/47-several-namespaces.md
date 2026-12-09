@@ -1,0 +1,66 @@
+# 47. Several namespaces at once
+
+Status: draft · Roadmap: #47 · Branch: `feat/columns-data-namespaces`
+
+## Goal
+
+Lists show one namespace or all of them. Teams often work across a few related namespaces (`shop`, `shop-db`, `shop-jobs`); all namespaces is too much and one is too little. This lets a list show a chosen set of namespaces together.
+
+## Behavior
+
+A namespace argument may be a comma-separated list: `:pods shop,shop-db`, `:deploy shop,shop-db,shop-jobs`, `:workloads a,b`, `-n shop,shop-db` on the command line, and the `ns` command / namespace switching with the same text.
+
+- The list fetches each namespace (one Table request per namespace, at the same time) and merges the rows; the `NAMESPACE` column is shown, as for all namespaces.
+- The header shows `Namespace: shop,shop-db`, and the view title `pods(shop,shop-db)`.
+- Every row action works as today: it uses the row's own namespace.
+- A namespace that fails (missing, forbidden) does not hide the others: its rows are left out and the flash names it ("shop-jobs: forbidden"); the list fails only if every namespace fails.
+- Spaces around commas are ignored, duplicates dropped, order kept. At most 20 namespaces; more is refused with a message (use all namespaces instead).
+- `0` (all namespaces) and the favorites `1`–`9` replace the set; a favorite may itself be a set (`favorites: ["shop,shop-db"]`).
+- Polling backs off on the slowest of the requests, as lists do now.
+
+**Web UI.** The namespace box accepts the same comma-separated text (`shop,shop-db`), typed in the box or in Find (`pods shop,shop-db`); the list endpoint takes `ns=a,b`. The dropdown keeps single namespaces.
+
+**MCP.** `list_resources` and `list_workloads` accept a comma-separated `namespace`.
+
+## Surfaces
+
+- [ ] Terminal UI: `:RESOURCE a,b`, `:workloads a,b`, `-n a,b`, favorites; header and title
+- [ ] `ctrl-p` palette: nothing new (namespace commands already listed); the help line for `:<resource> [ns]` mentions `a,b`
+- [ ] `draw_help` line
+- [ ] `ctrl-k` explain: one `kubectl get ... -n NS` per namespace (kubectl has no multi-namespace flag), and the API request per namespace
+- [ ] Read-only mode: nothing changes (reads only)
+- [ ] Web UI: namespace box and `ns=a,b` on the list endpoint
+- [ ] MCP: comma-separated `namespace` in `list_resources` and `list_workloads`
+- [ ] README Features/Keys sections
+- [ ] Config file: favorites may hold a set (documented)
+
+## Acceptance criteria
+
+1. On kind with pods in `default` and `kube-system`: `:pods default,kube-system` lists both, with a NAMESPACE column; `l`, `d`, `ctrl-d` on a row act on that row's namespace.
+2. `:pods default,nope`: rows of `default`, and the flash names `nope` and its error.
+3. `:pods nope1,nope2`: the error view, naming both.
+4. `0` then `:pods default, kube-system , default`: the set is `default,kube-system`.
+5. 21 namespaces: refused with a message.
+6. `-n default,kube-system` at start-up: the first list shows both.
+7. `:workloads default,kube-system` works the same way.
+8. Web: `ns=default,kube-system` lists both; Find `pods default,kube-system` opens it.
+9. MCP: `list_resources` with `namespace: "default,kube-system"` lists both.
+10. Unit tests: parsing the set (spaces, duplicates, order, empty parts, the cap) and merging rows with one namespace failing.
+
+## Edge cases
+
+- **Sorting and filtering** apply to the merged rows as one table.
+- **Marked rows across namespaces**: bulk actions already carry each row's namespace.
+- **Cluster-scoped resources** (`:nodes a,b`): the set is ignored, as a single namespace is today.
+- **Views that take one namespace** (`:events`, `:helm`, `:doctor`, `:cost`): given a set, they open nothing and say "one namespace or all here", rather than quietly showing all namespaces or only the first.
+- **A label or field selector** (`/-l`) applies to every namespace's request.
+
+## Out of scope
+
+- Several namespaces in `:events`, `:helm`, `:doctor`, `:cost` and `:pulses`
+- A multi-select namespace picker (the dropdown in the web UI, a picker in the terminal)
+- Saving a set under a name (favorites cover it)
+
+## Notes
+
+- `ListQuery.namespace` becomes the set (one namespace is a set of one, none is all); `list_table` runs one request per namespace and merges, the same way `workloads::list` merges kinds.
