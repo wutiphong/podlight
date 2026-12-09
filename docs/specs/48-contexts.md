@@ -1,6 +1,6 @@
 # 48. Manage kubeconfig contexts
 
-Status: approved · Roadmap: #48 · Branch: `feat/contexts`
+Status: done · Roadmap: #48 · Branch: `feat/contexts`
 
 ## Goal
 
@@ -24,15 +24,15 @@ All of it is in the contexts view (`:ctx`). The current context keeps its `(*)` 
 
 ## Surfaces
 
-- [ ] Terminal UI: `R`, `ctrl-d`, `D`, `a` in the contexts view; `:ctx add PATH`. User hotkeys and plugin keys still win, as everywhere.
-- [ ] `ctrl-p` palette: "Rename context", "Delete context", "Set as kubectl's default context", "Add contexts from a kubeconfig file"
-- [ ] `draw_help` line and the view's key hints
-- [ ] `ctrl-k` explain: the kubectl equivalents: `kubectl config rename-context OLD NEW`, `kubectl config delete-context NAME` (plus `delete-cluster` and `delete-user` for the orphans), `kubectl config use-context NAME`, `KUBECONFIG=~/.kube/config:FILE kubectl config view --flatten`. No API request: these only touch local files.
-- [ ] Read-only mode: allowed. `--readonly` guards the cluster, and these change only local files, as saving the theme or columns does. The README `--readonly` paragraph says so.
-- [ ] Web UI: a **Manage…** button beside the context dropdown opens a dialog listing the contexts (kubectl's default and the page's own context marked) with Rename, Delete and Set as default per row, **Add from kubeconfig…** taking pasted kubeconfig text (the page cannot read a path on your disk; relative file paths in pasted text are refused, naming the field, since there is nothing to resolve them against), and **How** with the kubectl equivalents. Endpoints: `GET /api/contexts`, and `POST /api/contexts/{rename,delete,default,add}` taking the context as the page saw it (name, cluster, user, file: "changed meanwhile" is a 409); delete and add take `plan: true` for the confirm's text. The POSTs are refused in read-only mode on the web for now (the page can be reached by anything holding its token, so writing credentials stays off there); the dialog then only lists. Deleting the page's own context is refused; renaming it keeps the page on it.
-- [ ] MCP: none. An agent rewriting your kubeconfig, which holds your credentials, is not something to offer; `list_contexts` and `use_context` stay as they are.
-- [ ] README Features/Keys sections
-- [ ] Config file options: none
+- [x] Terminal UI: `R`, `ctrl-d`, `D`, `a` in the contexts view; `:ctx add PATH`. User hotkeys and plugin keys still win, as everywhere.
+- [x] `ctrl-p` palette: "Rename context", "Delete context", "Set as kubectl's default context", "Add contexts from a kubeconfig file"
+- [x] `draw_help` line and the view's key hints
+- [x] `ctrl-k` explain: the kubectl equivalents: `kubectl config rename-context OLD NEW`, `kubectl config delete-context NAME` (plus `delete-cluster` and `delete-user` for the orphans), `kubectl config use-context NAME`, `KUBECONFIG=~/.kube/config:FILE kubectl config view --flatten`. No API request: these only touch local files.
+- [x] Read-only mode: allowed. `--readonly` guards the cluster, and these change only local files, as saving the theme or columns does. The README `--readonly` paragraph says so.
+- [x] Web UI: a **Manage…** button beside the context dropdown opens a dialog listing the contexts (kubectl's default and the page's own context marked) with Rename, Delete and Set as default per row, **Add from kubeconfig…** taking pasted kubeconfig text (the page cannot read a path on your disk; relative file paths in pasted text are refused, naming the field, since there is nothing to resolve them against), and **How** with the kubectl equivalents. Endpoints: `GET /api/contexts`, and `POST /api/contexts/{rename,delete,default,add}` taking the context as the page saw it (name, cluster, user, file: "changed meanwhile" is a 409); delete and add take `plan: true` for the confirm's text. The POSTs are refused in read-only mode on the web for now (the page can be reached by anything holding its token, so writing credentials stays off there); the dialog then only lists. Deleting the page's own context is refused; renaming it keeps the page on it.
+- [x] MCP: none. An agent rewriting your kubeconfig, which holds your credentials, is not something to offer; `list_contexts` and `use_context` stay as they are.
+- [x] README Features/Keys sections
+- [x] Config file options: none
 
 ## Acceptance criteria
 
