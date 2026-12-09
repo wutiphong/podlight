@@ -275,6 +275,9 @@ pub struct TableView {
     pub state: TableState,
     pub sort: Option<(SortKey, bool)>,
     pub wide: bool,
+    /// The columns chosen for this list (config `columns:` or the `O` picker),
+    /// by name, in order; `None` shows the server's (with `w` for wide ones).
+    pub columns: Option<Vec<String>>,
     /// Doctor views: the latest scan, and the lowest severity shown.
     pub report: Option<Report>,
     pub min_level: Severity,
@@ -315,6 +318,7 @@ impl TableView {
             state: TableState::default().with_selected(0),
             sort: None,
             wide: false,
+            columns: None,
             report: None,
             min_level: Severity::Info,
             cost: None,
@@ -417,6 +421,17 @@ impl TableView {
     }
 
     pub fn visible_columns(&self) -> Vec<usize> {
+        if let Some(names) = &self.columns {
+            let pos = |n: &str| self.data.columns.iter().position(|c| c.name.eq_ignore_ascii_case(n));
+            let mut idx: Vec<usize> = names.iter().filter_map(|n| pos(n)).collect();
+            // podlight's own NAMESPACE column (several or all namespaces) is always first.
+            if let Some(ns) = pos("NAMESPACE").filter(|i| !idx.contains(i)) {
+                idx.insert(0, ns);
+            }
+            if idx.iter().any(|&i| self.data.columns[i].name != "NAMESPACE") {
+                return idx;
+            }
+        }
         (0..self.data.columns.len()).filter(|&i| self.wide || self.data.columns[i].priority == 0).collect()
     }
 
@@ -924,6 +939,55 @@ pub enum Mode {
     },
     /// The CPU/memory form (`R`).
     Resources(Box<ResForm>),
+    /// The column picker (`O`).
+    Columns(Box<ColPicker>),
+}
+
+/// The column picker (`O`): every column of a list, shown or hidden, in order.
+pub struct ColPicker {
+    /// The list it belongs to.
+    pub view: u64,
+    /// The `columns:` key to save under (the existing entry's, else the plural).
+    pub key: String,
+    /// (name, shown, wide), in order.
+    pub items: Vec<(String, bool, bool)>,
+    pub cursor: usize,
+    /// The list's columns before, for `esc`.
+    pub before: Option<Vec<String>>,
+}
+
+impl ColPicker {
+    /// The shown columns, in order.
+    pub fn shown(&self) -> Vec<String> {
+        self.items.iter().filter(|i| i.1).map(|i| i.0.clone()).collect()
+    }
+
+    /// `j`/`k` move, `J`/`K` move the column, `space` shows or hides it;
+    /// returns a refusal to flash.
+    pub fn on_key(&mut self, code: KeyCode) -> Option<&'static str> {
+        let n = self.items.len();
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => self.cursor = (self.cursor + 1).min(n.saturating_sub(1)),
+            KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Char('J') if self.cursor + 1 < n => {
+                self.items.swap(self.cursor, self.cursor + 1);
+                self.cursor += 1;
+            }
+            KeyCode::Char('K') if self.cursor > 0 => {
+                self.items.swap(self.cursor, self.cursor - 1);
+                self.cursor -= 1;
+            }
+            KeyCode::Char(' ') => {
+                let item = self.items.get(self.cursor)?;
+                if item.1 && self.items.iter().filter(|i| i.1).count() == 1 {
+                    return Some("At least one column stays shown");
+                }
+                self.items[self.cursor].1 = !item.1;
+            }
+            _ => {}
+        }
+        None
+    }
 }
 
 /// The CPU/memory form: one row per container, four fields each.
@@ -1914,6 +1978,33 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 /// Rows of the history view, newest first.
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn column_picker_moves_and_keeps_one() {
+        use super::ColPicker;
+        use crossterm::event::KeyCode;
+        let item = |n: &str, shown: bool| (n.to_string(), shown, false);
+        let mut p = ColPicker {
+            view: 1,
+            key: "pods".into(),
+            items: vec![item("NAME", true), item("STATUS", true), item("IP", false)],
+            cursor: 0,
+            before: None,
+        };
+        p.on_key(KeyCode::Char('J'));
+        assert_eq!(p.shown(), ["STATUS", "NAME"]);
+        assert_eq!(p.cursor, 1);
+        p.on_key(KeyCode::Char(' '));
+        assert_eq!(p.shown(), ["STATUS"]);
+        p.on_key(KeyCode::Char('k'));
+        assert!(p.on_key(KeyCode::Char(' ')).is_some(), "the last shown column stays");
+        p.on_key(KeyCode::Char('j'));
+        p.on_key(KeyCode::Char('j'));
+        p.on_key(KeyCode::Char(' '));
+        assert_eq!(p.shown(), ["STATUS", "IP"]);
+        p.on_key(KeyCode::Char('j'));
+        assert_eq!(p.cursor, 2, "stays on the last");
+    }
+
     use super::*;
 
     #[test]

@@ -202,6 +202,7 @@ impl App {
                         a.push(k('0', "0", "Show all namespaces"));
                         self.favorite_actions(&mut a);
                         a.push(k('w', "w", "Toggle wide columns"));
+                        a.push(k('O', "O", "Choose columns: show, hide, order (saved to the config)"));
                         a.push(k('N', "N", "Sort by name"));
                         a.push(k('A', "A", "Sort by age"));
                         a.push(k('>', ">", "Sort by the next column"));

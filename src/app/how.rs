@@ -49,6 +49,12 @@ impl App {
                 let mut items = match &t.source {
                     Source::List(q) => {
                         let mut items = explain::list(&c, q, &columns);
+                        if let Some(chosen) = &t.columns {
+                            items.push(note(format!(
+                                "Shown: {} (O, config columns:); kubectl's nearest is -o custom-columns=NAME:.metadata.name,...",
+                                chosen.join(", ")
+                            )));
+                        }
                         if let Some(r) = row {
                             let ns = r.namespace.clone().or(q.namespace.clone());
                             items.push(note(""));

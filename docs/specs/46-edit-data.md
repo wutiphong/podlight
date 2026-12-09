@@ -1,6 +1,6 @@
 # 46. Edit ConfigMap and Secret data as keys and values
 
-Status: draft · Roadmap: #46 · Branch: `feat/columns-data-namespaces`
+Status: approved · Roadmap: #46 · Branch: `feat/columns-data-namespaces`
 
 ## Goal
 

@@ -34,11 +34,20 @@ impl App {
                     }
                     _ => None,
                 });
+                // Columns are picked when drawn (`TableView::columns`), so every one stays
+                // in the data for the `O` picker, sorting and fault checks.
+                let picking = matches!(&self.mode, Mode::Columns(p) if p.view == id);
+                let mut chosen = None;
                 if let (Some(res), Ok(data)) = (res, result.as_mut()) {
                     add_metric_columns(&self.metrics, &res.kind, data);
-                    self.config.apply_columns(&res, data);
+                    chosen = Some(self.config.columns_for(&res).map(|(_, v)| v.clone()));
                 }
                 if let Some(t) = self.find_table(id) {
+                    if let Some(c) = chosen
+                        && !picking
+                    {
+                        t.columns = c;
+                    }
                     // An answer to an older request (the selector or scope changed
                     // while it ran) would overwrite the newer one: drop it.
                     if seq != 0 && seq != t.load_seq {

@@ -83,6 +83,22 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Esc => {}
                 _ => self.mode = Mode::Confirm { message, action, since },
             },
+            Mode::Columns(mut p) => match key.code {
+                KeyCode::Esc => {
+                    let (view, before) = (p.view, p.before.clone());
+                    self.preview_columns(view, before);
+                }
+                KeyCode::Enter => self.save_columns(*p, false),
+                KeyCode::Char('r') => self.save_columns(*p, true),
+                code => {
+                    if let Some(no) = p.on_key(code) {
+                        self.flash(Level::Warn, no);
+                    }
+                    let (view, shown) = (p.view, p.shown());
+                    self.preview_columns(view, Some(shown));
+                    self.mode = Mode::Columns(p);
+                }
+            },
             Mode::Resources(mut form) => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Enter => {
@@ -457,6 +473,7 @@ impl App {
             }
             KeyCode::Char('u') if matches!(t.source, Source::Repos) => self.helm_repo_update(),
             KeyCode::Char('w') => t.wide = !t.wide,
+            KeyCode::Char('O') if matches!(t.source, Source::List(_)) => self.open_column_picker(),
             KeyCode::Char('N') => toggle_sort(t, SortKey::Name),
             KeyCode::Char('A') => toggle_sort(t, SortKey::Age),
             KeyCode::Char('C') => toggle_sort(t, SortKey::Cpu),

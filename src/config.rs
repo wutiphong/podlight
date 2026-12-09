@@ -196,11 +196,15 @@ impl Config {
         self.plugins.iter().filter(move |p| p.applies(res, scope))
     }
 
+    /// The `columns:` entry for this resource: its key as written (plural,
+    /// short name or kind) and the column names.
+    pub fn columns_for(&self, res: &Resource) -> Option<(&String, &Vec<String>)> {
+        self.columns.iter().find(|(k, _)| res.matches(k) || k.eq_ignore_ascii_case(&res.kind))
+    }
+
     /// Reorder and pick columns of a list as the config says for this resource.
     pub fn apply_columns(&self, res: &Resource, data: &mut TableData) {
-        let Some(want) =
-            self.columns.iter().find(|(k, _)| res.matches(k) || k.eq_ignore_ascii_case(&res.kind)).map(|(_, v)| v)
-        else {
+        let Some((_, want)) = self.columns_for(res) else {
             return;
         };
         let idx: Vec<usize> =
@@ -381,10 +385,18 @@ fn yaml_scalar(s: &str) -> String {
 /// removed when `mcp` sets nothing). The rest of the file is kept as written;
 /// comments inside the old `mcp:` section are not.
 pub fn replace_mcp_section(text: &str, mcp: &McpConfig) -> String {
+    replace_section(text, "mcp", &mcp.yaml().unwrap_or_default())
+}
+
+/// `text` with its top-level `key:` block replaced by `block` (removed when
+/// empty, added at the end when there is none); the rest is kept as written.
+fn replace_section(text: &str, key: &str, block: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let top = |l: &str| !l.is_empty() && !l.starts_with([' ', '\t']);
-    let start = lines.iter().position(|l| *l == "mcp:" || l.starts_with("mcp:") && !l.starts_with("mcp:-"));
-    let block = mcp.yaml().unwrap_or_default();
+    let head = format!("{key}:");
+    let start = lines
+        .iter()
+        .position(|l| l.strip_prefix(&head).is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t'])));
     let mut out = String::new();
     match start {
         Some(s) => {
@@ -393,7 +405,7 @@ pub fn replace_mcp_section(text: &str, mcp: &McpConfig) -> String {
                 out.push_str(l);
                 out.push('\n');
             }
-            out.push_str(&block);
+            out.push_str(block);
             for l in &lines[end..] {
                 out.push_str(l);
                 out.push('\n');
@@ -404,10 +416,48 @@ pub fn replace_mcp_section(text: &str, mcp: &McpConfig) -> String {
             if !text.is_empty() && !text.ends_with('\n') {
                 out.push('\n');
             }
-            out.push_str(&block);
+            out.push_str(block);
         }
     }
     out
+}
+
+/// The `columns:` section as YAML (empty when there are none), keys sorted.
+fn columns_yaml(columns: &HashMap<String, Vec<String>>) -> String {
+    if columns.is_empty() {
+        return String::new();
+    }
+    let mut keys: Vec<&String> = columns.keys().collect();
+    keys.sort();
+    let mut out = String::from("columns:\n");
+    for k in keys {
+        let list = columns[k].iter().map(|c| yaml_scalar(c)).collect::<Vec<_>>().join(", ");
+        out.push_str(&format!("  {}: [{list}]\n", yaml_scalar(k)));
+    }
+    out
+}
+
+/// Set (or with `None` remove) the `columns:` entry `key` in the config file
+/// at `path`, after checking the file reads before and after. Only the
+/// `columns:` block is rewritten. Returns the config as now written.
+pub fn save_columns(path: &std::path::Path, key: &str, cols: Option<&[String]>) -> Result<Config> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut cfg = Config::parse(&text).with_context(|| format!("not saved: {} does not read", path.display()))?;
+    match cols {
+        Some(c) => cfg.columns.insert(key.to_string(), c.to_vec()),
+        None => cfg.columns.remove(key),
+    };
+    let new = replace_section(&text, "columns", &columns_yaml(&cfg.columns));
+    let cfg = Config::parse(&new).with_context(|| format!("not saved: {} would not read", path.display()))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    std::fs::write(path, new).with_context(|| format!("writing {}", path.display()))?;
+    Ok(cfg)
 }
 
 /// `text` with its top-level `theme:` line set to `name` (added at the end
@@ -499,6 +549,30 @@ fn check_shape(text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewrites_only_the_columns_block() {
+        let text = "# top\ntheme: nord\ncolumns:\n  # gone\n  pods: [NAME]\nfavorites: [a]\n";
+        let mut cols = HashMap::new();
+        cols.insert("pods".to_string(), vec!["NAME".to_string(), "APP VERSION".to_string()]);
+        cols.insert("deploy".to_string(), vec!["NAME".to_string()]);
+        let out = replace_section(text, "columns", &columns_yaml(&cols));
+        assert_eq!(
+            out,
+            "# top\ntheme: nord\ncolumns:\n  deploy: [NAME]\n  pods: [NAME, \"APP VERSION\"]\nfavorites: [a]\n"
+        );
+        let c = Config::parse(&out).unwrap();
+        assert_eq!(c.columns["pods"], ["NAME", "APP VERSION"]);
+        assert_eq!(c.favorites, ["a"], "other sections are kept");
+        // Removing the last entry removes the block; a file without one gets it at the end.
+        assert_eq!(replace_section(text, "columns", ""), "# top\ntheme: nord\nfavorites: [a]\n");
+        assert_eq!(
+            replace_section("theme: nord", "columns", "columns:\n  po: [NAME]\n"),
+            "theme: nord\ncolumns:\n  po: [NAME]\n"
+        );
+        // A key that only starts with the name is another key.
+        assert_eq!(replace_section("columnsx: 1\n", "columns", ""), "columnsx: 1\n");
+    }
 
     #[test]
     fn favorites_are_namespaces_in_order() {
