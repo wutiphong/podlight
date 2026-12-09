@@ -4,6 +4,7 @@
 //! into the submodules below.
 
 mod actions;
+mod charts;
 mod commands;
 mod how;
 mod keys;
@@ -116,6 +117,12 @@ pub enum Msg {
         target: String,
         pairs: String,
     },
+    /// Open helm values in the editor, then install or upgrade with them.
+    HelmEdit(Box<HelmEdit>),
+    /// A helm command ended: flash this and reload the helm views.
+    HelmDone(Level, String),
+    /// Open a view found in the background.
+    PushTable(Source),
     /// Ask before running an interactive command (resolved in the background).
     ConfirmExternal {
         message: String,
@@ -145,6 +152,8 @@ impl Msg {
             Msg::Prompt { .. }
                 | Msg::Resources(_)
                 | Msg::ConfirmExternal { .. }
+                | Msg::HelmEdit(_)
+                | Msg::PushTable(_)
                 | Msg::RunExternal(_)
                 | Msg::AutoForward { .. }
                 | Msg::PushList(_)
@@ -191,6 +200,19 @@ pub enum Source {
     HelmHistory {
         ns: String,
         name: String,
+    },
+    /// Charts in the added repositories (`helm search repo`), to install.
+    Charts {
+        term: String,
+    },
+    /// The added chart repositories.
+    Repos,
+    /// The versions of a release's chart, to upgrade it to one.
+    HelmVersions {
+        ns: String,
+        name: String,
+        chart: String,
+        current: String,
     },
     /// Events, newest first.
     Events(EventQuery),
@@ -344,6 +366,10 @@ impl TableView {
             Source::Helm { namespace } => format!("Helm({})", namespace.as_deref().unwrap_or("all")),
             Source::Workloads { namespace } => format!("Workloads({})", namespace.as_deref().unwrap_or("all")),
             Source::HelmHistory { ns, name } => format!("History({ns}/{name})"),
+            Source::Charts { term } if term.is_empty() => "Charts".into(),
+            Source::Charts { term } => format!("Charts({term})"),
+            Source::Repos => "Repositories".into(),
+            Source::HelmVersions { ns, name, chart, .. } => format!("Versions({chart}) for {ns}/{name}"),
             Source::UsedBy { ns, kind, name } => format!("UsedBy({kind} {ns}/{name})"),
             Source::Rbac(q) => q.title(),
             Source::Dir(p) => format!("Dir({})", p.display()),
@@ -379,6 +405,9 @@ impl TableView {
             Source::Helm { .. } => "helm".into(),
             Source::Workloads { .. } => "workloads".into(),
             Source::HelmHistory { .. } => "history".into(),
+            Source::Charts { .. } => "charts".into(),
+            Source::Repos => "repos".into(),
+            Source::HelmVersions { .. } => "versions".into(),
             Source::UsedBy { .. } => "used-by".into(),
             Source::Events(_) => "events".into(),
             Source::Rbac(_) => "rbac".into(),
@@ -748,6 +777,25 @@ pub enum Action {
         ns: String,
         name: String,
     },
+    /// `helm install` / `helm upgrade`, values and all.
+    HelmChange(Box<helm::Change>),
+    /// The chart reference of a release, typed in: then edit its values
+    /// (`pick`: first choose a version).
+    HelmChart {
+        ns: String,
+        name: String,
+        version: String,
+        pick: bool,
+    },
+    /// Install `chart`: release name, namespace and version typed in.
+    HelmInstall {
+        chart: String,
+    },
+    /// Add a chart repository: name and URL typed in.
+    HelmRepoAdd,
+    HelmRepoRemove {
+        name: String,
+    },
     SuspendCronJob {
         ns: String,
         name: String,
@@ -832,6 +880,15 @@ impl Drop for PortForward {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// Helm values to edit before an install or upgrade.
+pub struct HelmEdit {
+    pub change: helm::Change,
+    /// The values as first shown, to tell whether they were changed.
+    pub original: String,
+    /// Run even when the values are unchanged (an install, or a new version).
+    pub unchanged_ok: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1167,6 +1224,8 @@ pub struct App {
     mcp_watch: Option<tokio::task::AbortHandle>,
     /// What to ask once an interactive command (an editor) exits successfully.
     after_external: Option<(String, Action)>,
+    /// Helm values being edited, and the file the editor has open.
+    helm_edit: Option<(HelmEdit, std::path::PathBuf)>,
     /// Commands that opened views, oldest first, for `[` `]` `-` and up/down at `:`.
     pub history: Vec<String>,
     /// The entry the current view came from.
@@ -1228,6 +1287,7 @@ impl App {
             doctor_weight: doctor::Weighting::Kinds,
             help_scroll: 0,
             after_external: None,
+            helm_edit: None,
             conn_gen: Arc::new(AtomicU64::new(0)),
             config_path: None,
             theme_before: None,
@@ -1524,6 +1584,9 @@ impl App {
                     | Source::Cost { .. }
                     | Source::Helm { .. }
                     | Source::HelmHistory { .. }
+                    | Source::Charts { .. }
+                    | Source::Repos
+                    | Source::HelmVersions { .. }
                     | Source::Rbac(_)
             )
         {

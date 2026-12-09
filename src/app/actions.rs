@@ -474,6 +474,9 @@ impl App {
             return;
         }
         match action {
+            Action::HelmChart { ns, name, version, pick } => self.helm_chart_typed(ns, name, version, pick, input),
+            Action::HelmInstall { chart } => self.helm_install_typed(chart, input),
+            Action::HelmRepoAdd => self.helm_repo_add(input),
             Action::Scale { res, ns, name } => {
                 let Ok(n) = input.parse::<i64>().map_err(|_| ()).and_then(|n| if n >= 0 { Ok(n) } else { Err(()) })
                 else {
@@ -755,7 +758,12 @@ impl App {
                     }
                 });
             }
+            Action::HelmChange(change) => self.helm_change(*change),
+            Action::HelmRepoRemove { name } => self.helm_repo_remove(name),
             Action::Scale { .. }
+            | Action::HelmChart { .. }
+            | Action::HelmInstall { .. }
+            | Action::HelmRepoAdd
             | Action::PortForward { .. }
             | Action::EditContainers { .. }
             | Action::SaKubeconfig { .. }

@@ -367,8 +367,20 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             }
             Source::Helm { .. } => {
                 h.extend([("enter", "history"), ("v", "values"), ("m", "manifest"), ("r", "rollback")]);
+                h.extend([("e", "edit values"), ("U", "upgrade"), ("i", "install")]);
                 h.extend([("ctrl-d", "uninstall"), ("ctrl-r", "refresh"), ("esc", "back")]);
             }
+            Source::Charts { .. } => h.extend([
+                ("enter", "install"),
+                ("v", "values"),
+                ("/", "filter"),
+                ("ctrl-r", "refresh"),
+                ("esc", "back"),
+            ]),
+            Source::Repos => {
+                h.extend([("a", "add"), ("u", "update"), ("ctrl-d", "remove"), ("ctrl-r", "refresh"), ("esc", "back")])
+            }
+            Source::HelmVersions { .. } => h.extend([("enter", "upgrade to"), ("esc", "back")]),
             Source::Workloads { .. } => {
                 h.extend([("enter", "pods/yaml"), ("l", "logs"), ("d", "describe"), ("y", "yaml"), ("r", "restart")]);
                 h.extend([("s", "scale/suspend"), ("t", "run cronjob"), ("X", "xray"), ("ctrl-d", "delete")]);
@@ -831,6 +843,8 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":doctor [ns|all]", "scan for problems and grade the cluster"),
                 (":cost [ns|all]", "monthly cost estimate, usage averaged over time"),
                 (":helm [ns|all]", "helm releases: history, values, manifest, rollback, uninstall"),
+                (":charts [term]", "charts in the added helm repositories; enter installs one"),
+                (":repos", "helm chart repositories: a add, u update, ctrl-d remove"),
                 (":workloads [ns|all]", "deployments, statefulsets, daemonsets, jobs and cronjobs in one table"),
                 (":events [ns|all]", "events, newest first (:warnings for warnings only)"),
                 (":who-can V R [ns]", "who may do verb V on resource R, through which binding"),
@@ -908,6 +922,8 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":cost", "b group by namespace or workload, C / M sort by cost / idle"),
                 (":events", "enter jumps to the object, W warnings only on/off"),
                 (":helm", "enter history; v values, m manifest, r roll back to a revision"),
+                (":helm", "e edit values and upgrade, U upgrade to another version, i install a chart"),
+                (":charts", "enter install (release, namespace, version, then values in $EDITOR), v values"),
                 (":dir", "enter opens, d diff, a apply, e edit then apply"),
                 (":pulses", "arrows pick a card, enter opens that kind's faults"),
                 (":history", "t all / reads / writes / commands, enter the full request"),

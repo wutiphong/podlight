@@ -128,7 +128,7 @@ cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c RESOURCE] [--rea
 
 `podlight mcp` gives AI agents podlight's features as MCP tools (see [MCP server](#features)), and `--mcp` serves them alongside the terminal UI.
 
-`--readonly` (or `PODLIGHT_READONLY=1`) is for browsing a cluster you must not touch. It refuses deletes and kills, edits, scaling, restarts, rollbacks, node cordon, drain and shell, CronJob trigger and suspend, Helm rollback and uninstall, and shell, attach and debug. The MCP server hides and refuses its write tools (delete, kill, scale, restart, rollback, set image or resources, node and CronJob actions, force finalize, replace, apply, Helm rollback and uninstall, exec, pod file copies, ServiceAccount kubeconfigs, plugins). Port-forwarding and reading (logs, YAML, decoded secrets) still work, and HTTP benchmarks through a port-forward send only GET or HEAD. The footer shows a red READ-ONLY badge.
+`--readonly` (or `PODLIGHT_READONLY=1`) is for browsing a cluster you must not touch. It refuses deletes and kills, edits, scaling, restarts, rollbacks, node cordon, drain and shell, CronJob trigger and suspend, Helm install, upgrade, rollback and uninstall, adding and removing Helm repositories, and shell, attach and debug (updating the repository indexes stays allowed: it changes only helm's cache). The MCP server hides and refuses its write tools (delete, kill, scale, restart, rollback, set image or resources, node and CronJob actions, force finalize, replace, apply, Helm install, upgrade, rollback and uninstall, adding a Helm repository, exec, pod file copies, ServiceAccount kubeconfigs, plugins). Port-forwarding and reading (logs, YAML, decoded secrets) still work, and HTTP benchmarks through a port-forward send only GET or HEAD. The footer shows a red READ-ONLY badge.
 
 It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most actions talk to the API server directly. `kubectl` on `PATH` is needed only for edit, shell, attach, debug, copy, and apply/diff of local manifests.
 
@@ -220,6 +220,12 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Enter shows a release's history. `v` shows the user-supplied values of a revision, and `m` its rendered manifest.
 - Browsing reads the Secrets Helm stores releases in, so it needs no `helm` binary.
 - `r` rolls back (to the previous revision from the list, or to the selected one from the history). `ctrl-d` uninstalls. Both ask first and run the `helm` CLI, which must be on `PATH`.
+- `e` opens a release's user-supplied values in `$EDITOR`; on save it asks, then upgrades the release with them (`helm upgrade` at the same chart version). The edited values replace the current ones, so a key you delete goes away. Unchanged values run nothing, and values that are not a YAML mapping are refused.
+- `U` lists the versions of the release's chart in the added repositories (the current one marked); `enter` on one edits the values the same way and upgrades to that version.
+- The chart of a release is looked up in the added repositories, since a release does not record where it came from. When no repository or several have it, podlight asks for the chart reference (`repo/chart`, `oci://...`, a path or a URL).
+- `:charts [term]` (or `i` in `:helm`) searches the added repositories. `enter` asks for the release name, the namespace and, optionally, the version in one line, opens the chart's default values in `$EDITOR`, then installs (`--create-namespace`, so a new namespace is fine). `v` shows a chart's default values.
+- `:repos` lists the chart repositories: `a` adds one (name and URL), `u` updates every index, `ctrl-d` removes one.
+- Values reach helm on its stdin, never in a file it keeps; the file the editor opens is private (mode 0600) and deleted as soon as the editor exits. Installs and upgrades do not `--wait`: helm returns once the objects are created, and the list refreshes.
 
 **Logs and shell**
 - Logs of a pod, of one container, of every container in a pod, or of every pod in a workload (deployment, sts, ds, rs, job, service; up to 20 pods). Lines from several sources are tagged with `[pod/container]` and merged in timestamp order, not arrival order.
@@ -300,14 +306,14 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - **Manifests** browses the `.yaml`/`.yml`/`.json` files of a directory on this machine (only manifest files, under the directory podlight started in or `$PODLIGHT_MANIFEST_ROOT`, and not in hidden directories such as `.docker`: credential files are JSON or YAML too), shows their objects, and diffs or applies them with kubectl, as `:dir`. **New from template…** opens a starter manifest to edit in the page, diff and apply, as `:new`; nothing is written to disk.
   - The **config file** applies to the page too: type an alias in **Find a resource** and press Enter (`sys` → `pods kube-system`), hotkeys and plugin keys work on the page (before the built-in keys, as in the terminal), custom columns shape the lists, and the theme (with the skin's colours over it) colours the page; the **Config** page has a theme picker, with a sample of every theme (a pods table with the selected, warning and failing rows, keys, badges and a button, drawn by the page's own styles) to click, that shows a theme at once and saves it as `theme:` (or type `theme NAME` in **Find a resource**), also in read-only mode, since it changes no cluster (the `terminal` theme keeps the page's own light and dark). **Plugins…** in an object's panel runs a plugin on this machine without a terminal and shows its output (a minute at most; plugins that need a terminal belong in the terminal UI). The **Config** page lists what the file sets and edits it, checked before saving. The file is read again whenever the page loads it.
   - Every object's **Relations** tab shows its owner (click to walk up the chain), the pods that use a ConfigMap, Secret, PersistentVolumeClaim or ServiceAccount, and the xray tree of a workload, service or pod.
-  - **Helm releases**, read from helm's storage Secrets (no helm binary needed): each release's revision history, and any revision's values and rendered manifest. Roll back (to the previous revision, or to any revision in the history) and uninstall run `helm`, are confirmed first, and are refused in `--readonly`.
+  - **Helm releases**, read from helm's storage Secrets (no helm binary needed): each release's revision history, and any revision's values and rendered manifest. Roll back (to the previous revision, or to any revision in the history) and uninstall run `helm`, are confirmed first, and are refused in `--readonly`. **Install chart…** searches the added repositories and installs with the values edited on the page; a release's **Edit values / upgrade** upgrades it (to the same or another chart version) with edited values; the **Helm repositories** page adds, updates and removes repositories. Each shows the helm command in its confirm, and all but updating the indexes are refused in `--readonly`.
   - Events, doctor (grade, score, findings that open their object), cost (per workload or namespace) and history.
   - `ctrl-k` shows the kubectl command behind the view, as in the terminal.
   - The rest of the terminal UI's features are planned (see [ROADMAP.md](ROADMAP.md)).
 - Security:
   - It listens on 127.0.0.1 only, and every request needs the random token in the URL podlight prints. The page trades the token for an HttpOnly, SameSite=Strict cookie.
   - Other host names are refused (against DNS rebinding), and changes must come from the page's own origin.
-  - `--readonly` refuses changes here too (actions, edits, Helm rollback and uninstall, applying manifests, plugins marked `dangerous`, saving the config file, terminals and file copies), and the page hides their buttons and tabs.
+  - `--readonly` refuses changes here too (actions, edits, Helm install, upgrade, rollback and uninstall, adding and removing Helm repositories, applying manifests, plugins marked `dangerous`, saving the config file, terminals and file copies), and the page hides their buttons and tabs.
 - Reads from the page go to the history tagged `web:`. Writes are recorded like any other.
 - The web UI keeps its own connection: switching context on the page does not switch the terminal UI.
 - Stopping it (`:web stop`, or ctrl-c for `podlight web`) also ends its log streams, terminals and port-forwards.
@@ -317,13 +323,13 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - It serves `http://127.0.0.1:7787/mcp` (Streamable HTTP; `--mcp-port N`, or `--port N` for `podlight mcp`). Connect Claude Code once with the command `i` shows (`c` copies it):
   `claude mcp add --transport http podlight http://127.0.0.1:7787/mcp --header "Authorization: Bearer TOKEN"`
 - Clients that start the server themselves use stdio: `podlight mcp --stdio [--context NAME] [--readonly]`.
-- Tools (52, grouped):
+- Tools (57, grouped):
   - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), every workload in one table, get as YAML or JSON, describe, events, logs (merged across a workload's pods), containers, decoded Secrets, relations (owner, used-by, xray).
   - **Health and usage**: doctor, cost, top, pulses, Prometheus history.
-  - **RBAC, Helm, images**: rules, subjects, policies and who-can; Helm releases, history, values and manifests; image vulnerability scans.
+  - **RBAC, Helm, images**: rules, subjects, policies and who-can; Helm releases, history, values and manifests, charts in the added repositories and the repositories themselves; image vulnerability scans.
   - **Local manifests**: browse a directory, read a file, starter templates, diff against the cluster.
   - **Other**: podlight's history, port-forwards (start, list, stop) and the HTTP benchmark, plugins from the config file, color themes (list, and set: writes only the config file's `theme:` line, so read-only mode allows it).
-  - **Changes**: delete, kill a pod (grace period 0), scale, restart, rollback, set image, set resources, node cordon/uncordon/drain, CronJob trigger/suspend/resume, force finalize, replace an object's YAML (refused if it changed meanwhile), apply a manifest, Helm rollback and uninstall, exec a command, read and write a file in a pod, ServiceAccount kubeconfig, run a plugin. Write tools are marked destructive, so clients ask before calling them.
+  - **Changes**: delete, kill a pod (grace period 0), scale, restart, rollback, set image, set resources, node cordon/uncordon/drain, CronJob trigger/suspend/resume, force finalize, replace an object's YAML (refused if it changed meanwhile), apply a manifest, Helm install, upgrade, rollback and uninstall, add a Helm repository, exec a command, read and write a file in a pod, ServiceAccount kubeconfig, run a plugin. Write tools are marked destructive, so clients ask before calling them.
 - The **MCP tools view** (`:mcp tools`, or `t` in the MCP view) lists every tool with whether it is on and whether it reads or writes. `enter` (or `space`) turns the selected tool on or off, `W` turns every write tool off (or back on), `a` turns every tool on, and `r` turns MCP read-only on or off. Each change is saved to the `mcp:` section of the [config file](#config) (the rest of the file is kept as written) and applies to a running server at once.
 - The web UI's **Config** page has the same switches: a checkbox per tool, read-only, **Write tools off/on** and **All on** (refused in `--readonly`).
 - Every running MCP server, in the terminal UI, headless or on stdio, reads the config file again within 2 seconds of a change, from any of these or from an editor. A turned-off tool is refused at once, and clients are sent `notifications/tools/list_changed` (over the HTTP event stream a client opens with `GET /mcp`, or on stdout for stdio), so agents such as Claude Code pick up the new tool list without reconnecting. If the file gets an error, the server keeps its last good settings and says so in the MCP view.
@@ -364,7 +370,9 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `:events` / `:warnings` | events, newest first / warnings only |
 | `:who-can VERB RESOURCE` | subjects allowed to do it |
 | `:workloads [ns\|all]` | deployments, statefulsets, daemonsets, jobs and cronjobs in one table, each row with its kind's keys |
-| `:helm [ns\|all]` | Helm releases (Enter history, `v` values, `m` manifest, `r` rollback, `ctrl-d` uninstall) |
+| `:helm [ns\|all]` | Helm releases (Enter history, `v` values, `m` manifest, `r` rollback, `e` edit values and upgrade, `U` upgrade to another version, `i` install, `ctrl-d` uninstall) |
+| `:charts [term]` | charts in the added Helm repositories (Enter installs, `v` default values) |
+| `:repos` | Helm chart repositories (`a` add, `u` update, `ctrl-d` remove) |
 | `:top` | cluster CPU/MEM charts |
 | `:doctor [ns\|all]` | health scan. `v` cycles the levels shown; Enter or `d` describes the object, `y` shows its YAML; `ctrl-r` rescans |
 | `:cost [ns\|all]` | monthly cost estimate. `b` switches between per-namespace and per-workload; Enter opens a namespace or describes a workload; `C`/`M` sort by cost or idle cost |
@@ -610,7 +618,7 @@ What is done, what is planned and known limitations: [ROADMAP.md](ROADMAP.md).
 - `src/clipboard.rs`: copy through OSC 52, plus pbcopy/wl-copy/xclip when local
 - `src/rbac.rs`: role rules, binding subjects, policies, who-can
 - `src/relations.rs`: owner, used-by and xray lookups
-- `src/helm.rs`: reads Helm releases from their storage Secrets, runs `helm` for rollback and uninstall
+- `src/helm.rs`: reads Helm releases from their storage Secrets, runs `helm` for install, upgrade, rollback, uninstall, chart search and repositories
 - `src/doctor.rs`: health checks, scoring, and the text report
 - `src/main.rs`: arguments, event loop, and suspending the terminal for shell and edit
 - `src/web.rs`: the web UI server (127.0.0.1, token, JSON API, log streaming); `src/web/`: the page it embeds

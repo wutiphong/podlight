@@ -443,6 +443,19 @@ impl App {
             KeyCode::Char('W') if matches!(t.source, Source::McpTools) => self.mcp_toggle_writes(),
             KeyCode::Char('a') if matches!(t.source, Source::McpTools) => self.mcp_all_on(),
             KeyCode::Char('t') if matches!(t.source, Source::Mcp) => self.push_table(Source::McpTools),
+            KeyCode::Char('i') if matches!(t.source, Source::Helm { .. }) => {
+                self.push_table(Source::Charts { term: String::new() })
+            }
+            KeyCode::Char('a') if matches!(t.source, Source::Repos) => {
+                if !self.denied() {
+                    self.mode = Mode::Input {
+                        prompt: "Add repository: name URL".into(),
+                        buf: String::new(),
+                        action: Action::HelmRepoAdd,
+                    };
+                }
+            }
+            KeyCode::Char('u') if matches!(t.source, Source::Repos) => self.helm_repo_update(),
             KeyCode::Char('w') => t.wide = !t.wide,
             KeyCode::Char('N') => toggle_sort(t, SortKey::Name),
             KeyCode::Char('A') => toggle_sort(t, SortKey::Age),
@@ -648,6 +661,7 @@ impl App {
                 let ns = row.namespace.clone().unwrap_or_default();
                 let name = row.name.clone();
                 let revision: i64 = row.cells.get(2).and_then(|r| r.parse().ok()).unwrap_or(1);
+                let status = row.cells.get(3).cloned().unwrap_or_default();
                 match key.code {
                     KeyCode::Enter => self.push_table(Source::HelmHistory { ns, name }),
                     KeyCode::Char('v') => self.open_helm_text(ns, name, revision, false),
@@ -657,11 +671,33 @@ impl App {
                         Action::HelmRollback { ns, name, revision: revision - 1 },
                     ),
                     KeyCode::Char('r') => self.flash(Level::Warn, format!("{name} has no earlier revision")),
+                    KeyCode::Char('e') => self.helm_upgrade(ns, name, revision, &status, false),
+                    KeyCode::Char('U') => self.helm_upgrade(ns, name, revision, &status, true),
                     KeyCode::Char('d') if ctrl => self.confirm(
                         format!("Uninstall release {name} from {ns}? This deletes everything it installed."),
                         Action::HelmUninstall { ns, name },
                     ),
                     _ => {}
+                }
+            }
+            Source::Charts { .. } => {
+                let version = row.cells.get(1).cloned().unwrap_or_default();
+                match key.code {
+                    KeyCode::Enter => self.helm_install_form(row.name, version),
+                    KeyCode::Char('v') => self.open_chart_values(row.name, version),
+                    _ => {}
+                }
+            }
+            Source::Repos => {
+                if key.code == KeyCode::Char('d') && ctrl {
+                    let name = row.name;
+                    self.confirm(format!("Remove repository {name}?"), Action::HelmRepoRemove { name });
+                }
+            }
+            Source::HelmVersions { ns, name, chart, .. } => {
+                if key.code == KeyCode::Enter {
+                    let (ns, name, chart) = (ns.clone(), name.clone(), chart.clone());
+                    self.helm_upgrade_to(ns, name, chart, row.cells.get(1).cloned().unwrap_or_default());
                 }
             }
             Source::Dir(_) => {

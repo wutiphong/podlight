@@ -1,6 +1,6 @@
 # 44. Helm install and upgrade
 
-Status: draft · Roadmap: #44 · Branch: `feat/helm-install`
+Status: approved · Roadmap: #44 · Branch: `feat/helm-install`
 
 ## Goal
 
@@ -12,7 +12,7 @@ All writes run the `helm` CLI with `--kube-context` of the current context, like
 
 **Releases view (`:helm`), new keys**
 
-- `e` edit values and upgrade: opens `$VISUAL`/`$EDITOR` on the release's user-supplied values (what `v` shows). On save, if the file changed and parses as YAML, a confirm shows the command, then it runs `helm upgrade NAME CHART --version CURRENT -n NS -f FILE` (the values replace the old ones; no `--reuse-values`). Unchanged file: "No change", nothing runs. Invalid YAML: the error is flashed and nothing runs.
+- `e` edit values and upgrade: opens `$VISUAL`/`$EDITOR` on the release's user-supplied values (what `v` shows). On save, if the file changed and parses as YAML, a confirm shows the command, then it runs `helm upgrade -n NS --version CURRENT -f - -- NAME CHART` with the values on stdin (they replace the old ones; no `--reuse-values`). Unchanged file: "No change", nothing runs. Invalid YAML: the error is flashed and nothing runs.
 - `U` upgrade to another chart version: a picker lists the chart's versions from the repositories (`helm search repo CHART --versions`), newest first, the current one marked. Choosing one opens the values in the editor as `e` does, then the confirm and `helm upgrade` with that `--version`.
 - `i` install: opens the chart picker (below).
 - While a command runs, the flash says "Installing NAME…" / "Upgrading NAME…"; when it ends the list refreshes and the flash shows helm's result or its error.
@@ -22,7 +22,7 @@ All writes run the `helm` CLI with `--kube-context` of the current context, like
 **Charts view (`:charts [term]`)**
 
 - Lists charts from the added repositories (`helm search repo [term]`): NAME (`repo/chart`), CHART VERSION, APP VERSION, DESCRIPTION. `/` filters as in every table.
-- `enter` install: a form asks for the release name (default: the chart name), the namespace (default: the current one), the chart version (default: the latest), and "create namespace" (on when the namespace does not exist). Then the editor opens on the chart's default values (`helm show values`); saving runs the confirm and `helm install NAME CHART --version V -n NS [--create-namespace] -f FILE`. Leaving the editor without saving installs with the defaults, after the same confirm.
+- `enter` install: one prompt line asks for the release name, the namespace and the chart version, prefilled with the chart name, the current namespace and the latest version (the version may be left out). `--create-namespace` is always passed (harmless when the namespace exists), so there is no question for it. Then the editor opens on the chart's default values (`helm show values`); on exit the confirm shows what runs, and `helm install -n NS --create-namespace --version V -f - -- NAME CHART` gets the values on stdin. Leaving the editor without changes installs with the defaults, after the same confirm.
 - `v` shows the chart's default values, read-only.
 
 **Repositories view (`:repos`)**
@@ -64,7 +64,7 @@ All writes run the `helm` CLI with `--kube-context` of the current context, like
 
 - **Release busy** (`pending-install`, `pending-upgrade`, `pending-rollback`): `e`/`U` refuse with "NAME has an operation in progress" instead of letting helm fail.
 - **Release name taken** on install: helm's error is shown; no overwrite.
-- **Values hold secrets.** The temporary values file is created in the state directory with mode 0600 and deleted after helm returns, also on failure.
+- **Values hold secrets.** The file the editor opens is created in the state directory with mode 0600 and deleted as soon as the editor exits (also when it fails, and on a context switch). helm gets the values on stdin (`-f -`), so they are never in a file while it runs.
 - **Upgrade replaces values.** `e` passes the full edited values, not `--reuse-values`, so a deleted key really goes away. The confirm says so: "Upgrade NAME with the edited values (they replace the current ones)?".
 - **Long installs.** No `--wait` by default, so helm returns once the objects are created; pods coming up are watched in the normal views. The UI stays usable while helm runs.
 - **Chart picker with no repositories:** `:charts` says "No repositories: add one in :repos" rather than an empty table.
