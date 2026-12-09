@@ -105,7 +105,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Namespaces | Several namespaces at once, merged with a NAMESPACE column; TUI, web UI and MCP ([spec](docs/specs/47-several-namespaces.md)) | `:pods a,b`, `-n a,b` | `7962797` |
 | Contexts | Manage kubeconfig contexts without kubectl: rename, delete (with orphaned cluster and user), set kubectl's default, add another kubeconfig's contexts; TUI and web UI ([spec](docs/specs/48-contexts.md)) | `:ctx` `R` `ctrl-d` `D` `a` | `b381bab` |
 | Live lists | Resource lists watch the API server (`kubectl get -w`) instead of polling: changes show within a second, AGE keeps counting, polling stays for lists that cannot be watched or with `watch: false`; TUI and web UI ([spec](docs/specs/49-watch.md)) | `ctrl-r` | `30c95b6` |
-| Mouse | The terminal UI takes the mouse when turned on (`mouse: true`, `:mouse`): wheel scrolls, click selects, header click sorts, double click opens, right click opens the action menu ([spec](docs/specs/50-mouse.md)) | `:mouse` | `TBD` |
+| Mouse | The terminal UI takes the mouse when turned on (`mouse: true`, `:mouse`): wheel scrolls, click selects, header click sorts, double click opens, right click opens the action menu ([spec](docs/specs/50-mouse.md)) | `:mouse` | `240e4e8` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
