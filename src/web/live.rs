@@ -107,6 +107,7 @@ impl Live {
 
     /// Add CPU/MEM columns to a pod or node list, when metrics-server answers.
     pub async fn add_columns(&self, kube: &Kube, kind: &str, ns: Option<&str>, table: &mut TableData) {
+        // A set (`a,b`) is polled one namespace at a time by metrics::fetch.
         let ns = if kind == "Pod" { ns } else { None };
         let snap = if kind == "Node" {
             self.state.lock().ok().filter(|s| s.last.is_some() && s.metrics.ready()).map(|s| s.metrics.latest.clone())

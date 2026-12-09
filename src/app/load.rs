@@ -83,18 +83,29 @@ impl App {
                 tokio::spawn(async move {
                     let result = if q.resource.kind == "Pod" && q.resource.group.is_empty() {
                         // Mark pods with recent warning events; a failed event list just skips it.
+                        // A set (`a,b`) is read one namespace at a time by pod_warnings.
                         let ns = q.namespace.as_deref();
-                        let (table, warnings) = tokio::join!(kube.list_table(&q), events::pod_warnings(&kube, ns));
-                        table.map(|mut t| {
+                        let (table, warnings) =
+                            tokio::join!(kube.list_table_parts(&q), events::pod_warnings(&kube, ns));
+                        table.map(|(mut t, failed)| {
                             if let Ok(w) = warnings {
                                 events::add_warn_column(&mut t, &w);
                             }
-                            t
+                            (t, failed)
                         })
                     } else {
-                        kube.list_table(&q).await
+                        kube.list_table_parts(&q).await
                     };
-                    let _ = tx.send(Msg::Table { id, seq, result: result.map_err(|e| e.to_string()) });
+                    let (result, failed) = match result {
+                        Ok((t, failed)) => (Ok(t), failed),
+                        Err(e) => (Err(e.to_string()), Vec::new()),
+                    };
+                    // A failed load says nothing about what was left out.
+                    let ok = result.is_ok();
+                    let _ = tx.send(Msg::Table { id, seq, result });
+                    if ok {
+                        let _ = tx.send(Msg::LeftOut { id, seq, failed });
+                    }
                 });
             }
             Source::Containers { ns, pod } => {
@@ -187,9 +198,18 @@ impl App {
                 let ns = namespace.clone();
                 let resources: Vec<Resource> =
                     crate::workloads::KINDS.iter().filter_map(|(_, plural)| self.find_resource(plural)).collect();
-                self.spawn(async move {
-                    let result = crate::workloads::list(&kube, resources, ns).await.map_err(|e| format!("{e:#}"));
-                    Msg::Table { id, seq, result }
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let (result, failed) = match crate::workloads::list(&kube, resources, ns).await {
+                        Ok((t, failed)) => (Ok(t), failed),
+                        Err(e) => (Err(format!("{e:#}")), Vec::new()),
+                    };
+                    // A failed load says nothing about what was left out.
+                    let ok = result.is_ok();
+                    let _ = tx.send(Msg::Table { id, seq, result });
+                    if ok {
+                        let _ = tx.send(Msg::LeftOut { id, seq, failed });
+                    }
                 });
             }
             Source::Dir(path) => {

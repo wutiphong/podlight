@@ -47,6 +47,7 @@ use tokio::sync::{RwLock, watch};
 
 use crate::{
     cost::{self, Prices},
+    data,
     doctor::{self, Weighting},
     events::{self, EventQuery},
     explain::{self, Item},
@@ -233,6 +234,7 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/config", get(settings::get).put(settings::save))
         .route("/api/config/mcp", put(settings::save_mcp))
         .route("/api/config/theme", put(settings::save_theme))
+        .route("/api/config/columns", put(settings::save_columns))
         .route("/api/plugin", post(settings::run))
         .route("/api/vulns", get(scan::scan))
         .route("/api/local/dir", get(local::dir))
@@ -444,6 +446,23 @@ fn decoded_explain(cmds: &explain::Cmds, res: &Resource, ns: &str, name: &str) -
     items
 }
 
+/// How the Data tab reads a ConfigMap or Secret, and how it saves a change.
+fn data_explain(cmds: &explain::Cmds, res: &Resource, ns: &str, name: &str) -> Vec<Item> {
+    let mut items = if res.kind == "Secret" {
+        let mut items = vec![explain::note("The Secret's data, base64-decoded by podlight:")];
+        items.extend(
+            explain::object(cmds, res, Some(ns), name)
+                .into_iter()
+                .filter(|i| matches!(i, Item::Cmd(c) if c.contains("base64decode"))),
+        );
+        items
+    } else {
+        explain::yaml(cmds, res, Some(ns), name)
+    };
+    items.extend(act::kubectl(cmds, "edit-data", res, Some(ns), name));
+    items
+}
+
 /// Record that the page read something, as the TUI does when a view opens.
 fn note_read(context: &str, title: &str, items: &[Item]) {
     let Some(cmd) = items.iter().find_map(|i| if let Item::Cmd(c) = i { Some(c) } else { None }) else { return };
@@ -536,7 +555,12 @@ impl Target {
 
     fn list_query(&self, list: &[Resource]) -> Result<ListQuery, ApiError> {
         let resource = self.resource(list)?;
-        let namespace = ns_param(&self.ns).filter(|_| resource.namespaced);
+        // `a,b`: several namespaces, listed one by one and merged.
+        let namespace = ns_param(&self.ns)
+            .filter(|_| resource.namespaced)
+            .map(|n| k8s::namespace_set(&n))
+            .transpose()
+            .map_err(bad)?;
         let label_selector = self.label.clone().filter(|l| !l.is_empty());
         Ok(ListQuery { resource, namespace, label_selector, field_selector: None })
     }
@@ -573,15 +597,30 @@ impl Target {
 async fn list(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let c = srv.current().await;
     let q = t.list_query(&c.resources)?;
-    let mut table = c.kube.list_table(&q).await?;
+    let (mut table, failed) = c.kube.list_table_parts(&q).await?;
     srv.live.add_columns(&c.kube, &q.resource.kind, q.namespace.as_deref(), &mut table).await;
-    srv.settings.apply_columns(&q.resource, &mut table);
+    // Every column, before the config picks some, for the page's Columns… dialog.
+    let all: Vec<Value> = table
+        .columns
+        .iter()
+        .filter(|c| c.name != "NAMESPACE")
+        .map(|c| json!({"name": c.name, "priority": c.priority}))
+        .collect();
+    let cfg = srv.settings.config();
+    let saved = cfg.columns_for(&q.resource).map(|(k, _)| k.clone());
+    cfg.apply_columns(&q.resource, &mut table);
     if !t.quiet.unwrap_or(false) {
         let cols: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
         let items = explain::list(&explain::Cmds { context: &c.kube.context }, &q, &cols);
         note_read(&c.kube.context, &q.resource.plural, &items);
     }
-    Ok(Json(table_json(&table)))
+    let mut out = table_json(&table);
+    out["all_columns"] = json!(all);
+    out["columns_key"] = json!(saved.clone().unwrap_or_else(|| q.resource.plural.clone()));
+    out["columns_saved"] = json!(saved.is_some());
+    // Namespaces of a set that could not be listed (forbidden...), as `ns: error`.
+    out["failed"] = json!(failed);
+    Ok(Json(out))
 }
 
 async fn object(State(srv): S, Query(t): Query<Target>) -> ApiResult {
@@ -596,9 +635,25 @@ async fn object(State(srv): S, Query(t): Query<Target>) -> ApiResult {
         "yaml" => (json!(c.kube.get_yaml(&res, ns, name).await?), explain::yaml(&cmds, &res, ns, name)),
         "describe" => (json!(c.kube.describe(&res, ns, name).await?), explain::describe(&cmds, &res, ns, name)),
         // Reading decoded values works in read-only mode, as in the terminal UI.
-        "decoded" if res.kind == "Secret" => {
+        "decoded" if res.kind == "Secret" && res.group.is_empty() => {
             let ns = ns.ok_or_else(|| bad("missing namespace"))?;
             (json!(c.kube.decoded_secret(ns, name).await?), decoded_explain(&cmds, &res, ns, name))
+        }
+        // A ConfigMap's or Secret's data as keys and text values, for the Data
+        // tab (read-only mode reads it too, as Decoded did).
+        "data" if act::data_kind(&res) => {
+            let ns = ns.ok_or_else(|| bad("missing namespace"))?;
+            let d = data::load(&c.kube, res.kind == "Secret", ns, name).await?;
+            if !t.quiet.unwrap_or(false) {
+                note_read(&c.kube.context, &title, &data_explain(&cmds, &res, ns, name));
+            }
+            return Ok(Json(json!({
+                "secret": d.secret,
+                "resource_version": d.resource_version,
+                "immutable": d.immutable,
+                "text": d.text,
+                "binary": d.binary,
+            })));
         }
         // The page reads fields (a pod's containers) from this; it is not shown as a view.
         "json" => return Ok(Json(c.kube.get_json(&res, ns, name).await?)),
@@ -770,6 +825,11 @@ async fn explain_view(
             let res = t.resource(&c.resources)?;
             let name = t.name()?;
             (format!("Secret {name} (decoded)"), decoded_explain(&cmds, &res, ns.as_deref().unwrap_or_default(), name))
+        }
+        "data" => {
+            let res = t.resource(&c.resources)?;
+            let name = t.name()?;
+            (format!("data of {} {name}", res.kind), data_explain(&cmds, &res, ns.as_deref().unwrap_or_default(), name))
         }
         "action" => {
             let res = t.resource(&c.resources)?;

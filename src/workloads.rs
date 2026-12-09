@@ -17,18 +17,43 @@ pub const KINDS: [(&str, &str); 5] = [
 
 /// List every workload kind in `ns` (`None`: all namespaces) at once. A kind
 /// that cannot be listed (RBAC) is left out; only when none can is it an error.
-pub async fn list(k: &Kube, resources: Vec<Resource>, ns: Option<String>) -> Result<TableData> {
+/// The workloads, and what a set (`a,b`) left out: `ns: error` when every kind
+/// failed in that namespace, else `ns (kind): error` for each kind that did.
+pub async fn list(k: &Kube, resources: Vec<Resource>, ns: Option<String>) -> Result<(TableData, Vec<String>)> {
     let lists = futures::future::join_all(resources.iter().map(|r| {
         let q = ListQuery { resource: r.clone(), namespace: ns.clone(), label_selector: None, field_selector: None };
-        async move { k.list_table(&q).await }
+        async move { k.list_table_parts(&q).await }
     }))
     .await;
     let mut rows = Vec::new();
     let mut errors = Vec::new();
+    // Per namespace of a set, the kinds that failed there, with their errors.
+    let mut failed_in: Vec<(String, Vec<(String, String)>)> = Vec::new();
     for (res, list) in resources.iter().zip(lists) {
         match list {
-            Ok(t) => rows.extend(t.rows.iter().map(|r| row(&res.kind, &t, r))),
+            Ok((t, failed)) => {
+                rows.extend(t.rows.iter().map(|r| row(&res.kind, &t, r)));
+                for f in failed {
+                    let (ns, err) = f.split_once(": ").unwrap_or((&f, ""));
+                    let i = failed_in.iter().position(|(n, _)| n == ns).unwrap_or_else(|| {
+                        failed_in.push((ns.to_string(), Vec::new()));
+                        failed_in.len() - 1
+                    });
+                    failed_in[i].1.push((res.plural.clone(), err.to_string()));
+                }
+            }
             Err(e) => errors.push(format!("{}: {e:#}", res.plural)),
+        }
+    }
+    let listed = resources.len() - errors.len();
+    let mut left_out = Vec::new();
+    for (ns, kinds) in failed_in {
+        if kinds.len() == listed {
+            // The whole namespace (forbidden): said once.
+            left_out.push(format!("{ns}: {}", kinds[0].1));
+        } else {
+            // Some kinds of it are shown: name the ones that are not.
+            left_out.extend(kinds.into_iter().map(|(kind, err)| format!("{ns} ({kind}): {err}")));
         }
     }
     if !errors.is_empty() && errors.len() == resources.len() {
@@ -43,14 +68,15 @@ pub async fn list(k: &Kube, resources: Vec<Resource>, ns: Option<String>) -> Res
         ))
     });
     let mut names = vec!["KIND", "NAME", "READY", "STATUS", "INFO", "AGE"];
-    if ns.is_none() {
+    // All namespaces or several: rows say which one they are from.
+    if ns.as_deref().is_none_or(|n| n.contains(',')) {
         names.insert(0, "NAMESPACE");
         for r in &mut rows {
             r.cells.insert(0, r.namespace.clone().unwrap_or_default());
         }
     }
     let columns = names.into_iter().map(|n| Column { name: n.into(), priority: 0 }).collect();
-    Ok(TableData { columns, rows })
+    Ok((TableData { columns, rows }, left_out))
 }
 
 /// One workload as a row: KIND, NAME, READY, STATUS, INFO, AGE, read from

@@ -235,12 +235,22 @@ fn meta(v: &Value, key: &str) -> String {
 
 pub async fn fetch(kube: &Kube, scope: &PodScope) -> Result<Snapshot> {
     let pods = async {
-        let path = match scope {
+        let paths: Vec<String> = match scope {
             PodScope::None => return Ok(Value::Null),
-            PodScope::Namespace(ns) => format!("/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods"),
-            PodScope::All => "/apis/metrics.k8s.io/v1beta1/pods".to_string(),
+            // Several namespaces (`a,b`): one request each, so a user who may
+            // read only these gets them, and the items merged.
+            PodScope::Namespace(ns) => crate::k8s::namespaces(Some(ns))
+                .iter()
+                .map(|n| format!("/apis/metrics.k8s.io/v1beta1/namespaces/{n}/pods"))
+                .collect(),
+            PodScope::All => vec!["/apis/metrics.k8s.io/v1beta1/pods".to_string()],
         };
-        get(kube, &path).await
+        let mut lists = futures::future::join_all(paths.iter().map(|p| get(kube, p))).await;
+        if lists.len() <= 1 || lists.iter().all(|l| l.is_err()) {
+            return lists.pop().unwrap_or(Ok(Value::Null));
+        }
+        let items: Vec<Value> = lists.iter().flatten().flat_map(|v| items(v).cloned()).collect();
+        Ok(serde_json::json!({ "items": items }))
     };
     let (nodes, pods, alloc) = tokio::join!(get(kube, "/apis/metrics.k8s.io/v1beta1/nodes"), pods, node_alloc(kube));
     let nodes = nodes.map_err(|e| {

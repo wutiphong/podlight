@@ -83,6 +83,22 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Esc => {}
                 _ => self.mode = Mode::Confirm { message, action, since },
             },
+            Mode::Columns(mut p) => match key.code {
+                KeyCode::Esc => {
+                    let (view, before) = (p.view, p.before.clone());
+                    self.preview_columns(view, before);
+                }
+                KeyCode::Enter => self.save_columns(*p, false),
+                KeyCode::Char('r') => self.save_columns(*p, true),
+                code => {
+                    if let Some(no) = p.on_key(code) {
+                        self.flash(Level::Warn, no);
+                    }
+                    let (view, shown) = (p.view, p.shown());
+                    self.preview_columns(view, Some(shown));
+                    self.mode = Mode::Columns(p);
+                }
+            },
             Mode::Resources(mut form) => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Enter => {
@@ -457,6 +473,7 @@ impl App {
             }
             KeyCode::Char('u') if matches!(t.source, Source::Repos) => self.helm_repo_update(),
             KeyCode::Char('w') => t.wide = !t.wide,
+            KeyCode::Char('O') if matches!(t.source, Source::List(_)) => self.open_column_picker(),
             KeyCode::Char('N') => toggle_sort(t, SortKey::Name),
             KeyCode::Char('A') => toggle_sort(t, SortKey::Age),
             KeyCode::Char('C') => toggle_sort(t, SortKey::Cpu),
@@ -554,7 +571,11 @@ impl App {
                 .favorites()
                 .get((c as u8 - b'1') as usize)
             {
-                Some(ns) => self.set_namespace(Some(ns.clone())),
+                // A favorite may be a set (`shop,shop-db`).
+                Some(ns) => match k8s::namespace_set(ns) {
+                    Ok(set) => self.set_namespace(Some(set)),
+                    Err(e) => self.flash(Level::Error, format!("Favorite {c}: {e}")),
+                },
                 None => self.flash(Level::Warn, format!("No namespace on {c} (config favorites, or the ones visited)")),
             },
             KeyCode::Char('i') if matches!(t.source, Source::List(_)) => {
@@ -1028,7 +1049,11 @@ impl App {
                     Msg::Text { id, result }
                 });
             }
-            KeyCode::Char('x') if res.kind == "Secret" => {
+            // Core v1 only: a CRD of kind Secret in another group is not one.
+            KeyCode::Char('v') if crate::data::editable(&res) => {
+                self.edit_data(res.kind == "Secret", ns.unwrap_or_default(), name)
+            }
+            KeyCode::Char('x') if res.kind == "Secret" && res.group.is_empty() => {
                 let ns = ns.unwrap_or_default();
                 let id = self.open_text(format!("Secret(decoded) {ns}/{name}"), TextKind::Yaml);
                 let how = explain::object(&self.cmds(), &res, Some(&ns), &name).split_off(4);

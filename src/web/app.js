@@ -33,6 +33,7 @@ const PROM_RANGES = ['30m', '1h', '6h', '1d', '7d'];
 const PULSE_HISTORY = 120; // samples kept for the trend lines (10 minutes at 5s)
 const RESTARTABLE = ['Deployment', 'StatefulSet', 'DaemonSet'];
 const SCALABLE = ['Deployment', 'StatefulSet', 'ReplicaSet', 'ReplicationController'];
+const DATA_KINDS = ['ConfigMap', 'Secret']; // the Data tab
 const EDITABLE = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'CronJob']; // images and resources
 const WITH_LOGS = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Job', 'Service', 'ReplicationController'];
 const BAD = /CrashLoopBackOff|Error|Failed|ImagePull|ErrImage|OOMKilled|Evicted|NotReady|Unknown|Terminating|ContainerCannotRun|Pending|Lost/;
@@ -120,6 +121,55 @@ async function copy(text) {
 
 function nsParam() {
   return state.ns === 'all' ? '' : state.ns;
+}
+
+// One namespace to create things in: the current one, the first of a set, or ''.
+function oneNs() {
+  return nsParam().split(',')[0].trim();
+}
+
+const MAX_NAMESPACES = 20;
+// Pages that take one namespace or all, not several (as in the terminal UI).
+const ONE_NS_TOOLS = ['events', 'doctor', 'cost', 'overview', 'pulses', 'helm', 'whocan'];
+
+// Several namespaces as typed (`a, b ,a`) made plain (`a,b`); throws on a bad one.
+function nsSet(text) {
+  const set = [];
+  for (const n of text.split(',').map((x) => x.trim()).filter(Boolean)) if (!set.includes(n)) set.push(n);
+  if (!set.length) throw new Error('no namespace given');
+  if (set.length > MAX_NAMESPACES) throw new Error(`${set.length} namespaces; at most ${MAX_NAMESPACES} at once (or all of them)`);
+  const bad = set.find((n) => n.startsWith('-') || /[/\s?#]/.test(n));
+  if (bad) throw new Error(`"${bad}" is not a namespace`);
+  return set.join(',');
+}
+
+// Show state.ns in the namespace box, adding it (a set, or one not listed) when missing.
+function showNs() {
+  const sel = $('ns');
+  if (![...sel.options].some((o) => o.value === state.ns)) {
+    sel.insertBefore(el('option', { value: state.ns, text: state.ns }), sel.options[1] || null);
+  }
+  sel.value = state.ns;
+}
+
+// The namespace box's "several…": a comma-separated set, listed together.
+function severalNsDialog() {
+  const input = el('input', { type: 'text', value: state.ns.includes(',') ? state.ns : '', placeholder: 'shop, shop-db' });
+  const go = () => {
+    let set;
+    try { set = nsSet(input.value); } catch (e) { toast(e.message, 'error'); return false; }
+    state.ns = set;
+    showNs();
+    state.pulses = [];
+    writeHash();
+    closeDetail();
+    load(false);
+  };
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && go() !== false) $('modal').close(); });
+  modal('Several namespaces', el('div', {},
+    el('p', { class: 'muted', text: `Namespaces separated by commas (at most ${MAX_NAMESPACES}): lists show their objects together, with a NAMESPACE column. Events, Doctor, Cost, Overview, Pulses, Helm and Who can take one namespace or all.` }),
+    input), [{ label: 'Cancel' }, { label: 'List them', primary: true, run: go }]);
+  $('modal').addEventListener('close', showNs, { once: true });
 }
 
 function resource(name) {
@@ -239,6 +289,7 @@ async function loadNamespaces() {
   sel.replaceChildren(
     el('option', { value: 'all', text: 'all namespaces', selected: state.ns === 'all' }),
     ...names.map((n) => el('option', { value: n, text: n, selected: n === state.ns })),
+    el('option', { value: '__several', text: 'several…' }),
   );
 }
 
@@ -365,8 +416,12 @@ async function load(quiet) {
   try {
     let table;
     const summary = [];
-    if (v.type === 'res') {
+    if (v.type === 'tool' && ONE_NS_TOOLS.includes(v.tool) && state.ns.includes(',')) {
+      table = null;
+      summary.push(el('div', { class: 'note', text: `One namespace or all here, not several (${state.ns}): pick one in Namespace.` }));
+    } else if (v.type === 'res') {
       table = await api('/api/list', { res: v.res, ns: nsParam(), quiet });
+      if (!quiet && table.failed && table.failed.length) toast(`Left out ${table.failed.join('; ')}`, 'error');
     } else if (v.tool === 'events') {
       table = await api('/api/events', { ns: nsParam(), warnings: state.extra.warnings, quiet });
     } else if (v.tool === 'history') {
@@ -484,7 +539,10 @@ function renderExtra() {
   x.replaceChildren();
   const seg = (options, current, set) => el('span', { class: 'seg' }, ...options.map(([val, label]) =>
     el('button', { class: (current ?? '') === val ? 'on' : '', text: label, onclick: () => { set(val); renderExtra(); load(false); } })));
-  if (v.type !== 'tool') return;
+  if (v.type === 'res') {
+    x.append(el('button', { class: 'small ghost', text: 'Columns…', title: 'Pick and order this list\'s columns (saved to the config file)', onclick: columnsDialog }));
+    return;
+  }
   if (v.tool === 'whocan') {
     const verb = el('input', { type: 'text', placeholder: 'verb, e.g. delete', value: state.extra.verb || '', class: 'short' });
     const resource = el('input', { type: 'text', placeholder: 'resource, e.g. pods', value: state.extra.resource || '', class: 'short' });
@@ -517,6 +575,53 @@ function renderExtra() {
   } else if (v.tool === 'cost') {
     x.append(seg([['', 'Workloads'], ['true', 'Namespaces']], state.extra.byNs, (val) => { state.extra.byNs = val; }));
   }
+}
+
+// Pick and order a list's columns, saved to the config file's columns: as
+// the terminal UI's `O` does. NAMESPACE (several or all namespaces) stays first.
+function columnsDialog() {
+  const t = state.table;
+  const v = state.view;
+  if (!t || !t.all_columns || v.type !== 'res') { toast('No columns yet: wait for the list to load', 'info'); return; }
+  const wide = $('wide').checked;
+  // Shown columns in their order, then the rest.
+  const items = t.columns.filter((c) => c.name !== 'NAMESPACE' && (t.columns_saved || wide || c.priority === 0))
+    .map((c) => ({ name: c.name, on: true, wide: (t.all_columns.find((a) => a.name === c.name) || c).priority !== 0 }));
+  for (const c of t.all_columns) {
+    if (!items.some((i) => i.name === c.name)) items.push({ name: c.name, on: false, wide: c.priority !== 0 });
+  }
+  const list = el('div', { class: 'colpick' });
+  const draw = () => {
+    list.replaceChildren(...items.map((it, i) => el('div', { class: 'colrow' },
+      el('label', { class: 'chk' }, el('input', { type: 'checkbox', checked: it.on, onchange: (e) => { it.on = e.target.checked; } }),
+        it.name, it.wide ? el('span', { class: 'muted', text: ' (wide)' }) : null),
+      el('button', { class: 'ghost small', text: '↑', title: 'Move up', disabled: i === 0,
+        onclick: () => { [items[i - 1], items[i]] = [items[i], items[i - 1]]; draw(); } }),
+      el('button', { class: 'ghost small', text: '↓', title: 'Move down', disabled: i === items.length - 1,
+        onclick: () => { [items[i + 1], items[i]] = [items[i], items[i + 1]]; draw(); } }))));
+  };
+  draw();
+  const save = async (columns) => {
+    try {
+      const out = await post('/api/config/columns', { resource: v.res, columns }, 'PUT');
+      toast(out.message, 'ok');
+      load(false);
+    } catch (e) {
+      toast(e.message, 'error');
+      return false;
+    }
+  };
+  modal(`Columns of ${v.res}`, el('div', {},
+    el('p', { class: 'muted', text: `Saved to the config file as columns: ${t.columns_key}${t.columns_saved ? '' : ' (not set yet: kubectl\'s columns)'}. Reset goes back to kubectl's columns.` }),
+    list), [
+    { label: 'Cancel' },
+    { label: 'Reset', run: () => save(null) },
+    { label: 'Save', primary: true, run: () => {
+      const on = items.filter((i) => i.on).map((i) => i.name);
+      if (!on.length) { toast('Keep at least one column', 'error'); return false; }
+      return save(on);
+    } },
+  ]);
 }
 
 function rowKey(r) {
@@ -687,7 +792,7 @@ function openRow(r) {
     if (res && name) openDetail({ res: res.name, ns: cell('NAMESPACE'), name });
     else if (cell('NAMESPACE') && !kind) {
       state.ns = cell('NAMESPACE');
-      $('ns').value = state.ns;
+      showNs();
       state.extra.byNs = '';
       renderExtra();
       writeHash();
@@ -713,7 +818,7 @@ function openDetail(d) {
   stopTerm();
   if (state.drawer.tab === 'logs' && !WITH_LOGS.includes(res.kind)) state.drawer.tab = 'yaml';
   const tabOk = { terminal: res.kind === 'Pod' && !state.info.readonly, files: res.kind === 'Pod' && !state.info.readonly,
-    decoded: res.kind === 'Secret', edit: res.verbs.includes('update') && !state.info.readonly,
+    data: DATA_KINDS.includes(res.kind) && res.group === '', edit: res.verbs.includes('update') && !state.info.readonly,
     metrics: res.kind === 'Pod' || res.kind === 'Node', prom: PROM_KINDS.includes(res.kind),
     rbac: !!RBAC_TABS[res.kind], vulns: EDITABLE.includes(res.kind) };
   if (state.drawer.tab in tabOk && !tabOk[state.drawer.tab]) state.drawer.tab = 'yaml';
@@ -1072,7 +1177,7 @@ function renderTabs(res) {
   if (WITH_LOGS.includes(res.kind)) tabs.push(['logs', 'Logs']);
   if (res.kind === 'Pod' && !state.info.readonly) tabs.push(['terminal', 'Terminal']);
   if (res.kind === 'Pod' && !state.info.readonly) tabs.push(['files', 'Files']);
-  if (res.kind === 'Secret') tabs.push(['decoded', 'Decoded']);
+  if (DATA_KINDS.includes(res.kind) && res.group === '') tabs.push(['data', 'Data']);
   if (RBAC_TABS[res.kind]) tabs.push(['rbac', RBAC_TABS[res.kind]]);
   if (EDITABLE.includes(res.kind)) tabs.push(['vulns', 'Vulns']);
   if (res.kind === 'Pod' || res.kind === 'Node') tabs.push(['metrics', 'Metrics']);
@@ -1109,10 +1214,8 @@ async function showTab() {
       await logsPane(body, d);
     } else if (d.tab === 'terminal') {
       await termPane(body, d);
-    } else if (d.tab === 'decoded') {
-      const out = await api('/api/object', { ...params, view: 'decoded' });
-      if (state.drawer !== d) return;
-      textPane(body, out.text);
+    } else if (d.tab === 'data') {
+      await dataPane(body, d, resource(d.res));
     } else if (d.tab === 'edit') {
       await editPane(body, d);
     } else if (d.tab === 'rbac') {
@@ -1211,6 +1314,102 @@ async function editPane(body, d) {
       el('button', { class: 'ghost small', text: 'Reload', onclick: () => showTab() }),
       status),
     area,
+  );
+}
+
+// ---------- data ----------
+
+// "1 changed (a), 0 added, 0 removed", as the terminal UI says it.
+function dataSummary(c) {
+  const part = (n, v) => (v.length ? `${v.length} ${n} (${v.join(', ')})` : `0 ${n}`);
+  return `${part('changed', c.changed)}, ${part('added', c.added)}, ${part('removed', c.removed)}`;
+}
+
+// A ConfigMap's or Secret's data as rows of key and value, editable unless
+// read-only, immutable or not patchable; Save… sends only the changes.
+async function dataPane(body, d, res) {
+  const out = await api('/api/object', { res: d.res, ns: d.ns, name: d.name, view: 'data' });
+  if (state.drawer !== d) return;
+  const canEdit = !state.info.readonly && !out.immutable && res.verbs.includes('patch');
+  const rows = Object.entries(out.text).map(([key, value]) => ({ key, value, old: key, gone: false }));
+  const list = el('div', { class: 'datarows' });
+  const status = el('span', { class: 'muted' });
+  const why = state.info.readonly ? 'read-only mode' : out.immutable ? `this ${d.kind} is immutable` : !canEdit ? 'no patch permission' : '';
+  const current = () => {
+    // No prototype, so keys like `constructor` or `__proto__` are plain keys.
+    const map = Object.create(null);
+    for (const r of rows) if (!r.gone) map[r.key.trim()] = r.value;
+    return map;
+  };
+  const changes = () => {
+    const now = current();
+    const c = { changed: [], added: [], removed: [] };
+    for (const k of Object.keys(now).sort()) {
+      if (!Object.hasOwn(out.text, k)) c.added.push(k);
+      else if (out.text[k] !== now[k]) c.changed.push(k);
+    }
+    c.removed = Object.keys(out.text).filter((k) => !Object.hasOwn(now, k)).sort();
+    return c;
+  };
+  const refresh = () => {
+    const c = changes();
+    const n = c.changed.length + c.added.length + c.removed.length;
+    status.textContent = why ? `Read only: ${why}` : n ? `edited, not saved: ${dataSummary(c)}` : `${d.kind === 'Secret' ? 'values decoded; encoded again on save' : 'values are text'}`;
+  };
+  const sized = (area) => { area.rows = Math.min(12, Math.max(1, area.value.split('\n').length)); };
+  const draw = () => {
+    list.replaceChildren(
+      ...rows.filter((r) => !r.gone).map((r) => {
+        const key = el('input', { type: 'text', class: 'datakey', value: r.key, placeholder: 'key', readonly: !canEdit || r.old !== null,
+          title: r.old !== null ? 'An existing key: delete it and add another to rename it' : 'letters, digits, -, _ and .' });
+        key.addEventListener('input', () => { r.key = key.value; refresh(); });
+        const val = el('textarea', { class: 'dataval', spellcheck: 'false', readonly: !canEdit });
+        val.value = r.value;
+        sized(val);
+        val.addEventListener('input', () => { r.value = val.value; sized(val); refresh(); });
+        return el('div', { class: 'datarow' }, key, val,
+          canEdit ? el('button', { class: 'ghost small', text: '✕', title: `Delete ${r.key || 'this key'}`, onclick: () => { r.gone = true; draw(); refresh(); } }) : null);
+      }),
+      ...Object.entries(out.binary).map(([k, n]) => el('div', { class: 'datarow' },
+        el('input', { type: 'text', class: 'datakey', value: k, readonly: true }),
+        el('span', { class: 'muted', text: `binary, ${n} bytes: kept as it is` }))),
+    );
+    if (!list.children.length) list.append(el('p', { class: 'muted', text: 'No data.' }));
+  };
+  const save = async () => {
+    const seen = new Set();
+    for (const r of rows.filter((x) => !x.gone)) {
+      const k = r.key.trim();
+      if (!/^[A-Za-z0-9._-]+$/.test(k) || k.length > 253) { toast(`${k ? `"${k}"` : 'An empty key'} is not a valid key (letters, digits, -, _ and .)`, 'error'); return; }
+      if (seen.has(k) || Object.hasOwn(out.binary, k)) { toast(`${k} is there twice`, 'error'); return; }
+      seen.add(k);
+    }
+    const c = changes();
+    if (!c.changed.length && !c.added.length && !c.removed.length) { toast('No change', 'info'); return; }
+    const how = await verbCommands(d, 'edit-data');
+    modal('Save data', el('div', {}, el('p', { text: `Save to ${d.kind} ${d.name}: ${dataSummary(c)}?` }),
+      ...(how.length ? [el('p', { class: 'muted', text: 'Same as:' }), ...how] : [])), [
+      { label: 'Cancel' },
+      { label: 'Save', class: 'danger', run: async () => {
+        const ok = await act(d, { verb: 'edit-data', text: JSON.stringify(current()), version: out.resource_version });
+        if (ok && state.drawer === d) showTab();
+      } },
+    ]);
+  };
+  draw();
+  refresh();
+  body.replaceChildren(
+    el('div', { class: 'tools' },
+      canEdit ? el('button', { class: 'small', text: 'Save…', onclick: save }) : null,
+      canEdit ? el('button', { class: 'ghost small', text: 'Add key', onclick: () => {
+        rows.push({ key: '', value: '', old: null, gone: false });
+        draw();
+        const keys = list.querySelectorAll('.datakey');
+        if (keys.length) keys[rows.filter((r) => !r.gone).length - 1].focus();
+      } }) : null,
+      el('button', { class: 'ghost small', text: 'Reload', onclick: () => showTab() }),
+      status),
+    list,
   );
 }
 
@@ -1566,7 +1765,7 @@ async function newFromTemplate() {
       primary: true,
       run: async () => {
         try {
-          const ns = nsParam() || state.info.default_namespace || 'default';
+          const ns = oneNs() || state.info.default_namespace || 'default';
           const out = await api('/api/local/template', { kind: sel.value, ns });
           openLocal({ text: out.text, kind: sel.value });
         } catch (e) {
@@ -1708,12 +1907,16 @@ const NS_ALL = ['all', '-A', '*'];
 function runCommand(input) {
   const first = input.trim().split(/\s+/)[0];
   const target = state.config.aliases[first];
-  const line = target ? `${target}${input.trim().slice(first.length)}` : input.trim();
+  // `pods a, b` is the set `a,b`: spaces around commas are dropped.
+  const line = (target ? `${target}${input.trim().slice(first.length)}` : input.trim()).replace(/\s*,\s*/g, ',');
   const [cmd, arg, ...rest] = line.split(/\s+/);
   const setNs = (ns) => {
     if (!ns) return;
-    state.ns = NS_ALL.includes(ns) ? 'all' : ns;
-    $('ns').value = state.ns;
+    if (NS_ALL.includes(ns)) state.ns = 'all';
+    else if (ns.includes(',')) {
+      try { state.ns = nsSet(ns); } catch (e) { toast(e.message, 'error'); return; }
+    } else state.ns = ns;
+    showNs();
   };
   const tools = {
     overview: 'overview', home: 'overview', o: 'overview', pulses: 'pulses', pulse: 'pulses',
@@ -1811,7 +2014,7 @@ function pluginVars(res, obj, row) {
   const t = state.table;
   if (row && t) t.columns.forEach((c, i) => { vars[c.name.replace(/[ -]/g, '_')] = row.cells[i] ?? ''; });
   Object.assign(vars, {
-    NAME: obj.name, NAMESPACE: obj.ns || (state.ns !== 'all' ? state.ns : ''), KIND: res.kind, RESOURCE: res.plural,
+    NAME: obj.name, NAMESPACE: obj.ns || (state.ns !== 'all' && !state.ns.includes(',') ? state.ns : ''), KIND: res.kind, RESOURCE: res.plural,
     POD: obj.name, CONTAINER: '',
   });
   return vars;
@@ -2132,7 +2335,7 @@ function chartSearchDialog(term) {
 function installDialog(chart, version) {
   const short = chart.split('/').pop();
   const name = el('input', { type: 'text', value: short });
-  const ns = el('input', { type: 'text', value: state.ns && state.ns !== 'all' ? state.ns : (state.info.namespace || 'default') });
+  const ns = el('input', { type: 'text', value: oneNs() || state.info.namespace || 'default' });
   const ver = el('input', { type: 'text', value: version, class: 'short' });
   const values = el('textarea', { class: 'mono', rows: '18', spellcheck: 'false' });
   values.value = '# loading the chart\'s default values…';
@@ -2677,6 +2880,7 @@ function help() {
     ['g then o / p / d / s / e / f / h', 'go to overview / pods / deployments / services / events / port-forwards / helm'],
     ['?', 'this help'],
     ['theme [name]', 'in Find a resource: open the theme picker, or use and save a theme (e.g. theme nord)'],
+    ['pods a,b', 'in Find a resource (or several… in Namespace): list several namespaces together'],
   ];
   const body = el('div', { class: 'help' },
     el('p', { text: 'The web UI talks to the same API as the terminal UI, through a server on 127.0.0.1 that only answers requests carrying its token.' }),
@@ -2685,12 +2889,13 @@ function help() {
     el('h4', { text: 'Views' }),
     el('dl', { class: 'keys' },
       el('dt', { text: 'Resources' }), el('dd', { text: 'any kind the cluster serves, CRDs included; click a row for YAML, describe, events and logs' }),
+      el('dt', { text: 'Columns' }), el('dd', { text: 'Columns… on a list picks and orders its columns, saved as columns: in the config file (the terminal UI\'s O); Reset goes back to kubectl\'s columns; allowed in read-only mode' }),
       el('dt', { text: 'Overview' }), el('dd', { text: 'health grade, cluster usage, nodes, cost and the problems to fix (the home page)' }),
       el('dt', { text: 'Pulses' }), el('dd', { text: 'live health per kind with fault trends, every 5 seconds' }),
       el('dt', { text: 'Actions' }), el('dd', { text: 'restart, scale and delete in the panel; More… has rollback, set image, resources, cordon/drain, CronJob trigger/suspend, force finalize and a ServiceAccount kubeconfig. Each confirm shows the kubectl command (hidden in read-only mode)' }),
       el('dt', { text: 'Edit' }), el('dd', { text: 'edit an object\'s YAML and save it; a change made meanwhile is refused' }),
       el('dt', { text: 'Files' }), el('dd', { text: 'a pod\'s Files tab downloads or uploads a file of a container' }),
-      el('dt', { text: 'Decoded' }), el('dd', { text: 'a Secret\'s values, base64-decoded' }),
+      el('dt', { text: 'Data' }), el('dd', { text: 'a ConfigMap\'s or Secret\'s keys and values (a Secret\'s base64-decoded): edit, add or delete keys, then Save… sends only the changed keys; a change made meanwhile is refused (read-only in read-only mode)' }),
       el('dt', { text: 'Terminal' }), el('dd', { text: 'a pod\'s Terminal tab: shell, attach, or an ephemeral debug container (not in read-only mode)' }),
       el('dt', { text: 'Port-forwards' }), el('dd', { text: 'Port-forward on a pod or service; the Port-forwards page opens, benchmarks and stops them' }),
       el('dt', { text: 'Relations' }), el('dd', { text: 'an object\'s Relations tab: its owner, the pods that use a config, secret, claim or service account, and the xray tree of a workload' }),
@@ -2732,6 +2937,10 @@ function bindUI() {
   $('helpBtn').addEventListener('click', help);
   $('dclose').addEventListener('click', closeDetail);
   $('ns').addEventListener('change', (e) => {
+    if (e.target.value === '__several') {
+      severalNsDialog();
+      return;
+    }
     state.ns = e.target.value;
     state.pulses = [];
     writeHash();
@@ -2758,7 +2967,7 @@ function bindUI() {
     const h = parseHash();
     if (h.ns && h.ns !== state.ns) {
       state.ns = h.ns;
-      $('ns').value = h.ns;
+      showNs();
     }
     if (h.view) navigate(h.view);
   });

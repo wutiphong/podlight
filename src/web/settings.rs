@@ -17,9 +17,7 @@ use super::{ApiError, ApiResult, S, act::writable, bad};
 use crate::{
     config::{self, Config},
     explain::{Item, note, q},
-    history,
-    k8s::{Resource, TableData},
-    theme,
+    history, theme,
 };
 
 /// How long a plugin may run from the page.
@@ -57,11 +55,6 @@ impl Settings {
 
     pub fn config(&self) -> Arc<Config> {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).0.clone()
-    }
-
-    /// The config's custom columns for this resource's list.
-    pub fn apply_columns(&self, res: &Resource, data: &mut TableData) {
-        self.config().apply_columns(res, data);
     }
 }
 
@@ -168,6 +161,43 @@ pub async fn save_theme(State(srv): S, Json(b): Json<ThemeBody>) -> ApiResult {
     config::save_theme(&path, t.name).map_err(|e| bad(format!("{e:#}")))?;
     let (cfg, error) = srv.settings.reload();
     Ok(Json(describe(srv.settings.path(), &cfg, error)))
+}
+
+#[derive(Deserialize)]
+pub struct ColumnsBody {
+    /// The list's resource, as the page names it.
+    resource: String,
+    /// The columns to show, in order; `null` removes the entry (kubectl's columns).
+    columns: Option<Vec<String>>,
+}
+
+/// PUT /api/config/columns: set or remove one list's entry in the file's
+/// `columns:` section only, as the terminal UI's `O` does. Allowed in
+/// read-only mode: it changes how a list looks, not the cluster.
+pub async fn save_columns(State(srv): S, Json(b): Json<ColumnsBody>) -> ApiResult {
+    let res = {
+        let c = srv.current().await;
+        super::find_resource(&c.resources, &b.resource)
+            .ok_or_else(|| bad(format!("unknown resource {:?}", b.resource)))?
+    };
+    let cols: Option<Vec<String>> = match b.columns {
+        Some(list) => {
+            let list: Vec<String> =
+                list.into_iter().map(|c| c.trim().to_string()).filter(|c| !c.is_empty() && c != "NAMESPACE").collect();
+            if list.is_empty() {
+                return Err(bad("keep at least one column"));
+            }
+            Some(list)
+        }
+        None => None,
+    };
+    let path = srv.settings.path().ok_or_else(|| bad("no config path: set PODLIGHT_CONFIG or HOME"))?;
+    let current = srv.settings.reload().0;
+    let key = current.columns_for(&res).map(|(k, _)| k.clone()).unwrap_or_else(|| res.plural.clone());
+    config::save_columns(&path, &key, cols.as_deref()).map_err(|e| bad(format!("{e:#}")))?;
+    srv.settings.reload();
+    let what = if cols.is_some() { "Columns" } else { "Default columns" };
+    Ok(Json(json!({ "message": format!("{what} for {key}, saved to {}", path.display()), "key": key })))
 }
 
 #[derive(Deserialize)]

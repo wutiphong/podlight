@@ -100,6 +100,9 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Browsing | Workloads view: deployments, statefulsets, daemonsets, jobs and cronjobs in one table (READY, STATUS, INFO), each row with its kind's keys; MCP `list_workloads` | `:workloads` `:wl` | `b0eebf8` |
 | Browsing | Favorite namespaces on `1`–`9`: the config's `favorites`, or the namespaces visited with this context; listed in the header and `ctrl-p` | `1`–`9` | `a679536` |
 | Helm | Install a chart from the added repositories, edit a release's values and upgrade it (same or another chart version), manage repositories; TUI, web UI and MCP ([spec](docs/specs/44-helm-install.md)) | `:charts` `:repos` `e` `U` `i` | `e1228b1` |
+| Columns | Show, hide and order a list's columns from the screen, saved to the config's `columns:`; TUI and web UI ([spec](docs/specs/45-columns-picker.md)) | `O`, Columns… | `8847a36` |
+| Edit data | Edit ConfigMap and Secret data as plain keys and values (Secrets decoded), sending only changed keys with the resourceVersion read; TUI, web UI and MCP `edit_data` ([spec](docs/specs/46-edit-data.md)) | `v`, Data tab | `0a3ddc0` |
+| Namespaces | Several namespaces at once, merged with a NAMESPACE column; TUI, web UI and MCP ([spec](docs/specs/47-several-namespaces.md)) | `:pods a,b`, `-n a,b` | `7962797` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -110,7 +113,7 @@ Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15�
 
 ### Next features (2026-12-09)
 
-All done (items 39–44 are in the table above).
+Items 39–47 are done (in the table above).
 
 ### Web UI: the rest of the terminal UI
 

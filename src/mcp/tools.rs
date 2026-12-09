@@ -62,6 +62,7 @@ fn enum_p(d: &str, values: &[&str]) -> Value {
 }
 
 const NS_ANY: &str = "Namespace; omit or \"all\" for every namespace";
+const NS_SET: &str = "Namespace, or several comma-separated (a,b: listed one by one and merged, at most 20); omit or \"all\" for every namespace";
 const NS_ONE: &str = "Namespace (defaults to podlight's namespace)";
 const RES: &str = "Resource as kubectl names it: pods, deploy, deployments.apps, svc, nodes, a CRD plural...";
 
@@ -104,7 +105,7 @@ fn all() -> Vec<Tool> {
             "list_resources",
             "List objects with kubectl's columns (kubectl get). Pods and nodes also get live CPU/MEM from metrics-server.",
             json!({
-                "resource": str_p(RES), "namespace": str_p(NS_ANY),
+                "resource": str_p(RES), "namespace": str_p(NS_SET),
                 "label_selector": str_p("e.g. app=web,tier!=db"), "field_selector": str_p("e.g. status.phase=Running"),
                 "limit": int_p("Rows to show (default 500)"),
                 "sort": str_p("Sort by this column, e.g. RESTARTS, AGE, CPU (`-` in front: descending; empty cells go last)"),
@@ -115,7 +116,7 @@ fn all() -> Vec<Tool> {
         t(
             "list_workloads",
             "Deployments, statefulsets, daemonsets, jobs and cronjobs in one table: kind, name, ready, status (Running, NotReady, ScaledDown, Complete, Failed, Suspended...), info, age.",
-            json!({ "namespace": str_p(NS_ANY) }),
+            json!({ "namespace": str_p(NS_SET) }),
             &[],
             false,
         ),
@@ -385,6 +386,19 @@ fn all() -> Vec<Tool> {
             true,
         ),
         t(
+            "edit_data",
+            "Change a ConfigMap's or Secret's data as plain text: set keys (added or changed; a Secret's values are base64-encoded for you) and remove keys. Only those keys are sent, as a merge patch that the API server refuses if the object changed meanwhile; binary keys cannot be changed. Returns what changed.",
+            json!({
+                "kind": enum_p("Which kind", &["configmap", "secret"]),
+                "namespace": str_p(NS_ONE),
+                "name": str_p("ConfigMap or Secret"),
+                "set": str_p("Keys to add or change, as a YAML mapping of keys to plain-text values, one per line (key: value); quote a value to keep it exactly (1.10 unquoted reads as 1.1)"),
+                "remove": str_p("Keys to remove, comma-separated"),
+            }),
+            &["kind", "name"],
+            true,
+        ),
+        t(
             "node",
             "Cordon, uncordon or drain a node (drain evicts its pods; DaemonSet and static pods stay).",
             json!({ "action": enum_p("What to do", &["cordon", "uncordon", "drain"]), "name": str_p("Node") }),
@@ -616,9 +630,18 @@ impl Args<'_> {
     fn flag(&self, k: &str) -> bool {
         matches!(self.0.get(k), Some(Value::Bool(true))) || self.opt(k).is_some_and(|v| v == "true")
     }
+    /// Like [`Self::ns_any`], and several comma-separated (`a,b`) made plain.
+    fn ns_set(&self) -> Result<Option<String>, String> {
+        self.opt("namespace").filter(|n| n != "all" && n != "*").map(|n| k8s::namespace_set(&n)).transpose()
+    }
     /// A namespace where "all" or none means every namespace.
-    fn ns_any(&self) -> Option<String> {
-        self.opt("namespace").filter(|n| n != "all" && n != "*")
+    /// Refuses several (`a,b`): only lists take a set.
+    fn ns_any(&self) -> Result<Option<String>, String> {
+        let ns = self.opt("namespace").filter(|n| n != "all" && n != "*");
+        if ns.as_deref().is_some_and(|n| n.contains(',')) {
+            return Err("one namespace or all here, not several".into());
+        }
+        Ok(ns)
     }
 }
 
@@ -636,11 +659,17 @@ fn api_err(err: crate::web::ApiError) -> String {
 }
 
 /// The namespace an object tool works in: the argument, else podlight's.
-async fn ns_one(srv: &Srv, a: &Args<'_>) -> String {
-    match a.opt("namespace").filter(|n| n != "all") {
+async fn ns_one(srv: &Srv, a: &Args<'_>) -> Result<String, String> {
+    Ok(match a.opt("namespace").filter(|n| n != "all" && n != "*") {
+        Some(n) if n.contains(',') => return Err("one namespace here, not several".into()),
         Some(n) => n,
-        None => srv.namespace.clone().unwrap_or(srv.kube.read().await.default_ns.clone()),
-    }
+        // The server's namespace may be a set (`-n a,b`): its first one.
+        None => srv
+            .namespace
+            .as_deref()
+            .and_then(|n| k8s::namespaces(Some(n)).first().map(|f| f.to_string()))
+            .unwrap_or(srv.kube.read().await.default_ns.clone()),
+    })
 }
 
 async fn resource(srv: &Srv, name: &str) -> Result<Resource, String> {
@@ -651,7 +680,7 @@ async fn resource(srv: &Srv, name: &str) -> Result<Resource, String> {
 /// The object an object tool names: (resource, namespace if namespaced, name).
 async fn target(srv: &Srv, a: &Args<'_>) -> Result<(Resource, Option<String>, String), String> {
     let res = resource(srv, &a.req("resource")?).await?;
-    let ns = if res.namespaced { Some(ns_one(srv, a).await) } else { None };
+    let ns = if res.namespaced { Some(ns_one(srv, a).await?) } else { None };
     Ok((res, ns, a.req("name")?))
 }
 
@@ -789,17 +818,18 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "list_resources" => {
             let res = resource(srv, &a.req("resource")?).await?;
-            let namespace = if res.namespaced { a.ns_any() } else { None };
+            let namespace = if res.namespaced { a.ns_set()? } else { None };
             let q = ListQuery {
                 resource: res.clone(),
                 namespace: namespace.clone(),
                 label_selector: a.opt("label_selector"),
                 field_selector: a.opt("field_selector"),
             };
-            let mut t = k.list_table(&q).await.map_err(e)?;
+            let (mut t, failed) = k.list_table_parts(&q).await.map_err(e)?;
             if matches!(res.kind.as_str(), "Pod" | "Node") {
                 let scope = match (res.kind.as_str(), &namespace) {
                     ("Node", _) => metrics::PodScope::None,
+                    // A set (`a,b`) is fetched one namespace at a time by metrics::fetch.
                     (_, Some(ns)) => metrics::PodScope::Namespace(ns.clone()),
                     _ => metrics::PodScope::All,
                 };
@@ -821,7 +851,8 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 t.rows.sort_by(|x, y| crate::app::compare_cells(mode, &cell(x), &cell(y), desc));
             }
             history::add(&k.context, history::Kind::Read, "mcp list", &res.plural, "", "ok");
-            Ok(table_text(&t, a.int("limit").map(|l| l.max(1) as usize).unwrap_or(DEFAULT_ROWS)))
+            let text = table_text(&t, a.int("limit").map(|l| l.max(1) as usize).unwrap_or(DEFAULT_ROWS));
+            Ok(if failed.is_empty() { text } else { format!("{text}\nLeft out: {}", failed.join("; ")) })
         }
         "list_workloads" => {
             // Like the TUI, a kind the cluster does not serve is left out.
@@ -834,9 +865,10 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             if resources.is_empty() {
                 return Err("no workload kind is served by this cluster".into());
             }
-            let t = crate::workloads::list(k, resources, a.ns_any()).await.map_err(e)?;
+            let (t, failed) = crate::workloads::list(k, resources, a.ns_set()?).await.map_err(e)?;
             history::add(&k.context, history::Kind::Read, "mcp list", "workloads", "", "ok");
-            Ok(table_text(&t, DEFAULT_ROWS))
+            let text = table_text(&t, DEFAULT_ROWS);
+            Ok(if failed.is_empty() { text } else { format!("{text}\nLeft out: {}", failed.join("; ")) })
         }
         "get" => {
             let (res, ns, name) = target(srv, a).await?;
@@ -863,12 +895,12 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 }
                 _ => None,
             };
-            let q = EventQuery { namespace: a.ns_any(), warnings_only: a.flag("warnings_only"), object };
+            let q = EventQuery { namespace: a.ns_any()?, warnings_only: a.flag("warnings_only"), object };
             let t = events::list(k, &q).await.map_err(e)?;
             Ok(table_text(&t, a.int("limit").map(|l| l.max(1) as usize).unwrap_or(DEFAULT_ROWS)))
         }
         "logs" => {
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let target = match (a.opt("pod"), a.opt("resource"), a.opt("name")) {
                 (Some(pod), _, _) => LogTarget::Pod { pod, container: a.opt("container") },
                 (None, Some(r), Some(name)) => {
@@ -908,13 +940,13 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             })
         }
         "containers" => {
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let pods = resource(srv, "pods").await?;
             let pod = k.get_json(&pods, Some(&ns), &a.req("pod")?).await.map_err(e)?;
             Ok(table_text(&k8s::container_rows(&pod), DEFAULT_ROWS))
         }
         "decode_secret" => {
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             k.decoded_secret(&ns, &a.req("name")?).await.map_err(e)
         }
         "relations" => {
@@ -950,7 +982,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(out.join("\n"))
         }
         "doctor" => {
-            let mut r = doctor::run(k, a.ns_any().as_deref()).await;
+            let mut r = doctor::run(k, a.ns_any()?.as_deref()).await;
             r.weigh(srv.weight);
             if a.opt("format").as_deref() == Some("json") {
                 serde_json::to_string_pretty(&r).map_err(e)
@@ -959,7 +991,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             }
         }
         "cost" => {
-            let r = cost::run(k, a.ns_any().as_deref(), srv.prices.clone(), None).await;
+            let r = cost::run(k, a.ns_any()?.as_deref(), srv.prices.clone(), None).await;
             if a.opt("format").as_deref() == Some("json") {
                 serde_json::to_string_pretty(&r).map_err(e)
             } else {
@@ -969,7 +1001,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         "top" => {
             let pods = a.req("kind")? == "pods";
             let res = resource(srv, if pods { "pods" } else { "nodes" }).await?;
-            let namespace = if pods { a.ns_any() } else { None };
+            let namespace = if pods { a.ns_any()? } else { None };
             let scope = match (&namespace, pods) {
                 (_, false) => metrics::PodScope::None,
                 (Some(ns), true) => metrics::PodScope::Namespace(ns.clone()),
@@ -1000,7 +1032,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(table_text(&t, DEFAULT_ROWS))
         }
         "pulses" => {
-            let s = pulses::sample(k, a.ns_any().as_deref()).await;
+            let s = pulses::sample(k, a.ns_any()?.as_deref()).await;
             let lines: Vec<String> = pulses::KINDS
                 .iter()
                 .zip(&s.counts)
@@ -1015,7 +1047,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         "prometheus" => {
             let kind = a.req("kind")?;
             let name = a.req("name")?;
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let queries = prom::queries(&kind, &ns, &name).ok_or_else(|| format!("no Prometheus charts for {kind}"))?;
             let range = prom::parse_range(a.opt("range").as_deref().unwrap_or("1h")).map_err(e)?;
             let ep = prom::locate(k).await.map_err(e)?;
@@ -1058,12 +1090,12 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let view = a.req("view")?;
             let q = match view.as_str() {
                 "who_can" => {
-                    rbac::Query::WhoCan { verb: a.req("verb")?, resource: a.req("verb_resource")?, ns: a.ns_any() }
+                    rbac::Query::WhoCan { verb: a.req("verb")?, resource: a.req("verb_resource")?, ns: a.ns_any()? }
                 }
                 v => {
                     let kind = a.req("kind")?;
                     let name = a.req("name")?;
-                    let ns = a.ns_any();
+                    let ns = a.ns_any()?;
                     match v {
                         "rules" => rbac::Query::Rules { ns: ns.filter(|_| kind == "Role"), kind, name },
                         "binding" => rbac::Query::Binding { ns: ns.filter(|_| kind == "RoleBinding"), kind, name },
@@ -1076,16 +1108,16 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(format!("{}\n{}", q.title(), table_text(&t, DEFAULT_ROWS)))
         }
         "helm_releases" => {
-            let revs = helm::releases(k, a.ns_any().as_deref()).await.map_err(e)?;
+            let revs = helm::releases(k, a.ns_any()?.as_deref()).await.map_err(e)?;
             Ok(table_text(&helm::list_table(helm::latest(revs)), DEFAULT_ROWS))
         }
         "helm_history" => {
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let revs = helm::revisions(k, Some(&ns), Some(&a.req("name")?)).await.map_err(e)?;
             Ok(table_text(&helm::history_table(revs), DEFAULT_ROWS))
         }
         "helm_get" => {
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let name = a.req("name")?;
             let rel = match a.int("revision") {
                 Some(r) => helm::revision(k, &ns, &name, r).await.map_err(e)?,
@@ -1122,7 +1154,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "manifest_template" => {
             let kind = a.req("kind")?;
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             manifests::template(&kind, &ns).ok_or_else(|| format!("no template for {kind:?}"))
         }
         "diff_manifest" | "apply_manifest" => {
@@ -1166,7 +1198,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "port_forward" => {
             let kind = if a.req("kind")? == "service" { "Service" } else { "Pod" };
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let started = srv
                 .forwards
                 .start(k, kind, &ns, &a.req("name")?, &a.opt("ports").unwrap_or_default())
@@ -1301,15 +1333,55 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 replicas: a.int("replicas"),
                 text,
                 hours: None,
+                version: None,
             };
             action(k, &res, &body).await
+        }
+        "edit_data" => {
+            let secret = match a.req("kind")?.to_ascii_lowercase().as_str() {
+                "configmap" | "configmaps" | "cm" => false,
+                "secret" | "secrets" => true,
+                other => return Err(format!("kind must be configmap or secret, not {other:?}")),
+            };
+            let ns = ns_one(srv, a).await?;
+            let name = a.req("name")?;
+            let set = match a.0.get("set") {
+                Some(Value::Object(m)) => Value::Object(m.clone()).to_string(),
+                _ => a.opt("set").unwrap_or_default(),
+            };
+            let set = crate::data::parse(&set).map_err(|e| format!("set: {e:#}"))?;
+            let remove: Vec<String> = a
+                .opt("remove")
+                .unwrap_or_default()
+                .split(',')
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .collect();
+            if set.is_empty() && remove.is_empty() {
+                return Err("nothing to do: give set, remove or both".into());
+            }
+            let d = crate::data::load(k, secret, &ns, &name).await.map_err(e)?;
+            let mut new = d.text.clone();
+            for key in &remove {
+                if set.contains_key(key) {
+                    return Err(format!("{key} is both set and removed"));
+                }
+                if d.binary.contains_key(key) {
+                    return Err(format!("{key} holds binary data and cannot be removed here"));
+                }
+                if new.remove(key).is_none() {
+                    return Err(format!("{} {ns}/{name} has no key {key:?}", d.kind()));
+                }
+            }
+            new.extend(set);
+            crate::data::apply(k, &d, &new).await.map_err(e)
         }
         "kill_pod" => {
             let res = resource(srv, "pods").await?;
             let body = act::ActionBody {
                 verb: "kill".into(),
                 res: res.kubectl_name(),
-                ns: Some(ns_one(srv, a).await),
+                ns: Some(ns_one(srv, a).await?),
                 name: a.req("name")?,
                 ..Default::default()
             };
@@ -1330,7 +1402,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let body = act::ActionBody {
                 verb: a.req("action")?,
                 res: res.kubectl_name(),
-                ns: Some(ns_one(srv, a).await),
+                ns: Some(ns_one(srv, a).await?),
                 name: a.req("name")?,
                 ..Default::default()
             };
@@ -1341,7 +1413,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let body = act::ActionBody {
                 verb: "kubeconfig".into(),
                 res: res.kubectl_name(),
-                ns: Some(ns_one(srv, a).await),
+                ns: Some(ns_one(srv, a).await?),
                 name: a.req("name")?,
                 hours: Some(a.int("hours").unwrap_or(1)),
                 ..Default::default()
@@ -1375,7 +1447,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(format!("Added repository {repo}"))
         }
         "helm_install" | "helm_upgrade" => {
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let release = a.req("name")?;
             // Values keep their indentation: not trimmed like other arguments.
             // Blank counts as omitted, as for every other argument.
@@ -1425,7 +1497,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             change.run(k).await.map_err(e)
         }
         "helm_rollback" | "helm_uninstall" => {
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let release = a.req("name")?;
             if !helm::valid_release_name(&release) {
                 return Err(format!("{release:?} is not a Helm release name"));
@@ -1444,7 +1516,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(if out.trim().is_empty() { format!("{name} {release}: done") } else { out })
         }
         "exec" => {
-            let ns = ns_one(srv, a).await;
+            let ns = ns_one(srv, a).await?;
             let pod = a.req("pod")?;
             let command: Vec<String> =
                 a.0.get("command")
@@ -1457,7 +1529,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "read_pod_file" | "write_pod_file" => {
             let f = files::FileQuery {
-                ns: ns_one(srv, a).await,
+                ns: ns_one(srv, a).await?,
                 pod: a.req("pod")?,
                 container: a.opt("container"),
                 path: a.req("path")?,

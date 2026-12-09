@@ -62,6 +62,19 @@ pub fn ns_flag(namespaced: bool, ns: Option<&str>) -> String {
 /// A resource list (`:pods`, `:deploy all`, drill-downs with selectors).
 pub fn list(c: &Cmds, l: &ListQuery, columns: &[String]) -> Vec<Item> {
     let res = &l.resource;
+    let set = crate::k8s::namespaces(l.namespace.as_deref());
+    if res.namespaced && set.len() > 1 {
+        // kubectl has no flag for several namespaces: one list each, merged by podlight.
+        let mut out = vec![note(format!(
+            "Several namespaces: podlight lists each ({}) and merges the rows. With kubectl, one each:",
+            set.join(", ")
+        ))];
+        for ns in &set {
+            let one = ListQuery { namespace: Some(ns.to_string()), ..l.clone() };
+            out.extend(list(c, &one, columns).into_iter().filter(|i| matches!(i, Item::Cmd(_))));
+        }
+        return out;
+    }
     let ns = l.namespace.as_deref().filter(|_| res.namespaced);
     let mut path = res.base_path(ns);
     let mut sel = String::new();
@@ -129,12 +142,23 @@ pub fn object(c: &Cmds, res: &Resource, ns: Option<&str>, name: &str) -> Vec<Ite
             out.push(c.kubectl(&format!("logs {}/{}{nsf} --all-pods --prefix --tail 500 -f", res.singular, q(name))));
         }
         "Node" => out.push(c.kubectl(&format!("top node {}", q(name)))),
-        "Secret" => out.push(c.kubectl(&format!(
+        "Secret" if res.group.is_empty() => out.push(c.kubectl(&format!(
             "get secret {}{nsf} -o go-template={}",
             q(name),
             q(r#"{{range $k, $v := .data}}{{$k}}: {{$v | base64decode}}{{"\n"}}{{end}}"#)
         ))),
         _ => {}
+    }
+    if crate::data::editable(res) {
+        out.push(note(
+            "v sends only the changed keys as a merge patch, with the resourceVersion read (refused if the object changed meanwhile); the nearest kubectl:",
+        ));
+        let value = if res.kind == "Secret" { "BASE64" } else { "VALUE" };
+        out.push(c.kubectl(&format!(
+            "patch {r} {}{nsf} --type merge -p {}",
+            q(name),
+            q(&format!(r#"{{"data":{{"KEY":"{value}","REMOVED":null}}}}"#))
+        )));
     }
     out
 }

@@ -166,7 +166,13 @@ impl App {
                                     a.push(k('t', "t", "Run the CronJob now"));
                                     a.push(k('s', "s", "Suspend or resume the schedule"));
                                 }
-                                "Secret" => a.push(k('x', "x", "Show decoded values")),
+                                "Secret" if q.resource.group.is_empty() => {
+                                    a.push(k('x', "x", "Show decoded values"));
+                                    a.push(k('v', "v", "Edit data: keys and values (decoded)"));
+                                }
+                                "ConfigMap" if q.resource.group.is_empty() => {
+                                    a.push(k('v', "v", "Edit data: keys and values"))
+                                }
                                 "Pod" if q.resource.can("delete") => {
                                     a.push(k('K', "K", "Kill: delete at once (grace period 0)"))
                                 }
@@ -202,6 +208,7 @@ impl App {
                         a.push(k('0', "0", "Show all namespaces"));
                         self.favorite_actions(&mut a);
                         a.push(k('w', "w", "Toggle wide columns"));
+                        a.push(k('O', "O", "Choose columns: show, hide, order (saved to the config)"));
                         a.push(k('N', "N", "Sort by name"));
                         a.push(k('A', "A", "Sort by age"));
                         a.push(k('>', ">", "Sort by the next column"));
@@ -559,6 +566,9 @@ impl App {
         if self.helm_edit.is_some() {
             return self.helm_edited(ok);
         }
+        if self.data_edit.is_some() {
+            return self.data_edited(ok);
+        }
         if let Some((message, action)) = self.after_external.take()
             && ok
         {
@@ -612,11 +622,42 @@ impl App {
         }
     }
 
+    /// One namespace to create things in: the current one, the first of a
+    /// set, or the context's default with all namespaces.
+    pub(super) fn one_namespace(&self) -> String {
+        let set = k8s::namespaces(self.namespace.as_deref());
+        set.first().map(|s| s.to_string()).unwrap_or_else(|| self.kube.default_ns.clone())
+    }
+
+    /// The namespace a command argument names: all (`None`), a namespace or a
+    /// set (`a,b`, made plain), or without one the current namespace. A set is
+    /// refused (flashed) where only one namespace works (`several` false).
+    fn ns_arg(&mut self, arg: Option<&str>, several: bool) -> Option<Option<String>> {
+        let ns = match arg {
+            Some("all" | "-A" | "*") => return Some(None),
+            Some(a) => match k8s::namespace_set(a) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    self.flash(Level::Error, e);
+                    return None;
+                }
+            },
+            None => self.namespace.clone(),
+        };
+        if !several && ns.as_deref().is_some_and(|n| n.contains(',')) {
+            self.flash(Level::Warn, "One namespace or all here, not several (add a namespace or all)");
+            return None;
+        }
+        Some(ns)
+    }
+
     /// Run a command; true when it opened a view worth remembering.
     pub(super) fn run_command(&mut self, input: &str) -> bool {
         // An alias expands once, so an alias naming itself cannot loop.
         let expanded = self.config.expand_alias(input);
         let input = expanded.as_deref().unwrap_or(input);
+        // `a, b ,c` is one namespace set: no spaces around commas.
+        let input = join_commas(input);
         let mut parts = input.split_whitespace();
         let Some(cmd) = parts.next() else { return false };
         let arg = parts.next();
@@ -625,11 +666,7 @@ impl App {
                 self.flash(Level::Error, "Usage: :who-can VERB RESOURCE [namespace|all], e.g. :who-can delete pods");
                 return false;
             };
-            let ns = match parts.next() {
-                Some("all" | "-A" | "*") => None,
-                Some(ns) => Some(ns.to_string()),
-                None => self.namespace.clone(),
-            };
+            let Some(ns) = self.ns_arg(parts.next(), false) else { return false };
             self.views.truncate(1);
             let q = rbac::Query::WhoCan { verb: verb.into(), resource: resource.into(), ns };
             self.push_table(Source::Rbac(q));
@@ -653,28 +690,23 @@ impl App {
             },
             "overview" | "home" | "o" => {
                 let namespace = match arg {
-                    None | Some("all" | "-A" | "*") => None,
-                    Some(ns) => Some(ns.to_string()),
+                    None => None,
+                    a => {
+                        let Some(ns) = self.ns_arg(a, false) else { return false };
+                        ns
+                    }
                 };
                 self.open_overview(namespace);
             }
             "events" | "event" | "ev" | "warnings" | "warn" => {
-                let namespace = match arg {
-                    Some("all" | "-A" | "*") => None,
-                    Some(ns) => Some(ns.to_string()),
-                    None => self.namespace.clone(),
-                };
+                let Some(namespace) = self.ns_arg(arg, false) else { return false };
                 let warnings_only = cmd.starts_with("warn");
                 self.views.truncate(1);
                 self.push_table(Source::Events(EventQuery { namespace, warnings_only, object: None }));
             }
             // A cluster resource of that name (Kueue's Workload) keeps `:workloads`; `:wl` is always this view.
             "workloads" | "workload" | "wl" if cmd == "wl" || self.find_resource(cmd).is_none() => {
-                let namespace = match arg {
-                    Some("all" | "-A" | "*") => None,
-                    Some(ns) => Some(ns.to_string()),
-                    None => self.namespace.clone(),
-                };
+                let Some(namespace) = self.ns_arg(arg, true) else { return false };
                 self.views.truncate(1);
                 self.push_table(Source::Workloads { namespace });
             }
@@ -688,30 +720,18 @@ impl App {
                 self.push_table(Source::Repos);
             }
             "helm" | "releases" | "hr" => {
-                let namespace = match arg {
-                    Some("all" | "-A" | "*") => None,
-                    Some(ns) => Some(ns.to_string()),
-                    None => self.namespace.clone(),
-                };
+                let Some(namespace) = self.ns_arg(arg, false) else { return false };
                 self.views.truncate(1);
                 self.push_table(Source::Helm { namespace });
             }
             "doctor" | "dr" => {
-                let namespace = match arg {
-                    Some("all" | "-A" | "*") => None,
-                    Some(ns) => Some(ns.to_string()),
-                    None => self.namespace.clone(),
-                };
+                let Some(namespace) = self.ns_arg(arg, false) else { return false };
                 self.views.truncate(1);
                 self.push_table(Source::Doctor { namespace });
                 self.flash(Level::Info, "Scanning...");
             }
             "cost" | "costs" => {
-                let namespace = match arg {
-                    Some("all" | "-A" | "*") => None,
-                    Some(ns) => Some(ns.to_string()),
-                    None => self.namespace.clone(),
-                };
+                let Some(namespace) = self.ns_arg(arg, false) else { return false };
                 self.views.truncate(1);
                 self.push_table(Source::Cost { by_namespace: namespace.is_none(), namespace });
             }
@@ -733,7 +753,7 @@ impl App {
                     self.flash(Level::Error, format!("Usage: :new KIND ({})", manifests::TEMPLATE_KINDS.join(", ")));
                     return false;
                 };
-                let ns = self.namespace.clone().unwrap_or_else(|| self.kube.default_ns.clone());
+                let ns = self.one_namespace();
                 let Some(text) = manifests::template(kind, &ns) else {
                     let kinds = manifests::TEMPLATE_KINDS.join(", ");
                     self.flash(Level::Error, format!("No template for {kind:?} (try {kinds})"));
@@ -773,8 +793,11 @@ impl App {
             }
             "pulses" | "pulse" | "pu" => {
                 let namespace = match arg {
-                    Some("all" | "-A" | "*") | None => None,
-                    Some(ns) => Some(ns.to_string()),
+                    None => None,
+                    a => {
+                        let Some(ns) = self.ns_arg(a, false) else { return false };
+                        ns
+                    }
                 };
                 self.views.truncate(1);
                 let id = self.id();
@@ -799,11 +822,9 @@ impl App {
             }
             _ => match self.find_resource(cmd) {
                 Some(res) => {
-                    if let Some(ns) = arg {
-                        self.namespace = match ns {
-                            "all" | "-A" | "*" => None,
-                            ns => Some(ns.to_string()),
-                        };
+                    if arg.is_some() {
+                        let Some(ns) = self.ns_arg(arg, true) else { return false };
+                        self.namespace = ns;
                     }
                     self.set_root_list(res);
                 }
@@ -814,5 +835,30 @@ impl App {
             },
         }
         true
+    }
+}
+
+/// `a, b ,c` → `a,b,c`: spaces around commas go, so a namespace set is one word.
+fn join_commas(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for (i, part) in input.split(',').enumerate() {
+        if i > 0 {
+            out.truncate(out.trim_end().len());
+            out.push(',');
+            out.push_str(part.trim_start());
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn commas_join_a_namespace_set() {
+        assert_eq!(super::join_commas("pods default, kube-system , default"), "pods default,kube-system,default");
+        assert_eq!(super::join_commas("pods a,b"), "pods a,b");
+        assert_eq!(super::join_commas("pods"), "pods");
     }
 }

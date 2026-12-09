@@ -264,6 +264,7 @@ impl App {
     /// Pods whose metrics the current view needs.
     pub(super) fn wanted_metrics_scope(&self) -> PodScope {
         let ns_scope = |ns: &Option<String>| match ns {
+            // A set (`a,b`) is fetched one namespace at a time by metrics::fetch.
             Some(ns) => PodScope::Namespace(ns.clone()),
             None => PodScope::All,
         };
@@ -760,6 +761,16 @@ impl App {
                 });
             }
             Action::HelmChange(change) => self.helm_change(*change),
+            Action::EditData { data, new } => {
+                let k = self.kube.clone();
+                self.flash(Level::Info, format!("Updating {} {}...", data.kind(), data.name));
+                self.spawn(async move {
+                    match crate::data::apply(&k, &data, &new).await {
+                        Ok(done) => Msg::Flash(Level::Info, done),
+                        Err(e) => Msg::Flash(Level::Error, format!("Not saved: {e}")),
+                    }
+                });
+            }
             Action::HelmRepoRemove { name } => self.helm_repo_remove(name),
             Action::Scale { .. }
             | Action::HelmChart { .. }
@@ -810,6 +821,61 @@ impl App {
                         Err(e) => Msg::Flash(Level::Error, format!("Force finalize failed: {e}")),
                     }
                 });
+            }
+        }
+    }
+}
+
+impl App {
+    /// `O`: open the column picker for the list on top.
+    pub(super) fn open_column_picker(&mut self) {
+        let Some(View::Table(t)) = self.views.last() else { return };
+        let Source::List(q) = &t.source else { return };
+        if t.data.columns.is_empty() {
+            return self.flash(Level::Warn, "No columns yet: wait for the list to load");
+        }
+        let key =
+            self.config.columns_for(&q.resource).map(|(k, _)| k.clone()).unwrap_or_else(|| q.resource.plural.clone());
+        let shown: Vec<usize> = t.visible_columns();
+        let named = |i: usize| t.data.columns[i].name.clone();
+        let mut items: Vec<(String, bool, bool)> = shown
+            .iter()
+            .filter(|&&i| t.data.columns[i].name != "NAMESPACE")
+            .map(|&i| (named(i), true, t.data.columns[i].priority != 0))
+            .collect();
+        for (i, c) in t.data.columns.iter().enumerate() {
+            if c.name != "NAMESPACE" && !shown.contains(&i) {
+                items.push((named(i), false, c.priority != 0));
+            }
+        }
+        self.mode = Mode::Columns(Box::new(ColPicker { view: t.id, key, items, cursor: 0, before: t.columns.clone() }));
+    }
+
+    /// Show the picker's choice in its list now (or put `cols` back).
+    pub(super) fn preview_columns(&mut self, view: u64, cols: Option<Vec<String>>) {
+        if let Some(t) = self.find_table(view) {
+            t.columns = cols;
+        }
+    }
+
+    /// `enter` (save the choice) or `r` (remove the entry) in the picker.
+    pub(super) fn save_columns(&mut self, p: ColPicker, reset: bool) {
+        let Some(path) = self.config_path.clone() else {
+            self.preview_columns(p.view, p.before);
+            return self.flash(Level::Error, "No config file path: set PODLIGHT_CONFIG or HOME");
+        };
+        let shown = p.shown();
+        match crate::config::save_columns(&path, &p.key, (!reset).then_some(shown.as_slice())) {
+            Ok(cfg) => {
+                self.config = cfg;
+                let now = if reset { None } else { Some(shown) };
+                self.preview_columns(p.view, now);
+                let what = if reset { "Default columns" } else { "Columns" };
+                self.flash(Level::Info, format!("{what} for {}, saved to {}", p.key, path.display()));
+            }
+            Err(e) => {
+                self.preview_columns(p.view, p.before);
+                self.flash(Level::Error, format!("{e:#}"));
             }
         }
     }

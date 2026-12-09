@@ -438,3 +438,10 @@ pre.output { font: 12px/1.5 var(--mono); background: var(--code); color: var(--c
 .tsample-foot { display: flex; gap: 6px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
 .tsample-foot button { pointer-events: none; }
 
+.colpick { display: flex; flex-direction: column; gap: 2px; min-width: 320px; }
+.colrow { display: flex; align-items: center; gap: 6px; }
+.colrow label { flex: 1; }
+.datarows { display: flex; flex-direction: column; gap: 6px; padding: 8px 0; }
+.datarow { display: flex; align-items: flex-start; gap: 6px; }
+.datarow .datakey { width: 30%; min-width: 120px; font-family: var(--mono, monospace); }
+.datarow .dataval { flex: 1; font-family: var(--mono, monospace); resize: vertical; }

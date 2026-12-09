@@ -34,11 +34,20 @@ impl App {
                     }
                     _ => None,
                 });
+                // Columns are picked when drawn (`TableView::columns`), so every one stays
+                // in the data for the `O` picker, sorting and fault checks.
+                let picking = matches!(&self.mode, Mode::Columns(p) if p.view == id);
+                let mut chosen = None;
                 if let (Some(res), Ok(data)) = (res, result.as_mut()) {
                     add_metric_columns(&self.metrics, &res.kind, data);
-                    self.config.apply_columns(&res, data);
+                    chosen = Some(self.config.columns_for(&res).map(|(_, v)| v.clone()));
                 }
                 if let Some(t) = self.find_table(id) {
+                    if let Some(c) = chosen
+                        && !picking
+                    {
+                        t.columns = c;
+                    }
                     // An answer to an older request (the selector or scope changed
                     // while it ran) would overwrite the newer one: drop it.
                     if seq != 0 && seq != t.load_seq {
@@ -106,6 +115,7 @@ impl App {
             Msg::PushList(q) => self.push_table(Source::List(q)),
             Msg::PushTable(source) => self.push_table(source),
             Msg::HelmEdit(edit) => self.helm_edit_values(*edit),
+            Msg::DataEdit(d) => self.data_edit_open(*d),
             Msg::HelmDone(level, text, release) => {
                 // The versions view picked the version; its marks are out of date now.
                 if let (Some((rns, rname)), Some(View::Table(t))) = (&release, self.views.last())
@@ -150,6 +160,9 @@ impl App {
                 }
                 self.after_external = None;
                 if let Some((_, path)) = self.helm_edit.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+                if let Some((_, path)) = self.data_edit.take() {
                     let _ = std::fs::remove_file(path);
                 }
                 let cancelled = if pending { " (pending action cancelled)" } else { "" };
@@ -203,15 +216,33 @@ impl App {
             }
             Msg::Connected(Err(e)) => self.flash(Level::Error, e),
             Msg::Flash(level, text) => self.flash(level, text),
+            Msg::LeftOut { id, seq, failed } => {
+                // Said once, not on every poll (it would hide other messages).
+                let view = self.views.iter_mut().find_map(|v| match v {
+                    View::Table(t) if t.id == id => Some(t),
+                    _ => None,
+                });
+                // Not for an older load than the one shown (a namespace switch reloads).
+                if let Some(t) = view
+                    && seq == t.load_seq
+                    && t.left_out != failed
+                {
+                    t.left_out = failed;
+                    if !t.left_out.is_empty() {
+                        let text = format!("Left out {}", t.left_out.join("; "));
+                        self.flash(Level::Warn, text);
+                    }
+                }
+            }
             Msg::AutoForward { ns, pod, target, pairs } => self.forward_all(ns, pod, target, &pairs),
             Msg::RunExternal(cmd) => {
                 // Not over a values edit (or another command) about to run.
-                if matches!(self.mode, Mode::Normal) && self.external.is_none() && self.helm_edit.is_none() {
+                if matches!(self.mode, Mode::Normal) && !self.editing() {
                     self.external = Some(cmd);
                 }
             }
             Msg::ConfirmExternal { message, cmd } => {
-                if matches!(self.mode, Mode::Normal) && self.external.is_none() && self.helm_edit.is_none() {
+                if matches!(self.mode, Mode::Normal) && !self.editing() {
                     self.confirm(message, Action::External { cmd });
                 }
             }

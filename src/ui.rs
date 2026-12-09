@@ -139,6 +139,50 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if let Mode::Resources(form) = &app.mode {
         draw_resources(f, form);
     }
+    if let Mode::Columns(p) = &app.mode {
+        draw_column_picker(f, p);
+    }
+}
+
+/// The column picker: one line per column, a checkbox, the cursor reversed.
+fn draw_column_picker(f: &mut Frame, p: &crate::app::ColPicker) {
+    let width = p.items.iter().map(|i| i.0.chars().count()).max().unwrap_or(0).max(20) as u16 + 16;
+    let height = (p.items.len() as u16 + 4).min(f.area().height);
+    let r = centered(f.area(), width.max(44), height);
+    clear(f, r);
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(pal().accent))
+        .title(Line::from(format!(" Columns: {} ", p.key)).alignment(Alignment::Center).bold())
+        .title_bottom(
+            Line::from(" space show/hide · J/K move · enter save · r reset · esc cancel ")
+                .alignment(Alignment::Center)
+                .fg(pal().dim),
+        );
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let rows = inner.height as usize;
+    let first = p.cursor.saturating_sub(rows.saturating_sub(1));
+    let lines: Vec<Line> = p
+        .items
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(rows)
+        .map(|(i, (name, shown, wide))| {
+            let mark = if *shown { "[x]" } else { "[ ]" };
+            let tag = if *wide { "  wide" } else { "" };
+            let mut style = if *shown { Style::new() } else { Style::new().fg(pal().muted) };
+            if i == p.cursor {
+                style = style.reversed();
+            }
+            Line::from(vec![
+                Span::styled(format!(" {mark} {name}"), style),
+                Span::styled(tag, Style::new().fg(pal().dim)),
+            ])
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 /// The CPU/memory form: a grid of containers × request/limit, with the
@@ -318,7 +362,8 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 match kind {
                     "Node" => h.extend([("s", "node shell"), ("c", "cordon"), ("u", "uncordon"), ("n", "drain")]),
                     "CronJob" => h.extend([("t", "trigger"), ("s", "suspend/resume")]),
-                    "Secret" => h.push(("x", "decode")),
+                    "Secret" if q.resource.group.is_empty() => h.extend([("x", "decode"), ("v", "edit data")]),
+                    "ConfigMap" if q.resource.group.is_empty() => h.push(("v", "edit data")),
                     _ => {}
                 }
                 if crate::relations::xrayable(kind) {
@@ -830,7 +875,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
         (
             "GENERAL",
             &[
-                (":<resource> [ns]", "open resource (e.g. :deploy, :po kube-system, :svc all)"),
+                (":<resource> [ns]", "open resource (e.g. :deploy, :po kube-system, :svc all, :po a,b for several)"),
                 (":ctx [name]", "list / switch contexts"),
                 (":theme [name]", "color themes with a sample screen: j/k previews, enter uses and saves"),
                 (":overview [ns]", "home: health grade, cost, nodes, problems (D/$ for full reports)"),
@@ -858,6 +903,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("/!x  /-f x", "rows without a match / fuzzy match on name"),
                 ("/-l sel", "reload with a label selector (esc restores)"),
                 ("ctrl-z", "toggle faults only"),
+                ("O", "lists: choose columns (space show/hide, J/K move, enter saves to the config)"),
                 ("Y / ctrl-y", "copy the name / namespace/name (text views: Y copies it all)"),
                 ("esc", "clear filter, go back"),
                 ("?", "toggle help (j/k scrolls it)"),
@@ -903,6 +949,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("c / u / n", "node: cordon / uncordon / drain"),
                 ("s", "node: root shell through a temporary privileged pod"),
                 ("x", "secret: show decoded values"),
+                ("v", "configmap/secret: edit the data as keys and values in $EDITOR (only changed keys are sent)"),
                 ("K", "serviceaccount: write a kubeconfig with a fresh token"),
                 ("E", "events of the selected object"),
                 ("o / X / U", "jump to owner / xray tree / pods using a cm, secret, pvc, sa"),

@@ -63,7 +63,7 @@ impl App {
             return;
         }
         let short = chart.rsplit('/').next().unwrap_or(&chart).to_string();
-        let ns = self.namespace.clone().unwrap_or_else(|| self.kube.default_ns.clone());
+        let ns = self.one_namespace();
         self.mode = Mode::Input {
             prompt: format!("Install {chart}: release namespace [version]"),
             buf: format!("{short} {ns} {version}"),
@@ -102,7 +102,7 @@ impl App {
         if self.denied() {
             return;
         }
-        if !matches!(self.mode, Mode::Normal) || self.helm_edit.is_some() || self.external.is_some() {
+        if !matches!(self.mode, Mode::Normal) || self.editing() {
             return self.flash(
                 Level::Warn,
                 format!("Values of {} not opened: something else is open; try again", edit.change.name),
@@ -250,12 +250,12 @@ async fn helm_next(k: &Kube, ns: String, name: String, chart: String, version: S
 
 /// A private temporary file for values (they may hold secrets): mode 0600, in
 /// the state directory.
-fn values_file(text: &str) -> std::io::Result<std::path::PathBuf> {
+pub(super) fn values_file(text: &str) -> std::io::Result<std::path::PathBuf> {
     use std::io::Write as _;
     static N: AtomicU64 = AtomicU64::new(0);
     let dir = crate::mcp::log::state_dir().unwrap_or_else(std::env::temp_dir);
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("helm-values-{}-{}.yaml", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let path = dir.join(format!("edit-{}-{}.yaml", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
