@@ -1,6 +1,6 @@
 # 49. Live lists with the watch API
 
-Status: approved · Roadmap: #49 · Branch: `feat/watch`
+Status: done · Roadmap: #49 · Branch: `feat/watch`
 
 ## Goal
 
@@ -10,30 +10,30 @@ Lists refresh by listing the whole collection again every 2 seconds or more (bac
 
 **Terminal UI.** A resource list (`:pods`, `:deploy`, any CRD, a namespace set, label or field filters) loads as today, then watches from the list's `resourceVersion`:
 
-- Each event changes one row: ADDED inserts it, MODIFIED replaces its cells, DELETED removes it. Sorting, the filter, marks and the cursor stay as they are (the cursor stays on its object; a deleted row moves it to the next one).
+- Each event changes one row: ADDED inserts it where the server would list it (by namespace and name; workloads by kind first), MODIFIED replaces its cells, DELETED removes it. Sorting, the filter, marks and the cursor stay as they are (the cursor stays on its object; a deleted row moves it to the next one).
 - The events come as Table rows (the same `Accept: application/json;as=Table` request with `watch=1`), so every kind, CRDs included, keeps kubectl's columns with no per-kind code.
 - **AGE** is worked out locally from each row's creation time on every tick, so it keeps counting. Other relative times the server writes into cells (a Job's DURATION, a CronJob's LAST SCHEDULE) change when the object does, and at each resync.
-- **Resync:** the list is fetched again every 5 minutes, and whenever the watch ends: the server closes it (`timeoutSeconds`, about 5 minutes), the connection drops, or the server answers 410 Gone (the version is too old). The rows are replaced in place, as a poll does now. After a dropped connection it waits 1s, 2s, 4s… up to 30s between tries, and the title shows `reconnecting`.
-- Bookmarks (`allowWatchBookmarks=true`) keep the version fresh, so a resync after a quiet hour does not need the whole list again.
-- **Decorations stay polled:** CPU/MEM (metrics-server has no watch) and the pod WARN column (warning events, cached 30s) are refreshed on their own every 5s and applied to the rows, without listing again.
+- **Resync:** the list is fetched again every 5 minutes, and whenever the watch ends: the server closes it (`timeoutSeconds`, about 5 minutes), the connection drops, or the server answers 410 Gone (the version is too old). The rows are replaced in place, as a poll does now. After a dropped connection the title shows `reconnecting` and it tries again after 1s, then 2s (listing again every 2s while the API server cannot be reached).
+- Bookmarks (`allowWatchBookmarks=true`) are asked for, so the server can keep a quiet watch open; each new watch starts from a fresh list.
+- **Decorations stay polled:** CPU/MEM (metrics-server has no watch, and its 5s samples are applied as they come) and the pod WARN column (warning events, cached 30s) are refreshed on their own every 5s and applied to the rows, without listing again.
 - **Several namespaces** (`:pods a,b`): one watch per namespace. **`:workloads`:** one watch per kind (and per namespace of a set).
-- **Only the view on top watches.** A list that another view covers stops its watch, and when it is on top again it lists again (a cheap request with the version it had) and watches. At most one list's watches run at a time.
+- **Only the view on top watches.** A list that another view covers stops its watch, and when it is on top again it lists again and watches. At most one list's watches run at a time.
 - **Header:** the list's title shows `live` while watching, `reconnecting` after a drop, or `every Ns` when it polls. `ctrl-r` lists again at once (and restarts the watch).
-- **Falls back to polling, as today:** for a resource whose discovery verbs lack `watch`, when the server does not send Table watch events (older servers, some aggregated APIs: the first event is not a Table), after 3 failed watches in a row (with a flash saying why), and for every list when the config has `watch: false`.
+- **Falls back to polling, as today:** for a resource whose discovery verbs lack `watch`, when the server does not send Table watch events (older servers, some aggregated APIs: the first event is not a Table), after 3 failed watches in a row (with a flash saying why; `ctrl-r` tries watching again), and for every list when the config has `watch: false`. The built-in resources podlight knows before discovery answers allow `watch`.
 
 Views that are not resource lists (events, Helm releases, doctor, cost, overview, metrics) keep polling as they do now.
 
 ## Surfaces
 
-- [ ] Terminal UI: no new keys; `ctrl-r` restarts the watch. The title shows the mode.
-- [ ] `ctrl-p` palette: nothing new
-- [ ] `draw_help` line: a line saying lists are live (watch), and `ctrl-r`
-- [ ] `ctrl-k` explain: the list request plus the watch request (`GET ...?watch=1&resourceVersion=RV&allowWatchBookmarks=true`), and `kubectl get KIND -w`
-- [ ] Read-only mode: nothing changes (reads only)
-- [ ] Web UI: the resource list page watches too, through a server-sent event stream `GET /api/list/watch?res=&ns=&labels=&fields=` that sends the first table, then row changes; the page applies them as the terminal UI does (AGE counted on the page, CPU/MEM still from `/api/list`'s polling every 5s). The stream stops when the page leaves the list or the server stops (`Srv::shutdown`). Same fallback to polling.
-- [ ] MCP: none. Tools answer once; an agent that wants changes lists again.
-- [ ] README Features section (and the "no paging" known limitation in ROADMAP updated: watching makes refreshes small; the first list is still one response)
-- [ ] Config file: `watch: false` turns watching off (lists poll as before)
+- [x] Terminal UI: no new keys; `ctrl-r` lists again and tries watching again. The title shows the mode.
+- [x] `ctrl-p` palette: nothing new
+- [x] `draw_help` line: the `ctrl-r` line says lists are live
+- [x] `ctrl-k` explain: the list request plus the watch request (`GET ...?watch=1&resourceVersion=RV&allowWatchBookmarks=true&timeoutSeconds=300`, one per namespace of a set), and `kubectl get KIND -w`
+- [x] Read-only mode: nothing changes (reads only)
+- [x] Web UI: the resource list page watches too, through a server-sent event stream `GET /api/list/watch?res=&ns=`. The server lists, watches and keeps the rows, and sends the whole table as `/api/list` gives it (`table`): after a change at most once a second, and every 5 seconds for AGE and CPU/MEM. Browser and server are on the same machine, so only the API server traffic needed to shrink. `reconnecting` while it retries; `poll` (cannot watch, or `watch: false`) and `failed` make the page poll every 5 seconds as before; a list that cannot be watched is refused with 400. The title shows `● live`. The stream ends when the page leaves the list, unticks auto, or the server stops (`Srv::shutdown`). Its explain has the watch entry.
+- [x] MCP: none. Tools answer once; an agent that wants changes lists again.
+- [x] README Features section, keys table, config example, and the "no paging" known limitation in ROADMAP updated
+- [x] Config file: `watch: false` turns watching off (lists poll as before)
 
 ## Acceptance criteria
 
@@ -58,6 +58,8 @@ On kind:
 - An ERROR event other than 410: treated as a dropped watch (backoff, then list again).
 - The CPU/MEM and WARN columns on new rows are empty until the next 5s refresh.
 - Thousands of events a second (a big rollout): events are applied in batches at most every 100ms, and the screen redraws once per batch.
+- A metrics sample (every 5s) relisted a polled pod list to refresh CPU/MEM; a watched one only redraws its columns.
+- The config file is read after the first list starts, so whether to watch is asked again when the list answers.
 - A context switch, namespace switch, or filter change (`/-l`) ends the watches and starts new ones for the new list; events from an old watch are dropped (the view id and its load number, as lists do now).
 - The web UI and the terminal UI each have their own watches.
 
@@ -70,6 +72,7 @@ On kind:
 
 ## Notes
 
-- The watch uses the `stream` client (no read timeout); `timeoutSeconds` is 270–330s, random per watch, so watches started together do not all end together.
+- The watch uses the `stream` client (no read timeout); `timeoutSeconds` is spread over 270–330s, so watches started together do not all end together.
+- Code: `src/watch.rs` (the watch request, events, applying them), `src/app/live.rs` (the terminal UI's watches), `src/web/listwatch.rs` (the web stream).
 - Row identity: `metadata.namespace` + `metadata.name` from each Table row's `object` (the default `includeObject=Metadata` already gives it).
 - RBAC: `watch` needs its own verb; a user allowed `list` but not `watch` gets 403 on the watch, which counts as "cannot watch" and falls back to polling at once (no 3 tries, no retry loop).

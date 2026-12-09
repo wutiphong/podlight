@@ -76,6 +76,8 @@ kbd {
   color: var(--muted);
 }
 .muted { color: var(--muted); }
+.live { font-size: 12px; color: var(--ok); }
+.live.reconnecting { color: var(--warn); }
 .small { font-size: 12px; }
 .center { text-align: center; padding: 40px 0; }
 .center:empty { display: none; }

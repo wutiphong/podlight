@@ -23,6 +23,7 @@ mod relations;
 mod theme;
 mod ui;
 mod vulns;
+mod watch;
 mod web;
 mod workloads;
 

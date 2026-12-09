@@ -118,6 +118,39 @@ pub fn list(c: &Cmds, l: &ListQuery, columns: &[String]) -> Vec<Item> {
     out
 }
 
+/// How a live list keeps up: a watch from the list's `resourceVersion`
+/// (one per namespace of a set), as `kubectl get -w` does.
+pub fn watch(c: &Cmds, l: &ListQuery) -> Vec<Item> {
+    let res = &l.resource;
+    let set = crate::k8s::namespaces(l.namespace.as_deref());
+    let one: Vec<ListQuery> = if res.namespaced && set.len() > 1 {
+        set.iter().map(|ns| ListQuery { namespace: Some(ns.to_string()), ..l.clone() }).collect()
+    } else {
+        vec![l.clone()]
+    };
+    let mut out = vec![
+        note(""),
+        note("Live: after the list, podlight watches it from the list's resourceVersion (RV), so each change"),
+        note("updates one row; it lists again every 5 minutes and when the watch ends:"),
+    ];
+    for q in &one {
+        out.push(note(format!("GET {}", crate::watch::explain_path(q))));
+    }
+    out.push(note("Watch with kubectl:"));
+    for q in &one {
+        let ns = q.namespace.as_deref().filter(|_| res.namespaced);
+        let sel: String = [
+            q.label_selector.as_ref().map(|s| format!(" -l {}", self::q(s))),
+            q.field_selector.as_ref().map(|s| format!(" --field-selector {}", self::q(s))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        out.push(c.kubectl(&format!("get {}{}{sel} -w", res.kubectl_name(), ns_flag(res.namespaced, ns))));
+    }
+    out
+}
+
 /// The contexts view (`:ctx`, the web UI's Manage contexts): the kubectl
 /// config commands its changes match. No API request: they edit local files.
 pub fn contexts(selected: Option<&str>) -> Vec<Item> {

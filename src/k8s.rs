@@ -50,7 +50,7 @@ impl Resource {
             version: version.into(),
             namespaced,
             short_names: short.iter().map(|s| s.to_string()).collect(),
-            verbs: ["get", "list", "delete", "update"].iter().map(|s| s.to_string()).collect(),
+            verbs: ["get", "list", "watch", "delete", "update"].iter().map(|s| s.to_string()).collect(),
         }
     }
 
@@ -342,19 +342,36 @@ impl Kube {
     /// [`Self::list_table`], and the namespaces that failed, as `ns: error`;
     /// an error only when every one failed.
     pub async fn list_table_parts(&self, q: &ListQuery) -> Result<(TableData, Vec<String>)> {
+        let (t, _, failed) = self.list_table_versions(q).await?;
+        Ok((t, failed))
+    }
+
+    /// [`Self::list_table_parts`], and where to watch it from: each namespace
+    /// listed (one, a set's, or `None` for all or a cluster-scoped kind) with
+    /// the list's `resourceVersion`.
+    pub async fn list_table_versions(&self, q: &ListQuery) -> Result<(TableData, Versions, Vec<String>)> {
         let set = namespaces(q.namespace.as_deref());
         if !q.resource.namespaced || set.len() < 2 {
-            return Ok((self.list_table_one(q).await?, Vec::new()));
+            let (t, rv) = self.list_table_one(q).await?;
+            let ns = if q.resource.namespaced { q.namespace.clone() } else { None };
+            return Ok((t, vec![(ns, rv)], Vec::new()));
         }
         let lists = futures::future::join_all(set.iter().map(|ns| {
             let q = ListQuery { namespace: Some(ns.to_string()), ..q.clone() };
             async move { self.list_table_one(&q).await }
         }))
         .await;
-        merge_lists(&set, lists)
+        let versions = set
+            .iter()
+            .zip(&lists)
+            .filter_map(|(ns, l)| l.as_ref().ok().map(|(_, rv)| (Some(ns.to_string()), rv.clone())));
+        let versions: Versions = versions.collect();
+        let lists = lists.into_iter().map(|l| l.map(|(t, _)| t)).collect();
+        let (t, failed) = merge_lists(&set, lists)?;
+        Ok((t, versions, failed))
     }
 
-    async fn list_table_one(&self, q: &ListQuery) -> Result<TableData> {
+    async fn list_table_one(&self, q: &ListQuery) -> Result<(TableData, String)> {
         let mut path = q.resource.base_path(q.namespace.as_deref());
         let mut params = Vec::new();
         if let Some(l) = &q.label_selector {
@@ -368,6 +385,7 @@ impl Kube {
         }
         let accept = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json";
         let body: Value = serde_json::from_str(&self.get_text(&path, accept).await?)?;
+        let rv = body["metadata"]["resourceVersion"].as_str().unwrap_or_default().to_string();
         let mut table = if body["kind"] == "Table" { parse_table(&body) } else { parse_list(&body) };
         // Show the namespace column when listing across namespaces.
         if q.resource.namespaced && q.namespace.is_none() {
@@ -376,7 +394,7 @@ impl Kube {
                 r.cells.insert(0, r.namespace.clone().unwrap_or_default());
             }
         }
-        Ok(table)
+        Ok((table, rv))
     }
 
     pub async fn get_json(&self, res: &Resource, ns: Option<&str>, name: &str) -> Result<Value> {
@@ -997,7 +1015,7 @@ pub struct Column {
     pub priority: i64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
     pub name: String,
     pub namespace: Option<String>,
@@ -1023,7 +1041,10 @@ fn meta_of(obj: &Value) -> (String, Option<String>, Option<Timestamp>) {
     )
 }
 
-fn parse_table(v: &Value) -> TableData {
+/// Where lists were read from: (namespace, `resourceVersion`) per request.
+pub type Versions = Vec<(Option<String>, String)>;
+
+pub(crate) fn parse_table(v: &Value) -> TableData {
     let columns = v["columnDefinitions"]
         .as_array()
         .into_iter()

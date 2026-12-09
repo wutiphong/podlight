@@ -38,11 +38,15 @@ impl App {
                 // in the data for the `O` picker, sorting and fault checks.
                 let picking = matches!(&self.mode, Mode::Columns(p) if p.view == id);
                 let mut chosen = None;
-                if let (Some(res), Ok(data)) = (res, result.as_mut()) {
-                    add_metric_columns(&self.metrics, &res.kind, data);
+                if let (Some(res), Ok(_)) = (res, result.as_mut()) {
                     chosen = Some(self.config.columns_for(&res).map(|(_, v)| v.clone()));
                 }
-                if let Some(t) = self.find_table(id) {
+                let metrics = &self.metrics;
+                let found = self.views.iter_mut().find_map(|v| match v {
+                    View::Table(t) if t.id == id => Some(t),
+                    _ => None,
+                });
+                if let Some(t) = found {
                     if let Some(c) = chosen
                         && !picking
                     {
@@ -61,12 +65,15 @@ impl App {
                     t.inflight = false;
                     t.loaded = true;
                     match result {
-                        Ok(data) => {
-                            let key = t.selected().map(|r| t.row_key(r));
-                            t.marked.retain(|m| data.rows.iter().any(|r| r.namespace == m.0 && r.name == m.1));
-                            t.data = data;
+                        // Resource lists keep the rows as listed, for their watches.
+                        Ok(data) if matches!(t.source, Source::List(_) | Source::Workloads { .. }) => {
+                            t.base = data;
                             t.error = None;
-                            t.select_by_key(key);
+                            t.decorate(metrics);
+                        }
+                        Ok(data) => {
+                            t.replace_data(data);
+                            t.error = None;
                         }
                         Err(e) => t.error = Some(e),
                     }
@@ -216,6 +223,10 @@ impl App {
             }
             Msg::Connected(Err(e)) => self.flash(Level::Error, e),
             Msg::Flash(level, text) => self.flash(level, text),
+            Msg::Watch { id, seq, targets, shape } => self.start_watches(id, seq, targets, shape),
+            Msg::WatchRows { id, seq, kind, changes } => self.on_watch_rows(id, seq, kind, changes),
+            Msg::WatchEnd { id, seq, end } => self.on_watch_end(id, seq, end),
+            Msg::Warnings { id, warnings } => self.on_warnings(id, warnings),
             Msg::LeftOut { id, seq, failed } => {
                 // Said once, not on every poll (it would hide other messages).
                 let view = self.views.iter_mut().find_map(|v| match v {
@@ -250,11 +261,17 @@ impl App {
                 self.metrics.ingest(r);
                 // Refill CPU/MEM columns now rather than at the next table refresh.
                 let i = self.views.len() - 1;
-                if let Some(View::Table(t)) = self.views.get(i)
+                let metrics = &self.metrics;
+                if let Some(View::Table(t)) = self.views.get_mut(i)
                     && !t.inflight
                     && matches!(&t.source, Source::List(q) if q.resource.kind == "Pod")
                 {
-                    self.load(i);
+                    // A watched list only needs the new numbers; a polled one lists again.
+                    if t.live == Live::Watching {
+                        t.decorate(metrics);
+                    } else {
+                        self.load(i);
+                    }
                 }
             }
             Msg::Pulse { id, sample } => {

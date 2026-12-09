@@ -11,6 +11,7 @@ mod edit;
 pub use contexts::CtxOp;
 mod how;
 mod keys;
+mod live;
 mod load;
 mod msg;
 mod servers;
@@ -123,6 +124,30 @@ pub enum Msg {
     /// Open helm values in the editor, then install or upgrade with them.
     HelmEdit(Box<HelmEdit>),
     /// A list of several namespaces left these out (`ns: error`; empty = none).
+    /// A list was read; watch it from these versions ([`crate::watch`]).
+    Watch {
+        id: u64,
+        seq: u64,
+        targets: Vec<crate::watch::Target>,
+        shape: crate::watch::Shape,
+    },
+    /// Changes from a list's watch (`kind`: the workload kind it watches).
+    WatchRows {
+        id: u64,
+        seq: u64,
+        kind: Option<String>,
+        changes: Vec<crate::watch::Change>,
+    },
+    WatchEnd {
+        id: u64,
+        seq: u64,
+        end: crate::watch::End,
+    },
+    /// Pods' recent warning events, for a pod list's WARN column.
+    Warnings {
+        id: u64,
+        warnings: std::collections::HashMap<(Option<String>, String), i64>,
+    },
     LeftOut {
         id: u64,
         /// The load this answers ([`TableView::load_seq`]).
@@ -310,6 +335,51 @@ pub struct TableView {
     load_took: Duration,
     /// Namespaces of a set that the last load left out (`ns: error`), flashed when this changes.
     left_out: Vec<String>,
+    /// How a resource list keeps up to date: its watches, or polling.
+    pub live: Live,
+    /// The rows as listed and watched, before WARN and CPU/MEM are added to `data`.
+    base: TableData,
+    /// Pod lists: warning events per pod, for WARN.
+    warnings: Option<std::collections::HashMap<(Option<String>, String), i64>>,
+    watches: Watches,
+    /// Watches that failed in a row, and when to try again.
+    watch_fails: u32,
+    retry_at: Option<Instant>,
+    /// When the watches started (a resync lists again after [`RESYNC`]), and
+    /// when WARN and CPU/MEM were last refreshed.
+    watched_at: Option<Instant>,
+    decorated_at: Option<Instant>,
+    /// Why this list polls instead of watching (the server refused).
+    no_watch: Option<String>,
+    /// Its watches were stopped under another view: list again when on top.
+    resume: bool,
+}
+
+/// How a list is kept up to date.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Live {
+    #[default]
+    Poll,
+    Watching,
+    Reconnecting,
+}
+
+/// A list's watch tasks, stopped when dropped.
+#[derive(Default)]
+pub(crate) struct Watches(Vec<tokio::task::AbortHandle>);
+
+impl Watches {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Drop for Watches {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
 }
 
 impl TableView {
@@ -345,7 +415,51 @@ impl TableView {
             load_started: None,
             load_took: Duration::ZERO,
             left_out: Vec::new(),
+            live: Live::Poll,
+            base: TableData::default(),
+            warnings: None,
+            watches: Watches::default(),
+            watch_fails: 0,
+            retry_at: None,
+            watched_at: None,
+            decorated_at: None,
+            no_watch: None,
+            resume: false,
         }
+    }
+
+    /// How the title says the list keeps up to date (resource lists only).
+    pub fn refresh_label(&self) -> Option<String> {
+        let (Source::List(_) | Source::Workloads { .. }) = self.source else { return None };
+        Some(match self.live {
+            Live::Watching => "live".into(),
+            Live::Reconnecting => "reconnecting".into(),
+            Live::Poll => {
+                let every = (self.load_took * POLL_LOAD_FACTOR).max(POLL_MIN);
+                format!("every {}s", every.as_secs_f64().round().max(2.0) as u64)
+            }
+        })
+    }
+
+    /// Show new rows, keeping the cursor on its object and only marks that still exist.
+    fn replace_data(&mut self, data: TableData) {
+        let key = self.selected().map(|r| self.row_key(r));
+        self.marked.retain(|m| data.rows.iter().any(|r| r.namespace == m.0 && r.name == m.1));
+        self.data = data;
+        self.select_by_key(key);
+    }
+
+    /// `data` from `base`: WARN for pods, CPU/MEM from the latest metrics.
+    fn decorate(&mut self, m: &Metrics) {
+        let mut data = self.base.clone();
+        if let Some(w) = &self.warnings {
+            events::add_warn_column(&mut data, w);
+        }
+        if let Source::List(q) = &self.source {
+            add_metric_columns(m, &q.resource.kind, &mut data);
+        }
+        self.decorated_at = Some(Instant::now());
+        self.replace_data(data);
     }
 
     /// Whether the 2s tick should reload this list. A list that took long
@@ -353,6 +467,11 @@ impl TableView {
     /// it took, so polling never keeps the API server or podlight busy.
     fn poll_due(&self) -> bool {
         let (Source::List(_) | Source::Workloads { .. }) = self.source else { return true };
+        match self.live {
+            Live::Watching => return false,
+            Live::Reconnecting => return self.retry_at.is_none_or(|at| Instant::now() >= at),
+            Live::Poll => {}
+        }
         self.load_started.is_none_or(|at| at.elapsed() >= (self.load_took * POLL_LOAD_FACTOR).max(POLL_MIN))
     }
 
@@ -1506,6 +1625,8 @@ impl App {
         self.views.push(view);
         let i = self.views.len() - 1;
         self.load(i);
+        // The list below stops watching at once, not at the next tick.
+        self.tick_live();
     }
 
     fn push_table(&mut self, source: Source) {
@@ -1682,6 +1803,7 @@ impl App {
         {
             self.load(i);
         }
+        self.tick_live();
         if let Some(View::Table(t)) = self.views.get(i)
             && !t.inflight
             && t.poll_due()
@@ -1726,6 +1848,13 @@ impl App {
 const POLL_MIN: Duration = Duration::from_millis(1900);
 /// …nor sooner than this many times as long as that request took.
 const POLL_LOAD_FACTOR: u32 = 5;
+/// A watched list is listed again this often (server-written times such as a
+/// job's DURATION change only with the object).
+const RESYNC: Duration = Duration::from_secs(300);
+/// WARN and CPU/MEM on a watched list are refreshed this often.
+const DECORATE_EVERY: Duration = Duration::from_secs(5);
+/// Watches failing this many times in a row: the list polls instead.
+const WATCH_TRIES: u32 = 3;
 const CONFIRM_SETTLE: Duration = Duration::from_millis(400);
 
 /// What plugins match on for a table's rows: its resource, and a scope name.

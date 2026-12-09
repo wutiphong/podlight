@@ -543,6 +543,14 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
         Span::styled(format!(" {}", t.title()), Style::new().fg(accent()).bold()),
         Span::styled(format!("[{}] ", vis.len()), Style::new().fg(pal().bright).bold()),
     ];
+    if let Some(how) = t.refresh_label() {
+        let color = match t.live {
+            crate::app::Live::Watching => pal().healthy,
+            crate::app::Live::Reconnecting => pal().warn,
+            crate::app::Live::Poll => pal().muted,
+        };
+        title.push(Span::styled(format!("{how} "), Style::new().fg(color)));
+    }
     if !t.filter.is_empty() {
         title.push(Span::styled(format!("</{}> ", t.filter), Style::new().fg(label_color())));
     }
@@ -936,7 +944,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("m", "CPU/MEM charts for the pod or node"),
                 ("i", "show or hide the details pane (wide terminals)"),
                 ("ctrl-s", "save the table as CSV"),
-                ("ctrl-r", "refresh now"),
+                ("ctrl-r", "refresh now (lists again; lists are live: they watch the API server)"),
                 ("[ / ] / -", "back / forward through commands, previous command"),
                 ("up / down", "at the : prompt, recall earlier commands"),
             ],

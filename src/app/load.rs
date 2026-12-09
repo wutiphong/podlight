@@ -74,8 +74,17 @@ impl App {
             return self.load_contexts(i);
         }
         let kube = self.kube.clone();
+        let watch = matches!(self.views.get(i), Some(View::Table(t)) if self.should_watch(t));
         let Some(View::Table(t)) = self.views.get_mut(i) else { return };
         let id = t.id;
+        if matches!(t.source, Source::List(_) | Source::Workloads { .. }) {
+            // A new list replaces the watches of the last one.
+            t.watches = Watches::default();
+            t.resume = false;
+            if !watch {
+                t.live = Live::Poll;
+            }
+        }
         match &t.source {
             Source::List(q) => {
                 t.inflight = true;
@@ -85,30 +94,35 @@ impl App {
                 let q = q.clone();
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
+                    let list = kube.list_table_versions(&q);
                     let result = if q.resource.kind == "Pod" && q.resource.group.is_empty() {
                         // Mark pods with recent warning events; a failed event list just skips it.
                         // A set (`a,b`) is read one namespace at a time by pod_warnings.
                         let ns = q.namespace.as_deref();
-                        let (table, warnings) =
-                            tokio::join!(kube.list_table_parts(&q), events::pod_warnings(&kube, ns));
-                        table.map(|(mut t, failed)| {
-                            if let Ok(w) = warnings {
-                                events::add_warn_column(&mut t, &w);
-                            }
-                            (t, failed)
-                        })
+                        let (table, warnings) = tokio::join!(list, events::pod_warnings(&kube, ns));
+                        // Before the rows, so they are shown with them.
+                        if let Ok(warnings) = warnings {
+                            let _ = tx.send(Msg::Warnings { id, warnings });
+                        }
+                        table
                     } else {
-                        kube.list_table_parts(&q).await
+                        list.await
                     };
-                    let (result, failed) = match result {
-                        Ok((t, failed)) => (Ok(t), failed),
-                        Err(e) => (Err(e.to_string()), Vec::new()),
+                    let (result, versions, failed) = match result {
+                        Ok((t, versions, failed)) => (Ok(t), versions, failed),
+                        Err(e) => (Err(e.to_string()), Vec::new(), Vec::new()),
                     };
                     // A failed load says nothing about what was left out.
                     let ok = result.is_ok();
                     let _ = tx.send(Msg::Table { id, seq, result });
                     if ok {
                         let _ = tx.send(Msg::LeftOut { id, seq, failed });
+                        if watch {
+                            let set = q.namespace.as_deref().is_none_or(|n| n.contains(','));
+                            let shape = crate::watch::Shape { ns_column: q.resource.namespaced && set };
+                            let targets = crate::watch::Target::for_list(&q, versions);
+                            let _ = tx.send(Msg::Watch { id, seq, targets, shape });
+                        }
                     }
                 });
             }
@@ -182,15 +196,21 @@ impl App {
                     crate::workloads::KINDS.iter().filter_map(|(_, plural)| self.find_resource(plural)).collect();
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
-                    let (result, failed) = match crate::workloads::list(&kube, resources, ns).await {
-                        Ok((t, failed)) => (Ok(t), failed),
-                        Err(e) => (Err(format!("{e:#}")), Vec::new()),
+                    let set = ns.as_deref().is_none_or(|n| n.contains(','));
+                    let (result, targets, failed) = match crate::workloads::list_watched(&kube, resources, ns).await {
+                        Ok((t, targets, failed)) => (Ok(t), targets, failed),
+                        Err(e) => (Err(format!("{e:#}")), Vec::new(), Vec::new()),
                     };
                     // A failed load says nothing about what was left out.
                     let ok = result.is_ok();
                     let _ = tx.send(Msg::Table { id, seq, result });
                     if ok {
                         let _ = tx.send(Msg::LeftOut { id, seq, failed });
+                        // A kind that cannot be watched leaves the view polling.
+                        if watch && targets.iter().all(|t| crate::watch::watchable(&t.resource)) {
+                            let shape = crate::watch::Shape { ns_column: set };
+                            let _ = tx.send(Msg::Watch { id, seq, targets, shape });
+                        }
                     }
                 });
             }
