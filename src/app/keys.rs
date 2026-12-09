@@ -571,7 +571,11 @@ impl App {
                 .favorites()
                 .get((c as u8 - b'1') as usize)
             {
-                Some(ns) => self.set_namespace(Some(ns.clone())),
+                // A favorite may be a set (`shop,shop-db`).
+                Some(ns) => match k8s::namespace_set(ns) {
+                    Ok(set) => self.set_namespace(Some(set)),
+                    Err(e) => self.flash(Level::Error, format!("Favorite {c}: {e}")),
+                },
                 None => self.flash(Level::Warn, format!("No namespace on {c} (config favorites, or the ones visited)")),
             },
             KeyCode::Char('i') if matches!(t.source, Source::List(_)) => {

@@ -13,7 +13,7 @@ A namespace argument may be a comma-separated list: `:pods shop,shop-db`, `:depl
 - The list fetches each namespace (one Table request per namespace, at the same time) and merges the rows; the `NAMESPACE` column is shown, as for all namespaces.
 - The header shows `Namespace: shop,shop-db`, and the view title `pods(shop,shop-db)`.
 - Every row action works as today: it uses the row's own namespace.
-- A namespace that fails (missing, forbidden) does not hide the others: its rows are left out and the flash names it ("shop-jobs: forbidden"); the list fails only if every namespace fails.
+- A namespace that fails (forbidden, an error) does not hide the others: its rows are left out and the flash names it ("shop-jobs: forbidden"); the list fails only if every namespace fails. A namespace that does not exist is not a failure: the API server lists it as empty, as `kubectl get -n` does.
 - Spaces around commas are ignored, duplicates dropped, order kept. At most 20 namespaces; more is refused with a message (use all namespaces instead).
 - `0` (all namespaces) and the favorites `1`–`9` replace the set; a favorite may itself be a set (`favorites: ["shop,shop-db"]`).
 - Polling backs off on the slowest of the requests, as lists do now.
@@ -37,8 +37,8 @@ A namespace argument may be a comma-separated list: `:pods shop,shop-db`, `:depl
 ## Acceptance criteria
 
 1. On kind with pods in `default` and `kube-system`: `:pods default,kube-system` lists both, with a NAMESPACE column; `l`, `d`, `ctrl-d` on a row act on that row's namespace.
-2. `:pods default,nope`: rows of `default`, and the flash names `nope` and its error.
-3. `:pods nope1,nope2`: the error view, naming both.
+2. `:pods default,nope`: rows of `default` (a missing namespace lists as empty). A namespace that fails (unit test with a failing list) is named in the flash while the others show.
+3. When every namespace fails, the error view names each.
 4. `0` then `:pods default, kube-system , default`: the set is `default,kube-system`.
 5. 21 namespaces: refused with a message.
 6. `-n default,kube-system` at start-up: the first list shows both.

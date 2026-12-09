@@ -325,7 +325,28 @@ impl Kube {
         Ok(self.client.request_text(req).await?)
     }
 
+    /// A list as a table; for several namespaces (`a,b`), one request each,
+    /// merged. Namespaces that failed are left out (see [`Self::list_table_parts`]).
     pub async fn list_table(&self, q: &ListQuery) -> Result<TableData> {
+        Ok(self.list_table_parts(q).await?.0)
+    }
+
+    /// [`Self::list_table`], and the namespaces that failed, as `ns: error`;
+    /// an error only when every one failed.
+    pub async fn list_table_parts(&self, q: &ListQuery) -> Result<(TableData, Vec<String>)> {
+        let set = namespaces(q.namespace.as_deref());
+        if !q.resource.namespaced || set.len() < 2 {
+            return Ok((self.list_table_one(q).await?, Vec::new()));
+        }
+        let lists = futures::future::join_all(set.iter().map(|ns| {
+            let q = ListQuery { namespace: Some(ns.to_string()), ..q.clone() };
+            async move { self.list_table_one(&q).await }
+        }))
+        .await;
+        merge_lists(&set, lists)
+    }
+
+    async fn list_table_one(&self, q: &ListQuery) -> Result<TableData> {
         let mut path = q.resource.base_path(q.namespace.as_deref());
         let mut params = Vec::new();
         if let Some(l) = &q.label_selector {
@@ -1052,6 +1073,59 @@ pub fn age_string(t: Timestamp) -> String {
     }
 }
 
+/// The lists of several namespaces as one table with a NAMESPACE column, and
+/// the ones that failed (`ns: error`); an error only when every one failed.
+fn merge_lists(set: &[&str], lists: Vec<Result<TableData>>) -> Result<(TableData, Vec<String>)> {
+    let mut merged: Option<TableData> = None;
+    let mut errors = Vec::new();
+    for (ns, list) in set.iter().zip(lists) {
+        match list {
+            Ok(t) => match &mut merged {
+                None => merged = Some(t),
+                Some(m) => m.rows.extend(t.rows),
+            },
+            Err(e) => errors.push(format!("{ns}: {e:#}")),
+        }
+    }
+    let Some(mut table) = merged else { bail!("{}", errors.join("; ")) };
+    // As for all namespaces: rows say which one they are from.
+    table.columns.insert(0, Column { name: "NAMESPACE".into(), priority: 0 });
+    for r in &mut table.rows {
+        r.cells.insert(0, r.namespace.clone().unwrap_or_default());
+    }
+    Ok((table, errors))
+}
+
+/// Most namespaces one list fetches at once.
+pub const MAX_NAMESPACES: usize = 20;
+
+/// The namespaces of a namespace argument: `a,b` is several, `a` one, none all.
+pub fn namespaces(ns: Option<&str>) -> Vec<&str> {
+    ns.map(|n| n.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()).unwrap_or_default()
+}
+
+/// A namespace argument as typed (`a, b ,a`) made plain (`a,b`): spaces and
+/// empty parts dropped, duplicates removed, order kept, at most
+/// [`MAX_NAMESPACES`].
+pub fn namespace_set(text: &str) -> std::result::Result<String, String> {
+    let mut set: Vec<&str> = Vec::new();
+    for n in namespaces(Some(text)) {
+        if !set.contains(&n) {
+            set.push(n);
+        }
+    }
+    if set.is_empty() {
+        return Err("no namespace given".into());
+    }
+    if set.len() > MAX_NAMESPACES {
+        return Err(format!("{} namespaces; at most {MAX_NAMESPACES} at once (or all of them)", set.len()));
+    }
+    if let Some(bad) = set.iter().find(|n| n.starts_with('-') || n.contains(['/', ' ', '?', '#'])) {
+        return Err(format!("{bad:?} is not a namespace"));
+    }
+    Ok(set.join(","))
+}
+
 pub fn encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
@@ -1460,6 +1534,35 @@ pub fn container_rows(pod: &Value) -> TableData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn namespace_sets() {
+        assert_eq!(namespace_set("a, b ,a,,c").unwrap(), "a,b,c");
+        assert_eq!(namespace_set("prod").unwrap(), "prod");
+        assert!(namespace_set(" , ").is_err());
+        assert!(namespace_set("a,-n").is_err());
+        let many: Vec<String> = (0..21).map(|i| format!("n{i}")).collect();
+        assert!(namespace_set(&many.join(",")).is_err());
+        assert!(namespace_set(&many[..20].join(",")).is_ok());
+        assert_eq!(namespaces(Some("a,b")), ["a", "b"]);
+        let t = |ns: &str| TableData {
+            columns: vec![Column { name: "NAME".into(), priority: 0 }],
+            rows: vec![Row {
+                name: "x".into(),
+                namespace: Some(ns.into()),
+                cells: vec!["x".into()],
+                ..Default::default()
+            }],
+        };
+        let (m, failed) =
+            merge_lists(&["a", "b", "c"], vec![Ok(t("a")), Err(anyhow!("forbidden")), Ok(t("c"))]).unwrap();
+        assert_eq!(m.columns[0].name, "NAMESPACE");
+        assert_eq!(m.rows.iter().map(|r| r.cells[0].as_str()).collect::<Vec<_>>(), ["a", "c"]);
+        assert_eq!(failed, ["b: forbidden"]);
+        let all = merge_lists(&["a", "b"], vec![Err(anyhow!("x")), Err(anyhow!("y"))]).unwrap_err().to_string();
+        assert_eq!(all, "a: x; b: y");
+        assert!(namespaces(None).is_empty());
+    }
 
     #[tokio::test]
     async fn child_output_is_capped() {

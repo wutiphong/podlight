@@ -63,7 +63,7 @@ impl App {
             return;
         }
         let short = chart.rsplit('/').next().unwrap_or(&chart).to_string();
-        let ns = self.namespace.clone().unwrap_or_else(|| self.kube.default_ns.clone());
+        let ns = self.one_namespace();
         self.mode = Mode::Input {
             prompt: format!("Install {chart}: release namespace [version]"),
             buf: format!("{short} {ns} {version}"),

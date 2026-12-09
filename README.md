@@ -178,6 +178,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - `o` jumps to the object's owner (pod → ReplicaSet → Deployment, Job → CronJob).
   - `U` lists the pods that use a ConfigMap, Secret, PVC or ServiceAccount, and how (volume, env, envFrom, imagePullSecret).
   - `X` (xray) draws a tree from a deployment, statefulset, daemonset, replicaset, job, cronjob, service or pod down to its pods and containers. The tree includes the ConfigMaps, Secrets and PVCs they use, and the Services and Ingresses that reach them.
+- Several namespaces at once: `:pods shop,shop-db`, `:workloads a,b`, or `-n a,b` at start (spaces around the commas are fine, at most 20). Each namespace is listed and the rows merged, with a NAMESPACE column; row actions use the row's own namespace, and a namespace that fails (missing, forbidden) is left out with a message naming it. A favorite may be a set (`"shop,shop-db"`). `:events`, `:helm`, `:doctor`, `:cost` and `:pulses` take one namespace or all.
 - Switch namespaces with `1`–`9`: the config's `favorites`, or without them the namespaces you visited with this context, first seen first (up to nine). The header lists the first eight beside the keys, and `0` shows all namespaces. A hotkey on a digit wins over its favorite.
 - `O` chooses a list's columns: every column the API server sends (wide ones too) with a checkbox; `space` shows or hides one, `J`/`K` move it, and the list follows as you go. `enter` saves the choice as the resource's `columns:` entry in the config file (only that block is rewritten; comments inside it are not kept), `r` goes back to the default columns, `esc` cancels. It works in `--readonly`, since it changes only the config file. Hidden columns still count for the filter, sorting and the faults view.
 - Filter rows, sort by any column, wide columns, and switch between contexts. `N`, `A`, `C` and `M` sort by name, age, CPU and memory; `>` and `<` sort by the next or previous column on screen, and `S` reverses the order. The sorted column's header has an arrow. Ages (`3d4h`), quantities (`250m`, `64Mi`) and numbers inside text (`pod-2` before `pod-10`, `1/2` before `2/2`) sort by their value, and empty cells (`<none>`, `n/a`) go last either way. Filter forms:
@@ -531,7 +532,7 @@ columns:                 # which columns a resource shows, in order
   pods: [NAME, STATUS, NODE, AGE]
 doctor:
   weight: objects        # overall score: kinds (default) or objects
-favorites: [prod, staging, kube-system]   # namespaces on the keys 1-9 (default: the ones visited)
+favorites: [prod, staging, "shop,shop-db"]   # namespaces (or sets) on the keys 1-9 (default: the ones visited)
 mcp:                     # the MCP server for AI agents
   readonly: true         # always read-only, as with --readonly (default false)
   port: 7787             # --mcp-port wins

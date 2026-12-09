@@ -83,18 +83,27 @@ impl App {
                 tokio::spawn(async move {
                     let result = if q.resource.kind == "Pod" && q.resource.group.is_empty() {
                         // Mark pods with recent warning events; a failed event list just skips it.
-                        let ns = q.namespace.as_deref();
-                        let (table, warnings) = tokio::join!(kube.list_table(&q), events::pod_warnings(&kube, ns));
-                        table.map(|mut t| {
+                        // Several namespaces read the events of all (one request, not one each).
+                        let ns = q.namespace.as_deref().filter(|n| !n.contains(','));
+                        let (table, warnings) =
+                            tokio::join!(kube.list_table_parts(&q), events::pod_warnings(&kube, ns));
+                        table.map(|(mut t, failed)| {
                             if let Ok(w) = warnings {
                                 events::add_warn_column(&mut t, &w);
                             }
-                            t
+                            (t, failed)
                         })
                     } else {
-                        kube.list_table(&q).await
+                        kube.list_table_parts(&q).await
                     };
-                    let _ = tx.send(Msg::Table { id, seq, result: result.map_err(|e| e.to_string()) });
+                    let (result, failed) = match result {
+                        Ok((t, failed)) => (Ok(t), failed),
+                        Err(e) => (Err(e.to_string()), Vec::new()),
+                    };
+                    let _ = tx.send(Msg::Table { id, seq, result });
+                    if !failed.is_empty() {
+                        let _ = tx.send(Msg::Flash(Level::Warn, format!("Left out {}", failed.join("; "))));
+                    }
                 });
             }
             Source::Containers { ns, pod } => {

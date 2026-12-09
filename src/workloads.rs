@@ -43,7 +43,8 @@ pub async fn list(k: &Kube, resources: Vec<Resource>, ns: Option<String>) -> Res
         ))
     });
     let mut names = vec!["KIND", "NAME", "READY", "STATUS", "INFO", "AGE"];
-    if ns.is_none() {
+    // All namespaces or several: rows say which one they are from.
+    if ns.as_deref().is_none_or(|n| n.contains(',')) {
         names.insert(0, "NAMESPACE");
         for r in &mut rows {
             r.cells.insert(0, r.namespace.clone().unwrap_or_default());

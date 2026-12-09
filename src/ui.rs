@@ -875,7 +875,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
         (
             "GENERAL",
             &[
-                (":<resource> [ns]", "open resource (e.g. :deploy, :po kube-system, :svc all)"),
+                (":<resource> [ns]", "open resource (e.g. :deploy, :po kube-system, :svc all, :po a,b for several)"),
                 (":ctx [name]", "list / switch contexts"),
                 (":theme [name]", "color themes with a sample screen: j/k previews, enter uses and saves"),
                 (":overview [ns]", "home: health grade, cost, nodes, problems (D/$ for full reports)"),

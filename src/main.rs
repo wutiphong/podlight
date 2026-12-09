@@ -168,7 +168,10 @@ fn parse_args() -> Result<Args> {
         let mut val = |name: &str| it.next().ok_or_else(|| anyhow::anyhow!("{name} needs a value"));
         match arg.as_str() {
             "--context" => a.context = Some(val("--context")?),
-            "-n" | "--namespace" => a.namespace = Some(val("--namespace")?),
+            "-n" | "--namespace" => {
+                let v = val("--namespace")?;
+                a.namespace = Some(k8s::namespace_set(&v).map_err(|e| anyhow::anyhow!("--namespace: {e}"))?);
+            }
             "-A" | "--all-namespaces" => a.all = true,
             "-c" | "--command" => a.command = val("--command")?,
             "--by-namespace" => a.by_namespace = true,
@@ -241,6 +244,10 @@ async fn main() -> Result<()> {
     history::init(history::default_path());
     let kube = k8s::Kube::connect(args.context).await?;
     let namespace = if args.all { None } else { Some(args.namespace.unwrap_or_else(|| kube.default_ns.clone())) };
+    // Only lists take several namespaces; the reports scan one or all.
+    if (args.doctor || args.cost) && namespace.as_deref().is_some_and(|n| n.contains(',')) {
+        anyhow::bail!("doctor and cost scan one namespace or all (-A), not several");
+    }
 
     if args.doctor {
         let mut report = doctor::run(&kube, namespace.as_deref()).await;
