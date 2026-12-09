@@ -385,6 +385,19 @@ fn all() -> Vec<Tool> {
             true,
         ),
         t(
+            "edit_data",
+            "Change a ConfigMap's or Secret's data as plain text: set keys (added or changed; a Secret's values are base64-encoded for you) and remove keys. Only those keys are sent, as a merge patch that the API server refuses if the object changed meanwhile; binary keys cannot be changed. Returns what changed.",
+            json!({
+                "kind": enum_p("Which kind", &["configmap", "secret"]),
+                "namespace": str_p(NS_ONE),
+                "name": str_p("ConfigMap or Secret"),
+                "set": str_p("Keys to add or change, as a YAML mapping of keys to plain-text values, one per line (key: value); quote a value to keep it exactly (1.10 unquoted reads as 1.1)"),
+                "remove": str_p("Keys to remove, comma-separated"),
+            }),
+            &["kind", "name"],
+            true,
+        ),
+        t(
             "node",
             "Cordon, uncordon or drain a node (drain evicts its pods; DaemonSet and static pods stay).",
             json!({ "action": enum_p("What to do", &["cordon", "uncordon", "drain"]), "name": str_p("Node") }),
@@ -1301,8 +1314,48 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 replicas: a.int("replicas"),
                 text,
                 hours: None,
+                version: None,
             };
             action(k, &res, &body).await
+        }
+        "edit_data" => {
+            let secret = match a.req("kind")?.to_ascii_lowercase().as_str() {
+                "configmap" | "configmaps" | "cm" => false,
+                "secret" | "secrets" => true,
+                other => return Err(format!("kind must be configmap or secret, not {other:?}")),
+            };
+            let ns = ns_one(srv, a).await;
+            let name = a.req("name")?;
+            let set = match a.0.get("set") {
+                Some(Value::Object(m)) => Value::Object(m.clone()).to_string(),
+                _ => a.opt("set").unwrap_or_default(),
+            };
+            let set = crate::data::parse(&set).map_err(|e| format!("set: {e:#}"))?;
+            let remove: Vec<String> = a
+                .opt("remove")
+                .unwrap_or_default()
+                .split(',')
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .collect();
+            if set.is_empty() && remove.is_empty() {
+                return Err("nothing to do: give set, remove or both".into());
+            }
+            let d = crate::data::load(k, secret, &ns, &name).await.map_err(e)?;
+            let mut new = d.text.clone();
+            for key in &remove {
+                if set.contains_key(key) {
+                    return Err(format!("{key} is both set and removed"));
+                }
+                if d.binary.contains_key(key) {
+                    return Err(format!("{key} holds binary data and cannot be removed here"));
+                }
+                if new.remove(key).is_none() {
+                    return Err(format!("{} {ns}/{name} has no key {key:?}", d.kind()));
+                }
+            }
+            new.extend(set);
+            crate::data::apply(k, &d, &new).await.map_err(e)
         }
         "kill_pod" => {
             let res = resource(srv, "pods").await?;

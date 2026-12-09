@@ -33,6 +33,7 @@ const PROM_RANGES = ['30m', '1h', '6h', '1d', '7d'];
 const PULSE_HISTORY = 120; // samples kept for the trend lines (10 minutes at 5s)
 const RESTARTABLE = ['Deployment', 'StatefulSet', 'DaemonSet'];
 const SCALABLE = ['Deployment', 'StatefulSet', 'ReplicaSet', 'ReplicationController'];
+const DATA_KINDS = ['ConfigMap', 'Secret']; // the Data tab
 const EDITABLE = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'CronJob']; // images and resources
 const WITH_LOGS = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Job', 'Service', 'ReplicationController'];
 const BAD = /CrashLoopBackOff|Error|Failed|ImagePull|ErrImage|OOMKilled|Evicted|NotReady|Unknown|Terminating|ContainerCannotRun|Pending|Lost/;
@@ -763,7 +764,7 @@ function openDetail(d) {
   stopTerm();
   if (state.drawer.tab === 'logs' && !WITH_LOGS.includes(res.kind)) state.drawer.tab = 'yaml';
   const tabOk = { terminal: res.kind === 'Pod' && !state.info.readonly, files: res.kind === 'Pod' && !state.info.readonly,
-    decoded: res.kind === 'Secret', edit: res.verbs.includes('update') && !state.info.readonly,
+    data: DATA_KINDS.includes(res.kind) && res.group === '', edit: res.verbs.includes('update') && !state.info.readonly,
     metrics: res.kind === 'Pod' || res.kind === 'Node', prom: PROM_KINDS.includes(res.kind),
     rbac: !!RBAC_TABS[res.kind], vulns: EDITABLE.includes(res.kind) };
   if (state.drawer.tab in tabOk && !tabOk[state.drawer.tab]) state.drawer.tab = 'yaml';
@@ -1122,7 +1123,7 @@ function renderTabs(res) {
   if (WITH_LOGS.includes(res.kind)) tabs.push(['logs', 'Logs']);
   if (res.kind === 'Pod' && !state.info.readonly) tabs.push(['terminal', 'Terminal']);
   if (res.kind === 'Pod' && !state.info.readonly) tabs.push(['files', 'Files']);
-  if (res.kind === 'Secret') tabs.push(['decoded', 'Decoded']);
+  if (DATA_KINDS.includes(res.kind) && res.group === '') tabs.push(['data', 'Data']);
   if (RBAC_TABS[res.kind]) tabs.push(['rbac', RBAC_TABS[res.kind]]);
   if (EDITABLE.includes(res.kind)) tabs.push(['vulns', 'Vulns']);
   if (res.kind === 'Pod' || res.kind === 'Node') tabs.push(['metrics', 'Metrics']);
@@ -1159,10 +1160,8 @@ async function showTab() {
       await logsPane(body, d);
     } else if (d.tab === 'terminal') {
       await termPane(body, d);
-    } else if (d.tab === 'decoded') {
-      const out = await api('/api/object', { ...params, view: 'decoded' });
-      if (state.drawer !== d) return;
-      textPane(body, out.text);
+    } else if (d.tab === 'data') {
+      await dataPane(body, d, resource(d.res));
     } else if (d.tab === 'edit') {
       await editPane(body, d);
     } else if (d.tab === 'rbac') {
@@ -1261,6 +1260,101 @@ async function editPane(body, d) {
       el('button', { class: 'ghost small', text: 'Reload', onclick: () => showTab() }),
       status),
     area,
+  );
+}
+
+// ---------- data ----------
+
+// "1 changed (a), 0 added, 0 removed", as the terminal UI says it.
+function dataSummary(c) {
+  const part = (n, v) => (v.length ? `${v.length} ${n} (${v.join(', ')})` : `0 ${n}`);
+  return `${part('changed', c.changed)}, ${part('added', c.added)}, ${part('removed', c.removed)}`;
+}
+
+// A ConfigMap's or Secret's data as rows of key and value, editable unless
+// read-only, immutable or not patchable; Save… sends only the changes.
+async function dataPane(body, d, res) {
+  const out = await api('/api/object', { res: d.res, ns: d.ns, name: d.name, view: 'data' });
+  if (state.drawer !== d) return;
+  const canEdit = !state.info.readonly && !out.immutable && res.verbs.includes('patch');
+  const rows = Object.entries(out.text).map(([key, value]) => ({ key, value, old: key, gone: false }));
+  const list = el('div', { class: 'datarows' });
+  const status = el('span', { class: 'muted' });
+  const why = state.info.readonly ? 'read-only mode' : out.immutable ? `this ${d.kind} is immutable` : !canEdit ? 'no patch permission' : '';
+  const current = () => {
+    const map = {};
+    for (const r of rows) if (!r.gone) map[r.key.trim()] = r.value;
+    return map;
+  };
+  const changes = () => {
+    const now = current();
+    const c = { changed: [], added: [], removed: [] };
+    for (const k of Object.keys(now).sort()) {
+      if (!(k in out.text)) c.added.push(k);
+      else if (out.text[k] !== now[k]) c.changed.push(k);
+    }
+    c.removed = Object.keys(out.text).filter((k) => !(k in now)).sort();
+    return c;
+  };
+  const refresh = () => {
+    const c = changes();
+    const n = c.changed.length + c.added.length + c.removed.length;
+    status.textContent = why ? `Read only: ${why}` : n ? `edited, not saved: ${dataSummary(c)}` : `${d.kind === 'Secret' ? 'values decoded; encoded again on save' : 'values are text'}`;
+  };
+  const sized = (area) => { area.rows = Math.min(12, Math.max(1, area.value.split('\n').length)); };
+  const draw = () => {
+    list.replaceChildren(
+      ...rows.filter((r) => !r.gone).map((r) => {
+        const key = el('input', { type: 'text', class: 'datakey', value: r.key, placeholder: 'key', readonly: !canEdit || r.old !== null,
+          title: r.old !== null ? 'An existing key: delete it and add another to rename it' : 'letters, digits, -, _ and .' });
+        key.addEventListener('input', () => { r.key = key.value; refresh(); });
+        const val = el('textarea', { class: 'dataval', spellcheck: 'false', readonly: !canEdit });
+        val.value = r.value;
+        sized(val);
+        val.addEventListener('input', () => { r.value = val.value; sized(val); refresh(); });
+        return el('div', { class: 'datarow' }, key, val,
+          canEdit ? el('button', { class: 'ghost small', text: '✕', title: `Delete ${r.key || 'this key'}`, onclick: () => { r.gone = true; draw(); refresh(); } }) : null);
+      }),
+      ...Object.entries(out.binary).map(([k, n]) => el('div', { class: 'datarow' },
+        el('input', { type: 'text', class: 'datakey', value: k, readonly: true }),
+        el('span', { class: 'muted', text: `binary, ${n} bytes: kept as it is` }))),
+    );
+    if (!list.children.length) list.append(el('p', { class: 'muted', text: 'No data.' }));
+  };
+  const save = async () => {
+    const seen = new Set();
+    for (const r of rows.filter((x) => !x.gone)) {
+      const k = r.key.trim();
+      if (!/^[A-Za-z0-9._-]+$/.test(k) || k.length > 253) { toast(`${k ? `"${k}"` : 'An empty key'} is not a valid key (letters, digits, -, _ and .)`, 'error'); return; }
+      if (seen.has(k) || k in out.binary) { toast(`${k} is there twice`, 'error'); return; }
+      seen.add(k);
+    }
+    const c = changes();
+    if (!c.changed.length && !c.added.length && !c.removed.length) { toast('No change', 'info'); return; }
+    const how = await verbCommands(d, 'edit-data');
+    modal('Save data', el('div', {}, el('p', { text: `Save to ${d.kind} ${d.name}: ${dataSummary(c)}?` }),
+      ...(how.length ? [el('p', { class: 'muted', text: 'Same as:' }), ...how] : [])), [
+      { label: 'Cancel' },
+      { label: 'Save', class: 'danger', run: async () => {
+        const ok = await act(d, { verb: 'edit-data', text: JSON.stringify(current()), version: out.resource_version });
+        if (ok && state.drawer === d) showTab();
+      } },
+    ]);
+  };
+  draw();
+  refresh();
+  body.replaceChildren(
+    el('div', { class: 'tools' },
+      canEdit ? el('button', { class: 'small', text: 'Save…', onclick: save }) : null,
+      canEdit ? el('button', { class: 'ghost small', text: 'Add key', onclick: () => {
+        rows.push({ key: '', value: '', old: null, gone: false });
+        draw();
+        const keys = list.querySelectorAll('.datakey');
+        if (keys.length) keys[rows.filter((r) => !r.gone).length - 1].focus();
+      } }) : null,
+      el('button', { class: 'ghost small', text: 'Reload', onclick: () => showTab() }),
+      status),
+    list,
   );
 }
 
@@ -2741,7 +2835,7 @@ function help() {
       el('dt', { text: 'Actions' }), el('dd', { text: 'restart, scale and delete in the panel; More… has rollback, set image, resources, cordon/drain, CronJob trigger/suspend, force finalize and a ServiceAccount kubeconfig. Each confirm shows the kubectl command (hidden in read-only mode)' }),
       el('dt', { text: 'Edit' }), el('dd', { text: 'edit an object\'s YAML and save it; a change made meanwhile is refused' }),
       el('dt', { text: 'Files' }), el('dd', { text: 'a pod\'s Files tab downloads or uploads a file of a container' }),
-      el('dt', { text: 'Decoded' }), el('dd', { text: 'a Secret\'s values, base64-decoded' }),
+      el('dt', { text: 'Data' }), el('dd', { text: 'a ConfigMap\'s or Secret\'s keys and values (a Secret\'s base64-decoded): edit, add or delete keys, then Save… sends only the changed keys; a change made meanwhile is refused (read-only in read-only mode)' }),
       el('dt', { text: 'Terminal' }), el('dd', { text: 'a pod\'s Terminal tab: shell, attach, or an ephemeral debug container (not in read-only mode)' }),
       el('dt', { text: 'Port-forwards' }), el('dd', { text: 'Port-forward on a pod or service; the Port-forwards page opens, benchmarks and stops them' }),
       el('dt', { text: 'Relations' }), el('dd', { text: 'an object\'s Relations tab: its owner, the pods that use a config, secret, claim or service account, and the xray tree of a workload' }),

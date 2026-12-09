@@ -23,6 +23,11 @@ pub fn scalable(kind: &str) -> bool {
     matches!(kind, "Deployment" | "StatefulSet" | "ReplicaSet" | "ReplicationController")
 }
 
+/// ConfigMaps and Secrets: the kinds whose data the Data tab edits.
+pub fn data_kind(res: &Resource) -> bool {
+    res.group.is_empty() && matches!(res.kind.as_str(), "ConfigMap" | "Secret")
+}
+
 /// Refuse a change in read-only mode.
 pub fn writable(readonly: bool) -> Result<(), ApiError> {
     if readonly {
@@ -43,6 +48,8 @@ pub struct ActionBody {
     pub text: Option<String>,
     /// Token lifetime for `kubeconfig`.
     pub hours: Option<i64>,
+    /// `edit-data`: the resourceVersion the page read the data at.
+    pub version: Option<String>,
 }
 
 /// Whether `verb` applies to `kind` (the page offers only these).
@@ -60,6 +67,7 @@ pub fn applies(verb: &str, res: &Resource) -> bool {
         "trigger" | "suspend" | "resume" => kind == "CronJob",
         "finalize" => res.can("patch"),
         "kubeconfig" => kind == "ServiceAccount",
+        "edit-data" => data_kind(res),
         _ => false,
     }
 }
@@ -109,6 +117,18 @@ pub fn kubectl(c: &Cmds, verb: &str, res: &Resource, ns: Option<&str>, name: &st
         "finalize" => vec![
             note("Removes the finalizers of an object that is being deleted, so the deletion completes:"),
             c.kubectl(&format!("patch {r} {n}{nsf} --type=merge -p {}", q(r#"{"metadata":{"finalizers":null}}"#))),
+        ],
+        "edit-data" => vec![
+            note(
+                "Only the changed keys are sent, as a merge patch with the resourceVersion read (refused if the object changed meanwhile); the nearest kubectl:",
+            ),
+            c.kubectl(&format!(
+                "patch {r} {n}{nsf} --type merge -p {}",
+                q(&format!(
+                    r#"{{"data":{{"KEY":"{}","REMOVED":null}}}}"#,
+                    if res.kind == "Secret" { "BASE64" } else { "VALUE" }
+                ))
+            )),
         ],
         "kubeconfig" => vec![
             note("A token from the TokenRequest API, put in a kubeconfig for this cluster:"),
@@ -211,6 +231,23 @@ pub async fn run(k: &Kube, res: &Resource, b: &ActionBody) -> Result<Value, ApiE
                 "yaml": yaml,
             })
         }
+        "edit-data" => {
+            // The whole data as the page has it now (a YAML or JSON mapping), sent
+            // as changes to what the page read: an empty mapping removes every key.
+            let version = b.version.as_deref().filter(|v| !v.is_empty()).ok_or_else(|| bad("missing version"))?;
+            let new = crate::data::parse(b.text.as_deref().unwrap_or_default()).map_err(|e| bad(e.to_string()))?;
+            let mut d = crate::data::load(k, res.kind == "Secret", ns.unwrap_or_default(), name).await?;
+            if d.resource_version != version {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    format!("{what} changed since you loaded it: reload, then edit again"),
+                ));
+            }
+            // The API server checks it again, for a change made between the two requests.
+            d.resource_version = version.to_string();
+            let message = crate::data::apply(k, &d, &new).await.map_err(|e| bad(format!("{e:#}")))?;
+            json!({ "message": message })
+        }
         "apply" => {
             put_yaml(k, &res, ns, name, text()?).await?;
             json!({ "message": format!("Saved {what}") })
@@ -301,6 +338,8 @@ mod tests {
         assert!(applies("trigger", &res("CronJob")) && !applies("suspend", &res("Job")));
         assert!(applies("image", &res("Pod")) && !applies("image", &res("ConfigMap")));
         assert!(applies("kubeconfig", &res("ServiceAccount")));
+        assert!(applies("edit-data", &res("ConfigMap")) && applies("edit-data", &res("Secret")));
+        assert!(!applies("edit-data", &res("Pod")));
         assert!(!applies("nope", &res("Pod")));
         assert!(restartable("Deployment") && !restartable("Pod"));
         assert!(scalable("StatefulSet") && !scalable("DaemonSet"));
@@ -326,6 +365,7 @@ mod tests {
             ("drain", "Node"),
             ("suspend", "CronJob"),
             ("kubeconfig", "ServiceAccount"),
+            ("edit-data", "Secret"),
         ] {
             let items = kubectl(&c, verb, &res(kind), Some("a"), "x");
             assert!(items.iter().any(|i| matches!(i, Item::Cmd(_))), "{verb}");

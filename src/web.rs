@@ -47,6 +47,7 @@ use tokio::sync::{RwLock, watch};
 
 use crate::{
     cost::{self, Prices},
+    data,
     doctor::{self, Weighting},
     events::{self, EventQuery},
     explain::{self, Item},
@@ -445,6 +446,23 @@ fn decoded_explain(cmds: &explain::Cmds, res: &Resource, ns: &str, name: &str) -
     items
 }
 
+/// How the Data tab reads a ConfigMap or Secret, and how it saves a change.
+fn data_explain(cmds: &explain::Cmds, res: &Resource, ns: &str, name: &str) -> Vec<Item> {
+    let mut items = if res.kind == "Secret" {
+        let mut items = vec![explain::note("The Secret's data, base64-decoded by podlight:")];
+        items.extend(
+            explain::object(cmds, res, Some(ns), name)
+                .into_iter()
+                .filter(|i| matches!(i, Item::Cmd(c) if c.contains("base64decode"))),
+        );
+        items
+    } else {
+        explain::yaml(cmds, res, Some(ns), name)
+    };
+    items.extend(act::kubectl(cmds, "edit-data", res, Some(ns), name));
+    items
+}
+
 /// Record that the page read something, as the TUI does when a view opens.
 fn note_read(context: &str, title: &str, items: &[Item]) {
     let Some(cmd) = items.iter().find_map(|i| if let Item::Cmd(c) = i { Some(c) } else { None }) else { return };
@@ -613,6 +631,22 @@ async fn object(State(srv): S, Query(t): Query<Target>) -> ApiResult {
         "decoded" if res.kind == "Secret" => {
             let ns = ns.ok_or_else(|| bad("missing namespace"))?;
             (json!(c.kube.decoded_secret(ns, name).await?), decoded_explain(&cmds, &res, ns, name))
+        }
+        // A ConfigMap's or Secret's data as keys and text values, for the Data
+        // tab (read-only mode reads it too, as Decoded did).
+        "data" if act::data_kind(&res) => {
+            let ns = ns.ok_or_else(|| bad("missing namespace"))?;
+            let d = data::load(&c.kube, res.kind == "Secret", ns, name).await?;
+            if !t.quiet.unwrap_or(false) {
+                note_read(&c.kube.context, &title, &data_explain(&cmds, &res, ns, name));
+            }
+            return Ok(Json(json!({
+                "secret": d.secret,
+                "resource_version": d.resource_version,
+                "immutable": d.immutable,
+                "text": d.text,
+                "binary": d.binary,
+            })));
         }
         // The page reads fields (a pod's containers) from this; it is not shown as a view.
         "json" => return Ok(Json(c.kube.get_json(&res, ns, name).await?)),
@@ -784,6 +818,11 @@ async fn explain_view(
             let res = t.resource(&c.resources)?;
             let name = t.name()?;
             (format!("Secret {name} (decoded)"), decoded_explain(&cmds, &res, ns.as_deref().unwrap_or_default(), name))
+        }
+        "data" => {
+            let res = t.resource(&c.resources)?;
+            let name = t.name()?;
+            (format!("data of {} {name}", res.kind), data_explain(&cmds, &res, ns.as_deref().unwrap_or_default(), name))
         }
         "action" => {
             let res = t.resource(&c.resources)?;
