@@ -438,3 +438,6 @@ pre.output { font: 12px/1.5 var(--mono); background: var(--code); color: var(--c
 .tsample-foot { display: flex; gap: 6px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
 .tsample-foot button { pointer-events: none; }
 
+.colpick { display: flex; flex-direction: column; gap: 2px; min-width: 320px; }
+.colrow { display: flex; align-items: center; gap: 6px; }
+.colrow label { flex: 1; }

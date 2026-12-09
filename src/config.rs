@@ -207,9 +207,13 @@ impl Config {
         let Some((_, want)) = self.columns_for(res) else {
             return;
         };
-        let idx: Vec<usize> =
-            want.iter().filter_map(|w| data.columns.iter().position(|c| c.name.eq_ignore_ascii_case(w))).collect();
-        if idx.is_empty() {
+        let pos = |n: &str| data.columns.iter().position(|c| c.name.eq_ignore_ascii_case(n));
+        let mut idx: Vec<usize> = want.iter().filter_map(|w| pos(w)).collect();
+        // podlight's own NAMESPACE column (several or all namespaces) is always first.
+        if let Some(ns) = pos("NAMESPACE").filter(|i| !idx.contains(i)) {
+            idx.insert(0, ns);
+        }
+        if !idx.iter().any(|&i| data.columns[i].name != "NAMESPACE") {
             return;
         }
         data.columns = idx.iter().map(|&i| crate::k8s::Column { priority: 0, ..data.columns[i].clone() }).collect();
@@ -762,5 +766,14 @@ columns:
             [("NAME", 0), ("STATUS", 0), ("NODE", 0)]
         );
         assert_eq!(data.rows[0].cells, ["a", "Running", "n1"]);
+
+        // Several namespaces: their NAMESPACE column stays, first.
+        let mut data = TableData {
+            columns: ["NAMESPACE", "NAME", "READY", "STATUS"].map(|n| Column { name: n.into(), priority: 0 }).to_vec(),
+            rows: vec![Row { cells: ["shop", "a", "1/1", "Running"].map(String::from).to_vec(), ..Default::default() }],
+        };
+        c.apply_columns(&pods, &mut data);
+        assert_eq!(data.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["NAMESPACE", "NAME", "STATUS"]);
+        assert_eq!(data.rows[0].cells, ["shop", "a", "Running"]);
     }
 }

@@ -233,6 +233,7 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/config", get(settings::get).put(settings::save))
         .route("/api/config/mcp", put(settings::save_mcp))
         .route("/api/config/theme", put(settings::save_theme))
+        .route("/api/config/columns", put(settings::save_columns))
         .route("/api/plugin", post(settings::run))
         .route("/api/vulns", get(scan::scan))
         .route("/api/local/dir", get(local::dir))
@@ -575,13 +576,26 @@ async fn list(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let q = t.list_query(&c.resources)?;
     let mut table = c.kube.list_table(&q).await?;
     srv.live.add_columns(&c.kube, &q.resource.kind, q.namespace.as_deref(), &mut table).await;
-    srv.settings.apply_columns(&q.resource, &mut table);
+    // Every column, before the config picks some, for the page's Columns… dialog.
+    let all: Vec<Value> = table
+        .columns
+        .iter()
+        .filter(|c| c.name != "NAMESPACE")
+        .map(|c| json!({"name": c.name, "priority": c.priority}))
+        .collect();
+    let cfg = srv.settings.config();
+    let saved = cfg.columns_for(&q.resource).map(|(k, _)| k.clone());
+    cfg.apply_columns(&q.resource, &mut table);
     if !t.quiet.unwrap_or(false) {
         let cols: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
         let items = explain::list(&explain::Cmds { context: &c.kube.context }, &q, &cols);
         note_read(&c.kube.context, &q.resource.plural, &items);
     }
-    Ok(Json(table_json(&table)))
+    let mut out = table_json(&table);
+    out["all_columns"] = json!(all);
+    out["columns_key"] = json!(saved.clone().unwrap_or_else(|| q.resource.plural.clone()));
+    out["columns_saved"] = json!(saved.is_some());
+    Ok(Json(out))
 }
 
 async fn object(State(srv): S, Query(t): Query<Target>) -> ApiResult {

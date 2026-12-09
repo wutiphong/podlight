@@ -21,7 +21,7 @@ Which columns a list shows can be set only in the config file today (`columns: {
 
 The config file is rewritten only in its `columns:` block (like `:mcp tools` rewrites only `mcp:`), after checking the whole file still reads. With no config file, one is created at the usual path.
 
-**Web UI.** A list page gets a **Columns…** button: a dialog with the same checkboxes and up/down buttons, **Save** (writes the config as above, through a new `PUT /api/config/columns`), **Reset** and **Cancel**. Lists already follow the config's columns.
+**Web UI.** A list page gets a **Columns…** button: a dialog with the same checkboxes and up/down buttons, **Save** (writes the config as above, through a new `PUT /api/config/columns`), **Reset** and **Cancel**. Lists already follow the config's columns (the server applies them, keeping NAMESPACE first, and also sends every column so the dialog can offer the hidden ones).
 
 ## Surfaces
 
@@ -31,7 +31,7 @@ The config file is rewritten only in its `columns:` block (like `:mcp tools` rew
 - [ ] `ctrl-k` explain: a note that columns come from the API server's Table, and the config entry saved (no kubectl equivalent for picking columns; `kubectl get -o custom-columns=` named as the nearest)
 - [ ] Read-only mode: allowed (it changes only the local config file, like `:theme` and `/api/config/theme`)
 - [ ] Web UI: Columns… dialog and `PUT /api/config/columns`
-- [ ] MCP tool: none (a display preference; MCP `list_resources` already follows the config's columns)
+- [ ] MCP tool: none (a display preference; MCP `list_resources` gives kubectl's columns, as an agent expects)
 - [ ] README Features/Keys sections and the config section
 - [ ] Config file: the existing `columns:` section, now written by podlight too
 

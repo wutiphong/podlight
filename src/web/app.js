@@ -484,7 +484,10 @@ function renderExtra() {
   x.replaceChildren();
   const seg = (options, current, set) => el('span', { class: 'seg' }, ...options.map(([val, label]) =>
     el('button', { class: (current ?? '') === val ? 'on' : '', text: label, onclick: () => { set(val); renderExtra(); load(false); } })));
-  if (v.type !== 'tool') return;
+  if (v.type === 'res') {
+    x.append(el('button', { class: 'small ghost', text: 'Columns…', title: 'Pick and order this list\'s columns (saved to the config file)', onclick: columnsDialog }));
+    return;
+  }
   if (v.tool === 'whocan') {
     const verb = el('input', { type: 'text', placeholder: 'verb, e.g. delete', value: state.extra.verb || '', class: 'short' });
     const resource = el('input', { type: 'text', placeholder: 'resource, e.g. pods', value: state.extra.resource || '', class: 'short' });
@@ -517,6 +520,53 @@ function renderExtra() {
   } else if (v.tool === 'cost') {
     x.append(seg([['', 'Workloads'], ['true', 'Namespaces']], state.extra.byNs, (val) => { state.extra.byNs = val; }));
   }
+}
+
+// Pick and order a list's columns, saved to the config file's columns: as
+// the terminal UI's `O` does. NAMESPACE (several or all namespaces) stays first.
+function columnsDialog() {
+  const t = state.table;
+  const v = state.view;
+  if (!t || !t.all_columns || v.type !== 'res') { toast('No columns yet: wait for the list to load', 'info'); return; }
+  const wide = $('wide').checked;
+  // Shown columns in their order, then the rest.
+  const items = t.columns.filter((c) => c.name !== 'NAMESPACE' && (t.columns_saved || wide || c.priority === 0))
+    .map((c) => ({ name: c.name, on: true, wide: (t.all_columns.find((a) => a.name === c.name) || c).priority !== 0 }));
+  for (const c of t.all_columns) {
+    if (!items.some((i) => i.name === c.name)) items.push({ name: c.name, on: false, wide: c.priority !== 0 });
+  }
+  const list = el('div', { class: 'colpick' });
+  const draw = () => {
+    list.replaceChildren(...items.map((it, i) => el('div', { class: 'colrow' },
+      el('label', { class: 'chk' }, el('input', { type: 'checkbox', checked: it.on, onchange: (e) => { it.on = e.target.checked; } }),
+        it.name, it.wide ? el('span', { class: 'muted', text: ' (wide)' }) : null),
+      el('button', { class: 'ghost small', text: '↑', title: 'Move up', disabled: i === 0,
+        onclick: () => { [items[i - 1], items[i]] = [items[i], items[i - 1]]; draw(); } }),
+      el('button', { class: 'ghost small', text: '↓', title: 'Move down', disabled: i === items.length - 1,
+        onclick: () => { [items[i + 1], items[i]] = [items[i], items[i + 1]]; draw(); } }))));
+  };
+  draw();
+  const save = async (columns) => {
+    try {
+      const out = await post('/api/config/columns', { resource: v.res, columns }, 'PUT');
+      toast(out.message, 'ok');
+      load(false);
+    } catch (e) {
+      toast(e.message, 'error');
+      return false;
+    }
+  };
+  modal(`Columns of ${v.res}`, el('div', {},
+    el('p', { class: 'muted', text: `Saved to the config file as columns: ${t.columns_key}${t.columns_saved ? '' : ' (not set yet: kubectl\'s columns)'}. Reset goes back to kubectl's columns.` }),
+    list), [
+    { label: 'Cancel' },
+    { label: 'Reset', run: () => save(null) },
+    { label: 'Save', primary: true, run: () => {
+      const on = items.filter((i) => i.on).map((i) => i.name);
+      if (!on.length) { toast('Keep at least one column', 'error'); return false; }
+      return save(on);
+    } },
+  ]);
 }
 
 function rowKey(r) {
@@ -2685,6 +2735,7 @@ function help() {
     el('h4', { text: 'Views' }),
     el('dl', { class: 'keys' },
       el('dt', { text: 'Resources' }), el('dd', { text: 'any kind the cluster serves, CRDs included; click a row for YAML, describe, events and logs' }),
+      el('dt', { text: 'Columns' }), el('dd', { text: 'Columns… on a list picks and orders its columns, saved as columns: in the config file (the terminal UI\'s O); Reset goes back to kubectl\'s columns; allowed in read-only mode' }),
       el('dt', { text: 'Overview' }), el('dd', { text: 'health grade, cluster usage, nodes, cost and the problems to fix (the home page)' }),
       el('dt', { text: 'Pulses' }), el('dd', { text: 'live health per kind with fault trends, every 5 seconds' }),
       el('dt', { text: 'Actions' }), el('dd', { text: 'restart, scale and delete in the panel; More… has rollback, set image, resources, cordon/drain, CronJob trigger/suspend, force finalize and a ServiceAccount kubeconfig. Each confirm shows the kubectl command (hidden in read-only mode)' }),
