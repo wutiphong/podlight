@@ -1,6 +1,6 @@
 # 46. Edit ConfigMap and Secret data as keys and values
 
-Status: approved · Roadmap: #46 · Branch: `feat/columns-data-namespaces`
+Status: done · Roadmap: #46 · Branch: `feat/columns-data-namespaces`
 
 ## Goal
 
@@ -26,7 +26,7 @@ config.json: |
 
 **Values that are not text** — a Secret value that is not valid UTF-8, and a ConfigMap's `binaryData` — are not in the file: a comment lists them (`# not shown, binary: keystore.jks (2.1 KiB)`), and they are kept as they are. Deleting or adding a key of that name in the file is refused.
 
-**Web UI.** A ConfigMap's or Secret's detail gets a **Data** tab (the Secret's existing **Decoded** tab becomes editable): one row per key with the key name and a text area for its value, **Add key**, a delete button per row, and **Save…**, which shows the same summary and sends the same request. Binary keys show as read-only rows.
+**Web UI.** A ConfigMap's or Secret's detail gets a **Data** tab (it replaces the Secret's **Decoded** tab, showing the same decoded values; read-only mode shows them without editing): one row per key with the key name and a text area for its value, **Add key**, a delete button per row, and **Save…**, which shows the same summary and sends the same request. Binary keys show as read-only rows.
 
 **MCP.** A write tool `edit_data`: `kind` (configmap or secret), `namespace`, `name`, `set` (a YAML mapping of keys to plain-text values) and `remove` (comma-separated keys). It returns the summary of what changed. Read-only hides it.
 

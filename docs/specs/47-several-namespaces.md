@@ -1,6 +1,6 @@
 # 47. Several namespaces at once
 
-Status: approved · Roadmap: #47 · Branch: `feat/columns-data-namespaces`
+Status: done · Roadmap: #47 · Branch: `feat/columns-data-namespaces`
 
 ## Goal
 

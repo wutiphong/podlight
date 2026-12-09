@@ -1,6 +1,6 @@
 # 45. Show, hide and order columns from the screen
 
-Status: approved · Roadmap: #45 · Branch: `feat/columns-data-namespaces`
+Status: done · Roadmap: #45 · Branch: `feat/columns-data-namespaces`
 
 ## Goal
 
