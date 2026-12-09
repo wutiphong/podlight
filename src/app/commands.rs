@@ -47,6 +47,10 @@ impl App {
             cmd("Cluster CPU/MEM charts", "top"),
             cmd("Contexts: list and switch", "ctx"),
             cmd("Themes: preview and pick a color theme", "theme"),
+            cmd(
+                if self.mouse { "Mouse: turn it off" } else { "Mouse: turn it on (wheel, click, right click)" },
+                "mouse",
+            ),
             cmd("Port-forwards: list and stop", "pf"),
             cmd("Web UI: open it in the browser", "web"),
             cmd("Web UI: stop its server", "web stop"),
@@ -205,6 +209,11 @@ impl App {
                             }
                         }
                         a.push(k('i', "i", "Show or hide the details pane"));
+                        if self.details_visible {
+                            let shift = KeyModifiers::SHIFT;
+                            a.push((KeyCode::Down, shift, "shift-↓", "Scroll the details pane down".into()));
+                            a.push((KeyCode::Up, shift, "shift-↑", "Scroll the details pane up".into()));
+                        }
                         a.push(k('0', "0", "Show all namespaces"));
                         self.favorite_actions(&mut a);
                         a.push(k('w', "w", "Toggle wide columns"));
@@ -485,6 +494,7 @@ impl App {
             "workloads",
             "charts",
             "repos",
+            "mouse",
         ];
         builtins
             .iter()
@@ -835,6 +845,10 @@ impl App {
             }
             "help" | "h" | "?" => {
                 self.views.push(View::Help);
+                return false;
+            }
+            "mouse" if !self.resources.iter().any(|r| r.matches(cmd)) => {
+                self.set_mouse(arg);
                 return false;
             }
             _ => match self.find_resource(cmd) {

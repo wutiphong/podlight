@@ -32,8 +32,9 @@ use std::{io::stdout, time::Duration};
 use anyhow::{Result, bail};
 use crossterm::{
     cursor::Hide,
-    event::{Event, EventStream, KeyEventKind},
+    event::{DisableMouseCapture, Event, EventStream, KeyEventKind},
     execute,
+    style::Print,
     terminal::{Clear, ClearType, EnterAlternateScreen, enable_raw_mode},
 };
 use futures::StreamExt;
@@ -388,6 +389,7 @@ async fn main() -> Result<()> {
         }
         Err(e) => app.flash(Level::Error, format!("Config ignored: {e:#}")),
     }
+    app.mouse = app.config.mouse.unwrap_or(false);
     app.doctor_weight = args.weight.unwrap_or(app.config.doctor.weight);
     app.prices = args.prices;
     app.readonly = args.readonly;
@@ -419,25 +421,45 @@ async fn main() -> Result<()> {
     // terminal. End the program instead, with the message left readable.
     let restore_and_report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(stdout(), DisableMouseCapture);
         restore_and_report(info);
         std::process::exit(101);
     }));
     let res = run(&mut terminal, &mut app, &mut rx).await;
+    let _ = execute!(stdout(), DisableMouseCapture);
     ratatui::restore();
     res
 }
 
+/// Take the mouse or give it back to the terminal. Only clicks and the wheel
+/// are asked for (1000, in the SGR encoding 1006), not every move, which
+/// would redraw the screen on each one.
+fn capture_mouse(on: bool) -> Result<()> {
+    if on {
+        execute!(stdout(), Print("\x1b[?1000h\x1b[?1006h"))?;
+    } else {
+        execute!(stdout(), DisableMouseCapture)?;
+    }
+    Ok(())
+}
+
 async fn run(terminal: &mut DefaultTerminal, app: &mut App, rx: &mut mpsc::UnboundedReceiver<Msg>) -> Result<()> {
     let mut tick = tokio::time::interval(Duration::from_secs(2));
+    let mut mouse = false;
     loop {
         // The event reader must be dropped while a child process owns the terminal,
         // otherwise it would steal the child's keystrokes.
         let mut events = EventStream::new();
         while app.external.is_none() {
+            if app.mouse != mouse {
+                capture_mouse(app.mouse)?;
+                mouse = app.mouse;
+            }
             terminal.draw(|f| ui::draw(f, app))?;
             tokio::select! {
                 ev = events.next() => match ev {
                     Some(Ok(Event::Key(k))) if k.kind == KeyEventKind::Press => app.on_key(k),
+                    Some(Ok(Event::Mouse(m))) => app.on_mouse(m),
                     Some(Ok(_)) => {}
                     Some(Err(e)) => return Err(e.into()),
                     None => return Ok(()),
@@ -459,6 +481,15 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, rx: &mut mpsc::Unbou
         drop(events);
 
         let Some(cmd) = app.external.take() else { continue };
+        // The child gets the terminal's own mouse; it is taken again after.
+        if mouse {
+            capture_mouse(false)?;
+            mouse = false;
+            // A click's release may still be waiting: it must not reach the child as typed text.
+            while crossterm::event::poll(Duration::ZERO).unwrap_or(false) {
+                let _ = crossterm::event::read();
+            }
+        }
         ratatui::restore();
         let status = tokio::task::block_in_place(|| std::process::Command::new(&cmd[0]).args(&cmd[1..]).status());
         // Re-enter the TUI. Avoid Terminal::clear(): it queries the cursor

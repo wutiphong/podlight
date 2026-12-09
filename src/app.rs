@@ -9,10 +9,12 @@ mod commands;
 mod contexts;
 mod edit;
 pub use contexts::CtxOp;
+pub use mouse::TableHit;
 mod how;
 mod keys;
 mod live;
 mod load;
+mod mouse;
 mod msg;
 mod servers;
 
@@ -359,6 +361,8 @@ pub struct TableView {
     no_watch: Option<String>,
     /// Its watches were stopped under another view: list again when on top.
     resume: bool,
+    /// Where it was drawn last, for the mouse.
+    pub hit: Option<TableHit>,
 }
 
 /// How a list is kept up to date.
@@ -432,6 +436,7 @@ impl TableView {
             warnings_inflight: false,
             no_watch: None,
             resume: false,
+            hit: None,
         }
     }
 
@@ -824,6 +829,8 @@ const DETAILS_REFRESH: Duration = Duration::from_secs(5);
 pub struct DetailsPane {
     pub key: DetailsKey,
     pub data: Option<Result<Box<k8s::Details>, String>>,
+    /// Lines scrolled down (the mouse wheel over the pane).
+    pub scroll: u16,
     fetched: Instant,
     task: Option<AbortHandle>,
 }
@@ -1423,6 +1430,13 @@ pub struct App {
     pub readonly: bool,
     pub details_visible: bool,
     pub details: Option<DetailsPane>,
+    /// `mouse: true` or `:mouse`: the terminal sends mouse events.
+    pub mouse: bool,
+    /// Where the details pane and the palette's list were drawn last (the
+    /// palette with the index of its first item shown), for the mouse.
+    pub details_area: Option<ratatui::layout::Rect>,
+    pub palette_area: Option<(ratatui::layout::Rect, usize)>,
+    last_click: Option<mouse::Click>,
     /// The latest doctor scan, used to show findings in the details pane.
     pub last_report: Option<Report>,
     /// Rates used by the cost view.
@@ -1510,6 +1524,10 @@ impl App {
             readonly: false,
             details_visible: false,
             details: None,
+            mouse: false,
+            details_area: None,
+            palette_area: None,
+            last_click: None,
             last_report: None,
             prices: Prices::from_env(),
             metrics: Metrics::default(),

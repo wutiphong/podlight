@@ -32,6 +32,8 @@ pub struct Config {
     pub favorites: Vec<String>,
     /// `false`: lists poll instead of watching the API server (default true).
     pub watch: Option<bool>,
+    /// `true`: the terminal UI takes the mouse (default false; `:mouse` toggles it).
+    pub mouse: Option<bool>,
 }
 
 /// The MCP server (`:mcp`, `--mcp`, `podlight mcp`).

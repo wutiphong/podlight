@@ -319,7 +319,8 @@ impl App {
                 if let Some(old) = self.details.take().and_then(|d| d.task) {
                     old.abort();
                 }
-                self.details = Some(DetailsPane { key, data: None, fetched: Instant::now(), task: Some(task) });
+                self.details =
+                    Some(DetailsPane { key, data: None, scroll: 0, fetched: Instant::now(), task: Some(task) });
             }
         }
     }
