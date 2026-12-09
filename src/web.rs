@@ -500,7 +500,15 @@ struct ContextBody {
 }
 
 async fn switch_context(State(srv): S, Json(body): Json<ContextBody>) -> ApiResult {
-    let kube = Kube::connect(Some(body.name.clone())).await?;
+    connect_to(&srv, &body.name).await?;
+    history::add(&body.name, history::Kind::Command, "web: context", &body.name, "switch context", "ok");
+    Ok(Json(json!({ "context": body.name })))
+}
+
+/// Point the page's connection at context `name` (a switch, or its own
+/// context renamed in the kubeconfig: a new client records history under it).
+pub(crate) async fn connect_to(srv: &Srv, name: &str) -> anyhow::Result<()> {
+    let kube = Kube::connect(Some(name.to_string())).await?;
     let (resources, version) = tokio::join!(kube.discover(), kube.server_version());
     let mut c = srv.conn.write().await;
     *c = Conn {
@@ -509,8 +517,7 @@ async fn switch_context(State(srv): S, Json(body): Json<ContextBody>) -> ApiResu
         server_version: version.unwrap_or_else(|_| "n/a".into()),
     };
     srv.live.reset();
-    history::add(&body.name, history::Kind::Command, "web: context", &body.name, "switch context", "ok");
-    Ok(Json(json!({ "context": body.name })))
+    Ok(())
 }
 
 async fn resources(State(srv): S) -> Json<Value> {

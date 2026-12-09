@@ -245,9 +245,7 @@ pub fn describe_request(method: &str, path: &str) -> (String, String) {
 /// A tower layer for the kube client that records every write request.
 #[derive(Clone)]
 pub struct AuditLayer {
-    /// Shared with the [`crate::k8s::Kube`], so renaming its context (`:ctx` `R`)
-    /// renames what later writes are recorded under.
-    pub context: std::sync::Arc<std::sync::RwLock<String>>,
+    pub context: String,
 }
 
 impl<S> tower_layer::Layer<S> for AuditLayer {
@@ -260,7 +258,7 @@ impl<S> tower_layer::Layer<S> for AuditLayer {
 #[derive(Clone)]
 pub struct Audit<S> {
     inner: S,
-    context: std::sync::Arc<std::sync::RwLock<String>>,
+    context: String,
 }
 
 type BoxFut<T> = Pin<Box<dyn std::future::Future<Output = T> + Send>>;
@@ -286,7 +284,7 @@ where
         let path = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
         let write = write && !path.contains("/apis/authorization.k8s.io/");
         let method = req.method().as_str().to_string();
-        let context = self.context.read().map(|c| c.clone()).unwrap_or_default();
+        let context = self.context.clone();
         let fut = self.inner.call(req);
         Box::pin(async move {
             let res = fut.await;

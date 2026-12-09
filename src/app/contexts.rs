@@ -92,7 +92,8 @@ impl App {
                 let new = input.unwrap_or_default().trim().to_string();
                 let r = kubeconfig::rename(&seen, &new);
                 if r.is_ok() && seen.name == self.kube.context {
-                    self.kube.rename_context(&new);
+                    // Connect again under the new name: header, kubectl commands and history follow.
+                    self.switch_context(new.clone());
                 }
                 // The cursor stays on it, under its new name.
                 self.context_done(r, Some(new));

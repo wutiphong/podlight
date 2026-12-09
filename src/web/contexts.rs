@@ -91,18 +91,32 @@ pub async fn rename(State(srv): S, Json(b): Json<Seen>) -> ApiResult {
     let new = b.to.trim().to_string();
     let (seen, to) = (b.entry(), new.clone());
     let message = blocking(move || kubeconfig::rename(&seen, &to)).await?;
-    // The page's own connection keeps going under the new name.
-    let mut c = srv.conn.write().await;
-    if c.kube.context == b.name {
-        c.kube.rename_context(&new);
+    // The page's own context: connect again under the new name, so its
+    // header, kubectl commands and history all use it.
+    if srv.conn.read().await.kube.context == b.name {
+        crate::web::connect_to(&srv, &new)
+            .await
+            .map_err(|e| bad(format!("renamed, but connecting again failed: {e:#}")))?;
     }
     Ok(Json(json!({ "message": message, "name": new })))
 }
 
 pub async fn delete(State(srv): S, Json(b): Json<Seen>) -> ApiResult {
     act::writable(srv.readonly)?;
-    if srv.conn.read().await.kube.context == b.name {
-        return Err(bad(format!("the page is on {}: switch to another context first", b.name)));
+    {
+        let c = srv.conn.read().await;
+        if c.kube.context == b.name {
+            return Err(bad(format!("the page is on {}: switch to another context first", b.name)));
+        }
+        // The page's context renamed elsewhere (the terminal UI): its old name is
+        // gone, so a context with its cluster and user may be the one it is on.
+        let own_listed = blocking(kubeconfig::list).await?.iter().any(|e| e.name == c.kube.context);
+        if !own_listed && b.cluster == c.kube.cluster && b.user == c.kube.user {
+            return Err(bad(format!(
+                "the page's context {} was renamed; {} may be it. Switch the page to another context first",
+                c.kube.context, b.name
+            )));
+        }
     }
     let seen = b.entry();
     if b.plan {

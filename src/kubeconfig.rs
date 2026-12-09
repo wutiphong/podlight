@@ -106,16 +106,8 @@ pub fn rename(seen: &Entry, new: &str) -> Result<String> {
     }
     let mut doc = fresh(seen)?;
     rename_in(&mut doc, &seen.name, new)?;
-    // kubectl reads current-context from the first file that sets it.
-    let current_elsewhere = current_file()?.filter(|f| *f != seen.file);
     write(&seen.file, &doc)?;
-    if let Some(f) = current_elsewhere {
-        let mut d = read(&f, MAX_MAIN)?;
-        if str_of(&d, "current-context").as_deref() == Some(seen.name.as_str()) {
-            d["current-context"] = Value::String(new.into());
-            write(&f, &d)?;
-        }
-    }
+    follow_current(seen, &Value::String(new.into()))?;
     Ok(format!("Renamed context {} to {new} in {}{}", seen.name, short(&seen.file), backup_note(&seen.file)))
 }
 
@@ -177,28 +169,39 @@ pub fn delete(seen: &Entry) -> Result<String> {
     if str_of(&doc, "current-context").as_deref() == Some(seen.name.as_str()) {
         doc["current-context"] = Value::String(String::new());
     }
-    // kubectl reads current-context from the first file that sets it.
-    let current_elsewhere = current_file()?.filter(|f| *f != seen.file);
     write(&seen.file, &doc)?;
-    if let Some(f) = current_elsewhere {
-        let mut d = read(&f, MAX_MAIN)?;
-        if str_of(&d, "current-context").as_deref() == Some(seen.name.as_str()) {
-            d["current-context"] = Value::String(String::new());
-            write(&f, &d)?;
-        }
-    }
+    follow_current(seen, &Value::String(String::new()))?;
     let also: Vec<String> =
         [cluster.map(|c| format!("cluster {c}")), user.map(|u| format!("user {u}"))].into_iter().flatten().collect();
     let also = if also.is_empty() { String::new() } else { format!(" (and {})", also.join(", ")) };
     Ok(format!("Deleted context {}{also} from {}{}", seen.name, short(&seen.file), backup_note(&seen.file)))
 }
 
+/// Every other file whose `current-context` names `seen` gets `to` (the new
+/// name, or empty): kubectl falls through to the next file that sets one.
+fn follow_current(seen: &Entry, to: &Value) -> Result<()> {
+    for (f, mut d) in read_all()? {
+        if f != seen.file && str_of(&d, "current-context").as_deref() == Some(seen.name.as_str()) {
+            d["current-context"] = to.clone();
+            write(&f, &d)?;
+        }
+    }
+    Ok(())
+}
+
 /// Make `seen` kubectl's `current-context`, in the file kubectl reads it from.
 pub fn set_default(seen: &Entry) -> Result<String> {
     let _lock = edit_lock();
     fresh(seen)?;
-    let file = current_file()?.unwrap_or_else(|| files().remove(0));
-    // kubectl creates the first file when it does not exist yet; so does this.
+    // Where kubectl writes it: the file that sets it now, else the first
+    // file that exists, else (none exists) the last one, which is created.
+    let file = match current_file()? {
+        Some(f) => f,
+        None => {
+            let all = files();
+            all.iter().find(|f| f.exists()).cloned().unwrap_or_else(|| all.last().cloned().unwrap_or_default())
+        }
+    };
     let mut doc = if file.exists() { read(&file, MAX_MAIN)? } else { Value::Null };
     if !doc.is_mapping() {
         doc = Value::Mapping(Mapping::new());
@@ -368,8 +371,14 @@ fn section_mut<'a>(doc: &'a mut Value, name: &str) -> &'a mut Vec<Value> {
     doc[name].as_sequence_mut().expect("just made a sequence")
 }
 
+/// An entry's name; kubectl reads a bare `name: 2024` as text too.
 fn name_of(item: &Value) -> String {
-    item["name"].as_str().unwrap_or_default().to_string()
+    match &item["name"] {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    }
 }
 
 fn str_of(doc: &Value, key: &str) -> Option<String> {
@@ -581,8 +590,9 @@ fn check_shape(doc: &Value) -> std::result::Result<(), String> {
         let Some(list) = v.as_sequence() else { return Err(format!("{sec} is not a list")) };
         for item in list {
             let ok_inner = |v: &Value| v.is_null() || v.is_mapping();
-            if !item.is_mapping() || !item["name"].is_string() || !ok_inner(&item[inner]) {
-                return Err(format!("an entry of {sec} is not a name with its {inner}"));
+            // A missing or odd name is skipped (as before), not refused.
+            if !item.is_mapping() || !ok_inner(&item[inner]) {
+                return Err(format!("an entry of {sec} is not a mapping with its {inner}"));
             }
             if sec == "users" && !ok_inner(&item["user"]["exec"]) {
                 return Err(format!("user {}: exec is not a mapping", name_of(item)));
@@ -823,6 +833,9 @@ contexts: [{name: c, context: {cluster: x, user: u}}]
         }
         assert!(parse("contexts: [{name: c, context: {cluster: x}}]", "f").is_ok());
         assert!(parse("", "f").unwrap().is_null());
+        // kubectl takes a bare number as a name.
+        let d = parse("contexts: [{name: 2024, context: {cluster: x}}]", "f").unwrap();
+        assert!(has(&d, "contexts", "2024"));
     }
 
     #[test]

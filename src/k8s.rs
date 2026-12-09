@@ -208,8 +208,6 @@ pub struct Kube {
     /// attach terminals, file copies and port-forwards. No read timeout.
     pub stream: Client,
     pub context: String,
-    /// The name the history records writes under (see [`Self::rename_context`]).
-    audit_context: Arc<std::sync::RwLock<String>>,
     pub cluster: String,
     pub user: String,
     pub default_ns: String,
@@ -240,10 +238,9 @@ impl Kube {
             .with_context(|| format!("loading context {ctx}"))?;
         let default_ns = config.default_namespace.clone();
         // Every write request is recorded in the activity history.
-        let audit_context = Arc::new(std::sync::RwLock::new(ctx.clone()));
         let build = |config: Config| -> Result<Client> {
             Ok(kube::client::ClientBuilder::try_from(config)?
-                .with_layer(&crate::history::AuditLayer { context: audit_context.clone() })
+                .with_layer(&crate::history::AuditLayer { context: ctx.clone() })
                 .build())
         };
         let stream = build(config.clone())?;
@@ -254,7 +251,6 @@ impl Kube {
             client,
             stream,
             context: ctx,
-            audit_context,
             cluster,
             user,
             default_ns,
@@ -272,7 +268,6 @@ impl Kube {
             client: Client::try_from(config.clone())?,
             stream: Client::try_from(config)?,
             context: "test".into(),
-            audit_context: Default::default(),
             cluster: "test".into(),
             user: "test".into(),
             default_ns: "default".into(),
@@ -280,15 +275,6 @@ impl Kube {
             node_alloc: Default::default(),
             pod_warnings: Default::default(),
         })
-    }
-
-    /// The context was renamed in the kubeconfig: the same connection goes on
-    /// under the new name, in the header, kubectl commands and the history.
-    pub fn rename_context(&mut self, new: &str) {
-        self.context = new.to_string();
-        if let Ok(mut c) = self.audit_context.write() {
-            *c = new.to_string();
-        }
     }
 
     /// The kubeconfig's contexts, read from its files now (`:ctx` may have
