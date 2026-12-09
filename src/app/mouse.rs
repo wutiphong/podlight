@@ -73,12 +73,18 @@ impl TableHit {
 pub(super) struct Click {
     at: Instant,
     view: u64,
+    /// The row's identity and its index in the visible rows: both must
+    /// match, as some tables have rows with the same namespace and name
+    /// (a doctor object with several findings).
     row: (Option<String>, String),
+    index: usize,
 }
 
-/// Is a click on `row` of view `view` the second of a double click?
-fn is_double(last: Option<&Click>, view: u64, row: &(Option<String>, String), now: Instant) -> bool {
-    last.is_some_and(|c| c.view == view && &c.row == row && now.duration_since(c.at) <= DOUBLE_CLICK)
+/// Is a click on `row` (at `index`) of view `view` the second of a double click?
+fn is_double(last: Option<&Click>, view: u64, row: &(Option<String>, String), index: usize, now: Instant) -> bool {
+    last.is_some_and(|c| {
+        c.view == view && &c.row == row && c.index == index && now.duration_since(c.at) <= DOUBLE_CLICK
+    })
 }
 
 fn key(code: KeyCode) -> KeyEvent {
@@ -87,7 +93,14 @@ fn key(code: KeyCode) -> KeyEvent {
 
 impl App {
     pub fn on_mouse(&mut self, m: MouseEvent) {
-        if !self.mouse {
+        // Releases, drags and moves do nothing (and are not asked for).
+        let handled = matches!(
+            m.kind,
+            MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollUp
+                | MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+        );
+        if !self.mouse || !handled {
             return;
         }
         let before = self.read_signature();
@@ -124,6 +137,12 @@ impl App {
                     let step = WHEEL_STEP as i32;
                     return self.scroll_details(if down { step } else { -step });
                 }
+                // A table moves its cursor in one step (each step sorts and
+                // filters the rows again); other views take the arrow keys.
+                if let Some(View::Table(t)) = self.views.last_mut() {
+                    let step = WHEEL_STEP as isize;
+                    return t.move_by(if down { step } else { -step });
+                }
                 for _ in 0..WHEEL_STEP {
                     self.on_view_key(key(code));
                 }
@@ -156,11 +175,11 @@ impl App {
                         t.state.select(Some(i));
                         let Some(row) = t.selected().map(|r| t.row_key(r)) else { return };
                         let (view, now) = (t.id, Instant::now());
-                        if is_double(self.last_click.as_ref(), view, &row, now) {
+                        if is_double(self.last_click.as_ref(), view, &row, i, now) {
                             self.last_click = None;
                             self.on_view_key(key(KeyCode::Enter));
                         } else {
-                            self.last_click = Some(Click { at: now, view, row });
+                            self.last_click = Some(Click { at: now, view, row, index: i });
                         }
                     }
                 }
@@ -268,12 +287,14 @@ mod tests {
     fn double_click_needs_same_row_and_time() {
         let t0 = Instant::now();
         let row = (Some("default".to_string()), "web-1".to_string());
-        let last = Click { at: t0, view: 7, row: row.clone() };
-        assert!(is_double(Some(&last), 7, &row, t0 + Duration::from_millis(300)));
-        assert!(!is_double(Some(&last), 7, &row, t0 + Duration::from_millis(500)));
-        assert!(!is_double(Some(&last), 8, &row, t0 + Duration::from_millis(100)));
+        let last = Click { at: t0, view: 7, row: row.clone(), index: 2 };
+        assert!(is_double(Some(&last), 7, &row, 2, t0 + Duration::from_millis(300)));
+        assert!(!is_double(Some(&last), 7, &row, 2, t0 + Duration::from_millis(500)));
+        assert!(!is_double(Some(&last), 8, &row, 2, t0 + Duration::from_millis(100)));
         let other = (Some("default".to_string()), "web-2".to_string());
-        assert!(!is_double(Some(&last), 7, &other, t0 + Duration::from_millis(100)));
-        assert!(!is_double(None, 7, &row, t0));
+        assert!(!is_double(Some(&last), 7, &other, 2, t0 + Duration::from_millis(100)));
+        // Another row with the same identity (two findings of one object).
+        assert!(!is_double(Some(&last), 7, &row, 3, t0 + Duration::from_millis(100)));
+        assert!(!is_double(None, 7, &row, 2, t0));
     }
 }

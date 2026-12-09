@@ -847,7 +847,7 @@ impl App {
                 self.views.push(View::Help);
                 return false;
             }
-            "mouse" if self.find_resource(cmd).is_none() => {
+            "mouse" if !self.resources.iter().any(|r| r.matches(cmd)) => {
                 self.set_mouse(arg);
                 return false;
             }

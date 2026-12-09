@@ -485,6 +485,10 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, rx: &mut mpsc::Unbou
         if mouse {
             capture_mouse(false)?;
             mouse = false;
+            // A click's release may still be waiting: it must not reach the child as typed text.
+            while crossterm::event::poll(Duration::ZERO).unwrap_or(false) {
+                let _ = crossterm::event::read();
+            }
         }
         ratatui::restore();
         let status = tokio::task::block_in_place(|| std::process::Command::new(&cmd[0]).args(&cmd[1..]).status());
