@@ -184,13 +184,8 @@ impl App {
             }
             Some(View::Text(t)) if !t.how.is_empty() => {
                 let mut how = t.how.clone();
-                if let Some(jq) = &t.jq {
-                    let q = jq.expr.replace('\'', "'\\''");
-                    how.push(note(format!(
-                        "The jq filter runs in podlight (jaq), on each JSON line: like piping to jq -r '{q}' (lines that are not JSON are skipped)."
-                    )));
-                } else if t.pretty {
-                    how.push(note("Pretty JSON is laid out in podlight: like piping each JSON line to jq ."));
+                if t.kind == TextKind::Logs {
+                    how.extend(explain::log_json(t.jq.as_ref().map(|j| j.expr.as_str()), t.pretty));
                 }
                 (t.title.clone(), how)
             }

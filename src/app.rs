@@ -750,6 +750,9 @@ pub struct TextView {
     /// Bumped when `lines` change, so the shaped JSON view is built again.
     pub version: u64,
     shaped: std::cell::RefCell<Option<(ShapeKey, std::rc::Rc<JsonRows>)>>,
+    /// Each line as shaped (by its text as shown), so new lines are the only
+    /// ones parsed and run through jq; cleared when what shapes them changes.
+    line_shapes: std::cell::RefCell<(LineKey, std::collections::HashMap<String, std::rc::Rc<crate::logjson::Shape>>)>,
     task: Option<AbortHandle>,
 }
 
@@ -762,6 +765,14 @@ struct ShapeKey {
     jq: Option<String>,
     timestamps: bool,
     search: String,
+}
+
+/// What shapes a line in the JSON view, besides its text.
+#[derive(PartialEq, Default)]
+struct LineKey {
+    tagged: bool,
+    pretty: bool,
+    jq: Option<String>,
 }
 
 /// A log's lines shaped for the JSON view (`J`, `|`), with each screen row's place.
@@ -801,6 +812,7 @@ impl TextView {
             jq: None,
             version: 0,
             shaped: Default::default(),
+            line_shapes: Default::default(),
         }
     }
 
@@ -825,10 +837,26 @@ impl TextView {
             return rows.clone();
         }
         let filter = self.line_filter();
-        let shaped =
-            crate::logjson::shape(self.lines.iter().map(|l| self.display(l)), self.pretty, self.jq.as_ref(), |l| {
-                filter.as_ref().is_none_or(|f| f.hit(l))
-            });
+        let tagged = self.log.as_ref().is_some_and(|l| l.tagged());
+        let lkey = LineKey { tagged, pretty: self.pretty, jq: self.jq.as_ref().map(|j| j.expr.clone()) };
+        let mut cache = self.line_shapes.borrow_mut();
+        let old = if cache.0 == lkey { std::mem::take(&mut cache.1) } else { std::collections::HashMap::new() };
+        let mut now = std::collections::HashMap::with_capacity(self.lines.len());
+        let shapes: Vec<_> = self
+            .lines
+            .iter()
+            .map(|l| {
+                let l = self.display(l);
+                let shape = match now.get(l).or_else(|| old.get(l)) {
+                    Some(s) => std::rc::Rc::clone(s),
+                    None => std::rc::Rc::new(crate::logjson::shape_line(l, tagged, self.pretty, self.jq.as_ref())),
+                };
+                now.insert(l.to_string(), shape.clone());
+                (l, shape)
+            })
+            .collect();
+        *cache = (lkey, now);
+        let shaped = crate::logjson::assemble(shapes, |l| filter.as_ref().is_none_or(|f| f.hit(l)));
         let flat =
             shaped.entries.iter().enumerate().flat_map(|(e, en)| (0..en.rows.len()).map(move |r| (e, r))).collect();
         let rows = std::rc::Rc::new(JsonRows { shaped, flat });
@@ -839,6 +867,19 @@ impl TextView {
     /// The text on screen, as `Y` copies it and `ctrl-s` saves it: in logs, the
     /// lines the filter keeps (and the JSON view's rows); `raw` keeps their timestamps.
     pub fn shown_text(&self, raw: bool) -> String {
+        if self.json_mode() && raw && !self.timestamps {
+            // Shaped again with the timestamps, the filter still reading the lines without them.
+            let filter = self.line_filter();
+            let tagged = self.log.as_ref().is_some_and(|l| l.tagged());
+            let shaped = crate::logjson::shape(
+                self.lines.iter().map(String::as_str),
+                tagged,
+                self.pretty,
+                self.jq.as_ref(),
+                |l| filter.as_ref().is_none_or(|f| f.hit(k8s::strip_timestamp(l))),
+            );
+            return shaped.text();
+        }
         if self.json_mode() {
             return self.json_rows().shaped.text();
         }

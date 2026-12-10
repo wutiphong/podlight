@@ -959,11 +959,12 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                     _ => lines.join("\n"),
                 });
             }
-            let jq = expr.as_deref().map(crate::logjson::Jq::compile).transpose().map_err(|e| format!("jq: {e}"))?;
-            let s = crate::logjson::shape(lines.iter().copied(), pretty, jq.as_ref(), |_| true);
-            let mut out = s.text();
-            if s.entries.is_empty() {
-                out = format!("(the jq filter gives no output for the last {} lines)", lines.len());
+            let lines: Vec<String> = lines.into_iter().map(str::to_string).collect();
+            let n = lines.len();
+            let s = crate::logjson::summarize(lines, spec.tagged(), pretty, expr, String::new()).await?;
+            let mut out = s.text;
+            if s.entries == 0 {
+                out = format!("(the jq filter gives no output for the last {n} lines)");
             }
             if s.not_json + s.errors > 0 {
                 out.push_str(&format!("\n(skipped: {} not JSON, {} where the jq filter failed)", s.not_json, s.errors));

@@ -1384,6 +1384,14 @@ pub struct LogSpec {
     pub since: Option<i64>,
 }
 
+impl LogSpec {
+    /// Whether lines may carry a `[container]` or `[pod/container]` tag:
+    /// every container of a pod, or a workload's pods.
+    pub fn tagged(&self) -> bool {
+        self.all_containers || matches!(self.target, LogTarget::Workload { .. })
+    }
+}
+
 #[derive(Clone)]
 pub enum LogTarget {
     /// One pod; `None` = its default container (or all, with `all_containers`).

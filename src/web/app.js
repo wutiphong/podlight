@@ -2665,7 +2665,7 @@ async function logsPane(body, d) {
   // The JSON view (pretty JSON, a jq filter) is shaped by the server, as in the terminal UI.
   const jqIn = el('input', { type: 'search', placeholder: 'jq: .msg, select(.level=="error")', value: opts.jq, title: 'A jq filter over each JSON line (enter applies it)' });
   const jqErr = el('div', { class: 'note jqerr' });
-  jqIn.addEventListener('change', () => { opts.jq = jqIn.value.trim(); jqErr.textContent = ''; render(); });
+  jqIn.addEventListener('change', () => { opts.jq = jqIn.value.trim(); badJq = null; jqErr.textContent = ''; render(); });
   const logs = { lines: [], ended: false, source: null };
   state.logs = logs;
 
@@ -2676,33 +2676,45 @@ async function logsPane(body, d) {
   }
   // What Copy takes: the lines shown, as in the terminal UI.
   let copyText = '';
-  // One /api/jq request at a time; lines that arrive meanwhile wait for the next.
+  // One /api/jq request at a time, at most a few a second; lines that arrive
+  // meanwhile wait for the next. A reply for settings changed since is dropped.
   let shaping = false;
   let again = false;
+  // A jq expression the server refused: shown plain until it is changed.
+  let badJq = null;
+  // Only a log of several containers or pods tags its lines with [container].
+  const tagged = opts.all || d.kind !== 'Pod';
+  const jqNow = () => (opts.jq && opts.jq !== badJq ? opts.jq : '');
+  const settings = () => JSON.stringify([opts.pretty, jqNow(), opts.grep]);
   async function shapeJson() {
     if (shaping) { again = true; return; }
     shaping = true;
+    const asked = settings();
     try {
-      const out = await post('/api/jq', { lines: logs.lines.map(shown), pretty: opts.pretty, jq: opts.jq, filter: opts.grep });
-      if (state.logs !== logs) return;
-      jqErr.textContent = '';
+      const jq = jqNow();
+      const out = await post('/api/jq', { lines: logs.lines.map(shown), tagged, pretty: opts.pretty, jq, filter: opts.grep });
+      if (state.logs !== logs || asked !== settings()) return;
       copyText = out.text;
       pre.textContent = logs.endMsg ? [out.text, `-- ${logs.endMsg} --`].join('\n') : out.text;
       pre.classList.toggle('wrap', opts.wrap);
       if (opts.follow) pre.scrollTop = pre.scrollHeight;
-      let count = (opts.grep || opts.jq) ? `${out.entries} of ${logs.lines.length} lines` : `${logs.lines.length} lines`;
-      if (opts.jq && out.not_json) count += ` · ${out.not_json} not JSON`;
-      if (opts.jq && out.errors) count += ` · ${out.errors} errors`;
+      let count = (opts.grep || jq) ? `${out.entries} of ${logs.lines.length} lines` : `${logs.lines.length} lines`;
+      if (jq && out.not_json) count += ` · ${out.not_json} not JSON`;
+      if (jq && out.errors) count += ` · ${out.errors} errors`;
       status.textContent = `${count}${logs.ended ? ' · ended' : ' · streaming'}`;
     } catch (e) {
+      if (state.logs !== logs) return;
       jqErr.textContent = e.message;
+      // The expression is wrong (or too slow): show the lines without it.
+      if (jqNow()) { badJq = opts.jq; again = true; }
     } finally {
+      await new Promise((r) => setTimeout(r, 250));
       shaping = false;
-      if (again) { again = false; shapeJson(); }
+      if (again && state.logs === logs) { again = false; render(); }
     }
   }
   function render() {
-    if (opts.pretty || opts.jq) return void shapeJson();
+    if (opts.pretty || jqNow()) return void shapeJson();
     // The same rules as the table filter: a regex, any case, `!` for lines without a match.
     const filter = rowFilter(opts.grep);
     const all = logs.lines.map(shown);

@@ -128,15 +128,22 @@ impl App {
                 if let Some(t) = self.find_text(id) {
                     t.loading = false;
                     // Lines from another pod may land above the top: keep the place.
-                    let anchor = (!t.follow).then(|| t.anchor()).flatten().map(|a| (a, t.lines[a].clone()));
+                    // In the JSON view the top line may span rows: keep the row within it too.
+                    let anchor = (!t.follow).then(|| t.anchor()).flatten().map(|a| {
+                        let first = t.shown().partition_point(|&i| i < a);
+                        (a, t.lines[a].clone(), t.scroll.saturating_sub(first))
+                    });
                     let before = t.lines.len();
                     k8s::merge_log_lines(&mut t.lines, lines);
                     t.version += 1;
-                    if let Some((a, top)) = anchor {
+                    if let Some((a, top, within)) = anchor {
                         // The top line moved down by at most the number of lines added.
                         let added = t.lines.len() - before;
                         let now = (a..=a + added).find(|&i| t.lines.get(i) == Some(&top)).unwrap_or(a);
                         t.restore(Some(now));
+                        let shown = t.shown();
+                        let rows = shown[t.scroll.min(shown.len())..].iter().take_while(|&&i| i == now).count();
+                        t.scroll += within.min(rows.saturating_sub(1));
                     }
                     if t.lines.len() > MAX_LOG_LINES {
                         let drop = t.lines.len() - MAX_LOG_LINES;

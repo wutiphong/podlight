@@ -280,6 +280,20 @@ pub fn logs(c: &Cmds, spec: &LogSpec) -> Vec<Item> {
     out
 }
 
+/// The logs' JSON view, when it is on: what it is like on the command line.
+pub fn log_json(jq: Option<&str>, pretty: bool) -> Option<Item> {
+    match jq {
+        Some(expr) => {
+            let q = expr.replace('\'', "'\\''");
+            Some(note(format!(
+                "The jq filter runs in podlight (jaq), on each JSON line: like piping to jq -r '{q}' (lines that are not JSON are skipped)."
+            )))
+        }
+        None if pretty => Some(note("Pretty JSON is laid out in podlight: like piping each JSON line to jq .")),
+        None => None,
+    }
+}
+
 pub fn events(c: &Cmds, ev: &EventQuery) -> Vec<Item> {
     let mut fields = Vec::new();
     if ev.warnings_only {

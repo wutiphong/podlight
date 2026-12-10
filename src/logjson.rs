@@ -6,6 +6,7 @@ use jaq_core::data::JustLut;
 use jaq_core::load::{Arena, File, Loader};
 use jaq_core::{Ctx, Vars, unwrap_valr};
 use jaq_json::Val;
+use std::rc::Rc;
 
 /// A line longer than this is never parsed as JSON.
 const MAX_JSON: usize = 1 << 20;
@@ -66,7 +67,9 @@ pub fn split(line: &str) -> (&str, &str) {
         Some((tag, after))
             if !tag.is_empty()
                 && tag.len() < 256
-                && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '/' | '_')) =>
+                && tag
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '/')) =>
         {
             after
         }
@@ -229,7 +232,7 @@ impl Jq {
 /// One line's place on screen: rows from the log line at `line`.
 pub struct Entry {
     pub line: usize,
-    pub rows: Vec<Row>,
+    pub rows: Rc<Vec<Row>>,
 }
 
 #[derive(Default)]
@@ -247,54 +250,129 @@ impl Shaped {
     }
 }
 
-/// Shape lines (as shown, timestamps already taken off or kept) for the
-/// screen. Without a jq filter, `keep` (the `/` filter) picks lines by their
-/// text, and JSON lines are indented when `pretty`. With one, each JSON line
-/// gives an entry per output, `keep` picks among outputs (as one line), and
-/// other lines are skipped and counted.
-pub fn shape<'a>(
-    lines: impl IntoIterator<Item = &'a str>,
-    pretty: bool,
-    jq: Option<&Jq>,
-    keep: impl Fn(&str) -> bool,
-) -> Shaped {
-    let mut s = Shaped::default();
-    let with = |prefix: &str, mut rows: Vec<Row>| {
+/// What one line becomes, before the `/` filter picks among lines.
+pub enum Shape {
+    /// Shown as it is.
+    Text,
+    /// A JSON line, indented.
+    Pretty(Rc<Vec<Row>>),
+    /// With a jq filter: not JSON, or the filter failed on it.
+    NotJson,
+    Failed,
+    /// With a jq filter: each output as one line of text (for the `/`
+    /// filter) and as rows.
+    Outs(Vec<(String, Rc<Vec<Row>>)>),
+}
+
+/// Shape one line (as shown). `tagged`: the log's lines start with a
+/// `[container]` tag, which then stays in front of the JSON.
+pub fn shape_line(line: &str, tagged: bool, pretty: bool, jq: Option<&Jq>) -> Shape {
+    let (prefix, body) = if tagged { split(line) } else { line.split_at(line.len() - strip_ts(line).len()) };
+    let with = |mut rows: Vec<Row>| {
         if !prefix.is_empty() {
             rows[0].insert(0, (prefix.to_string(), Tok::Plain));
         }
-        rows
+        Rc::new(rows)
     };
-    for (i, line) in lines.into_iter().enumerate() {
-        let (prefix, body) = split(line);
-        let Some(jq) = jq else {
-            if !keep(line) {
-                continue;
+    let Some(jq) = jq else {
+        return match parse(body).filter(|_| pretty) {
+            Some(v) => Shape::Pretty(with(rows(&v, true))),
+            None => Shape::Text,
+        };
+    };
+    let Some(v) = parse(body) else { return Shape::NotJson };
+    match jq.run(v) {
+        Err(_) => Shape::Failed,
+        Ok(outs) => Shape::Outs(
+            outs.iter()
+                .map(|o| {
+                    let flat = output_rows(o, false).iter().map(row_text).collect::<Vec<_>>().join(" ");
+                    (format!("{prefix}{flat}"), with(output_rows(o, pretty)))
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn strip_ts(line: &str) -> &str {
+    crate::k8s::strip_timestamp(line)
+}
+
+/// Put shaped lines on screen. Without a jq filter, `keep` (the `/` filter)
+/// picks lines by their text; with one, it picks among outputs (as one line),
+/// and lines that are not JSON or fail are counted.
+pub fn assemble<'a, S: std::ops::Deref<Target = Shape>>(
+    lines: impl IntoIterator<Item = (&'a str, S)>,
+    keep: impl Fn(&str) -> bool,
+) -> Shaped {
+    let mut s = Shaped::default();
+    for (i, (line, shape)) in lines.into_iter().enumerate() {
+        match &*shape {
+            Shape::Text if keep(line) => {
+                s.entries.push(Entry { line: i, rows: Rc::new(vec![vec![(line.to_string(), Tok::Plain)]]) })
             }
-            let rows = match parse(body).filter(|_| pretty) {
-                Some(v) => with(prefix, rows(&v, true)),
-                None => vec![vec![(line.to_string(), Tok::Plain)]],
-            };
-            s.entries.push(Entry { line: i, rows });
-            continue;
-        };
-        let Some(v) = parse(body) else {
-            s.not_json += 1;
-            continue;
-        };
-        match jq.run(v) {
-            Err(_) => s.errors += 1,
-            Ok(outs) => {
-                for o in outs {
-                    let flat = output_rows(&o, false).iter().map(row_text).collect::<Vec<_>>().join(" ");
-                    if keep(&format!("{prefix}{flat}")) {
-                        s.entries.push(Entry { line: i, rows: with(prefix, output_rows(&o, pretty)) });
+            Shape::Pretty(rows) if keep(line) => s.entries.push(Entry { line: i, rows: rows.clone() }),
+            Shape::Text | Shape::Pretty(_) => {}
+            Shape::NotJson => s.not_json += 1,
+            Shape::Failed => s.errors += 1,
+            Shape::Outs(outs) => {
+                for (flat, rows) in outs {
+                    if keep(flat) {
+                        s.entries.push(Entry { line: i, rows: rows.clone() });
                     }
                 }
             }
         }
     }
     s
+}
+
+/// Shape lines (as shown, timestamps already taken off or kept) for the
+/// screen: [`shape_line`] on each, then [`assemble`].
+pub fn shape<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    tagged: bool,
+    pretty: bool,
+    jq: Option<&Jq>,
+    keep: impl Fn(&str) -> bool,
+) -> Shaped {
+    assemble(lines.into_iter().map(|l| (l, Box::new(shape_line(l, tagged, pretty, jq)))), keep)
+}
+
+/// Shaped lines as the web UI and MCP send them back.
+pub struct Summary {
+    pub text: String,
+    pub entries: usize,
+    pub not_json: usize,
+    pub errors: usize,
+}
+
+/// How long the web UI and MCP wait for a jq filter.
+pub const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// [`shape`] on a blocking thread, so a costly jq filter does not hold an
+/// async worker, giving up after [`TIMEOUT`] (the thread then runs to its end).
+/// `filter` is the line filter (`/`), picking among outputs.
+pub async fn summarize(
+    lines: Vec<String>,
+    tagged: bool,
+    pretty: bool,
+    expr: Option<String>,
+    filter: String,
+) -> Result<Summary, String> {
+    let job = tokio::task::spawn_blocking(move || {
+        let jq = expr.as_deref().map(Jq::compile).transpose().map_err(|e| format!("jq: {e}"))?;
+        let f = crate::app::LineFilter::parse(&filter);
+        let s = shape(lines.iter().map(String::as_str), tagged, pretty, jq.as_ref(), |l| {
+            f.as_ref().is_none_or(|f| f.hit(l))
+        });
+        Ok(Summary { text: s.text(), entries: s.entries.len(), not_json: s.not_json, errors: s.errors })
+    });
+    match tokio::time::timeout(TIMEOUT, job).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => Err(format!("jq: {e}")),
+        Err(_) => Err(format!("jq: the filter took longer than {}s", TIMEOUT.as_secs())),
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +400,13 @@ mod tests {
         }
         assert_eq!(split(r#"[app] {"a":1}"#), ("[app] ", r#"{"a":1}"#));
         assert_eq!(split("[1, 2]"), ("", "[1, 2]"));
+        // Only a pod or container name is a tag, and only in a tagged log.
+        assert!(!body(r#"[INFO] {"a":1}"#));
+        let jq = Jq::compile(".a").unwrap();
+        let s = shape([r#"[info] {"a":1}"#, r#"{"a":2}"#], false, false, Some(&jq), |_| true);
+        assert_eq!((lines(&s), s.not_json), (vec!["2".to_string()], 1));
+        let s = shape([r#"2026-12-11T10:00:00.000000000Z {"a":3}"#], false, false, Some(&jq), |_| true);
+        assert_eq!(lines(&s), ["2026-12-11T10:00:00.000000000Z 3"]);
     }
 
     #[test]
@@ -349,11 +434,11 @@ mod tests {
             text(&rows(&v, false)),
             [r#"{"level":"error","req":{"id":7,"ok":true},"tags":["a",null],"e":{},"f":[]}"#]
         );
-        let s = shape([r#"[app] {"a":1}"#, "plain"], true, None, |_| true);
+        let s = shape([r#"[app] {"a":1}"#, "plain"], true, true, None, |_| true);
         assert_eq!(lines(&s), ["[app] {", r#"  "a": 1"#, "}", "plain"]);
         assert_eq!(s.entries.iter().map(|e| e.line).collect::<Vec<_>>(), [0, 1]);
         // The filter sees the line as it came.
-        let s = shape([r#"{"a":1}"#, r#"{"b":2}"#], true, None, |l| l.contains("\"b\""));
+        let s = shape([r#"{"a":1}"#, r#"{"b":2}"#], true, true, None, |l| l.contains("\"b\""));
         assert_eq!(lines(&s), ["{", r#"  "b": 2"#, "}"]);
     }
 
@@ -366,35 +451,35 @@ mod tests {
             r#"{"level":"error","msg":"again","a":"str"}"#,
         ];
         let jq = Jq::compile(r#"select(.level=="error") | .msg"#).unwrap();
-        let s = shape(src, false, Some(&jq), |_| true);
+        let s = shape(src, true, false, Some(&jq), |_| true);
         assert_eq!(lines(&s), ["[app] boom", "again"]);
         assert_eq!((s.not_json, s.errors), (1, 0));
 
         let jq = Jq::compile(".a, .b").unwrap();
-        let s = shape(src[2..3].iter().copied(), false, Some(&jq), |_| true);
+        let s = shape(src[2..3].iter().copied(), true, false, Some(&jq), |_| true);
         assert_eq!(lines(&s), ["1", "x"]);
         assert_eq!(s.entries.len(), 2);
 
         // `.a.b` fails on a string: that line is skipped and counted.
         let jq = Jq::compile(".a.b").unwrap();
-        let s = shape(src[2..].iter().copied(), false, Some(&jq), |_| true);
+        let s = shape(src[2..].iter().copied(), true, false, Some(&jq), |_| true);
         assert_eq!((lines(&s), s.errors), (vec![], 2));
 
         let jq = Jq::compile("{msg}").unwrap();
-        let s = shape(src[..1].iter().copied(), true, Some(&jq), |_| true);
+        let s = shape(src[..1].iter().copied(), true, true, Some(&jq), |_| true);
         assert_eq!(lines(&s), ["[app] {", r#"  "msg": "boom""#, "}"]);
 
         // The `/` filter picks among outputs.
         let jq = Jq::compile(".msg").unwrap();
-        let s = shape(src, false, Some(&jq), |l| l.contains("ga"));
+        let s = shape(src, true, false, Some(&jq), |l| l.contains("ga"));
         assert_eq!(lines(&s), ["again"]);
 
         let jq = Jq::compile("[.msg, .a, .x, true] | @csv, @tsv").unwrap();
-        let s = shape([r#"{"msg":"a \"q\"\tb","a":1.5}"#], false, Some(&jq), |_| true);
+        let s = shape([r#"{"msg":"a \"q\"\tb","a":1.5}"#], true, false, Some(&jq), |_| true);
         assert_eq!(lines(&s), ["\"a \"\"q\"\"\tb\",1.5,,true", "a \"q\"\\tb\t1.5\t\ttrue"]);
 
         let jq = Jq::compile("repeat(1)").unwrap();
-        assert_eq!(shape(src[..1].iter().copied(), false, Some(&jq), |_| true).errors, 1);
+        assert_eq!(shape(src[..1].iter().copied(), true, false, Some(&jq), |_| true).errors, 1);
     }
 
     #[test]

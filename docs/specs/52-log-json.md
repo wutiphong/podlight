@@ -12,6 +12,7 @@ Many services log one JSON object per line. Read raw, a line like
 ### Which lines are JSON
 
 - A line is JSON when its text, with the timestamp and the `[container] ` or `[pod/container] ` tag of a multi-container log taken off, parses as a JSON object or array. Leading and trailing spaces are ignored.
+- A tag is taken off only in a log that has them (every container of a pod, or a workload's pods), and only when it reads as a pod or container name (lowercase letters, digits, `-`, `.`, `/`). So `[INFO] {"a":1}` in a one-container log stays text.
 - Other lines, including a line where JSON comes after some text (`INFO {"a":1}`), are plain text and stay as they are.
 - The timestamp (when `t` shows it) and the tag stay at the start of the first row of a pretty line.
 
@@ -20,10 +21,10 @@ Many services log one JSON object per line. Read raw, a line like
 - `J` turns pretty JSON on or off. Each JSON line is drawn as indented JSON over several rows, 2 spaces per level, with keys, strings, numbers, booleans and `null` in the theme's colors.
 - Text lines are drawn as before.
 - The title shows `[… json]` while it is on, and a flash says `Pretty JSON on` or `Pretty JSON off`.
-- Scrolling, paging, `g`/`G` and follow move by screen row, so a long object can be read part by part. The line on top stays on top when `J` toggles.
+- Scrolling, paging, `g`/`G` and follow move by screen row, so a long object can be read part by part. The line on top stays on top when `J` toggles, and with follow off, new lines keep both the line and the row within it on top.
 - `/` still matches the original line, so a matching JSON line shows all its rows. The highlight marks matches inside the pretty rows.
 - `w` (wrap) still applies to each row.
-- `Y` and `ctrl-s` take the text as shown, pretty or not.
+- `Y` and `ctrl-s` take the text as shown, pretty or not. As without `J`, `ctrl-s` keeps the timestamps even when they are hidden.
 - The choice lasts for the session: a log view opened later starts the way the last one was left. It is not saved to the config file.
 
 ### `|`: jq filter (logs view)
@@ -64,8 +65,8 @@ Many services log one JSON object per line. Read raw, a line like
 - [x] Read-only mode: nothing to refuse, it only reads.
 - [x] Web UI:
   - Logs tab gets a `pretty JSON` checkbox and a `jq` input next to the filter box. `enter` or leaving the field applies the expression.
-  - While either is on, the page sends its lines (as shown), the expression, the checkbox and the line filter to a new `/api/jq` endpoint, one request at a time. The endpoint shapes them with the same Rust code, so the TUI, web and MCP read JSON and jq the same way, and returns the text and the counts.
-  - Errors show under the input.
+  - While either is on, the page sends its lines (as shown), the expression, the checkbox and the line filter to a new `/api/jq` endpoint, one request at a time and at most about four a second. A reply for settings changed since is dropped. The endpoint shapes them with the same Rust code, so the TUI, web and MCP read JSON and jq the same way, and returns the text and the counts.
+  - Errors show under the input, and the lines are shown without the refused expression until it is changed.
 - [x] MCP:
   - The `logs` tool gets `jq` (an expression, run after `filter`, with the same rules). A filter that does not compile is refused before the logs are read. The answer ends with how many lines were skipped as not JSON or failed.
   - It also gets `pretty_json` (bool, default false).
@@ -104,7 +105,9 @@ Many services log one JSON object per line. Read raw, a line like
 - jq output is `null` (e.g. `.missing`): shown as `null`, as jq does. `select(.x != null)` drops it.
 - An expression that gives nothing for every line: the view shows "No line gives output for the jq filter (esc clears it)".
 - A JSON line arriving split over two log lines (a multi-line JSON dump): each part is not JSON alone, so both are text. We don't join lines.
-- jq with an endless expression (`repeat(1)`, `range(1e9)`): a line that gives more than 1000 outputs counts as an error, so these end. jaq has no step budget, so an expression that computes for a long time without giving output (`last(range(1e9))`) runs until it is done, as jq would. Only the person typing it is affected, and only on purpose.
+- jq with an endless expression (`repeat(1)`, `range(1e9)`): a line that gives more than 1000 outputs counts as an error, so these end. jaq has no step budget, so an expression that computes for a long time without giving output (`last(range(1e9))`) runs until it is done:
+  - The web UI and MCP run filters on a blocking thread and give up after 10 seconds with an error. The thread runs on to its end, so the server stays responsive.
+  - In the terminal UI it runs on the event loop, as typed by the person at the keyboard, and only on purpose. Until it ends the UI does not answer, ctrl-c included.
 
 ## Out of scope
 
@@ -118,6 +121,6 @@ Many services log one JSON object per line. Read raw, a line like
 
 - **jq engine.** The plan is the `jaq` crates (`jaq-core`, `jaq-std`, `jaq-json`): pure Rust, MIT, and widely used as a jq clone. That means no `jq` binary is needed, and the TUI, web and MCP share one implementation. The cost is one more dependency tree in the binary. The other way, running an installed `jq`, would mean one process per batch and a dependency on PATH; it is not chosen. The exact crate version is pinned when the code starts. Its license goes in the release's dependency licenses as the other crates' do.
 - **Coloring.** Pretty rows are colored with the existing `colorize` roles (keys as labels, strings, numbers), so every theme covers them.
-- **Performance.** The shaped rows are cached in the view and built again only when the lines, `J`, the expression, timestamps or `/` change, not on every frame. A new batch of lines shapes all the kept lines again, which is a few milliseconds for 10,000 lines.
+- **Performance.** Each line's shape (parsed, laid out, run through jq) is cached by its text, so a new batch of lines parses and runs jq only on the new lines. The screen's rows are put together from the cache when the lines, `J`, the expression, timestamps or `/` change, not on every frame. The web page sends all its lines on each request, so it is limited to a few requests a second.
 - **Scroll model.** `scroll` counts source lines shown. With `J` or jq it counts display rows: `shown()` gives the source line of each row (repeated for a line of several rows), so the anchor stays a source line and toggling keeps the place.
 - `Y` and `ctrl-s` take the rows as shown. `ctrl-s` reports lines, or jq outputs while a filter is on.

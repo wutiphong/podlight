@@ -824,7 +824,10 @@ async fn explain_view(
         }
         "logs" => {
             let spec = t.log_spec(&c.resources)?;
-            (spec.title(), explain::logs(&cmds, &spec))
+            let mut items = explain::logs(&cmds, &spec);
+            let jq = raw.get("jq").map(|j| j.trim()).filter(|j| !j.is_empty());
+            items.extend(explain::log_json(jq, raw.get("pretty").is_some_and(|p| p == "true")));
+            (spec.title(), items)
         }
         "events" => ("events".into(), explain::events(&cmds, &t.event_query())),
         "doctor" => ("doctor".into(), explain::scans(&cmds, ns.as_deref(), "Doctor")),
@@ -1094,6 +1097,8 @@ const JQ_MAX_BYTES: usize = 64 << 20;
 struct JqBody {
     lines: Vec<String>,
     #[serde(default)]
+    tagged: bool,
+    #[serde(default)]
     pretty: bool,
     #[serde(default)]
     jq: String,
@@ -1104,16 +1109,9 @@ struct JqBody {
 /// The logs tab's JSON view: lines (as shown) through pretty JSON and a jq
 /// filter, then the line filter, as the terminal UI shapes them.
 async fn jq_lines(Json(b): Json<JqBody>) -> ApiResult {
-    let expr = b.jq.trim();
-    let jq = match expr {
-        "" => None,
-        e => Some(crate::logjson::Jq::compile(e).map_err(|e| bad(format!("jq: {e}")))?),
-    };
-    let filter = crate::app::LineFilter::parse(&b.filter);
-    let s = crate::logjson::shape(b.lines.iter().map(String::as_str), b.pretty, jq.as_ref(), |l| {
-        filter.as_ref().is_none_or(|f| f.hit(l))
-    });
-    Ok(Json(json!({ "text": s.text(), "entries": s.entries.len(), "not_json": s.not_json, "errors": s.errors })))
+    let expr = Some(b.jq.trim().to_string()).filter(|e| !e.is_empty());
+    let s = crate::logjson::summarize(b.lines, b.tagged, b.pretty, expr, b.filter).await.map_err(bad)?;
+    Ok(Json(json!({ "text": s.text, "entries": s.entries, "not_json": s.not_json, "errors": s.errors })))
 }
 
 /// A terminal over a WebSocket: shell, attach or debug. Refused in read-only mode.

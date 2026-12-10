@@ -195,7 +195,10 @@ impl App {
                 let anchor = t.anchor();
                 let on = jq.is_some();
                 t.jq = jq;
-                t.restore(anchor);
+                // Nothing was on screen (the old filter gave nothing): stay where the view is.
+                if anchor.is_some() {
+                    t.restore(anchor);
+                }
                 self.flash(Level::Info, if on { format!("jq: {expr}") } else { "jq filter off".into() });
                 return;
             }
@@ -430,7 +433,9 @@ impl App {
                 } else if t.jq.is_some() && key.code == KeyCode::Esc {
                     let anchor = t.anchor();
                     t.jq = None;
-                    t.restore(anchor);
+                    if anchor.is_some() {
+                        t.restore(anchor);
+                    }
                     self.flash(Level::Info, "jq filter off");
                 } else {
                     self.pop();
@@ -482,7 +487,9 @@ impl App {
             KeyCode::Char('J') if t.kind == TextKind::Logs => {
                 let anchor = t.anchor();
                 t.pretty = !t.pretty;
-                t.restore(anchor);
+                if anchor.is_some() {
+                    t.restore(anchor);
+                }
                 let on = t.pretty;
                 self.log_pretty = on;
                 self.flash(Level::Info, if on { "Pretty JSON on" } else { "Pretty JSON off" });
