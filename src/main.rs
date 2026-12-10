@@ -407,11 +407,6 @@ async fn main() -> Result<()> {
         Some(Err(e)) => app.flash(Level::Error, format!("MCP server failed to start: {e:#}")),
         None => {}
     }
-    // The first view: `-c`, else the config's `start:`, on top of the overview.
-    let start = args.command.clone().filter(|c| !c.trim().is_empty()).or_else(|| app.config.start.clone());
-    if let Some(start) = start {
-        app.start(&start);
-    }
     match web {
         Some(Ok(running)) => {
             if !args.no_open {
@@ -422,6 +417,13 @@ async fn main() -> Result<()> {
         }
         Some(Err(e)) => app.flash(Level::Error, format!("Web UI failed to start: {e:#}")),
         None => {}
+    }
+
+    // The first view: `-c`, else the config's `start:`, on top of the overview
+    // (after the servers' news, so a refusal is the flash shown).
+    let start = args.command.clone().filter(|c| !c.trim().is_empty()).or_else(|| app.config.start.clone());
+    if let Some(start) = start {
+        app.start(&start);
     }
 
     let mut terminal = ratatui::init();

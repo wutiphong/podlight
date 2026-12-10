@@ -1664,6 +1664,7 @@ pub struct App {
     pub log_pretty: bool,
     pub jq_history: Vec<String>,
     /// The start command (`start:`, `-c`), waiting for discovery to know its resource.
+    /// Dropped when the user acts or switches context first.
     pending_start: Option<String>,
     tx: UnboundedSender<Msg>,
     /// Namespaces visited with this context, in the order first seen: the

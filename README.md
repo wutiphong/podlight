@@ -147,7 +147,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Enter describes the object behind a problem. `D` and `$` open the full doctor and cost reports.
 - It rescans every 60 seconds, and `ctrl-r` rescans now.
 - Other views open on top of the overview, so `esc` returns to it. `:overview [ns]` reopens it, scoped to a namespace if you give one.
-- Start somewhere else with `-c` and a `:` command, for example `podlight -c pods` or `podlight -c "xray shop"`, or every time with `start:` in the config file. The overview stays underneath, so `esc` goes back to it. Commands that do something rather than open a view (`quit`, `ctx NAME`, `theme NAME`, `mouse`, `web`, `mcp`, `kubectl`, `new`, `pf` with arguments) are refused at startup. `-c overview` opens only the overview.
+- Start somewhere else with `-c` and a `:` command, for example `podlight -c pods` or `podlight -c "xray shop"`, or every time with `start:` in the config file. The overview stays underneath, so `esc` goes back to it. Commands that do something rather than open a view (`quit`, `ctx NAME`, `theme NAME`, `mouse`, `web`, `mcp`, `kubectl`, `new`, `pf` with arguments) are refused at startup, as is `help`. The view opens once the API server's resources are known (a moment after startup), unless you have pressed a key first. `-c overview` opens only the overview.
 
 **Browsing**
 - `ctrl-p` opens the action menu: everything you can do with the selected row, then every command and resource. Type to search; each entry shows its shortcut so you can learn it.

@@ -518,30 +518,50 @@ impl App {
     }
 
     /// The first view (`start:` in the config, or `-c`): a `:` command run on
-    /// top of the overview. Commands that do not open a view are refused, and
-    /// one naming a resource not known yet (a CRD) waits for discovery.
+    /// top of the overview. Commands that do not open a view are refused. The
+    /// others wait for discovery, so a name means what it means at the prompt
+    /// (a CRD's short name, not a built-in it is a prefix of), and are dropped
+    /// when the user acts or switches context first.
     pub fn start(&mut self, input: &str) {
         let input = input.split_whitespace().collect::<Vec<_>>().join(" ");
         let expanded = self.config.expand_alias(&input).unwrap_or_else(|| input.clone());
         if start_refused(&expanded) {
-            return self.flash(Level::Warn, format!("start: \"{input}\" does not open a view, showing the overview"));
+            let msg = format!("start: \"{input}\" does not open a view, showing the overview");
+            return self.flash_unless_worse(Level::Warn, msg);
         }
-        let cmd = expanded.split_whitespace().next().unwrap_or_default();
-        if matches!(cmd, "" | "overview" | "home" | "o") && expanded.split_whitespace().nth(1).is_none() {
+        let mut words = expanded.split_whitespace();
+        let cmd = words.next().unwrap_or_default();
+        if matches!(cmd, "" | "overview" | "home" | "o") && words.next().is_none() {
             return;
         }
-        if BUILTIN_COMMANDS.contains(&cmd) || self.find_resource(cmd).is_some() {
-            self.run_start(input);
-        } else {
-            self.pending_start = Some(input);
-        }
+        self.pending_start = Some(input);
     }
 
-    pub(super) fn run_start(&mut self, input: String) {
+    /// Run the start command, once discovery has finished (or failed), if the
+    /// overview is still all there is.
+    pub(super) fn run_start(&mut self) {
+        let Some(input) = self.pending_start.take() else { return };
+        if self.views.len() != 1 || !matches!(self.mode, Mode::Normal) {
+            return;
+        }
+        // A warning or error already shown (the config file ignored) stays over the view's own news.
+        let before = self.flash.take().filter(|f| !matches!(f.level, Level::Info));
         if self.run_command(&input) {
             self.record(input);
         }
+        if let Some(f) = before
+            && self.flash.as_ref().is_none_or(|n| matches!(n.level, Level::Info))
+        {
+            self.flash = Some(f);
+        }
         self.sync_metrics_scope();
+    }
+
+    /// Flash, unless an error is already showing.
+    fn flash_unless_worse(&mut self, level: Level, text: String) {
+        if !self.flash.as_ref().is_some_and(|f| matches!(f.level, Level::Error)) {
+            self.flash(level, text);
+        }
     }
 
     /// Run a `:` command and remember it, so `[` `]` `-` can go back to it.
@@ -897,14 +917,14 @@ fn start_refused(input: &str) -> bool {
     let cmd = words.next().unwrap_or_default();
     let arg = words.next().is_some();
     match cmd {
-        "q" | "q!" | "quit" | "exit" | "help" | "mouse" | "web" | "mcp" | "kubectl" | "new" => true,
-        "ctx" | "context" | "contexts" | "theme" | "themes" | "pf" | "portforwards" => arg,
+        "q" | "q!" | "quit" | "exit" | "help" | "h" | "?" | "mouse" | "web" | "webui" | "mcp" | "kubectl" | "how"
+        | "new" => true,
+        "ctx" | "context" | "contexts" | "theme" | "themes" | "pf" | "portforward" | "portforwards" => arg,
         _ => false,
     }
 }
 
-/// The `:` commands that are not resources, for completion; the start view
-/// runs one at once, as it needs no discovery.
+/// The `:` commands that are not resources, for completion.
 const BUILTIN_COMMANDS: &[&str] = &[
     "ctx",
     "contexts",
@@ -952,8 +972,23 @@ mod tests {
         for ok in ["pods", "xray", "workloads all", "helm", "pulses", "doctor", "ctx", "overview", "themes", "pf"] {
             assert!(!super::start_refused(ok), "{ok}");
         }
-        for no in ["quit", "q", "ctx kind-x", "theme dark", "mouse", "mouse on", "web", "mcp", "new", "kubectl get po"]
-        {
+        for no in [
+            "webui",
+            "how",
+            "h",
+            "?",
+            "portforward 8080",
+            "quit",
+            "q",
+            "ctx kind-x",
+            "theme dark",
+            "mouse",
+            "mouse on",
+            "web",
+            "mcp",
+            "new",
+            "kubectl get po",
+        ] {
             assert!(super::start_refused(no), "{no}");
         }
     }

@@ -21,7 +21,9 @@ start: xray            # any : command that opens a view
 ```
 
 - The value is a `:` command, written as it would be typed after `:` (without the colon). Arguments and config aliases work as they do at the prompt.
-- At startup the overview opens first, as today, and then the command runs on top of it as if typed. `esc` from the start view goes back to the overview, as it does for a command typed later. `[` `]` and `-` history see it as the first command.
+- At startup the overview opens first, as today. The command runs on top of it as if typed, once discovery has finished (a moment after startup), so a name means what it means at the prompt: a CRD's short name, not a built-in resource it happens to be a prefix of. If discovery fails, it still runs (built-in views need no discovery) and a resource gets the usual error.
+- The start command is dropped if the user presses a key or clicks before it runs, or switches context: it never replaces a view the user opened.
+- A warning or error already in the flash (the config file ignored, the web UI failing to start) is not replaced by the start view's own news. `esc` from the start view goes back to the overview, as it does for a command typed later. `[` `]` and `-` history see it as the first command.
 - No `start:` line means the overview, as today.
 - The namespace in use (`-n`, `-A`, or the context's) applies to the start view unless the command names its own, as `:pods all` does.
 
@@ -34,13 +36,12 @@ start: xray            # any : command that opens a view
 ### Commands that are refused or wrong
 
 - A command that does not open a view is refused at startup, so that podlight cannot quit or change something on its own the moment it opens. The overview stays and the flash says, for example, `start: "quit" does not open a view, showing the overview`. The refused commands:
-  - `quit`, `q`, `help`
+  - `quit`, `q`, `help` (`h`, `?`)
   - `ctx` with a context name (switching contexts); `:ctx` alone opens the contexts view and is fine
-  - `theme` with a name, `mouse`, `web`, `mcp`, `kubectl`
-  - `pf` with arguments
+  - `theme` with a name, `mouse`, `web` (`webui`), `mcp`, `kubectl` (`how`)
+  - `pf` (`portforward`) with arguments
   - `new`
 - An unknown command, or a resource the cluster does not have, gets the same error as at the prompt, in the flash, over the overview.
-- A CRD's resource needs discovery, which finishes a moment after startup. A start command whose first word is not a built-in command, an alias or a resource known yet waits for discovery and runs when it finishes. If discovery fails, the flash says so and the overview stays.
 - A `start:` that is not a string (a list, a number) makes the config file fail to load, as other wrong types do today.
 
 ## Surfaces
@@ -82,5 +83,5 @@ start: xray            # any : command that opens a view
 
 ## Notes
 
-- `App::new` keeps opening the overview. After the config file is loaded, `main` hands the start command (from `-c`, else `start:`) to `App::start`, which checks it against the refused list and runs it through `run_command`.
+- `App::new` keeps opening the overview. After the config file is loaded and the servers have started, `main` hands the start command (from `-c`, else `start:`) to `App::start`, which checks it against the refused list and keeps it until `Msg::Discovered`, where it runs through `run_command`.
 - The `--help` text for `-c` changes from "overview (default), or a resource such as pods" to "the first view, as a : command (pods, xray, helm...); overrides the config's start".

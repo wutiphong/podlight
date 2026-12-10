@@ -7,14 +7,12 @@ impl App {
         match msg {
             Msg::Discovered(Ok(list)) => {
                 self.resources = list;
-                if let Some(start) = self.pending_start.take() {
-                    self.run_start(start);
-                }
+                self.run_start();
             }
             Msg::Discovered(Err(e)) => {
-                let waiting =
-                    self.pending_start.take().map(|s| format!(" (start: \"{s}\" not run)")).unwrap_or_default();
-                self.flash(Level::Error, format!("Discovery failed: {e}{waiting}"));
+                self.flash(Level::Error, format!("Discovery failed: {e}"));
+                // Built-in views need no discovery; a resource gets the usual error.
+                self.run_start();
             }
             Msg::Version(v) => self.server_version = v,
             Msg::Web(Ok(running)) => {
@@ -210,6 +208,8 @@ impl App {
             }
             Msg::Connected(Ok(kube)) => {
                 self.conn_gen.fetch_add(1, Ordering::SeqCst);
+                // The start view is for the cluster podlight opened on.
+                self.pending_start = None;
                 // A question asked about the old cluster must not be answered
                 // against the new one: its action names only namespace/name.
                 let pending = matches!(self.mode, Mode::Confirm { .. } | Mode::Input { .. } | Mode::Resources(_));
