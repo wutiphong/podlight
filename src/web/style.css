@@ -466,3 +466,4 @@ pre.output { font: 12px/1.5 var(--mono); background: var(--code); color: var(--c
 .xdot.muted { color: var(--muted); }
 .xstatus { color: var(--muted); font-size: 12px; }
 .xstatus.ok { color: var(--muted); }
+#cluster a.update { color: var(--warn); font-weight: 600; text-decoration: none; }

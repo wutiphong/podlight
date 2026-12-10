@@ -1,0 +1,101 @@
+# 54. Update check
+
+Status: done · Roadmap: #54 · Branch: `feat/update-check`
+
+## Goal
+
+podlight ships often, and nothing tells a user that the binary they run is behind. This feature checks GitHub's releases at most once a day and says when a newer version exists, with the command that upgrades it. Users who do not want podlight to talk to GitHub can turn it off.
+
+## Behavior
+
+### The check
+
+- At startup the terminal UI and `podlight web` check for a newer release in the background. Nothing waits for it, and a failure (offline, timeout, GitHub's rate limit) is silent.
+- The request is one `GET https://api.github.com/repos/wutiphong/podlight/releases?per_page=20`.
+  - It goes straight to GitHub, not through the cluster's proxy settings, with a 5 s timeout and `User-Agent: podlight/<version>`.
+  - It carries no token, no context, cluster or user name, and nothing else about the user.
+- The newest release is the highest version among releases that are neither drafts nor (while the running version is a stable one) pre-releases. Versions compare as semver: `0.1.0-alpha.9 < 0.1.0-alpha.14 < 0.1.0`.
+- The result and the time are saved to `update.json` in the state dir (`$XDG_STATE_HOME/podlight` or `~/.local/state/podlight`, made 0700, the file 0600 as the other state files). Within 24 hours of the last check, podlight uses the saved result and does not ask GitHub again, so many podlight processes do not mean many requests.
+  - The file keeps both answers, the newest stable release and the newest counting pre-releases, so a stable build never hears of a pre-release that a pre-release build saved.
+- One process checks once: the terminal UI and the web server it starts (`--web`, `:web`) share the answer. Only an answer is kept: after a failure (offline at launch), the next check in that process (`:web` later) tries again.
+- The whole request, the system's certificates included, has one 5 s limit.
+
+### What the user sees
+
+When a newer version exists:
+
+- Terminal UI:
+  - The header's `Podlight:` line reads `v0.1.0-alpha.14 → alpha.15`, with the new version in the warning color. Only the pre-release part is shown when the rest is the same, so it fits the header; otherwise the line reads `v0.2.0 is out`.
+  - Once per run, a flash says how to upgrade: `podlight v0.1.0-alpha.15 is out: brew upgrade podlight`. It is skipped when another flash is still showing (the web UI's URL, a warning); the header still shows the update.
+- How to upgrade is picked from where the binary is:
+  - Under a Homebrew prefix (`/Cellar/podlight/` in its real path): `brew upgrade podlight`.
+  - Otherwise, the release page URL `https://github.com/wutiphong/podlight/releases/tag/v…`.
+- Web UI: the header's version gets the same `→ v…` note, a link to the release page. When the page loads before GitHub has answered, it asks the server once more 8 seconds later.
+- `podlight --version` prints the version as today and does not check.
+
+When the running version is the newest, or the check failed: nothing changes on screen.
+
+### Turning it off
+
+- `update_check: false` in the config file, or `PODLIGHT_NO_UPDATE_CHECK=1` in the environment (any value but empty, `0` or `false`), stops every request and hides any saved result.
+- `podlight doctor`, `cost` and `mcp` never check: they are run by scripts and agents, which should not reach the internet on their own.
+
+## Surfaces
+
+- [x] Terminal UI: the header line and the flash.
+- [x] `ctrl-p` palette: none.
+- [x] `draw_help`: none. The help lists keys and commands.
+- [x] `ctrl-k` explain: none. This is not a view.
+- [x] Read-only mode: nothing to refuse. It reads from GitHub and writes only podlight's own state file.
+- [x] Web UI: `/api/info` gains `update: {version, url}` (or `null`); the header shows it.
+- [x] MCP: none. The MCP server already reports its version in `serverInfo`, and `podlight mcp` must not reach the internet on its own, so a tool that asks GitHub would break that rule. A tool that only read `update.json` would give an agent nothing to act on.
+- [x] README:
+  - a short "Update check" paragraph: what is sent, where, how often, and how to turn it off
+  - the config example
+  - the environment variables list
+- [x] Config file: `update_check` (bool, default true).
+
+## Acceptance criteria
+
+1. Unit tests for version order:
+   - `0.1.0-alpha.9 < 0.1.0-alpha.14 < 0.1.0-beta.1 < 0.1.0 < 0.1.1 < 0.2.0`
+   - A `v` prefix is accepted.
+   - Garbage is never newer.
+2. Unit tests for picking the newest release from a GitHub JSON sample:
+   - Drafts are skipped.
+   - Pre-releases are skipped for a stable running version and counted for a pre-release one.
+3. Unit tests for the cache:
+   - A result under 24 h old is used.
+   - An older one asks again.
+   - A file that is missing or broken asks again.
+4. A unit test for the upgrade hint: a Homebrew Cellar path gives `brew upgrade podlight`, others the release URL.
+5. By hand, with a binary built as an older version (`CARGO_PKG_VERSION` from an edited Cargo.toml, not committed):
+   - The header shows `→ v0.1.0-alpha.14` and the flash appears.
+   - `update.json` is written, and a second start within 24 h makes no request.
+6. With `update_check: false` or `PODLIGHT_NO_UPDATE_CHECK=1`: no request (checked with the network off and no `update.json` written), and nothing shown.
+7. `podlight web`: `/api/info` has `update`, and the header shows the link.
+
+## Edge cases
+
+- Offline or GitHub down: nothing shown. The next start tries again, as there is no fresh saved result.
+- GitHub's rate limit (60 requests an hour without a token): a 403, so the same as offline. With the 24 h cache a person cannot reach it.
+- A saved result naming a version the running binary already has or passed (after an upgrade): nothing shown, as it is not newer.
+- The state dir cannot be written: the check still works and the result still shows; it is only asked again next start.
+- A clock set back: a saved time in the future counts as stale.
+- A build from source (`cargo run`) that is ahead of the latest release: nothing shown.
+- `update_check: false` added while podlight runs: the header stops showing the update once the config file is read again (a theme or columns change).
+- The repository moved: GitHub answers the old path with a redirect, which is not followed, so checks fail without a word. A release that moves it also changes `REPO`.
+- `update.json` from a later podlight with more fields is read; the format from before `v` is asked again.
+
+## Out of scope
+
+- Upgrading itself (downloading or replacing the binary). The user runs brew or downloads the release.
+- Release notes in the TUI.
+- Checking other channels (crates.io, other package managers).
+- A `:version` command or a "check now" key.
+
+## Notes
+
+- **HTTP client.** HTTPS through `hyper-util` and `hyper-rustls` with the system's root certificates. Both are already in the dependency tree through kube-rs, so no new crate enters the binary, only direct dependencies on crates it already has. `cargo deny` checks them as before.
+- **Privacy.** Only the HTTP request itself reaches GitHub (its IP address and the user agent with podlight's version), as with downloading a release. The README says so, and says how to turn it off.
+- **Where it runs.** A spawned task sends `Msg::Update(Option<Update>)` to the TUI. `podlight web` keeps the result in `Srv` for `/api/info`.

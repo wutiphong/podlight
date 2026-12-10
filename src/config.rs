@@ -36,6 +36,8 @@ pub struct Config {
     pub mouse: Option<bool>,
     /// The first view, as a `:` command (`pods`, `xray`, `helm`...); default the overview.
     pub start: Option<String>,
+    /// `false`: never ask GitHub for newer releases (default true).
+    pub update_check: Option<bool>,
 }
 
 /// The MCP server (`:mcp`, `--mcp`, `podlight mcp`).
@@ -582,6 +584,12 @@ mod tests {
         );
         // A key that only starts with the name is another key.
         assert_eq!(replace_section("columnsx: 1\n", "columns", ""), "columnsx: 1\n");
+    }
+
+    #[test]
+    fn update_check_can_be_off() {
+        assert_eq!(Config::parse("update_check: false\n").unwrap().update_check, Some(false));
+        assert_eq!(Config::parse("theme: nord\n").unwrap().update_check, None);
     }
 
     #[test]

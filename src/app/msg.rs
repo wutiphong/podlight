@@ -15,6 +15,16 @@ impl App {
                 self.run_start();
             }
             Msg::Version(v) => self.server_version = v,
+            Msg::Update(update) => {
+                // Said once, unless something else is in the flash (the web UI's URL, a warning).
+                let busy = self.flash.as_ref().is_some_and(|f| f.at.elapsed() < FLASH_TTL);
+                if let Some(u) = &update
+                    && !busy
+                {
+                    self.flash(Level::Info, format!("podlight {} is out: {}", u.version, u.hint));
+                }
+                self.update = update;
+            }
             Msg::Web(Ok(running)) => {
                 let _ = open_url(&running.url);
                 self.flash(Level::Info, format!("Web UI: {} (:web stop to stop it)", running.url));

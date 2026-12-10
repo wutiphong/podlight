@@ -28,6 +28,7 @@ impl App {
                     weight: self.doctor_weight,
                     namespace: self.namespace.clone(),
                     config_path: self.config_path.clone(),
+                    update_check: crate::update::enabled(self.config.update_check),
                 };
                 let kube = self.kube.clone();
                 self.flash(Level::Info, "Starting the web UI…");
