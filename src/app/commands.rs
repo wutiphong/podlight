@@ -525,10 +525,6 @@ impl App {
     pub fn start(&mut self, input: &str) {
         let input = input.split_whitespace().collect::<Vec<_>>().join(" ");
         let expanded = self.config.expand_alias(&input).unwrap_or_else(|| input.clone());
-        if start_refused(&expanded) {
-            let msg = format!("start: \"{input}\" does not open a view, showing the overview");
-            return self.flash_unless_worse(Level::Warn, msg);
-        }
         let mut words = expanded.split_whitespace();
         let cmd = words.next().unwrap_or_default();
         if matches!(cmd, "" | "overview" | "home" | "o") && words.next().is_none() {
@@ -538,30 +534,37 @@ impl App {
     }
 
     /// Run the start command, once discovery has finished (or failed), if the
-    /// overview is still all there is.
+    /// overview is still all there is. It is refused here, not before, as a
+    /// resource found by discovery wins over `:mouse` and `:xray`.
     pub(super) fn run_start(&mut self) {
         let Some(input) = self.pending_start.take() else { return };
         if self.views.len() != 1 || !matches!(self.mode, Mode::Normal) {
             return;
         }
-        // A warning or error already shown (the config file ignored) stays over the view's own news.
-        let before = self.flash.take().filter(|f| !matches!(f.level, Level::Info));
-        if self.run_command(&input) {
-            self.record(input);
+        let expanded = self.config.expand_alias(&input).unwrap_or_else(|| input.clone());
+        let cmd = expanded.split_whitespace().next().unwrap_or_default();
+        let shadowed = matches!(cmd, "mouse" | "xray") && self.resources.iter().any(|r| r.matches(cmd));
+        // What was shown before (the web UI's URL, the config file ignored)
+        // stays unless the start command has something as important to say.
+        let before = self.flash.take();
+        if start_refused(&expanded) && !shadowed {
+            self.flash(Level::Warn, format!("start: \"{input}\" does not open a view, showing the overview"));
+        } else {
+            let sig = self.read_signature();
+            self.exec_command(&input);
+            self.note_read(sig);
         }
+        let rank = |l: &Level| match l {
+            Level::Info => 0,
+            Level::Warn => 1,
+            Level::Error => 2,
+        };
         if let Some(f) = before
-            && self.flash.as_ref().is_none_or(|n| matches!(n.level, Level::Info))
+            && self.flash.as_ref().is_none_or(|n| rank(&n.level) <= rank(&f.level))
         {
             self.flash = Some(f);
         }
         self.sync_metrics_scope();
-    }
-
-    /// Flash, unless an error is already showing.
-    fn flash_unless_worse(&mut self, level: Level, text: String) {
-        if !self.flash.as_ref().is_some_and(|f| matches!(f.level, Level::Error)) {
-            self.flash(level, text);
-        }
     }
 
     /// Run a `:` command and remember it, so `[` `]` `-` can go back to it.

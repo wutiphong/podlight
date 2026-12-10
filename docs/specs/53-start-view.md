@@ -22,8 +22,9 @@ start: xray            # any : command that opens a view
 
 - The value is a `:` command, written as it would be typed after `:` (without the colon). Arguments and config aliases work as they do at the prompt.
 - At startup the overview opens first, as today. The command runs on top of it as if typed, once discovery has finished (a moment after startup), so a name means what it means at the prompt: a CRD's short name, not a built-in resource it happens to be a prefix of. If discovery fails, it still runs (built-in views need no discovery) and a resource gets the usual error.
-- The start command is dropped if the user presses a key or clicks before it runs, or switches context: it never replaces a view the user opened.
-- A warning or error already in the flash (the config file ignored, the web UI failing to start) is not replaced by the start view's own news. `esc` from the start view goes back to the overview, as it does for a command typed later. `[` `]` and `-` history see it as the first command.
+- The start command is dropped if the user presses a key or clicks before it runs, or switches context: it never replaces a view the user opened. A key press says so in the flash.
+- What the flash showed before (the web UI's URL, the config file ignored, a theme warning) stays, unless the start command has something more important to say (an error over a warning or a note).
+- The command is logged to the activity history (`:history`) as a typed one is, with the read of its view. `esc` from the start view goes back to the overview, as it does for a command typed later. `[` `]` and `-` history see it as the first command.
 - No `start:` line means the overview, as today.
 - The namespace in use (`-n`, `-A`, or the context's) applies to the start view unless the command names its own, as `:pods all` does.
 
@@ -35,7 +36,7 @@ start: xray            # any : command that opens a view
 
 ### Commands that are refused or wrong
 
-- A command that does not open a view is refused at startup, so that podlight cannot quit or change something on its own the moment it opens. The overview stays and the flash says, for example, `start: "quit" does not open a view, showing the overview`. The refused commands:
+- A command that does not open a view is refused when it would run (after discovery, so a cluster resource named `mouse` or `xray` wins over those commands, as at the prompt), so that podlight cannot quit or change something on its own the moment it opens. The overview stays and the flash says, for example, `start: "quit" does not open a view, showing the overview`. The refused commands:
   - `quit`, `q`, `help` (`h`, `?`)
   - `ctx` with a context name (switching contexts); `:ctx` alone opens the contexts view and is fine
   - `theme` with a name, `mouse`, `web` (`webui`), `mcp`, `kubectl` (`how`)

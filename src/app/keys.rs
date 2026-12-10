@@ -7,7 +7,9 @@ impl App {
 
     pub fn on_key(&mut self, key: KeyEvent) {
         // The user went somewhere before the start view could open.
-        self.pending_start = None;
+        if let Some(start) = self.pending_start.take() {
+            self.flash(Level::Info, format!("start: \"{start}\" skipped, as a key was pressed before it could open"));
+        }
         let before = self.read_signature();
         self.on_key_inner(key);
         self.sync_xray();
