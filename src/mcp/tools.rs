@@ -154,6 +154,8 @@ fn all() -> Vec<Tool> {
                 "previous": bool_p("The previous (crashed) container's logs"), "tail": int_p("Lines (default 200, max 5000)"),
                 "since_seconds": int_p("Only lines newer than this"), "timestamps": bool_p("Keep timestamps (default true)"),
                 "filter": str_p("Only the lines, among the last `tail`, matching this regex, any case (`!` in front: lines without a match)"),
+                "jq": str_p("A jq filter run on each JSON line after `filter`, e.g. `select(.level==\"error\") | .msg`; strings come out raw (jq -r), lines that are not JSON are skipped"),
+                "pretty_json": bool_p("Indent JSON lines (and jq's JSON outputs)"),
             }),
             &[],
             false,
@@ -934,6 +936,11 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 since: a.int("since_seconds").filter(|s| *s > 0),
             };
             let tail = a.int("tail").unwrap_or(200).clamp(1, 5000);
+            let expr = a.opt("jq").map(|q| q.trim().to_string()).filter(|q| !q.is_empty());
+            // Checked before the request; compiled again after it, as a filter is not Send.
+            if let Some(q) = &expr {
+                crate::logjson::Jq::compile(q).map_err(|e| format!("jq: {e}"))?;
+            }
             let lines = k.fetch_logs(&spec, tail).await.map_err(e)?;
             let keep_ts = !matches!(a.0.get("timestamps"), Some(Value::Bool(false)));
             // Matched as returned: with the timestamp unless `timestamps` is false.
@@ -944,11 +951,24 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 .map(|l| if keep_ts { l.as_str() } else { k8s::strip_timestamp(l) })
                 .filter(|l| filter.as_ref().is_none_or(|f| f.hit(l)))
                 .collect();
-            Ok(match (lines.is_empty(), &filter) {
-                (true, Some(_)) => format!("(none of the last {fetched} lines matches the filter)"),
-                (true, None) => "(no log lines)".into(),
-                _ => lines.join("\n"),
-            })
+            let pretty = a.flag("pretty_json");
+            if expr.is_none() && !pretty || lines.is_empty() {
+                return Ok(match (lines.is_empty(), &filter) {
+                    (true, Some(_)) => format!("(none of the last {fetched} lines matches the filter)"),
+                    (true, None) => "(no log lines)".into(),
+                    _ => lines.join("\n"),
+                });
+            }
+            let jq = expr.as_deref().map(crate::logjson::Jq::compile).transpose().map_err(|e| format!("jq: {e}"))?;
+            let s = crate::logjson::shape(lines.iter().copied(), pretty, jq.as_ref(), |_| true);
+            let mut out = s.text();
+            if s.entries.is_empty() {
+                out = format!("(the jq filter gives no output for the last {} lines)", lines.len());
+            }
+            if s.not_json + s.errors > 0 {
+                out.push_str(&format!("\n(skipped: {} not JSON, {} where the jq filter failed)", s.not_json, s.errors));
+            }
+            Ok(out)
         }
         "containers" => {
             let ns = ns_one(srv, a).await?;

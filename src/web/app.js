@@ -2648,7 +2648,7 @@ async function logsPane(body, d) {
     } catch { /* fall back to the default container */ }
   }
   if (state.drawer !== d) return;
-  const opts = d.logOpts || (d.logOpts = { container: '', all: false, previous: false, since: '', ts: false, follow: true, wrap: false, grep: '' });
+  const opts = d.logOpts || (d.logOpts = { container: '', all: false, previous: false, since: '', ts: false, follow: true, wrap: false, grep: '', pretty: false, jq: '' });
   const pre = el('pre', { class: `text ${opts.wrap ? 'wrap' : ''}` });
   const status = el('span', { class: 'muted small' });
   const restart = () => { stopLogs(); logsPane(body, d); };
@@ -2662,6 +2662,10 @@ async function logsPane(body, d) {
       el('option', { value: v, text: l, selected: v === opts.since })));
   const grep = el('input', { type: 'search', placeholder: 'Filter lines (regex, !not)', value: opts.grep });
   grep.addEventListener('input', () => { opts.grep = grep.value; render(); });
+  // The JSON view (pretty JSON, a jq filter) is shaped by the server, as in the terminal UI.
+  const jqIn = el('input', { type: 'search', placeholder: 'jq: .msg, select(.level=="error")', value: opts.jq, title: 'A jq filter over each JSON line (enter applies it)' });
+  const jqErr = el('div', { class: 'note jqerr' });
+  jqIn.addEventListener('change', () => { opts.jq = jqIn.value.trim(); jqErr.textContent = ''; render(); });
   const logs = { lines: [], ended: false, source: null };
   state.logs = logs;
 
@@ -2672,7 +2676,33 @@ async function logsPane(body, d) {
   }
   // What Copy takes: the lines shown, as in the terminal UI.
   let copyText = '';
+  // One /api/jq request at a time; lines that arrive meanwhile wait for the next.
+  let shaping = false;
+  let again = false;
+  async function shapeJson() {
+    if (shaping) { again = true; return; }
+    shaping = true;
+    try {
+      const out = await post('/api/jq', { lines: logs.lines.map(shown), pretty: opts.pretty, jq: opts.jq, filter: opts.grep });
+      if (state.logs !== logs) return;
+      jqErr.textContent = '';
+      copyText = out.text;
+      pre.textContent = logs.endMsg ? [out.text, `-- ${logs.endMsg} --`].join('\n') : out.text;
+      pre.classList.toggle('wrap', opts.wrap);
+      if (opts.follow) pre.scrollTop = pre.scrollHeight;
+      let count = (opts.grep || opts.jq) ? `${out.entries} of ${logs.lines.length} lines` : `${logs.lines.length} lines`;
+      if (opts.jq && out.not_json) count += ` · ${out.not_json} not JSON`;
+      if (opts.jq && out.errors) count += ` · ${out.errors} errors`;
+      status.textContent = `${count}${logs.ended ? ' · ended' : ' · streaming'}`;
+    } catch (e) {
+      jqErr.textContent = e.message;
+    } finally {
+      shaping = false;
+      if (again) { again = false; shapeJson(); }
+    }
+  }
   function render() {
+    if (opts.pretty || opts.jq) return void shapeJson();
     // The same rules as the table filter: a regex, any case, `!` for lines without a match.
     const filter = rowFilter(opts.grep);
     const all = logs.lines.map(shown);
@@ -2688,9 +2718,10 @@ async function logsPane(body, d) {
   body.replaceChildren(
     el('div', { class: 'tools' }, sel, since, grep,
       check('all', 'all containers', true), check('previous', 'previous', true),
-      check('ts', 'timestamps'), check('wrap', 'wrap'), check('follow', 'follow'),
+      check('ts', 'timestamps'), check('wrap', 'wrap'), check('follow', 'follow'), check('pretty', 'pretty JSON'), jqIn,
       el('span', { class: 'spacer' }), status,
       el('button', { class: 'ghost small', text: 'Copy', onclick: () => copy(copyText) })),
+    jqErr,
     pre,
   );
 

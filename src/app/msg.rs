@@ -116,7 +116,10 @@ impl App {
                 if let Some(t) = self.find_text(id) {
                     t.loading = false;
                     match result {
-                        Ok(s) => t.lines = s.lines().map(str::to_string).collect(),
+                        Ok(s) => {
+                            t.lines = s.lines().map(str::to_string).collect();
+                            t.version += 1;
+                        }
                         Err(e) => t.ended = Some(e),
                     }
                 }
@@ -128,6 +131,7 @@ impl App {
                     let anchor = (!t.follow).then(|| t.anchor()).flatten().map(|a| (a, t.lines[a].clone()));
                     let before = t.lines.len();
                     k8s::merge_log_lines(&mut t.lines, lines);
+                    t.version += 1;
                     if let Some((a, top)) = anchor {
                         // The top line moved down by at most the number of lines added.
                         let added = t.lines.len() - before;
@@ -136,12 +140,10 @@ impl App {
                     }
                     if t.lines.len() > MAX_LOG_LINES {
                         let drop = t.lines.len() - MAX_LOG_LINES;
-                        // `scroll` counts the lines shown: move it up by the dropped ones the filter showed.
-                        let gone = match t.line_filter() {
-                            Some(f) => t.lines[..drop].iter().filter(|l| f.hit(t.display(l))).count(),
-                            None => drop,
-                        };
+                        // `scroll` counts the rows shown: move it up by those of the dropped lines.
+                        let gone = t.shown().partition_point(|&i| i < drop);
                         t.lines.drain(..drop);
+                        t.version += 1;
                         t.scroll = t.scroll.saturating_sub(gone);
                     }
                 }

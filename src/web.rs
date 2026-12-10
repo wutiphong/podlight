@@ -222,6 +222,7 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/overview", get(overview))
         .route("/api/pulses", get(pulses_sample))
         .route("/api/xray", get(xray_tree))
+        .route("/api/jq", post(jq_lines).layer(axum::extract::DefaultBodyLimit::max(JQ_MAX_BYTES)))
         .route("/api/term", get(terminal))
         .route("/api/forwards", get(forwards_list))
         .route("/api/forward", post(forward_start))
@@ -1084,6 +1085,35 @@ async fn xray_tree(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let objects = crate::xray::fetch(&kube, ns.as_deref()).await?;
     let roots = crate::xray::build(&objects, kind.as_deref(), None, ns.is_none()).map_err(|e| bad(format!("{e:#}")))?;
     Ok(Json(json!({ "roots": roots, "no_access": objects.no_access })))
+}
+
+/// The most a page may send to `/api/jq`: its log lines, up to its cap.
+const JQ_MAX_BYTES: usize = 64 << 20;
+
+#[derive(Deserialize)]
+struct JqBody {
+    lines: Vec<String>,
+    #[serde(default)]
+    pretty: bool,
+    #[serde(default)]
+    jq: String,
+    #[serde(default)]
+    filter: String,
+}
+
+/// The logs tab's JSON view: lines (as shown) through pretty JSON and a jq
+/// filter, then the line filter, as the terminal UI shapes them.
+async fn jq_lines(Json(b): Json<JqBody>) -> ApiResult {
+    let expr = b.jq.trim();
+    let jq = match expr {
+        "" => None,
+        e => Some(crate::logjson::Jq::compile(e).map_err(|e| bad(format!("jq: {e}")))?),
+    };
+    let filter = crate::app::LineFilter::parse(&b.filter);
+    let s = crate::logjson::shape(b.lines.iter().map(String::as_str), b.pretty, jq.as_ref(), |l| {
+        filter.as_ref().is_none_or(|f| f.hit(l))
+    });
+    Ok(Json(json!({ "text": s.text(), "entries": s.entries.len(), "not_json": s.not_json, "errors": s.errors })))
 }
 
 /// A terminal over a WebSocket: shell, attach or debug. Refused in read-only mode.

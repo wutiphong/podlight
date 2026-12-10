@@ -1,0 +1,421 @@
+//! JSON log lines: laid out as indented JSON, and run through a jq filter
+//! (the `jaq` engine, so no `jq` binary is needed). The terminal UI, the web
+//! UI (`/api/jq`) and the MCP `logs` tool all shape lines here.
+
+use jaq_core::data::JustLut;
+use jaq_core::load::{Arena, File, Loader};
+use jaq_core::{Ctx, Vars, unwrap_valr};
+use jaq_json::Val;
+
+/// A line longer than this is never parsed as JSON.
+const MAX_JSON: usize = 1 << 20;
+/// A line giving more outputs than this counts as an error, so `repeat(1)` ends.
+const MAX_OUTPUTS: usize = 1000;
+/// Filters left out: `env` reads podlight's environment (`$ENV` is not
+/// defined either). `stderr_empty` (under `stderr`) would write over the
+/// terminal UI, and `halt` would end it: both are replaced below.
+const LEFT_OUT: &[&str] = &["env", "halt", "stderr_empty"];
+
+type D = JustLut<Val>;
+
+/// `@csv` and `@tsv`, which jaq keeps in its command line tool, as jq has them.
+const EXTRA_DEFS: &str = r#"
+def @csv: map(if type == "string" then "\"" + (split("\"") | join("\"\"")) + "\""
+  elif type == "number" or type == "boolean" then tostring
+  elif . == null then ""
+  else error("\(type) is not valid in a csv row") end) | join(",");
+def @tsv: map(if type == "string" then gsub("\\\\"; "\\\\") | gsub("\t"; "\\t") | gsub("\n"; "\\n") | gsub("\r"; "\\r")
+  elif type == "number" or type == "boolean" then tostring
+  elif . == null then ""
+  else error("\(type) is not valid in a tsv row") end) | join("\t");
+"#;
+
+/// `stderr` gives nothing, and `halt` fails like any other error.
+fn replaced() -> [jaq_core::native::Fun<D>; 2] {
+    use jaq_core::native::{run, v};
+    [
+        run(("stderr_empty", v(0), |_| Box::new(core::iter::empty()))),
+        run(("halt", v(1), |_| jaq_core::native::bome(Err(jaq_core::Error::str("halt is not available"))))),
+    ]
+}
+
+/// What a piece of a row is, for its color.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tok {
+    Plain,
+    Key,
+    Str,
+    Num,
+    /// `true`, `false`, `null`.
+    Lit,
+    Punct,
+}
+
+/// One row on screen, in colored pieces.
+pub type Row = Vec<(String, Tok)>;
+
+pub fn row_text(r: &Row) -> String {
+    r.iter().map(|(s, _)| s.as_str()).collect()
+}
+
+/// Split a log line (as shown) into what goes before the JSON, the timestamp
+/// and the `[container] ` or `[pod/container] ` tag, and the rest.
+pub fn split(line: &str) -> (&str, &str) {
+    let rest = crate::k8s::strip_timestamp(line);
+    let rest = match rest.strip_prefix('[').and_then(|r| r.split_once("] ")) {
+        Some((tag, after))
+            if !tag.is_empty()
+                && tag.len() < 256
+                && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '/' | '_')) =>
+        {
+            after
+        }
+        _ => rest,
+    };
+    line.split_at(line.len() - rest.len())
+}
+
+/// The JSON object or array a line's body is, if it is one.
+pub fn parse(body: &str) -> Option<Val> {
+    let b = body.trim();
+    if b.len() > MAX_JSON || !(b.starts_with('{') || b.starts_with('[')) {
+        return None;
+    }
+    jaq_json::read::parse_single(b.as_bytes()).ok().filter(|v| matches!(v, Val::Obj(_) | Val::Arr(_)))
+}
+
+fn quoted(bytes: &[u8]) -> String {
+    serde_json::to_string(&String::from_utf8_lossy(bytes)).unwrap_or_default()
+}
+
+/// A value as JSON rows: indented by 2 spaces when `pretty`, else on one row.
+pub fn rows(v: &Val, pretty: bool) -> Vec<Row> {
+    let mut out = vec![Row::new()];
+    write(v, 0, pretty, &mut out);
+    out
+}
+
+fn push(out: &mut [Row], s: impl Into<String>, t: Tok) {
+    out.last_mut().expect("a row").push((s.into(), t));
+}
+
+fn newline(out: &mut Vec<Row>, level: usize) {
+    out.push(vec![("  ".repeat(level), Tok::Plain)]);
+}
+
+fn write(v: &Val, level: usize, pretty: bool, out: &mut Vec<Row>) {
+    match v {
+        Val::Null => push(out, "null", Tok::Lit),
+        Val::Bool(b) => push(out, b.to_string(), Tok::Lit),
+        Val::Num(n) => push(out, n.to_string(), Tok::Num),
+        Val::TStr(s) | Val::BStr(s) => push(out, quoted(s), Tok::Str),
+        Val::Arr(a) => {
+            if a.is_empty() {
+                return push(out, "[]", Tok::Punct);
+            }
+            push(out, "[", Tok::Punct);
+            for (i, x) in a.iter().enumerate() {
+                if pretty {
+                    newline(out, level + 1);
+                }
+                write(x, level + 1, pretty, out);
+                if i + 1 < a.len() {
+                    push(out, ",", Tok::Punct);
+                }
+            }
+            if pretty {
+                newline(out, level);
+            }
+            push(out, "]", Tok::Punct);
+        }
+        Val::Obj(o) => {
+            if o.is_empty() {
+                return push(out, "{}", Tok::Punct);
+            }
+            push(out, "{", Tok::Punct);
+            for (i, (k, x)) in o.iter().enumerate() {
+                if pretty {
+                    newline(out, level + 1);
+                }
+                let key = match k {
+                    Val::TStr(s) | Val::BStr(s) => quoted(s),
+                    k => k.to_string(),
+                };
+                push(out, key, Tok::Key);
+                push(out, if pretty { ": " } else { ":" }, Tok::Punct);
+                write(x, level + 1, pretty, out);
+                if i + 1 < o.len() {
+                    push(out, ",", Tok::Punct);
+                }
+            }
+            if pretty {
+                newline(out, level);
+            }
+            push(out, "}", Tok::Punct);
+        }
+    }
+}
+
+/// A jq output as rows: a string as it is (as `jq -r`), anything else as JSON.
+fn output_rows(v: &Val, pretty: bool) -> Vec<Row> {
+    match v {
+        Val::TStr(s) | Val::BStr(s) => {
+            String::from_utf8_lossy(s).split('\n').map(|l| vec![(l.to_string(), Tok::Plain)]).collect()
+        }
+        v => rows(v, pretty),
+    }
+}
+
+/// A compiled jq filter.
+pub struct Jq {
+    pub expr: String,
+    filter: jaq_core::Filter<D>,
+}
+
+impl Jq {
+    pub fn compile(expr: &str) -> Result<Jq, String> {
+        let extra = jaq_core::load::parse(EXTRA_DEFS, |p| p.defs()).expect("the extra definitions parse");
+        let defs = jaq_core::defs().chain(jaq_std::defs()).chain(jaq_json::defs()).chain(extra);
+        let funs = jaq_core::funs()
+            .chain(jaq_std::funs())
+            .chain(jaq_json::funs())
+            .filter(|f: &jaq_core::native::Fun<D>| !LEFT_OUT.contains(&f.0))
+            .chain(replaced());
+        let arena = Arena::default();
+        let at = |rest: &str| expr.len().saturating_sub(rest.len());
+        let modules = Loader::new(defs).load(&arena, File { code: expr, path: () }).map_err(|errs| {
+            let mut msg = Vec::new();
+            for (_, e) in errs {
+                match e {
+                    jaq_core::load::Error::Io(v) => msg.extend(v.into_iter().map(|(_, e)| e)),
+                    jaq_core::load::Error::Lex(v) => {
+                        msg.extend(v.into_iter().map(|(x, s)| format!("expected {} at {}", x.as_str(), at(s))))
+                    }
+                    jaq_core::load::Error::Parse(v) => msg.extend(v.into_iter().map(|(x, s)| {
+                        if s.is_empty() {
+                            format!("expected {} at the end", x.as_str())
+                        } else {
+                            format!("expected {} at {}", x.as_str(), at(s))
+                        }
+                    })),
+                }
+            }
+            msg.join("; ")
+        })?;
+        let filter = jaq_core::Compiler::default().with_funs(funs).compile(modules).map_err(|errs| {
+            errs.into_iter()
+                .flat_map(|(_, v)| v)
+                .map(|(name, u)| format!("undefined {} {name}", u.as_str()))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })?;
+        Ok(Jq { expr: expr.to_string(), filter })
+    }
+
+    /// The outputs for one input, or the first error.
+    pub fn run(&self, v: Val) -> Result<Vec<Val>, String> {
+        let ctx = Ctx::<D>::new(&self.filter.lut, Vars::new([]));
+        let mut out = Vec::new();
+        for r in self.filter.id.run((ctx, v)).map(unwrap_valr) {
+            out.push(r.map_err(|e| e.to_string())?);
+            if out.len() > MAX_OUTPUTS {
+                return Err(format!("more than {MAX_OUTPUTS} outputs"));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One line's place on screen: rows from the log line at `line`.
+pub struct Entry {
+    pub line: usize,
+    pub rows: Vec<Row>,
+}
+
+#[derive(Default)]
+pub struct Shaped {
+    pub entries: Vec<Entry>,
+    /// Lines a jq filter skipped: not JSON, or it failed on them.
+    pub not_json: usize,
+    pub errors: usize,
+}
+
+impl Shaped {
+    /// The text shown, a row per line.
+    pub fn text(&self) -> String {
+        self.entries.iter().flat_map(|e| e.rows.iter().map(row_text)).collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// Shape lines (as shown, timestamps already taken off or kept) for the
+/// screen. Without a jq filter, `keep` (the `/` filter) picks lines by their
+/// text, and JSON lines are indented when `pretty`. With one, each JSON line
+/// gives an entry per output, `keep` picks among outputs (as one line), and
+/// other lines are skipped and counted.
+pub fn shape<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    pretty: bool,
+    jq: Option<&Jq>,
+    keep: impl Fn(&str) -> bool,
+) -> Shaped {
+    let mut s = Shaped::default();
+    let with = |prefix: &str, mut rows: Vec<Row>| {
+        if !prefix.is_empty() {
+            rows[0].insert(0, (prefix.to_string(), Tok::Plain));
+        }
+        rows
+    };
+    for (i, line) in lines.into_iter().enumerate() {
+        let (prefix, body) = split(line);
+        let Some(jq) = jq else {
+            if !keep(line) {
+                continue;
+            }
+            let rows = match parse(body).filter(|_| pretty) {
+                Some(v) => with(prefix, rows(&v, true)),
+                None => vec![vec![(line.to_string(), Tok::Plain)]],
+            };
+            s.entries.push(Entry { line: i, rows });
+            continue;
+        };
+        let Some(v) = parse(body) else {
+            s.not_json += 1;
+            continue;
+        };
+        match jq.run(v) {
+            Err(_) => s.errors += 1,
+            Ok(outs) => {
+                for o in outs {
+                    let flat = output_rows(&o, false).iter().map(row_text).collect::<Vec<_>>().join(" ");
+                    if keep(&format!("{prefix}{flat}")) {
+                        s.entries.push(Entry { line: i, rows: with(prefix, output_rows(&o, pretty)) });
+                    }
+                }
+            }
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(rows: &[Row]) -> Vec<String> {
+        rows.iter().map(row_text).collect()
+    }
+
+    fn lines(s: &Shaped) -> Vec<String> {
+        s.entries.iter().flat_map(|e| text(&e.rows)).collect()
+    }
+
+    #[test]
+    fn json_lines() {
+        let body = |l: &'static str| parse(split(l).1).is_some();
+        assert!(body(r#"{"a":1}"#));
+        assert!(body(r#"  [1, 2]  "#));
+        assert!(body(r#"2026-12-11T10:00:00.000000000Z {"a":1}"#));
+        assert!(body(r#"[app] {"a":1}"#));
+        assert!(body(r#"2026-12-11T10:00:00.000000000Z [web-1/app] {"a":1}"#));
+        for no in [r#"INFO {"a":1}"#, "{broken", r#""just a string""#, "42", "", "[app] plain"] {
+            assert!(!body(no), "{no}");
+        }
+        assert_eq!(split(r#"[app] {"a":1}"#), ("[app] ", r#"{"a":1}"#));
+        assert_eq!(split("[1, 2]"), ("", "[1, 2]"));
+    }
+
+    #[test]
+    fn pretty_rows() {
+        let v = parse(r#"{"level":"error","req":{"id":7,"ok":true},"tags":["a",null],"e":{},"f":[]}"#).unwrap();
+        assert_eq!(
+            text(&rows(&v, true)),
+            [
+                "{",
+                r#"  "level": "error","#,
+                r#"  "req": {"#,
+                r#"    "id": 7,"#,
+                r#"    "ok": true"#,
+                "  },",
+                r#"  "tags": ["#,
+                r#"    "a","#,
+                "    null",
+                "  ],",
+                r#"  "e": {},"#,
+                r#"  "f": []"#,
+                "}",
+            ]
+        );
+        assert_eq!(
+            text(&rows(&v, false)),
+            [r#"{"level":"error","req":{"id":7,"ok":true},"tags":["a",null],"e":{},"f":[]}"#]
+        );
+        let s = shape([r#"[app] {"a":1}"#, "plain"], true, None, |_| true);
+        assert_eq!(lines(&s), ["[app] {", r#"  "a": 1"#, "}", "plain"]);
+        assert_eq!(s.entries.iter().map(|e| e.line).collect::<Vec<_>>(), [0, 1]);
+        // The filter sees the line as it came.
+        let s = shape([r#"{"a":1}"#, r#"{"b":2}"#], true, None, |l| l.contains("\"b\""));
+        assert_eq!(lines(&s), ["{", r#"  "b": 2"#, "}"]);
+    }
+
+    #[test]
+    fn jq_over_lines() {
+        let src = [
+            r#"[app] {"level":"error","msg":"boom"}"#,
+            "plain text",
+            r#"{"level":"info","msg":"fine","a":1,"b":"x"}"#,
+            r#"{"level":"error","msg":"again","a":"str"}"#,
+        ];
+        let jq = Jq::compile(r#"select(.level=="error") | .msg"#).unwrap();
+        let s = shape(src, false, Some(&jq), |_| true);
+        assert_eq!(lines(&s), ["[app] boom", "again"]);
+        assert_eq!((s.not_json, s.errors), (1, 0));
+
+        let jq = Jq::compile(".a, .b").unwrap();
+        let s = shape(src[2..3].iter().copied(), false, Some(&jq), |_| true);
+        assert_eq!(lines(&s), ["1", "x"]);
+        assert_eq!(s.entries.len(), 2);
+
+        // `.a.b` fails on a string: that line is skipped and counted.
+        let jq = Jq::compile(".a.b").unwrap();
+        let s = shape(src[2..].iter().copied(), false, Some(&jq), |_| true);
+        assert_eq!((lines(&s), s.errors), (vec![], 2));
+
+        let jq = Jq::compile("{msg}").unwrap();
+        let s = shape(src[..1].iter().copied(), true, Some(&jq), |_| true);
+        assert_eq!(lines(&s), ["[app] {", r#"  "msg": "boom""#, "}"]);
+
+        // The `/` filter picks among outputs.
+        let jq = Jq::compile(".msg").unwrap();
+        let s = shape(src, false, Some(&jq), |l| l.contains("ga"));
+        assert_eq!(lines(&s), ["again"]);
+
+        let jq = Jq::compile("[.msg, .a, .x, true] | @csv, @tsv").unwrap();
+        let s = shape([r#"{"msg":"a \"q\"\tb","a":1.5}"#], false, Some(&jq), |_| true);
+        assert_eq!(lines(&s), ["\"a \"\"q\"\"\tb\",1.5,,true", "a \"q\"\\tb\t1.5\t\ttrue"]);
+
+        let jq = Jq::compile("repeat(1)").unwrap();
+        assert_eq!(shape(src[..1].iter().copied(), false, Some(&jq), |_| true).errors, 1);
+    }
+
+    #[test]
+    fn jq_errors() {
+        assert!(Jq::compile(".req.").is_err());
+        assert!(Jq::compile("nosuchfn").err().unwrap().contains("nosuchfn"));
+        assert!(Jq::compile("env").is_err());
+        assert!(Jq::compile("$ENV").is_err());
+        for ok in [
+            "halt_error",
+            "stderr",
+            "map(.a)",
+            "keys",
+            r#"test("a")"#,
+            "@csv",
+            r#""\(.a) x""#,
+            "debug",
+            "now",
+            "tostring",
+        ] {
+            assert!(Jq::compile(ok).is_ok(), "{ok}: {:?}", Jq::compile(ok).err());
+        }
+    }
+}

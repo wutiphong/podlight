@@ -182,7 +182,18 @@ impl App {
                 }
                 (t.title(), items)
             }
-            Some(View::Text(t)) if !t.how.is_empty() => (t.title.clone(), t.how.clone()),
+            Some(View::Text(t)) if !t.how.is_empty() => {
+                let mut how = t.how.clone();
+                if let Some(jq) = &t.jq {
+                    let q = jq.expr.replace('\'', "'\\''");
+                    how.push(note(format!(
+                        "The jq filter runs in podlight (jaq), on each JSON line: like piping to jq -r '{q}' (lines that are not JSON are skipped)."
+                    )));
+                } else if t.pretty {
+                    how.push(note("Pretty JSON is laid out in podlight: like piping each JSON line to jq ."));
+                }
+                (t.title.clone(), how)
+            }
             Some(View::Text(t)) => (
                 t.title.clone(),
                 vec![note(

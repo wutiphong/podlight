@@ -1,6 +1,6 @@
 # 52. JSON in logs: pretty-print and jq
 
-Status: draft · Roadmap: #52 · Branch: `feat/log-json`
+Status: done · Roadmap: #52 · Branch: `feat/log-json`
 
 ## Goal
 
@@ -47,31 +47,31 @@ Many services log one JSON object per line. Read raw, a line like
 
 ### Limits
 
-- The jq language is the one the `jaq` crate implements: paths, `select`, `map`, `keys`, `has`, `test`/regex, `tostring`, arithmetic, `if`, `reduce`, object and array construction, string interpolation, `@csv`/`@tsv`, and so on.
+- The jq language is the one the `jaq` crates implement: paths, `select`, `map`, `keys`, `has`, `test`/regex, `tostring`, arithmetic, `if`, `reduce`, object and array construction, string interpolation, `@base64`, `@sh`, `@json`, and so on. `@csv` and `@tsv`, which jaq keeps in its command line tool, are defined by podlight as jq has them.
+- `env` and `$ENV` are not defined, so a filter cannot read podlight's environment (the MCP server runs filters from agents). `stderr` gives nothing instead of writing over the terminal UI, and `halt`/`halt_error` fail like any other error instead of ending podlight.
 - Functions that need more than one line, `input`/`inputs` and `--slurp`, aren't supported. The view stays line by line.
-- A line over 1 MiB is not parsed as JSON. Only the last 5000 lines kept by the view go through the filter, which is the view's existing cap.
+- A line over 1 MiB is not parsed as JSON. The filter sees the lines the view keeps: the last 10,000 in the terminal UI and 20,000 in the web UI, the existing caps.
 
 ## Surfaces
 
-- [ ] Terminal UI:
+- [x] Terminal UI:
   - `J` and `|` in logs only. `J` is the row-move key in some other views, but not in text views.
   - Hotkeys and plugin keys from the config still take precedence.
   - Key hints: `J json`, `| jq`.
-- [ ] `ctrl-p` palette: "Logs: pretty JSON on/off" and "Logs: jq filter…" when a log view is open.
-- [ ] `draw_help`: `J` pretty JSON, `|` jq filter, in the logs section.
-- [ ] `ctrl-k` explain: the log request plus `| jq -r '<expr>'` when a jq filter is on, or `| jq .` for pretty only.
-- [ ] Read-only mode: nothing to refuse, it only reads.
-- [ ] Web UI:
-  - Logs tab gets a `pretty JSON` checkbox and a `jq` input next to the filter box.
-  - The page sends the expression to a new `/api/jq` endpoint. The endpoint compiles it and runs it over a batch of lines with the same Rust code, so the TUI, web and MCP read jq the same way.
-  - The checkbox renders on the page.
+- [x] `ctrl-p` palette: "Logs: pretty JSON on/off" and "Logs: jq filter…" when a log view is open.
+- [x] `draw_help`: `J` pretty JSON, `|` jq filter, in the logs section.
+- [x] `ctrl-k` explain: the log request, then a note that the filter runs in podlight like piping to `jq -r '<expr>'` (or to `jq .` for pretty only).
+- [x] Read-only mode: nothing to refuse, it only reads.
+- [x] Web UI:
+  - Logs tab gets a `pretty JSON` checkbox and a `jq` input next to the filter box. `enter` or leaving the field applies the expression.
+  - While either is on, the page sends its lines (as shown), the expression, the checkbox and the line filter to a new `/api/jq` endpoint, one request at a time. The endpoint shapes them with the same Rust code, so the TUI, web and MCP read JSON and jq the same way, and returns the text and the counts.
   - Errors show under the input.
-- [ ] MCP:
-  - The `logs` tool gets `jq` (an expression, run after `filter`, with the same rules).
+- [x] MCP:
+  - The `logs` tool gets `jq` (an expression, run after `filter`, with the same rules). A filter that does not compile is refused before the logs are read. The answer ends with how many lines were skipped as not JSON or failed.
   - It also gets `pretty_json` (bool, default false).
   - The tool stays read-only.
-- [ ] README: Features (logs) and Keys sections, the web logs line, and the MCP `logs` parameters.
-- [ ] Config file: none.
+- [x] README: Features (logs) and Keys sections, the web logs line, and the MCP `logs` parameters.
+- [x] Config file: none.
 
 ## Acceptance criteria
 
@@ -104,7 +104,7 @@ Many services log one JSON object per line. Read raw, a line like
 - jq output is `null` (e.g. `.missing`): shown as `null`, as jq does. `select(.x != null)` drops it.
 - An expression that gives nothing for every line: the view shows "No line gives output for the jq filter (esc clears it)".
 - A JSON line arriving split over two log lines (a multi-line JSON dump): each part is not JSON alone, so both are text. We don't join lines.
-- jq on a line with an infinite or very costly expression (`repeat(1)`, `range(1e9)`): each line is limited to 1000 outputs and a small step budget. A line that goes past them counts as an error, so the TUI never freezes.
+- jq with an endless expression (`repeat(1)`, `range(1e9)`): a line that gives more than 1000 outputs counts as an error, so these end. jaq has no step budget, so an expression that computes for a long time without giving output (`last(range(1e9))`) runs until it is done, as jq would. Only the person typing it is affected, and only on purpose.
 
 ## Out of scope
 
@@ -118,5 +118,6 @@ Many services log one JSON object per line. Read raw, a line like
 
 - **jq engine.** The plan is the `jaq` crates (`jaq-core`, `jaq-std`, `jaq-json`): pure Rust, MIT, and widely used as a jq clone. That means no `jq` binary is needed, and the TUI, web and MCP share one implementation. The cost is one more dependency tree in the binary. The other way, running an installed `jq`, would mean one process per batch and a dependency on PATH; it is not chosen. The exact crate version is pinned when the code starts. Its license goes in the release's dependency licenses as the other crates' do.
 - **Coloring.** Pretty rows are colored with the existing `colorize` roles (keys as labels, strings, numbers), so every theme covers them.
-- **Performance.** Parsing happens once per line as it arrives, and the result (JSON or not, parsed value) is cached with the line. `J` and a new jq expression then work on the cached values, not by reparsing 5000 lines on every frame. Rows on screen are built only for the visible part.
-- **Scroll model.** Today `scroll` counts source lines shown. With `J` or jq it counts display rows. `shown()` grows into a list of `(line index, row)` entries, and the anchor stays a source line, so toggling keeps the place.
+- **Performance.** The shaped rows are cached in the view and built again only when the lines, `J`, the expression, timestamps or `/` change, not on every frame. A new batch of lines shapes all the kept lines again, which is a few milliseconds for 10,000 lines.
+- **Scroll model.** `scroll` counts source lines shown. With `J` or jq it counts display rows: `shown()` gives the source line of each row (repeated for a line of several rows), so the anchor stays a source line and toggling keeps the place.
+- `Y` and `ctrl-s` take the rows as shown. `ctrl-s` reports lines, or jq outputs while a filter is on.

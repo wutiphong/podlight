@@ -427,6 +427,8 @@ impl App {
                 if t.kind == TextKind::Logs {
                     a.push(k('f', "f", "Follow new lines"));
                     a.push(k('t', "t", "Show or hide timestamps"));
+                    a.push(k('J', "J", "Pretty JSON lines on/off"));
+                    a.push(k('|', "|", "jq filter over JSON lines…"));
                     a.push(k('0', "0", "Last 500 lines"));
                     for (c, d) in [
                         ('1', "1 minute"),

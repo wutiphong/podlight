@@ -73,7 +73,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if let Some(bg) = p.bg {
         f.render_widget(Block::new().style(Style::new().bg(bg).fg(p.text)), f.area());
     }
-    let prompt = matches!(app.mode, Mode::Command(_) | Mode::Filter | Mode::Input { .. });
+    let prompt = matches!(app.mode, Mode::Command(_) | Mode::Filter | Mode::Input { .. } | Mode::Jq { .. });
     let [header, prompt_area, main, footer] = Layout::vertical([
         Constraint::Length(8),
         Constraint::Length(if prompt { 3 } else { 0 }),
@@ -472,6 +472,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             h.extend([("w", "wrap"), ("ctrl-s", "save"), ("esc", "back")]);
             if t.kind == TextKind::Logs {
                 h.extend([("f", "follow"), ("t", "timestamps"), ("0-5", "tail/1m/5m/15m/30m/1h")]);
+                h.extend([("J", "json"), ("|", "jq")]);
             }
         }
         Some(View::Metrics(_)) => h.push(("esc", "back")),
@@ -490,6 +491,7 @@ fn draw_prompt(f: &mut Frame, app: &App, area: Rect) {
     let (icon, text, hint) = match &app.mode {
         Mode::Command(s) => (":".to_string(), s.clone(), app.command_suggestion(s).map(|c| c[s.len()..].to_string())),
         Mode::Input { prompt, buf, .. } => (format!("{prompt}:"), buf.clone(), None),
+        Mode::Jq { buf, .. } => ("jq>".to_string(), buf.clone(), None),
         _ => {
             let s = match app.views.last() {
                 Some(View::Table(t)) => t.filter.clone(),
@@ -695,6 +697,24 @@ fn colorize(line: &str) -> Vec<Span<'static>> {
     vec![Span::styled(line.to_string(), Style::new().fg(pal().bright))]
 }
 
+/// A row of the logs' JSON view, colored by what each piece is.
+fn json_spans(row: &crate::logjson::Row) -> Vec<Span<'static>> {
+    use crate::logjson::Tok;
+    row.iter()
+        .map(|(s, tok)| {
+            let s = s.replace('\t', "    ");
+            match tok {
+                Tok::Plain => Span::raw(s),
+                Tok::Key => Span::styled(s, Style::new().fg(accent())),
+                Tok::Str => Span::styled(s, Style::new().fg(pal().ok)),
+                Tok::Num => Span::styled(s, Style::new().fg(pal().info)),
+                Tok::Lit => Span::styled(s, Style::new().fg(pal().warn)),
+                Tok::Punct => Span::styled(s, Style::new().fg(pal().muted)),
+            }
+        })
+        .collect()
+}
+
 /// Mark what `re` matches in a line, even across the spans it was split into.
 fn highlight(spans: Vec<Span<'static>>, re: Option<&regex::Regex>) -> Vec<Span<'static>> {
     let Some(re) = re else { return spans };
@@ -734,6 +754,9 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
         if t.timestamps {
             flags.push("timestamps");
         }
+        if t.pretty {
+            flags.push("json");
+        }
         window = match t.log.as_ref().and_then(|l| l.since) {
             Some(s) if s % 3600 == 0 => format!("since:{}h", s / 3600),
             Some(s) => format!("since:{}m", s / 60),
@@ -750,12 +773,25 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
     }
     let filter = t.line_filter();
     let shown = t.shown();
+    let json = t.json_mode().then(|| t.json_rows());
+    if let Some(jq) = &t.jq {
+        title.push(Span::styled(format!("jq: {} ", jq.expr), Style::new().fg(label_color())));
+    }
     if !t.search.is_empty() {
         title.push(Span::styled(format!("</{}> ", t.search), Style::new().fg(label_color())));
-        if t.kind == TextKind::Logs && filter.is_some() {
-            let count = format!("{} of {} lines ", shown.len(), t.lines.len());
-            title.push(Span::styled(count, Style::new().fg(pal().muted)));
+    }
+    if t.kind == TextKind::Logs && (filter.is_some() || t.jq.is_some()) {
+        let n = json.as_ref().map(|j| j.shaped.entries.len()).unwrap_or(shown.len());
+        let mut count = format!("{n} of {} lines", t.lines.len());
+        if let Some(j) = json.as_ref().filter(|_| t.jq.is_some()) {
+            if j.shaped.not_json > 0 {
+                count.push_str(&format!(" · {} not JSON", j.shaped.not_json));
+            }
+            if j.shaped.errors > 0 {
+                count.push_str(&format!(" · {} errors", j.shaped.errors));
+            }
         }
+        title.push(Span::styled(format!("{count} "), Style::new().fg(pal().muted)));
     }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -771,20 +807,31 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
 
     // `!x` marks nothing: the lines on screen are the ones without a match.
     let mark = filter.as_ref().filter(|f| !f.not).map(|f| &f.re);
-    let mut lines: Vec<Line> = shown[t.scroll.min(shown.len())..]
-        .iter()
-        .take(t.height)
-        .map(|&i| {
-            let l = t.display(&t.lines[i]).replace('\t', "    ");
-            let spans = match t.kind {
-                TextKind::Logs => vec![Span::raw(l)],
-                _ => colorize(&l),
-            };
-            Line::from(highlight(spans, mark))
-        })
-        .collect();
-    if t.kind == TextKind::Logs && filter.is_some() && shown.is_empty() && !t.lines.is_empty() {
-        lines.push(Line::styled("No line matches the filter (esc clears it)", Style::new().fg(pal().dim)));
+    let start = t.scroll.min(shown.len());
+    let mut lines: Vec<Line> = match &json {
+        Some(j) => {
+            (start..shown.len()).take(t.height).map(|k| Line::from(highlight(json_spans(j.row(k)), mark))).collect()
+        }
+        None => shown[start..]
+            .iter()
+            .take(t.height)
+            .map(|&i| {
+                let l = t.display(&t.lines[i]).replace('\t', "    ");
+                let spans = match t.kind {
+                    TextKind::Logs => vec![Span::raw(l)],
+                    _ => colorize(&l),
+                };
+                Line::from(highlight(spans, mark))
+            })
+            .collect(),
+    };
+    if t.kind == TextKind::Logs && shown.is_empty() && !t.lines.is_empty() {
+        if filter.is_some() {
+            lines.push(Line::styled("No line matches the filter (esc clears it)", Style::new().fg(pal().dim)));
+        } else if t.jq.is_some() {
+            let msg = "No line gives output for the jq filter (esc clears it)";
+            lines.push(Line::styled(msg, Style::new().fg(pal().dim)));
+        }
     }
     if t.loading && t.lines.is_empty() {
         lines.push(Line::styled("Loading...", Style::new().fg(pal().dim)));
@@ -1043,6 +1090,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("j/k space g/G", "scroll"),
                 ("/ n N", "search (a regex), next, previous; logs: / keeps matching lines, /!x the rest"),
                 ("f / w / t", "follow logs / wrap lines / timestamps"),
+                ("J / |", "logs: pretty JSON lines / a jq filter (.msg, select(.level==\"error\")); esc clears it"),
                 ("0 1-5", "logs: last 500 lines / 1m 5m 15m 30m 1h"),
                 ("ctrl-s", "save to a private file (~/.local/state/podlight/saved, or $PODLIGHT_DUMP_DIR)"),
             ],

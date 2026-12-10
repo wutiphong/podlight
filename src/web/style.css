@@ -360,6 +360,8 @@ pre.text.xray { flex: none; border-radius: 6px; max-height: none; }
 td.acts { white-space: nowrap; }
 td.acts button { margin-right: 4px; }
 #dbody > .note { padding: 8px 14px 0; }
+.note.jqerr { color: var(--bad); }
+.note.jqerr:empty { display: none; }
 
 /* actions, edit and files */
 code.cmdline { display: block; font: 12px/1.5 var(--mono); background: var(--code); color: var(--code-text); padding: 6px 10px; border-radius: 6px; margin: 4px 0; white-space: pre-wrap; word-break: break-all; }
