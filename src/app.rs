@@ -744,7 +744,49 @@ pub struct TextView {
     pub filter_anchor: Option<usize>,
     /// Where the text came from, for ctrl-k.
     pub how: Vec<Item>,
+    /// Logs: JSON lines indented (`J`), and the jq filter (`|`).
+    pub pretty: bool,
+    pub jq: Option<crate::logjson::Jq>,
+    /// Bumped when `lines` change, so the shaped JSON view is built again.
+    pub version: u64,
+    shaped: std::cell::RefCell<Option<(ShapeKey, std::rc::Rc<JsonRows>)>>,
+    /// Each line as shaped (by its text as shown), so new lines are the only
+    /// ones parsed and run through jq; cleared when what shapes them changes.
+    line_shapes: std::cell::RefCell<(LineKey, std::collections::HashMap<String, std::rc::Rc<crate::logjson::Shape>>)>,
     task: Option<AbortHandle>,
+}
+
+/// What the JSON view of a log was built from.
+#[derive(PartialEq)]
+struct ShapeKey {
+    version: u64,
+    len: usize,
+    pretty: bool,
+    jq: Option<String>,
+    timestamps: bool,
+    search: String,
+}
+
+/// What shapes a line in the JSON view, besides its text.
+#[derive(PartialEq, Default)]
+struct LineKey {
+    tagged: bool,
+    pretty: bool,
+    jq: Option<String>,
+}
+
+/// A log's lines shaped for the JSON view (`J`, `|`), with each screen row's place.
+pub struct JsonRows {
+    pub shaped: crate::logjson::Shaped,
+    /// (entry, row in it) for each row on screen.
+    pub flat: Vec<(usize, usize)>,
+}
+
+impl JsonRows {
+    pub fn row(&self, k: usize) -> &crate::logjson::Row {
+        let (e, r) = self.flat[k];
+        &self.shaped.entries[e].rows[r]
+    }
 }
 
 impl TextView {
@@ -766,7 +808,83 @@ impl TextView {
             filter_anchor: None,
             task: None,
             how: Vec::new(),
+            pretty: false,
+            jq: None,
+            version: 0,
+            shaped: Default::default(),
+            line_shapes: Default::default(),
         }
+    }
+
+    /// Whether lines go through the JSON view: logs with `J` or a jq filter on.
+    pub fn json_mode(&self) -> bool {
+        self.kind == TextKind::Logs && (self.pretty || self.jq.is_some())
+    }
+
+    /// The JSON view's rows, built again only when what they come from changed.
+    pub fn json_rows(&self) -> std::rc::Rc<JsonRows> {
+        let key = ShapeKey {
+            version: self.version,
+            len: self.lines.len(),
+            pretty: self.pretty,
+            jq: self.jq.as_ref().map(|j| j.expr.clone()),
+            timestamps: self.timestamps,
+            search: self.search.clone(),
+        };
+        if let Some((k, rows)) = self.shaped.borrow().as_ref()
+            && *k == key
+        {
+            return rows.clone();
+        }
+        let filter = self.line_filter();
+        let tagged = self.log.as_ref().is_some_and(|l| l.tagged());
+        let lkey = LineKey { tagged, pretty: self.pretty, jq: self.jq.as_ref().map(|j| j.expr.clone()) };
+        let mut cache = self.line_shapes.borrow_mut();
+        let old = if cache.0 == lkey { std::mem::take(&mut cache.1) } else { std::collections::HashMap::new() };
+        let mut now = std::collections::HashMap::with_capacity(self.lines.len());
+        let shapes: Vec<_> = self
+            .lines
+            .iter()
+            .map(|l| {
+                let l = self.display(l);
+                let shape = match now.get(l).or_else(|| old.get(l)) {
+                    Some(s) => std::rc::Rc::clone(s),
+                    None => std::rc::Rc::new(crate::logjson::shape_line(l, tagged, self.pretty, self.jq.as_ref())),
+                };
+                now.insert(l.to_string(), shape.clone());
+                (l, shape)
+            })
+            .collect();
+        *cache = (lkey, now);
+        let shaped = crate::logjson::assemble(shapes, |l| filter.as_ref().is_none_or(|f| f.hit(l)));
+        let flat =
+            shaped.entries.iter().enumerate().flat_map(|(e, en)| (0..en.rows.len()).map(move |r| (e, r))).collect();
+        let rows = std::rc::Rc::new(JsonRows { shaped, flat });
+        *self.shaped.borrow_mut() = Some((key, rows.clone()));
+        rows
+    }
+
+    /// The text on screen, as `Y` copies it and `ctrl-s` saves it: in logs, the
+    /// lines the filter keeps (and the JSON view's rows); `raw` keeps their timestamps.
+    pub fn shown_text(&self, raw: bool) -> String {
+        if self.json_mode() && raw && !self.timestamps {
+            // Shaped again with the timestamps, the filter still reading the lines without them.
+            let filter = self.line_filter();
+            let tagged = self.log.as_ref().is_some_and(|l| l.tagged());
+            let shaped = crate::logjson::shape(
+                self.lines.iter().map(String::as_str),
+                tagged,
+                self.pretty,
+                self.jq.as_ref(),
+                |l| filter.as_ref().is_none_or(|f| f.hit(k8s::strip_timestamp(l))),
+            );
+            return shaped.text();
+        }
+        if self.json_mode() {
+            return self.json_rows().shaped.text();
+        }
+        let line = |i: usize| if raw { self.lines[i].as_str() } else { self.display(&self.lines[i]) };
+        self.shown().into_iter().map(line).collect::<Vec<_>>().join("\n")
     }
 
     /// A line as shown: log timestamps are hidden unless toggled on.
@@ -777,7 +895,13 @@ impl TextView {
     /// Indices of the lines on screen. In logs, `/` keeps only the lines that
     /// match (`!` the ones that don't); other text views show every line and
     /// `/` only searches.
+    /// With the JSON view on, an index per row on screen (a line shaped into
+    /// several rows, or giving several jq outputs, appears once per row).
     pub fn shown(&self) -> Vec<usize> {
+        if self.json_mode() {
+            let rows = self.json_rows();
+            return rows.flat.iter().map(|&(e, _)| rows.shaped.entries[e].line).collect();
+        }
         match self.line_filter() {
             Some(f) if self.kind == TextKind::Logs => {
                 (0..self.lines.len()).filter(|&i| f.hit(self.display(&self.lines[i]))).collect()
@@ -1134,6 +1258,11 @@ pub enum Mode {
     Normal,
     Command(String),
     Filter,
+    /// The jq filter prompt of a log view (`|`), and the history entry shown.
+    Jq {
+        buf: String,
+        hist: Option<usize>,
+    },
     Confirm {
         message: String,
         action: Action,
@@ -1530,6 +1659,10 @@ pub struct App {
     hist_pos: usize,
     /// While browsing history at the `:` prompt: the entry shown.
     cmd_hist: Option<usize>,
+    /// Logs: whether a new log view starts with pretty JSON (`J`), and the jq
+    /// filters used this session, oldest first.
+    pub log_pretty: bool,
+    pub jq_history: Vec<String>,
     tx: UnboundedSender<Msg>,
     /// Namespaces visited with this context, in the order first seen: the
     /// keys `1`–`9` when the config has no `favorites`.
@@ -1598,6 +1731,8 @@ impl App {
             history: Vec::new(),
             hist_pos: 0,
             cmd_hist: None,
+            log_pretty: false,
+            jq_history: Vec::new(),
             tx,
             next_id: 0,
         };
@@ -2398,6 +2533,43 @@ mod tests {
         assert_eq!(t.shown(), [0]);
         t.timestamps = true;
         assert!(t.shown().is_empty());
+    }
+
+    #[test]
+    fn log_json_view() {
+        let mut t = TextView::new(1, "logs".into(), TextKind::Logs);
+        t.lines = [
+            "2026-12-11T10:00:00.000000000Z plain one",
+            r#"2026-12-11T10:00:01.000000000Z {"level":"error","msg":"boom"}"#,
+            "2026-12-11T10:00:02.000000000Z plain two",
+            r#"2026-12-11T10:00:03.000000000Z {"level":"info","msg":"fine"}"#,
+        ]
+        .map(String::from)
+        .to_vec();
+        t.height = 2;
+        t.scroll = 2;
+        let anchor = t.anchor();
+        assert_eq!(anchor, Some(2));
+        // Pretty: each JSON line takes 4 rows, and the top line stays on top.
+        t.pretty = true;
+        t.restore(anchor);
+        assert_eq!(t.shown(), [0, 1, 1, 1, 1, 2, 3, 3, 3, 3]);
+        assert_eq!(t.scroll, 5);
+        assert_eq!(t.shown_text(false).lines().nth(2), Some(r#"  "level": "error","#));
+        // The rows are built again when lines arrive.
+        t.lines.push(r#"{"level":"error","msg":"later"}"#.into());
+        t.version += 1;
+        assert_eq!(t.shown().len(), 14);
+        // jq: text lines are skipped, `/` picks among the outputs.
+        t.jq = Some(crate::logjson::Jq::compile(r#"select(.level=="error") | .msg"#).unwrap());
+        assert_eq!(t.shown_text(false), "boom\nlater");
+        assert_eq!(t.json_rows().shaped.not_json, 2);
+        t.search = "lat".into();
+        assert_eq!(t.shown(), [4]);
+        t.timestamps = true;
+        t.search.clear();
+        assert_eq!(t.shown_text(false).lines().next(), Some("2026-12-11T10:00:01.000000000Z boom"));
+        assert_eq!(t.shown_text(true).lines().nth(1), Some("later"));
     }
 
     #[test]

@@ -2648,7 +2648,7 @@ async function logsPane(body, d) {
     } catch { /* fall back to the default container */ }
   }
   if (state.drawer !== d) return;
-  const opts = d.logOpts || (d.logOpts = { container: '', all: false, previous: false, since: '', ts: false, follow: true, wrap: false, grep: '' });
+  const opts = d.logOpts || (d.logOpts = { container: '', all: false, previous: false, since: '', ts: false, follow: true, wrap: false, grep: '', pretty: false, jq: '' });
   const pre = el('pre', { class: `text ${opts.wrap ? 'wrap' : ''}` });
   const status = el('span', { class: 'muted small' });
   const restart = () => { stopLogs(); logsPane(body, d); };
@@ -2662,6 +2662,10 @@ async function logsPane(body, d) {
       el('option', { value: v, text: l, selected: v === opts.since })));
   const grep = el('input', { type: 'search', placeholder: 'Filter lines (regex, !not)', value: opts.grep });
   grep.addEventListener('input', () => { opts.grep = grep.value; render(); });
+  // The JSON view (pretty JSON, a jq filter) is shaped by the server, as in the terminal UI.
+  const jqIn = el('input', { type: 'search', placeholder: 'jq: .msg, select(.level=="error")', value: opts.jq, title: 'A jq filter over each JSON line (enter applies it)' });
+  const jqErr = el('div', { class: 'note jqerr' });
+  jqIn.addEventListener('change', () => { opts.jq = jqIn.value.trim(); opts.badJq = null; jqErr.textContent = ''; render(); });
   const logs = { lines: [], ended: false, source: null };
   state.logs = logs;
 
@@ -2672,7 +2676,46 @@ async function logsPane(body, d) {
   }
   // What Copy takes: the lines shown, as in the terminal UI.
   let copyText = '';
+  // One /api/jq request at a time, at most a few a second; lines that arrive
+  // meanwhile wait for the next. A reply for settings changed since is dropped.
+  let shaping = false;
+  let again = false;
+  // A jq expression the server refused (opts.badJq): shown plain until it is changed.
+  // Only a log of several containers or pods tags its lines with [container].
+  const tagged = opts.all || d.kind !== 'Pod';
+  const jqNow = () => (opts.jq && opts.jq !== opts.badJq ? opts.jq : '');
+  const settings = () => JSON.stringify([opts.pretty, jqNow(), opts.grep]);
+  async function shapeJson() {
+    if (shaping) { again = true; return; }
+    shaping = true;
+    const asked = settings();
+    const jq = jqNow();
+    try {
+      const out = await post('/api/jq', { lines: logs.lines.map(shown), tagged, pretty: opts.pretty, jq, filter: opts.grep });
+      if (state.logs !== logs || asked !== settings()) return;
+      if (!opts.badJq) jqErr.textContent = '';
+      copyText = out.text;
+      pre.textContent = logs.endMsg ? [out.text, `-- ${logs.endMsg} --`].join('\n') : out.text;
+      pre.classList.toggle('wrap', opts.wrap);
+      if (opts.follow) pre.scrollTop = pre.scrollHeight;
+      let count = jq ? `${out.entries} outputs from ${logs.lines.length} lines`
+        : opts.grep ? `${out.entries} of ${logs.lines.length} lines` : `${logs.lines.length} lines`;
+      if (jq && out.not_json) count += ` · ${out.not_json} not JSON`;
+      if (jq && out.errors) count += ` · ${out.errors} errors`;
+      status.textContent = `${count}${logs.ended ? ' · ended' : ' · streaming'}`;
+    } catch (e) {
+      if (state.logs !== logs || asked !== settings()) return;
+      jqErr.textContent = e.message;
+      // The server refused the expression (wrong, or too slow): show the lines without it.
+      if (jq && e.message.startsWith('jq:') && !e.message.includes('still running')) { opts.badJq = jq; again = true; }
+    } finally {
+      await new Promise((r) => setTimeout(r, 250));
+      shaping = false;
+      if (again && state.logs === logs) { again = false; render(); }
+    }
+  }
   function render() {
+    if (opts.pretty || jqNow()) return void shapeJson();
     // The same rules as the table filter: a regex, any case, `!` for lines without a match.
     const filter = rowFilter(opts.grep);
     const all = logs.lines.map(shown);
@@ -2688,9 +2731,10 @@ async function logsPane(body, d) {
   body.replaceChildren(
     el('div', { class: 'tools' }, sel, since, grep,
       check('all', 'all containers', true), check('previous', 'previous', true),
-      check('ts', 'timestamps'), check('wrap', 'wrap'), check('follow', 'follow'),
+      check('ts', 'timestamps'), check('wrap', 'wrap'), check('follow', 'follow'), check('pretty', 'pretty JSON'), jqIn,
       el('span', { class: 'spacer' }), status,
       el('button', { class: 'ghost small', text: 'Copy', onclick: () => copy(copyText) })),
+    jqErr,
     pre,
   );
 
@@ -3100,7 +3144,8 @@ async function explain() {
     const o = d.termOpts || {};
     params = { what: 'term', ns: d.ns, name: d.name, mode: o.mode || 'shell', container: o.container, image: o.image };
   } else if (d && d.tab !== 'events') {
-    params = { what: d.tab, res: d.res, ns: d.ns, name: d.name, ...(d.tab === 'logs' && d.logOpts ? d.logOpts : {}) };
+    const lo = d.logOpts;
+    params = { what: d.tab, res: d.res, ns: d.ns, name: d.name, ...(d.tab === 'logs' && lo ? { ...lo, jq: lo.jq === lo.badJq ? '' : lo.jq } : {}) };
     if (d.tab === 'files' && d.fileOpts) Object.assign(params, { container: d.fileOpts.container, path: d.fileOpts.path });
     if (d.tab === 'metrics') Object.assign(params, { kind: d.kind === 'Node' ? 'node' : 'pod' });
     delete params.ts; delete params.follow; delete params.wrap; delete params.grep;

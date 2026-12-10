@@ -222,6 +222,7 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/overview", get(overview))
         .route("/api/pulses", get(pulses_sample))
         .route("/api/xray", get(xray_tree))
+        .route("/api/jq", post(jq_lines).layer(axum::extract::DefaultBodyLimit::max(JQ_MAX_BYTES)))
         .route("/api/term", get(terminal))
         .route("/api/forwards", get(forwards_list))
         .route("/api/forward", post(forward_start))
@@ -823,7 +824,10 @@ async fn explain_view(
         }
         "logs" => {
             let spec = t.log_spec(&c.resources)?;
-            (spec.title(), explain::logs(&cmds, &spec))
+            let mut items = explain::logs(&cmds, &spec);
+            let jq = raw.get("jq").map(|j| j.trim()).filter(|j| !j.is_empty());
+            items.extend(explain::log_json(jq, raw.get("pretty").is_some_and(|p| p == "true")));
+            (spec.title(), items)
         }
         "events" => ("events".into(), explain::events(&cmds, &t.event_query())),
         "doctor" => ("doctor".into(), explain::scans(&cmds, ns.as_deref(), "Doctor")),
@@ -1084,6 +1088,30 @@ async fn xray_tree(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let objects = crate::xray::fetch(&kube, ns.as_deref()).await?;
     let roots = crate::xray::build(&objects, kind.as_deref(), None, ns.is_none()).map_err(|e| bad(format!("{e:#}")))?;
     Ok(Json(json!({ "roots": roots, "no_access": objects.no_access })))
+}
+
+/// The most a page may send to `/api/jq`: its log lines, up to its cap.
+const JQ_MAX_BYTES: usize = 64 << 20;
+
+#[derive(Deserialize)]
+struct JqBody {
+    lines: Vec<String>,
+    #[serde(default)]
+    tagged: bool,
+    #[serde(default)]
+    pretty: bool,
+    #[serde(default)]
+    jq: String,
+    #[serde(default)]
+    filter: String,
+}
+
+/// The logs tab's JSON view: lines (as shown) through pretty JSON and a jq
+/// filter, then the line filter, as the terminal UI shapes them.
+async fn jq_lines(Json(b): Json<JqBody>) -> ApiResult {
+    let expr = Some(b.jq.trim().to_string()).filter(|e| !e.is_empty());
+    let s = crate::logjson::summarize(b.lines, b.tagged, b.pretty, expr, b.filter).await.map_err(bad)?;
+    Ok(Json(json!({ "text": s.text, "entries": s.entries, "not_json": s.not_json, "errors": s.errors })))
 }
 
 /// A terminal over a WebSocket: shell, attach or debug. Refused in read-only mode.

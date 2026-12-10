@@ -401,6 +401,10 @@ impl App {
 
     pub(super) fn open_logs(&mut self, spec: LogSpec) {
         let id = self.open_text(spec.title(), TextKind::Logs);
+        let pretty = self.log_pretty;
+        if let Some(t) = self.find_text(id) {
+            t.pretty = pretty;
+        }
         let how = explain::logs(&self.cmds(), &spec);
         self.set_how(id, how);
         self.start_logs(id, spec);
@@ -421,6 +425,7 @@ impl App {
             }
             t.log = Some(spec);
             t.lines.clear();
+            t.version += 1;
             t.scroll = 0;
             t.follow = true;
             t.loading = true;
@@ -437,16 +442,17 @@ impl App {
             TextKind::Describe => "txt",
         };
         // As shown: a filtered log saves only the lines it shows.
-        let shown = t.shown();
-        let mut body = shown.iter().map(|&i| t.lines[i].as_str()).collect::<Vec<_>>().join("\n");
+        // Lines, not rows: a pretty JSON line is one line.
+        let count = if t.json_mode() { t.json_rows().shaped.entries.len() } else { t.shown().len() };
+        let mut body = t.shown_text(true);
         body.push('\n');
-        let n = if shown.len() < t.lines.len() {
-            format!("{} of {}", shown.len(), t.lines.len())
-        } else {
-            shown.len().to_string()
+        let n = match t.jq {
+            Some(_) => format!("{count} jq outputs"),
+            None if count != t.lines.len() => format!("{count} of {} lines", t.lines.len()),
+            None => format!("{count} lines"),
         };
         match dump_file(&t.title, ext, &body) {
-            Ok(path) => self.flash(Level::Info, format!("Saved {n} lines to {}", path.display())),
+            Ok(path) => self.flash(Level::Info, format!("Saved {n} to {}", path.display())),
             Err(e) => self.flash(Level::Error, format!("Saving: {e}")),
         }
     }

@@ -182,7 +182,13 @@ impl App {
                 }
                 (t.title(), items)
             }
-            Some(View::Text(t)) if !t.how.is_empty() => (t.title.clone(), t.how.clone()),
+            Some(View::Text(t)) if !t.how.is_empty() => {
+                let mut how = t.how.clone();
+                if t.kind == TextKind::Logs {
+                    how.extend(explain::log_json(t.jq.as_ref().map(|j| j.expr.as_str()), t.pretty));
+                }
+                (t.title.clone(), how)
+            }
             Some(View::Text(t)) => (
                 t.title.clone(),
                 vec![note(

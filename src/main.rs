@@ -13,6 +13,7 @@ mod helm;
 mod history;
 mod k8s;
 mod kubeconfig;
+mod logjson;
 mod manifests;
 mod mcp;
 mod metrics;

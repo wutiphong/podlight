@@ -78,6 +78,7 @@ impl App {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Command(input) => self.on_command_key(key, input),
             Mode::Filter => self.on_filter_key(key),
+            Mode::Jq { buf, hist } => self.on_jq_key(key, buf, hist),
             Mode::Confirm { message, action, since } => match key.code {
                 KeyCode::Char('y') => self.run_action(action),
                 KeyCode::Enter if since.elapsed() >= CONFIRM_SETTLE => self.run_action(action),
@@ -162,6 +163,63 @@ impl App {
             }
             Mode::Normal => self.on_normal_key(key),
         }
+    }
+
+    /// The jq prompt of a log view: `enter` applies the filter (empty turns it
+    /// off), a filter that does not compile keeps the prompt open.
+    fn on_jq_key(&mut self, key: KeyEvent, mut buf: String, mut hist: Option<usize>) {
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                let expr = buf.trim().to_string();
+                let jq = if expr.is_empty() {
+                    None
+                } else {
+                    match crate::logjson::Jq::compile(&expr) {
+                        Ok(jq) => Some(jq),
+                        Err(e) => {
+                            self.flash(Level::Error, format!("jq: {e}"));
+                            self.mode = Mode::Jq { buf, hist };
+                            return;
+                        }
+                    }
+                };
+                if !expr.is_empty() {
+                    self.jq_history.retain(|h| *h != expr);
+                    self.jq_history.push(expr.clone());
+                    if self.jq_history.len() > 50 {
+                        self.jq_history.remove(0);
+                    }
+                }
+                let Some(View::Text(t)) = self.views.last_mut() else { return };
+                let anchor = t.anchor();
+                let on = jq.is_some();
+                t.jq = jq;
+                // Nothing was on screen (the old filter gave nothing): stay where the view is.
+                if anchor.is_some() {
+                    t.restore(anchor);
+                }
+                self.flash(Level::Info, if on { format!("jq: {expr}") } else { "jq filter off".into() });
+                return;
+            }
+            KeyCode::Up | KeyCode::Down if !self.jq_history.is_empty() => {
+                let last = self.jq_history.len() - 1;
+                hist = match (hist, key.code == KeyCode::Up) {
+                    (None, true) => Some(last),
+                    (None, false) => None,
+                    (Some(i), true) => Some(i.saturating_sub(1)),
+                    (Some(i), false) if i < last => Some(i + 1),
+                    (Some(_), false) => None,
+                };
+                buf = hist.map(|i| self.jq_history[i].clone()).unwrap_or_default();
+            }
+            KeyCode::Backspace => {
+                buf.pop();
+            }
+            KeyCode::Char(c) => buf.push(c),
+            _ => {}
+        }
+        self.mode = Mode::Jq { buf, hist };
     }
 
     pub(super) fn on_filter_key(&mut self, key: KeyEvent) {
@@ -372,13 +430,20 @@ impl App {
                     let anchor = t.anchor();
                     t.search.clear();
                     t.restore(anchor);
+                } else if t.jq.is_some() && key.code == KeyCode::Esc {
+                    let anchor = t.anchor();
+                    t.jq = None;
+                    if anchor.is_some() {
+                        t.restore(anchor);
+                    }
+                    self.flash(Level::Info, "jq filter off");
                 } else {
                     self.pop();
                 }
             }
             KeyCode::Char('Y') => {
                 // As shown: a filtered log copies only the lines it shows.
-                let text = t.shown().into_iter().map(|i| t.display(&t.lines[i])).collect::<Vec<_>>().join("\n");
+                let text = t.shown_text(false);
                 self.copy(text);
             }
             KeyCode::Down | KeyCode::Char('j') => t.scroll_by(1),
@@ -419,6 +484,20 @@ impl App {
                 }
             }
             KeyCode::Char('w') => t.wrap = !t.wrap,
+            KeyCode::Char('J') if t.kind == TextKind::Logs => {
+                let anchor = t.anchor();
+                t.pretty = !t.pretty;
+                if anchor.is_some() {
+                    t.restore(anchor);
+                }
+                let on = t.pretty;
+                self.log_pretty = on;
+                self.flash(Level::Info, if on { "Pretty JSON on" } else { "Pretty JSON off" });
+            }
+            KeyCode::Char('|') if t.kind == TextKind::Logs => {
+                let buf = t.jq.as_ref().map(|j| j.expr.clone()).unwrap_or_default();
+                self.mode = Mode::Jq { buf, hist: None };
+            }
             KeyCode::Char('/') => {
                 t.filter_anchor = t.anchor();
                 self.mode = Mode::Filter;

@@ -116,7 +116,10 @@ impl App {
                 if let Some(t) = self.find_text(id) {
                     t.loading = false;
                     match result {
-                        Ok(s) => t.lines = s.lines().map(str::to_string).collect(),
+                        Ok(s) => {
+                            t.lines = s.lines().map(str::to_string).collect();
+                            t.version += 1;
+                        }
                         Err(e) => t.ended = Some(e),
                     }
                 }
@@ -125,23 +128,29 @@ impl App {
                 if let Some(t) = self.find_text(id) {
                     t.loading = false;
                     // Lines from another pod may land above the top: keep the place.
-                    let anchor = (!t.follow).then(|| t.anchor()).flatten().map(|a| (a, t.lines[a].clone()));
+                    // In the JSON view the top line may span rows: keep the row within it too.
+                    let anchor = (!t.follow).then(|| t.anchor()).flatten().map(|a| {
+                        let first = t.shown().partition_point(|&i| i < a);
+                        (a, t.lines[a].clone(), t.scroll.saturating_sub(first))
+                    });
                     let before = t.lines.len();
                     k8s::merge_log_lines(&mut t.lines, lines);
-                    if let Some((a, top)) = anchor {
+                    t.version += 1;
+                    if let Some((a, top, within)) = anchor {
                         // The top line moved down by at most the number of lines added.
                         let added = t.lines.len() - before;
                         let now = (a..=a + added).find(|&i| t.lines.get(i) == Some(&top)).unwrap_or(a);
                         t.restore(Some(now));
+                        let shown = t.shown();
+                        let rows = shown[t.scroll.min(shown.len())..].iter().take_while(|&&i| i == now).count();
+                        t.scroll += within.min(rows.saturating_sub(1));
                     }
                     if t.lines.len() > MAX_LOG_LINES {
                         let drop = t.lines.len() - MAX_LOG_LINES;
-                        // `scroll` counts the lines shown: move it up by the dropped ones the filter showed.
-                        let gone = match t.line_filter() {
-                            Some(f) => t.lines[..drop].iter().filter(|l| f.hit(t.display(l))).count(),
-                            None => drop,
-                        };
+                        // `scroll` counts the rows shown: move it up by those of the dropped lines.
+                        let gone = t.shown().partition_point(|&i| i < drop);
                         t.lines.drain(..drop);
+                        t.version += 1;
                         t.scroll = t.scroll.saturating_sub(gone);
                     }
                 }
