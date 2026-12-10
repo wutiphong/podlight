@@ -303,7 +303,14 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         kv("User:", &app.kube.user),
         kv("Namespace:", ns),
         kv("K8s Rev:", &app.server_version),
-        kv("Podlight:", concat!("v", env!("CARGO_PKG_VERSION"))),
+        Line::from(match &app.update {
+            Some(u) => vec![
+                Span::styled(format!(" {:<12}", "Podlight:"), Style::new().fg(label_color()).bold()),
+                Span::raw(concat!("v", env!("CARGO_PKG_VERSION"))),
+                Span::styled(format!(" → {}", short_update(&u.version)), Style::new().fg(pal().warn).bold()),
+            ],
+            None => kv("Podlight:", concat!("v", env!("CARGO_PKG_VERSION"))).spans,
+        }),
         gauge_line("CPU:", &app.metrics, |u| u.cpu),
         gauge_line("MEM:", &app.metrics, |u| u.mem),
     ];
@@ -695,6 +702,16 @@ fn colorize(line: &str) -> Vec<Span<'static>> {
         }
     }
     vec![Span::styled(line.to_string(), Style::new().fg(pal().bright))]
+}
+
+/// A newer version as the header has room for: only its pre-release part
+/// when the rest is the running version's (`v0.1.0-alpha.15` → `alpha.15`).
+fn short_update(v: &str) -> &str {
+    let current = concat!("v", env!("CARGO_PKG_VERSION"));
+    match (v.split_once('-'), current.split_once('-')) {
+        (Some((core, pre)), Some((cur, _))) if core == cur => pre,
+        _ => v,
+    }
 }
 
 /// A row of the logs' JSON view, colored by what each piece is.

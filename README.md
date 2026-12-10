@@ -128,6 +128,13 @@ cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c COMMAND] [--read
 
 `podlight mcp` gives AI agents podlight's features as MCP tools (see [MCP server](#features)), and `--mcp` serves them alongside the terminal UI.
 
+**Update check.** The terminal UI and `podlight web` check for a newer release at most once a day. When there is one, the header shows `→ alpha.15` (the web page links to it) and a flash says how to upgrade (`brew upgrade podlight` for a Homebrew install, otherwise the release page).
+- The check is one request to `https://api.github.com/repos/wutiphong/podlight/releases`. It sends no token and nothing about you or your clusters, only the request itself with `User-Agent: podlight/VERSION`.
+- The answer is kept in `~/.local/state/podlight/update.json` (or under `$XDG_STATE_HOME`) for 24 hours.
+- A failure (offline, rate limit) is silent.
+- `podlight doctor`, `cost` and `mcp` never check.
+- Turn it off with `update_check: false` in the config file or `PODLIGHT_NO_UPDATE_CHECK=1`.
+
 `--readonly` (or `PODLIGHT_READONLY=1`) is for browsing a cluster you must not touch. It refuses deletes and kills, edits, scaling, restarts, rollbacks, node cordon, drain and shell, CronJob trigger and suspend, editing ConfigMap and Secret data, Helm install, upgrade, rollback and uninstall, adding and removing Helm repositories, and shell, attach and debug (updating the repository indexes stays allowed: it changes only helm's cache). The MCP server hides and refuses its write tools (delete, kill, scale, restart, rollback, set image or resources, ConfigMap and Secret data, node and CronJob actions, force finalize, replace, apply, Helm install, upgrade, rollback and uninstall, adding a Helm repository, exec, pod file copies, ServiceAccount kubeconfigs, plugins). Port-forwarding and reading (logs, YAML, decoded secrets) still work, as do changes to local files only (the theme and columns, and managing kubeconfig contexts in `:ctx`; the web UI refuses the context changes in read-only mode), and HTTP benchmarks through a port-forward send only GET or HEAD. The footer shows a red READ-ONLY badge.
 
 It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most actions talk to the API server directly. `kubectl` on `PATH` is needed only for edit, shell, attach, debug, copy, and apply/diff of local manifests.
@@ -556,6 +563,7 @@ favorites: [prod, staging, "shop,shop-db"]   # namespaces (or sets) on the keys 
 watch: false             # lists poll every 2s instead of watching the API server (default true)
 mouse: true              # the terminal UI takes the mouse (default false; :mouse toggles it)
 start: xray              # the first view, as a : command (pods, "xray shop", helm...); -c wins over it
+update_check: false      # never ask GitHub for a newer podlight (default true; PODLIGHT_NO_UPDATE_CHECK=1 too)
 mcp:                     # the MCP server for AI agents
   readonly: true         # always read-only, as with --readonly (default false)
   port: 7787             # --mcp-port wins

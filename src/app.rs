@@ -78,6 +78,8 @@ pub enum Msg {
     },
     Discovered(Result<Vec<Resource>, String>),
     Version(String),
+    /// The update check's answer: a newer release, if there is one.
+    Update(Option<crate::update::Update>),
     Table {
         id: u64,
         /// The list request this answers ([`TableView::load_seq`]); 0 = no order to keep.
@@ -1666,6 +1668,8 @@ pub struct App {
     /// The start command (`start:`, `-c`), waiting for discovery to know its resource.
     /// Dropped when the user acts or switches context first.
     pending_start: Option<String>,
+    /// A newer podlight release, for the header.
+    pub update: Option<crate::update::Update>,
     tx: UnboundedSender<Msg>,
     /// Namespaces visited with this context, in the order first seen: the
     /// keys `1`–`9` when the config has no `favorites`.
@@ -1737,6 +1741,7 @@ impl App {
             log_pretty: false,
             jq_history: Vec::new(),
             pending_start: None,
+            update: None,
             tx,
             next_id: 0,
         };
@@ -1766,6 +1771,11 @@ impl App {
             let _ = tx.send(msg);
         })
         .abort_handle()
+    }
+
+    /// Ask (at most once a day) whether a newer podlight is out.
+    pub fn check_update(&self) {
+        self.spawn(async { Msg::Update(crate::update::check().await) });
     }
 
     fn connect_tasks(&mut self) {

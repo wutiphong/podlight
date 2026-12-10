@@ -384,6 +384,9 @@ function renderHeader() {
   ctx.replaceChildren(...i.contexts.map((c) => el('option', { value: c, text: c, selected: c === i.context })));
   $('ro').hidden = !i.readonly;
   $('cluster').textContent = `${i.cluster} · ${i.server_version} · podlight ${i.version}`;
+  if (i.update) {
+    $('cluster').append(' ', el('a', { href: i.update.url, target: '_blank', rel: 'noopener', class: 'update', text: `→ ${i.update.version}`, title: `A newer podlight is out: ${i.update.hint}` }));
+  }
 }
 
 async function loadResources() {

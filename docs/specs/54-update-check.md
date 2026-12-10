@@ -1,6 +1,6 @@
 # 54. Update check
 
-Status: draft · Roadmap: #54 · Branch: `feat/update-check`
+Status: done · Roadmap: #54 · Branch: `feat/update-check`
 
 ## Goal
 
@@ -22,8 +22,8 @@ podlight ships often, and nothing tells a user that the binary they run is behin
 When a newer version exists:
 
 - Terminal UI:
-  - The header's `Podlight:` line reads `v0.1.0-alpha.14 → v0.1.0-alpha.15`, with the new version in the warning color.
-  - Once per run, a flash says how to upgrade: `podlight v0.1.0-alpha.15 is out: brew upgrade podlight`. The flash yields to a warning or error already showing.
+  - The header's `Podlight:` line reads `v0.1.0-alpha.14 → alpha.15`, with the new version in the warning color. Only the pre-release part is shown when the rest is the same, so it fits the header; otherwise the whole version.
+  - Once per run, a flash says how to upgrade: `podlight v0.1.0-alpha.15 is out: brew upgrade podlight`. It is skipped when another flash is still showing (the web UI's URL, a warning); the header still shows the update.
 - How to upgrade is picked from where the binary is:
   - Under a Homebrew prefix (`/Cellar/podlight/` in its real path): `brew upgrade podlight`.
   - Otherwise, the release page URL `https://github.com/wutiphong/podlight/releases/tag/v…`.
@@ -39,18 +39,18 @@ When the running version is the newest, or the check failed: nothing changes on 
 
 ## Surfaces
 
-- [ ] Terminal UI: the header line and the flash.
-- [ ] `ctrl-p` palette: none.
-- [ ] `draw_help`: none. The help lists keys and commands.
-- [ ] `ctrl-k` explain: none. This is not a view.
-- [ ] Read-only mode: nothing to refuse. It reads from GitHub and writes only podlight's own state file.
-- [ ] Web UI: `/api/info` gains `update: {version, url}` (or `null`); the header shows it.
-- [ ] MCP: none.
-- [ ] README:
+- [x] Terminal UI: the header line and the flash.
+- [x] `ctrl-p` palette: none.
+- [x] `draw_help`: none. The help lists keys and commands.
+- [x] `ctrl-k` explain: none. This is not a view.
+- [x] Read-only mode: nothing to refuse. It reads from GitHub and writes only podlight's own state file.
+- [x] Web UI: `/api/info` gains `update: {version, url}` (or `null`); the header shows it.
+- [x] MCP: none.
+- [x] README:
   - a short "Update check" paragraph: what is sent, where, how often, and how to turn it off
   - the config example
   - the environment variables list
-- [ ] Config file: `update_check` (bool, default true).
+- [x] Config file: `update_check` (bool, default true).
 
 ## Acceptance criteria
 

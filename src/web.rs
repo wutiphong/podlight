@@ -84,6 +84,8 @@ pub struct Options {
     pub namespace: Option<String>,
     /// The config file (`--config` or the default), the same one the TUI uses.
     pub config_path: Option<std::path::PathBuf>,
+    /// Ask GitHub (at most once a day) for a newer podlight, for the page's header.
+    pub update_check: bool,
 }
 
 /// A running server.
@@ -140,6 +142,8 @@ pub(crate) struct Srv {
     live: live::Live,
     /// The config file: aliases, hotkeys, plugins, skin and columns.
     settings: settings::Settings,
+    /// A newer podlight release, if the update check found one.
+    update: std::sync::Mutex<Option<crate::update::Update>>,
 }
 
 type S = State<Arc<Srv>>;
@@ -170,7 +174,15 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
         forwards: forward::Forwards::default(),
         live: live::Live::default(),
         settings: settings::Settings::new(opts.config_path),
+        update: Default::default(),
     });
+    if opts.update_check {
+        let srv = srv.clone();
+        tokio::spawn(async move {
+            let found = crate::update::check().await;
+            *srv.update.lock().unwrap() = found;
+        });
+    }
     tokio::spawn(live::poll(srv.clone(), srv.shutdown.subscribe()));
     let app = router(srv.clone());
     let task = tokio::spawn(async move {
@@ -495,6 +507,7 @@ async fn info(State(srv): S) -> Json<Value> {
         "default_namespace": c.kube.default_ns,
         "readonly": srv.readonly,
         "contexts": contexts,
+        "update": *srv.update.lock().unwrap(),
     }))
 }
 
