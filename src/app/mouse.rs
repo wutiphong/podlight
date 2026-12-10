@@ -93,6 +93,9 @@ fn key(code: KeyCode) -> KeyEvent {
 
 impl App {
     pub fn on_mouse(&mut self, m: MouseEvent) {
+        if matches!(m.kind, MouseEventKind::Down(_) | MouseEventKind::ScrollDown | MouseEventKind::ScrollUp) {
+            self.pending_start = None;
+        }
         // Releases, drags and moves do nothing (and are not asked for).
         let handled = matches!(
             m.kind,

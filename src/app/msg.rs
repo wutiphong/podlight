@@ -5,8 +5,15 @@ use super::*;
 impl App {
     pub fn on_msg(&mut self, msg: Msg) {
         match msg {
-            Msg::Discovered(Ok(list)) => self.resources = list,
-            Msg::Discovered(Err(e)) => self.flash(Level::Error, format!("Discovery failed: {e}")),
+            Msg::Discovered(Ok(list)) => {
+                self.resources = list;
+                self.run_start();
+            }
+            Msg::Discovered(Err(e)) => {
+                self.flash(Level::Error, format!("Discovery failed: {e}"));
+                // Built-in views need no discovery; a resource gets the usual error.
+                self.run_start();
+            }
             Msg::Version(v) => self.server_version = v,
             Msg::Web(Ok(running)) => {
                 let _ = open_url(&running.url);
@@ -201,6 +208,8 @@ impl App {
             }
             Msg::Connected(Ok(kube)) => {
                 self.conn_gen.fetch_add(1, Ordering::SeqCst);
+                // The start view is for the cluster podlight opened on.
+                self.pending_start = None;
                 // A question asked about the old cluster must not be answered
                 // against the new one: its action names only namespace/name.
                 let pending = matches!(self.mode, Mode::Confirm { .. } | Mode::Input { .. } | Mode::Resources(_));

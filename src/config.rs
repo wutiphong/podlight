@@ -34,6 +34,8 @@ pub struct Config {
     pub watch: Option<bool>,
     /// `true`: the terminal UI takes the mouse (default false; `:mouse` toggles it).
     pub mouse: Option<bool>,
+    /// The first view, as a `:` command (`pods`, `xray`, `helm`...); default the overview.
+    pub start: Option<String>,
 }
 
 /// The MCP server (`:mcp`, `--mcp`, `podlight mcp`).
@@ -580,6 +582,13 @@ mod tests {
         );
         // A key that only starts with the name is another key.
         assert_eq!(replace_section("columnsx: 1\n", "columns", ""), "columnsx: 1\n");
+    }
+
+    #[test]
+    fn start_is_a_command() {
+        assert_eq!(Config::parse("start: \"xray demo\"\n").unwrap().start.as_deref(), Some("xray demo"));
+        assert_eq!(Config::parse("theme: nord\n").unwrap().start, None);
+        assert!(Config::parse("start: [pods]\n").is_err());
     }
 
     #[test]

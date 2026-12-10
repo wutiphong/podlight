@@ -1663,6 +1663,9 @@ pub struct App {
     /// filters used this session, oldest first.
     pub log_pretty: bool,
     pub jq_history: Vec<String>,
+    /// The start command (`start:`, `-c`), waiting for discovery to know its resource.
+    /// Dropped when the user acts or switches context first.
+    pending_start: Option<String>,
     tx: UnboundedSender<Msg>,
     /// Namespaces visited with this context, in the order first seen: the
     /// keys `1`–`9` when the config has no `favorites`.
@@ -1687,7 +1690,7 @@ const MAX_HISTORY: usize = 50;
 pub const PULSE_COLUMNS: usize = 4;
 
 impl App {
-    pub fn new(kube: Kube, tx: UnboundedSender<Msg>, namespace: Option<String>, start: &str) -> Self {
+    pub fn new(kube: Kube, tx: UnboundedSender<Msg>, namespace: Option<String>) -> Self {
         let mut app = Self {
             recent_ns: namespace.iter().cloned().collect(),
             namespace,
@@ -1733,18 +1736,13 @@ impl App {
             cmd_hist: None,
             log_pretty: false,
             jq_history: Vec::new(),
+            pending_start: None,
             tx,
             next_id: 0,
         };
         app.connect_tasks();
-        if matches!(start, "overview" | "home") {
-            app.open_overview(None);
-            app.history.push("overview".into());
-        } else {
-            let res = app.find_resource(start).unwrap_or_else(|| app.pods());
-            app.history.push(res.plural.clone());
-            app.set_root_list(res);
-        }
+        app.open_overview(None);
+        app.history.push("overview".into());
         app.sync_metrics_scope();
         app
     }

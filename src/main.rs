@@ -64,7 +64,8 @@ OPTIONS:
                            or PODLIGHT_CONFIG)
     --readonly             browse only: no edits, deletes, scaling, restarts, shells
                            (also PODLIGHT_READONLY=1)
-    -c, --command <res>    view to show first: overview (default), or a resource such as pods
+    -c, --command <cmd>    the first view, as a : command (pods, xray, helm...);
+                           overrides the config's start
     -o, --output <fmt>     doctor/cost output: text (default) or json
     --by-namespace         cost: group by namespace instead of workload
     --sample <duration>    cost: average usage over this long (e.g. 30s, 5m),
@@ -101,7 +102,8 @@ struct Args {
     context: Option<String>,
     namespace: Option<String>,
     all: bool,
-    command: String,
+    /// `-c`: the first view, as a `:` command; wins over the config's `start`.
+    command: Option<String>,
     doctor: bool,
     cost: bool,
     by_namespace: bool,
@@ -134,7 +136,7 @@ fn parse_args() -> Result<Args> {
         context: None,
         namespace: None,
         all: false,
-        command: "overview".into(),
+        command: None,
         doctor: false,
         cost: false,
         by_namespace: false,
@@ -178,7 +180,7 @@ fn parse_args() -> Result<Args> {
                 a.namespace = Some(k8s::namespace_set(&v).map_err(|e| anyhow::anyhow!("--namespace: {e}"))?);
             }
             "-A" | "--all-namespaces" => a.all = true,
-            "-c" | "--command" => a.command = val("--command")?,
+            "-c" | "--command" => a.command = Some(val("--command")?),
             "--by-namespace" => a.by_namespace = true,
             "--sample" => {
                 let v = val("--sample")?;
@@ -380,7 +382,7 @@ async fn main() -> Result<()> {
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut app = App::new(kube, tx, namespace, &args.command);
+    let mut app = App::new(kube, tx, namespace);
     app.config_path = config_path;
     match config {
         Ok(c) => {
@@ -415,6 +417,13 @@ async fn main() -> Result<()> {
         }
         Some(Err(e)) => app.flash(Level::Error, format!("Web UI failed to start: {e:#}")),
         None => {}
+    }
+
+    // The first view: `-c`, else the config's `start:`, on top of the overview
+    // (after the servers' news, so a refusal is the flash shown).
+    let start = args.command.clone().filter(|c| !c.trim().is_empty()).or_else(|| app.config.start.clone());
+    if let Some(start) = start {
+        app.start(&start);
     }
 
     let mut terminal = ratatui::init();

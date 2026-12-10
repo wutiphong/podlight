@@ -470,38 +470,7 @@ impl App {
         if input.is_empty() || input.contains(' ') {
             return None;
         }
-        let builtins = [
-            "ctx",
-            "contexts",
-            "cost",
-            "doctor",
-            "events",
-            "dir",
-            "new",
-            "helm",
-            "who-can",
-            "overview",
-            "pf",
-            "portforwards",
-            "top",
-            "pulses",
-            "warnings",
-            "help",
-            "quit",
-            // Added later, so they come after the ones a prefix found before
-            // (`:h` stays helm, `:t` top, `:w` who-can).
-            "theme",
-            "themes",
-            "history",
-            "web",
-            "mcp",
-            "kubectl",
-            "workloads",
-            "charts",
-            "repos",
-            "mouse",
-            "xray",
-        ];
+        let builtins = BUILTIN_COMMANDS;
         builtins
             .iter()
             .map(|s| s.to_string())
@@ -546,6 +515,56 @@ impl App {
             _ => {}
         }
         self.mode = Mode::Command(input);
+    }
+
+    /// The first view (`start:` in the config, or `-c`): a `:` command run on
+    /// top of the overview. Commands that do not open a view are refused. The
+    /// others wait for discovery, so a name means what it means at the prompt
+    /// (a CRD's short name, not a built-in it is a prefix of), and are dropped
+    /// when the user acts or switches context first.
+    pub fn start(&mut self, input: &str) {
+        let input = input.split_whitespace().collect::<Vec<_>>().join(" ");
+        let expanded = self.config.expand_alias(&input).unwrap_or_else(|| input.clone());
+        let mut words = expanded.split_whitespace();
+        let cmd = words.next().unwrap_or_default();
+        if matches!(cmd, "" | "overview" | "home" | "o") && words.next().is_none() {
+            return;
+        }
+        self.pending_start = Some(input);
+    }
+
+    /// Run the start command, once discovery has finished (or failed), if the
+    /// overview is still all there is. It is refused here, not before, as a
+    /// resource found by discovery wins over `:mouse` and `:xray`.
+    pub(super) fn run_start(&mut self) {
+        let Some(input) = self.pending_start.take() else { return };
+        if self.views.len() != 1 || !matches!(self.mode, Mode::Normal) {
+            return;
+        }
+        let expanded = self.config.expand_alias(&input).unwrap_or_else(|| input.clone());
+        let cmd = expanded.split_whitespace().next().unwrap_or_default();
+        let shadowed = matches!(cmd, "mouse" | "xray") && self.resources.iter().any(|r| r.matches(cmd));
+        // What was shown before (the web UI's URL, the config file ignored)
+        // stays unless the start command has something as important to say.
+        let before = self.flash.take();
+        if start_refused(&expanded) && !shadowed {
+            self.flash(Level::Warn, format!("start: \"{input}\" does not open a view, showing the overview"));
+        } else {
+            let sig = self.read_signature();
+            self.exec_command(&input);
+            self.note_read(sig);
+        }
+        let rank = |l: &Level| match l {
+            Level::Info => 0,
+            Level::Warn => 1,
+            Level::Error => 2,
+        };
+        if let Some(f) = before
+            && self.flash.as_ref().is_none_or(|n| rank(&n.level) <= rank(&f.level))
+        {
+            self.flash = Some(f);
+        }
+        self.sync_metrics_scope();
     }
 
     /// Run a `:` command and remember it, so `[` `]` `-` can go back to it.
@@ -894,6 +913,54 @@ fn join_commas(input: &str) -> String {
     out
 }
 
+/// Whether a start command (`start:`, `-c`) does something other than open a
+/// view: quit, switch the context or theme, start servers, run kubectl.
+fn start_refused(input: &str) -> bool {
+    let mut words = input.split_whitespace();
+    let cmd = words.next().unwrap_or_default();
+    let arg = words.next().is_some();
+    match cmd {
+        "q" | "q!" | "quit" | "exit" | "help" | "h" | "?" | "mouse" | "web" | "webui" | "mcp" | "kubectl" | "how"
+        | "new" => true,
+        "ctx" | "context" | "contexts" | "theme" | "themes" | "pf" | "portforward" | "portforwards" => arg,
+        _ => false,
+    }
+}
+
+/// The `:` commands that are not resources, for completion.
+const BUILTIN_COMMANDS: &[&str] = &[
+    "ctx",
+    "contexts",
+    "cost",
+    "doctor",
+    "events",
+    "dir",
+    "new",
+    "helm",
+    "who-can",
+    "overview",
+    "pf",
+    "portforwards",
+    "top",
+    "pulses",
+    "warnings",
+    "help",
+    "quit",
+    // Added later, so they come after the ones a prefix found before
+    // (`:h` stays helm, `:t` top, `:w` who-can).
+    "theme",
+    "themes",
+    "history",
+    "web",
+    "mcp",
+    "kubectl",
+    "workloads",
+    "charts",
+    "repos",
+    "mouse",
+    "xray",
+];
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -901,5 +968,31 @@ mod tests {
         assert_eq!(super::join_commas("pods default, kube-system , default"), "pods default,kube-system,default");
         assert_eq!(super::join_commas("pods a,b"), "pods a,b");
         assert_eq!(super::join_commas("pods"), "pods");
+    }
+
+    #[test]
+    fn start_commands() {
+        for ok in ["pods", "xray", "workloads all", "helm", "pulses", "doctor", "ctx", "overview", "themes", "pf"] {
+            assert!(!super::start_refused(ok), "{ok}");
+        }
+        for no in [
+            "webui",
+            "how",
+            "h",
+            "?",
+            "portforward 8080",
+            "quit",
+            "q",
+            "ctx kind-x",
+            "theme dark",
+            "mouse",
+            "mouse on",
+            "web",
+            "mcp",
+            "new",
+            "kubectl get po",
+        ] {
+            assert!(super::start_refused(no), "{no}");
+        }
     }
 }
