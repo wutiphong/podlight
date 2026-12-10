@@ -2665,7 +2665,7 @@ async function logsPane(body, d) {
   // The JSON view (pretty JSON, a jq filter) is shaped by the server, as in the terminal UI.
   const jqIn = el('input', { type: 'search', placeholder: 'jq: .msg, select(.level=="error")', value: opts.jq, title: 'A jq filter over each JSON line (enter applies it)' });
   const jqErr = el('div', { class: 'note jqerr' });
-  jqIn.addEventListener('change', () => { opts.jq = jqIn.value.trim(); badJq = null; jqErr.textContent = ''; render(); });
+  jqIn.addEventListener('change', () => { opts.jq = jqIn.value.trim(); opts.badJq = null; jqErr.textContent = ''; render(); });
   const logs = { lines: [], ended: false, source: null };
   state.logs = logs;
 
@@ -2680,33 +2680,34 @@ async function logsPane(body, d) {
   // meanwhile wait for the next. A reply for settings changed since is dropped.
   let shaping = false;
   let again = false;
-  // A jq expression the server refused: shown plain until it is changed.
-  let badJq = null;
+  // A jq expression the server refused (opts.badJq): shown plain until it is changed.
   // Only a log of several containers or pods tags its lines with [container].
   const tagged = opts.all || d.kind !== 'Pod';
-  const jqNow = () => (opts.jq && opts.jq !== badJq ? opts.jq : '');
+  const jqNow = () => (opts.jq && opts.jq !== opts.badJq ? opts.jq : '');
   const settings = () => JSON.stringify([opts.pretty, jqNow(), opts.grep]);
   async function shapeJson() {
     if (shaping) { again = true; return; }
     shaping = true;
     const asked = settings();
+    const jq = jqNow();
     try {
-      const jq = jqNow();
       const out = await post('/api/jq', { lines: logs.lines.map(shown), tagged, pretty: opts.pretty, jq, filter: opts.grep });
       if (state.logs !== logs || asked !== settings()) return;
+      if (!opts.badJq) jqErr.textContent = '';
       copyText = out.text;
       pre.textContent = logs.endMsg ? [out.text, `-- ${logs.endMsg} --`].join('\n') : out.text;
       pre.classList.toggle('wrap', opts.wrap);
       if (opts.follow) pre.scrollTop = pre.scrollHeight;
-      let count = (opts.grep || jq) ? `${out.entries} of ${logs.lines.length} lines` : `${logs.lines.length} lines`;
+      let count = jq ? `${out.entries} outputs from ${logs.lines.length} lines`
+        : opts.grep ? `${out.entries} of ${logs.lines.length} lines` : `${logs.lines.length} lines`;
       if (jq && out.not_json) count += ` · ${out.not_json} not JSON`;
       if (jq && out.errors) count += ` · ${out.errors} errors`;
       status.textContent = `${count}${logs.ended ? ' · ended' : ' · streaming'}`;
     } catch (e) {
-      if (state.logs !== logs) return;
+      if (state.logs !== logs || asked !== settings()) return;
       jqErr.textContent = e.message;
-      // The expression is wrong (or too slow): show the lines without it.
-      if (jqNow()) { badJq = opts.jq; again = true; }
+      // The server refused the expression (wrong, or too slow): show the lines without it.
+      if (jq && e.message.startsWith('jq:') && !e.message.includes('still running')) { opts.badJq = jq; again = true; }
     } finally {
       await new Promise((r) => setTimeout(r, 250));
       shaping = false;
@@ -3143,7 +3144,8 @@ async function explain() {
     const o = d.termOpts || {};
     params = { what: 'term', ns: d.ns, name: d.name, mode: o.mode || 'shell', container: o.container, image: o.image };
   } else if (d && d.tab !== 'events') {
-    params = { what: d.tab, res: d.res, ns: d.ns, name: d.name, ...(d.tab === 'logs' && d.logOpts ? d.logOpts : {}) };
+    const lo = d.logOpts;
+    params = { what: d.tab, res: d.res, ns: d.ns, name: d.name, ...(d.tab === 'logs' && lo ? { ...lo, jq: lo.jq === lo.badJq ? '' : lo.jq } : {}) };
     if (d.tab === 'files' && d.fileOpts) Object.assign(params, { container: d.fileOpts.container, path: d.fileOpts.path });
     if (d.tab === 'metrics') Object.assign(params, { kind: d.kind === 'Node' ? 'node' : 'pod' });
     delete params.ts; delete params.follow; delete params.wrap; delete params.grep;

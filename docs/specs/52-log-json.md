@@ -40,7 +40,7 @@ Many services log one JSON object per line. Read raw, a line like
   - A line where the expression fails at run time, such as `.a.b` where `.a` is a string, is skipped like jq's `?`, and counted.
   - New lines from the stream go through the filter as they arrive, and follow keeps working.
   - `/` filters the jq output, not the source line.
-- The title shows `jq: <expr>`, then `N of M lines` and, when there are any, `K not JSON` and `E errors`.
+- The title shows `jq: <expr>`, then `N outputs from M lines` and, when there are any, `K not JSON` and `E errors`.
 - A syntax error or an unknown function is caught when `enter` is pressed. The flash shows the error (`jq: unexpected token at 7`), and the prompt stays open with the text, so it can be fixed.
 - `esc` on the view clears the `/` filter first, as it does today, then the jq filter, then closes the view.
 - `ctrl-k` (explain) shows the same `kubectl logs ... | jq -r '<expr>'` pipeline.
@@ -49,6 +49,8 @@ Many services log one JSON object per line. Read raw, a line like
 ### Limits
 
 - The jq language is the one the `jaq` crates implement: paths, `select`, `map`, `keys`, `has`, `test`/regex, `tostring`, arithmetic, `if`, `reduce`, object and array construction, string interpolation, `@base64`, `@sh`, `@json`, and so on. `@csv` and `@tsv`, which jaq keeps in its command line tool, are defined by podlight as jq has them.
+- `def` is refused (`jq: def is not supported`): a filter that calls itself without end overflows the stack and would end podlight instead of failing.
+- JSON nested more than 128 levels deep is not parsed: such a line is text, `fromjson` fails on it, and a jq output nested deeper counts as an error. The parser and the layout recurse once per level, so a line of 200,000 `[` would otherwise overflow the stack.
 - `env` and `$ENV` are not defined, so a filter cannot read podlight's environment (the MCP server runs filters from agents). `stderr` gives nothing instead of writing over the terminal UI, and `halt`/`halt_error` fail like any other error instead of ending podlight.
 - Functions that need more than one line, `input`/`inputs` and `--slurp`, aren't supported. The view stays line by line.
 - A line over 1 MiB is not parsed as JSON. The filter sees the lines the view keeps: the last 10,000 in the terminal UI and 20,000 in the web UI, the existing caps.
@@ -106,8 +108,11 @@ Many services log one JSON object per line. Read raw, a line like
 - An expression that gives nothing for every line: the view shows "No line gives output for the jq filter (esc clears it)".
 - A JSON line arriving split over two log lines (a multi-line JSON dump): each part is not JSON alone, so both are text. We don't join lines.
 - jq with an endless expression (`repeat(1)`, `range(1e9)`): a line that gives more than 1000 outputs counts as an error, so these end. jaq has no step budget, so an expression that computes for a long time without giving output (`last(range(1e9))`) runs until it is done:
-  - The web UI and MCP run filters on a blocking thread and give up after 10 seconds with an error. The thread runs on to its end, so the server stays responsive.
+  - The web UI and MCP run filters on a thread of their own and give up after 10 seconds with an error. The thread runs on to its end and the server stays responsive. At most 2 such threads run at once, so an endless filter holds at most 2 cores; while both are taken, new requests are refused ("earlier filters are still running").
   - In the terminal UI it runs on the event loop, as typed by the person at the keyboard, and only on purpose. Until it ends the UI does not answer, ctrl-c included.
+
+- A one-pod workload, or every container of a one-container pod, is not tagged, yet its lines are read as if they might be: a line starting with a lowercase `[name] ` followed by JSON loses that word in front. Logs rarely start that way.
+- A filter that builds a value nested very deep and then walks it inside jaq (`reduce range(1e6) as $i (null; [.]) | tojson`) can still overflow the stack. The web UI and MCP run filters on a 256 MiB stack, which makes this need a deliberate effort.
 
 ## Out of scope
 

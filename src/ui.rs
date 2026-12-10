@@ -782,7 +782,11 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
     }
     if t.kind == TextKind::Logs && (filter.is_some() || t.jq.is_some()) {
         let n = json.as_ref().map(|j| j.shaped.entries.len()).unwrap_or(shown.len());
-        let mut count = format!("{n} of {} lines", t.lines.len());
+        // jq may give several outputs for a line, or none.
+        let mut count = match &t.jq {
+            Some(_) => format!("{n} outputs from {} lines", t.lines.len()),
+            None => format!("{n} of {} lines", t.lines.len()),
+        };
         if let Some(j) = json.as_ref().filter(|_| t.jq.is_some()) {
             if j.shaped.not_json > 0 {
                 count.push_str(&format!(" · {} not JSON", j.shaped.not_json));

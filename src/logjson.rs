@@ -14,8 +14,9 @@ const MAX_JSON: usize = 1 << 20;
 const MAX_OUTPUTS: usize = 1000;
 /// Filters left out: `env` reads podlight's environment (`$ENV` is not
 /// defined either). `stderr_empty` (under `stderr`) would write over the
-/// terminal UI, and `halt` would end it: both are replaced below.
-const LEFT_OUT: &[&str] = &["env", "halt", "stderr_empty"];
+/// terminal UI, and `halt` would end it: both are replaced below, as is
+/// `fromjson` (with a depth limit).
+const LEFT_OUT: &[&str] = &["env", "halt", "stderr_empty", "fromjson"];
 
 type D = JustLut<Val>;
 
@@ -31,13 +32,119 @@ def @tsv: map(if type == "string" then gsub("\\\\"; "\\\\") | gsub("\t"; "\\t") 
   else error("\(type) is not valid in a tsv row") end) | join("\t");
 "#;
 
-/// `stderr` gives nothing, and `halt` fails like any other error.
-fn replaced() -> [jaq_core::native::Fun<D>; 2] {
-    use jaq_core::native::{run, v};
+/// JSON nested deeper than this is not parsed: the parser, the layout and
+/// dropping a value all recurse once per level, so a line of 200,000 `[`
+/// would overflow the stack. jq outputs nested deeper count as errors.
+const MAX_DEPTH: usize = 128;
+
+/// `stderr` gives nothing, `halt` fails like any other error, and `fromjson`
+/// refuses JSON nested deeper than [`MAX_DEPTH`].
+fn replaced() -> [jaq_core::native::Fun<D>; 3] {
+    use jaq_core::native::{bome, run, v};
+    use jaq_core::{Error, Exn};
     [
         run(("stderr_empty", v(0), |_| Box::new(core::iter::empty()))),
-        run(("halt", v(1), |_| jaq_core::native::bome(Err(jaq_core::Error::str("halt is not available"))))),
+        run(("halt", v(1), |_| bome(Err(Error::str("halt is not available"))))),
+        run(("fromjson", v(0), |cv| match &cv.1 {
+            Val::TStr(b) | Val::BStr(b) if depth_ok(b) => Box::new(
+                jaq_json::read::parse_many(b)
+                    .map(|r| r.map_err(|e| Exn::from(Error::str(format!("cannot parse as JSON: {e}")))))
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            ),
+            Val::TStr(_) | Val::BStr(_) => bome(Err(Error::str(format!("JSON nested more than {MAX_DEPTH} deep")))),
+            v => bome(Err(Error::str(format!("cannot parse {v} as JSON")))),
+        })),
     ]
+}
+
+/// Whether JSON text stays within [`MAX_DEPTH`] levels of `[` and `{`
+/// (outside strings), counted without parsing it.
+fn depth_ok(b: &[u8]) -> bool {
+    let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+    for &c in b {
+        if in_str {
+            match c {
+                _ if esc => esc = false,
+                b'\\' => esc = true,
+                b'"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return false;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    true
+}
+
+/// How deep a value is nested, walked without recursion.
+fn depth(v: &Val) -> usize {
+    let mut max = 0;
+    let mut stack = vec![(v, 0)];
+    while let Some((v, d)) = stack.pop() {
+        max = max.max(d);
+        match v {
+            Val::Arr(a) => stack.extend(a.iter().map(|x| (x, d + 1))),
+            Val::Obj(o) => stack.extend(o.values().map(|x| (x, d + 1))),
+            _ => {}
+        }
+    }
+    max
+}
+
+/// Drop a value without recursion, for one nested too deep to drop the usual way.
+fn dismantle(v: Val) {
+    let mut stack = vec![v];
+    while let Some(v) = stack.pop() {
+        match v {
+            Val::Arr(a) => {
+                if let Ok(a) = jaq_json::Rc::try_unwrap(a) {
+                    stack.extend(a);
+                }
+            }
+            Val::Obj(o) => {
+                if let Ok(o) = jaq_json::Rc::try_unwrap(o) {
+                    stack.extend(o.into_iter().flat_map(|(k, v)| [k, v]));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether a jq expression defines its own filters: `def` is refused, as a
+/// filter that calls itself without end overflows the stack instead of failing.
+fn defines(expr: &str) -> bool {
+    // String contents taken out, so `"def"` and `"\(...)"` text do not count.
+    let mut code = String::new();
+    let (mut in_str, mut esc) = (false, false);
+    for c in expr.chars() {
+        if in_str {
+            match c {
+                _ if esc => esc = false,
+                '\\' => esc = true,
+                '"' => in_str = false,
+                _ => {}
+            }
+            code.push(' ');
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+        }
+        code.push(c);
+    }
+    code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).any(|w| w == "def")
 }
 
 /// What a piece of a row is, for its color.
@@ -81,7 +188,7 @@ pub fn split(line: &str) -> (&str, &str) {
 /// The JSON object or array a line's body is, if it is one.
 pub fn parse(body: &str) -> Option<Val> {
     let b = body.trim();
-    if b.len() > MAX_JSON || !(b.starts_with('{') || b.starts_with('[')) {
+    if b.len() > MAX_JSON || !(b.starts_with('{') || b.starts_with('[')) || !depth_ok(b.as_bytes()) {
         return None;
     }
     jaq_json::read::parse_single(b.as_bytes()).ok().filter(|v| matches!(v, Val::Obj(_) | Val::Arr(_)))
@@ -177,6 +284,9 @@ pub struct Jq {
 
 impl Jq {
     pub fn compile(expr: &str) -> Result<Jq, String> {
+        if defines(expr) {
+            return Err("def is not supported".into());
+        }
         let extra = jaq_core::load::parse(EXTRA_DEFS, |p| p.defs()).expect("the extra definitions parse");
         let defs = jaq_core::defs().chain(jaq_std::defs()).chain(jaq_json::defs()).chain(extra);
         let funs = jaq_core::funs()
@@ -220,7 +330,13 @@ impl Jq {
         let ctx = Ctx::<D>::new(&self.filter.lut, Vars::new([]));
         let mut out = Vec::new();
         for r in self.filter.id.run((ctx, v)).map(unwrap_valr) {
-            out.push(r.map_err(|e| e.to_string())?);
+            let v = r.map_err(|e| e.to_string())?;
+            if depth(&v) > MAX_DEPTH {
+                dismantle(v);
+                out.into_iter().for_each(dismantle);
+                return Err(format!("an output nested more than {MAX_DEPTH} deep"));
+            }
+            out.push(v);
             if out.len() > MAX_OUTPUTS {
                 return Err(format!("more than {MAX_OUTPUTS} outputs"));
             }
@@ -349,10 +465,25 @@ pub struct Summary {
 
 /// How long the web UI and MCP wait for a jq filter.
 pub const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Shaping jobs of the web UI and MCP at once. A job past its timeout keeps
+/// its place until it ends, so an endless filter holds at most these threads.
+const MAX_JOBS: usize = 2;
+static JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// [`shape`] on a blocking thread, so a costly jq filter does not hold an
-/// async worker, giving up after [`TIMEOUT`] (the thread then runs to its end).
-/// `filter` is the line filter (`/`), picking among outputs.
+/// Frees a job's place when its thread ends, however it ends.
+struct JobSlot;
+
+impl Drop for JobSlot {
+    fn drop(&mut self) {
+        JOBS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// [`shape`] on its own thread (with a large stack, for deep values), so a
+/// costly jq filter does not hold an async worker, giving up after
+/// [`TIMEOUT`]. The thread then runs to its end; at most [`MAX_JOBS`] run at
+/// once, and more are refused. `filter` is the line filter (`/`), picking
+/// among outputs.
 pub async fn summarize(
     lines: Vec<String>,
     tagged: bool,
@@ -360,17 +491,31 @@ pub async fn summarize(
     expr: Option<String>,
     filter: String,
 ) -> Result<Summary, String> {
-    let job = tokio::task::spawn_blocking(move || {
-        let jq = expr.as_deref().map(Jq::compile).transpose().map_err(|e| format!("jq: {e}"))?;
-        let f = crate::app::LineFilter::parse(&filter);
-        let s = shape(lines.iter().map(String::as_str), tagged, pretty, jq.as_ref(), |l| {
-            f.as_ref().is_none_or(|f| f.hit(l))
-        });
-        Ok(Summary { text: s.text(), entries: s.entries.len(), not_json: s.not_json, errors: s.errors })
+    use std::sync::atomic::Ordering;
+    if JOBS.fetch_add(1, Ordering::SeqCst) >= MAX_JOBS {
+        JOBS.fetch_sub(1, Ordering::SeqCst);
+        return Err("jq: earlier filters are still running; try again later".into());
+    }
+    let slot = JobSlot;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new().name("jq".into()).stack_size(256 << 20).spawn(move || {
+        let _slot = slot;
+        let run = || {
+            let jq = expr.as_deref().map(Jq::compile).transpose().map_err(|e| format!("jq: {e}"))?;
+            let f = crate::app::LineFilter::parse(&filter);
+            let s = shape(lines.iter().map(String::as_str), tagged, pretty, jq.as_ref(), |l| {
+                f.as_ref().is_none_or(|f| f.hit(l))
+            });
+            Ok(Summary { text: s.text(), entries: s.entries.len(), not_json: s.not_json, errors: s.errors })
+        };
+        let _ = tx.send(run());
     });
-    match tokio::time::timeout(TIMEOUT, job).await {
+    if let Err(e) = spawned {
+        return Err(format!("jq: {e}"));
+    }
+    match tokio::time::timeout(TIMEOUT, rx).await {
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => Err(format!("jq: {e}")),
+        Ok(Err(_)) => Err("jq: the filter stopped".into()),
         Err(_) => Err(format!("jq: the filter took longer than {}s", TIMEOUT.as_secs())),
     }
 }
@@ -480,6 +625,24 @@ mod tests {
 
         let jq = Jq::compile("repeat(1)").unwrap();
         assert_eq!(shape(src[..1].iter().copied(), true, false, Some(&jq), |_| true).errors, 1);
+    }
+
+    #[test]
+    fn deep_json_is_refused() {
+        let deep = "[".repeat(200_000);
+        assert!(parse(&deep).is_none());
+        let ok = format!("{}{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+        assert!(parse(&ok).is_some());
+        assert!(depth_ok(br#"{"a":"[[[[[[\"]]"}"#));
+        // A filter making a deep value fails instead of overflowing the stack.
+        let jq = Jq::compile("reduce range(100000) as $i (null; [.])").unwrap();
+        assert!(jq.run(Val::Null).is_err());
+        let jq = Jq::compile("fromjson").unwrap();
+        assert!(jq.run(Val::utf8_str(deep.into_bytes())).is_err());
+        assert!(jq.run(Val::utf8_str(b"[1]".to_vec())).is_ok());
+        assert_eq!(Jq::compile("def f: [f]; f").err().unwrap(), "def is not supported");
+        assert!(Jq::compile(r#""def \(.a)""#).is_ok());
+        assert!(Jq::compile(".define").is_ok());
     }
 
     #[test]
