@@ -348,6 +348,24 @@ pub fn workloads(c: &Cmds, ns: Option<&str>) -> Vec<Item> {
     ]
 }
 
+/// The xray view: the lists it joins into a tree, every 5 seconds.
+pub fn xray(c: &Cmds, ns: Option<&str>) -> Vec<Item> {
+    let mut out = vec![note(
+        "podlight lists these and joins them by owner references, Service selectors, Ingress backends and pod \
+         spec references; ConfigMaps and Secrets as metadata only (as=PartialObjectMetadataList), so no data is read:",
+    )];
+    for (_, group, plural) in crate::xray::LISTS {
+        out.push(note(format!("GET {}", crate::xray::list_path(group, plural, ns))));
+    }
+    out.push(note("The same objects with kubectl:"));
+    let nsf = ns_flag(true, ns);
+    out.push(c.kubectl(&format!(
+        "get deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs,pods,services,ingresses{nsf}"
+    )));
+    out.push(c.kubectl(&format!("get configmaps,secrets,persistentvolumeclaims{nsf}")));
+    out
+}
+
 /// The charts view: a search of the added repositories' local indexes.
 pub fn charts(c: &Cmds, term: &str, row: Option<(&str, &str)>) -> Vec<Item> {
     let mut out = vec![

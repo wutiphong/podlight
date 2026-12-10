@@ -385,6 +385,11 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 h.extend([("ctrl-d", "delete"), ("0", "all ns"), ("w", "wide")]);
                 h.extend([("N", "sort name"), ("A", "sort age"), ("</>", "sort column"), ("esc", "back")]);
             }
+            Source::Xray { .. } => {
+                h.extend([("→/←", "open/close"), ("enter", "open/close"), ("*", "open all below")]);
+                h.extend([("ctrl-z", "problems only"), ("d", "describe"), ("y", "yaml"), ("l", "logs")]);
+                h.extend([("s", "shell (container)"), ("ctrl-d", "delete"), ("ctrl-s", "save tree"), ("esc", "back")]);
+            }
             Source::Containers { .. } => {
                 h.extend([("enter/l", "logs"), ("p", "logs-prev"), ("a", "all-containers"), ("s", "shell")]);
                 h.extend([("T", "attach"), ("D", "debug")]);
@@ -610,8 +615,12 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
         }
     }))
     .style(Style::new().fg(pal().bright).bold());
+    let xray = t.xray.as_deref();
     let rows = vis.iter().map(|&r| {
         let row = &t.data.rows[r];
+        if let Some(line) = xray.and_then(|x| x.lines.get(r)) {
+            return xray_row(line);
+        }
         let marked = t.marked.contains(&(row.namespace.clone(), row.name.clone()));
         let style = if marked {
             Style::new().fg(mark()).add_modifier(Modifier::BOLD)
@@ -630,6 +639,25 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
     let names = cols.iter().map(|&i| t.data.columns[i].name.clone()).collect();
     let widths: Vec<u16> = widths.iter().map(|&w| w as u16).collect();
     t.hit = Some(crate::app::TableHit::new(inner, t.state.offset(), names, &widths));
+}
+
+/// A line of the xray tree: the branches dim, the health mark and status in
+/// the node's color.
+fn xray_row(l: &crate::app::XLine) -> Row<'static> {
+    use crate::xray::Health;
+    let color = match l.health {
+        Health::Ok => pal().healthy,
+        Health::Warn => pal().warn,
+        Health::Error => pal().error,
+        Health::Muted => pal().muted,
+    };
+    let tree = Line::from(vec![
+        Span::styled(l.prefix.clone(), Style::new().fg(pal().dim)),
+        Span::styled("● ", Style::new().fg(color)),
+        Span::styled(l.label.clone(), Style::new().fg(pal().bright)),
+    ]);
+    let status = Style::new().fg(if l.health.is_problem() { color } else { pal().muted });
+    Row::new([Cell::from(tree), Cell::from(Span::styled(l.status.clone(), status))])
 }
 
 /// Narrow the widest columns first until they fit in `room`, so a long
@@ -914,6 +942,10 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":charts [term]", "charts in the added helm repositories; enter installs one"),
                 (":repos", "helm chart repositories: a add, u update, ctrl-d remove"),
                 (":workloads [ns|all]", "deployments, statefulsets, daemonsets, jobs and cronjobs in one table"),
+                (
+                    ":xray [kind] [ns|all]",
+                    "workloads as a live tree by health (→/← open/close, * all, ctrl-z problems)",
+                ),
                 (":events [ns|all]", "events, newest first (:warnings for warnings only)"),
                 (":who-can V R [ns]", "who may do verb V on resource R, through which binding"),
                 (":pf", "active port-forwards"),

@@ -181,6 +181,17 @@ fn all() -> Vec<Tool> {
         ),
         // ----- health, usage, cost -----
         t(
+            "xray",
+            "A namespace's workloads as a tree down to pods and containers, the ConfigMaps, Secrets and PVCs they use (missing ones flagged) and the Services and Ingresses that reach them, each line with [warn] or [error] when unhealthy: finds what is broken in one call.",
+            json!({
+                "namespace": str_p(NS_ANY),
+                "resource": str_p("Only this kind as roots: deployments, statefulsets, daemonsets, replicasets, jobs, cronjobs, services or pods (default: every workload)"),
+                "name": str_p("Only this object (needs resource)"),
+            }),
+            &[],
+            false,
+        ),
+        t(
             "doctor",
             "Scan for problems (crash loops, pending pods, missing probes and limits, bad images, unready workloads...) with a score and grade.",
             json!({ "namespace": str_p(NS_ANY), "format": enum_p("text (default) or json", &["text", "json"]) }),
@@ -975,11 +986,32 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 out.push(String::new());
                 out.push("Xray:".into());
                 out.push(match relations::xray(k, &n, &res.kind, &name).await {
-                    Ok(t) => t.replace(relations::ROLLBACK_HINT, ""),
+                    Ok(t) => t,
                     Err(err) => e(err),
                 });
             }
             Ok(out.join("\n"))
+        }
+        "xray" => {
+            let ns = a.ns_any()?;
+            let kind = match a.opt("resource") {
+                Some(r) => Some(resource(srv, &r).await?.kind),
+                None => None,
+            };
+            let name = a.opt("name");
+            if name.is_some() && kind.is_none() {
+                return Err("name needs resource".into());
+            }
+            let objects = crate::xray::fetch(k, ns.as_deref()).await.map_err(e)?;
+            let roots = crate::xray::build(&objects, kind.as_deref(), name.as_deref(), ns.is_none()).map_err(e)?;
+            let mut text = crate::xray::render_text(&roots);
+            if text.is_empty() {
+                text = "No workloads.".into();
+            }
+            if !objects.no_access.is_empty() {
+                text.push_str(&format!("\n\nNot listed (no access): {}", objects.no_access.join(", ")));
+            }
+            Ok(text)
         }
         "doctor" => {
             let mut r = doctor::run(k, a.ns_any()?.as_deref()).await;

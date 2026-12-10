@@ -105,6 +105,7 @@ impl App {
         }
         let before = self.read_signature();
         self.on_mouse_inner(m);
+        self.sync_xray();
         self.remember_namespace();
         self.note_read(before);
         self.preview_theme();

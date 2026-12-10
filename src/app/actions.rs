@@ -14,6 +14,9 @@ impl App {
                 .into_iter()
                 .collect();
         }
+        if let Source::Xray { .. } = &t.source {
+            return self.xray_target().into_iter().collect();
+        }
         let Source::List(q) = &t.source else { return Vec::new() };
         let resolve = |(ns, name): (Option<String>, String)| (ns.or_else(|| q.namespace.clone()), name);
         if t.marked.is_empty() {

@@ -86,6 +86,32 @@ impl App {
                     }
                 }
             }
+            Msg::Xray { id, seq, result } => {
+                let Some(t) = self.views.iter_mut().find_map(|v| match v {
+                    View::Table(t) if t.id == id => Some(t),
+                    _ => None,
+                }) else {
+                    return;
+                };
+                if seq != t.load_seq {
+                    return;
+                }
+                if let Some(at) = t.load_started {
+                    t.load_took = at.elapsed();
+                }
+                t.inflight = false;
+                t.loaded = true;
+                match result {
+                    Ok((roots, no_access)) => {
+                        t.error = None;
+                        if let Some(x) = t.xray.as_mut() {
+                            x.set_roots(roots, no_access);
+                        }
+                        tree::sync(t);
+                    }
+                    Err(e) => t.error = Some(e),
+                }
+            }
             Msg::Text { id, result } => {
                 if let Some(t) = self.find_text(id) {
                     t.loading = false;

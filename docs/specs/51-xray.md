@@ -1,6 +1,6 @@
 # 51. Xray view: a live tree of a namespace
 
-Status: approved · Roadmap: #51 · Branch: `feat/xray`
+Status: done · Roadmap: #51 · Branch: `feat/xray`
 
 ## Goal
 
@@ -45,10 +45,10 @@ Each line is the tree prefix, a colored health mark, the kind, the name and a sh
 
 **Keys:**
 - `j`/`k`, `↑`/`↓`, `g`/`G`, page keys: move.
-- `→` or `enter` opens the node under the cursor; `←` closes it, or on a closed node or leaf goes to its parent. `*` opens every node below the cursor, `ctrl-z` shows only branches with problems (as in lists).
+- `→` opens the node under the cursor (on an open node, moves to its first child), `enter` opens or closes it (on a node without children it does what `enter` does in that kind's list); `←` closes it, or on a closed node or leaf goes to its parent. `*` opens every node below the cursor, `ctrl-z` shows only branches with problems (as in lists).
 - `/` filters by name and kind; a match keeps its ancestors so the tree still reads.
 - On a node, the keys its kind has in its own list: `d` describe, `y` YAML, `e` edit, `l` logs (pods, containers, workloads), `s` shell (pods and containers), `ctrl-d` delete, `o` owner, `U` pods that use it, `E` events, and the rest. A container node acts on that container. Every key goes through the same `denied()` checks.
-- `Y` copies the node's name, `ctrl-s` saves the whole tree (as shown, with statuses) as text, `ctrl-r` reloads, `esc` goes back.
+- `Y` copies the node's name, `ctrl-s` saves the whole tree (every node, with statuses and health words) as text, `ctrl-r` reloads, `esc` goes back. Sorting keys do nothing: the tree keeps its order.
 
 **Live.** The view lists again every 5 seconds while it is on top (the tree is many lists joined, so it polls, as lists that cannot be watched do). Open and closed nodes, the cursor (by node identity) and the filter stay as they are; a node that is gone moves the cursor to its parent. The title shows `every 5s`.
 
@@ -56,15 +56,15 @@ Each line is the tree prefix, a colored health mark, the kind, the name and a sh
 
 ## Surfaces
 
-- [ ] Terminal UI: `:xray [KIND] [ns|all]`; `X` opens the view; the keys above (`→`, `←`, `*` are new in this view only; hotkeys and plugin keys still win)
-- [ ] `ctrl-p` palette: "Xray: every workload of this namespace as a tree" (`:xray`), and in the view its node's actions, as for a row
-- [ ] `draw_help` line: `:xray [kind] [ns|all]`, and the tree keys
-- [ ] `ctrl-k` explain: the list requests it sends (pods, replicasets, deployments, statefulsets, daemonsets, jobs, cronjobs, services, ingresses, configmaps and secrets as metadata only, PVCs), and `kubectl get deploy,sts,ds,rs,job,cj,po,svc,ing -n NS` with `kubectl get cm,secret,pvc -n NS`
-- [ ] Read-only mode: nothing new; node actions are the existing ones with their checks
-- [ ] Web UI: an **Xray** page (`GET /api/xray?kind=&ns=` returns the tree as JSON with health): a tree with open/close, the same colors and problem counts, a kind picker, live every 5s while shown; clicking a node opens the object's panel as clicking a row does. The Relations tab keeps its text tree. Its explain is the same as the TUI's.
-- [ ] MCP: an `xray` tool (namespace, optional kind and name) returning the tree as text with a health word on each line, so an agent can find what is broken in one call. Read-only.
-- [ ] README Features and Keys sections, and the web and MCP lines
-- [ ] Config file: none
+- [x] Terminal UI: `:xray [KIND] [ns|all]`; `X` opens the view; the keys above (`→`, `←`, `*` are new in this view only; hotkeys and plugin keys still win)
+- [x] `ctrl-p` palette: "Xray: every workload of this namespace as a tree" (`:xray`), and in the view its node's actions, as for a row
+- [x] `draw_help` line: `:xray [kind] [ns|all]`, and the tree keys
+- [x] `ctrl-k` explain: the list requests it sends (pods, replicasets, deployments, statefulsets, daemonsets, jobs, cronjobs, services, ingresses, configmaps and secrets as metadata only, PVCs), and `kubectl get deploy,sts,ds,rs,job,cj,po,svc,ing -n NS` with `kubectl get cm,secret,pvc -n NS`
+- [x] Read-only mode: nothing new; node actions are the existing ones with their checks
+- [x] Web UI: an **Xray** page (`GET /api/xray?kind=&ns=` returns the tree as JSON with health): a tree with open/close, the same colors and problem counts, a kind picker, live every 5s while shown; clicking a node opens the object's panel as clicking a row does. The Relations tab keeps its text tree. Its explain is the same as the TUI's.
+- [x] MCP: an `xray` tool (namespace, optional kind and name) returning the tree as text with a health word on each line, so an agent can find what is broken in one call. Read-only.
+- [x] README Features and Keys sections, and the web and MCP lines
+- [x] Config file: none
 
 ## Acceptance criteria
 
@@ -101,6 +101,6 @@ On kind (namespaces `broken`, `demo`, `default`):
 
 ## Notes
 
-- `relations::xray` already lists everything needed except ConfigMaps, Secrets and PVCs; it becomes a function that builds a tree of typed nodes (kind, namespace, name, health, status, children) for several roots, and the text output (the Relations tab, the MCP `relations` tool) is rendered from that tree.
+- `src/xray.rs` lists the collections (`fetch`), builds a tree of typed nodes (kind, namespace, name, health, status, problems, children) for one or many roots (`build`), and renders it as text with `[warn]`/`[error]` words (`render_text`). `relations::xray` (the web Relations tab, the MCP `relations` tool) now renders from it. The TUI view (`src/app/tree.rs`) is a table whose rows are the tree's visible lines, so filter, the cursor, the mouse and row actions work as in lists.
 - ConfigMaps and Secrets are listed with `Accept: application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1`, so no data is fetched.
 - Node actions reuse the row actions: a node gives its kind's `Resource` and a `Row` (namespace, name), and the key goes to the same handler a list row uses.

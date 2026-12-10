@@ -179,7 +179,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Relations:
   - `o` jumps to the object's owner (pod → ReplicaSet → Deployment, Job → CronJob).
   - `U` lists the pods that use a ConfigMap, Secret, PVC or ServiceAccount, and how (volume, env, envFrom, imagePullSecret).
-  - `X` (xray) draws a tree from a deployment, statefulset, daemonset, replicaset, job, cronjob, service or pod down to its pods and containers. The tree includes the ConfigMaps, Secrets and PVCs they use, and the Services and Ingresses that reach them.
+  - `X` (xray) opens the xray view (below) for a deployment, statefulset, daemonset, replicaset, job, cronjob, service or pod, fully open.
 - Several namespaces at once: `:pods shop,shop-db`, `:workloads a,b`, or `-n a,b` at start (spaces around the commas are fine, at most 20). Each namespace is listed and the rows merged, with a NAMESPACE column; row actions use the row's own namespace, and a namespace that fails (missing, forbidden) is left out with a message naming it. A favorite may be a set (`"shop,shop-db"`). `:events`, `:helm`, `:doctor`, `:cost` and `:pulses` take one namespace or all.
 - Manage kubeconfig contexts in `:ctx`, without kubectl: `R` renames one, `ctrl-d` deletes one (with its cluster and user when no other context uses them), `D` makes it kubectl's default (`current-context`; enter switches podlight only), and `a` or `:ctx add PATH` adds the contexts, clusters and users of another kubeconfig file (a cloud download, a kind file), renaming clashes to `NAME-2` and making its relative file paths absolute. The DEFAULT column marks kubectl's context. Each change re-reads the file, refuses if the context changed meanwhile, writes it atomically with its mode kept, and saves the file as it was to `FILE.podlight-backup` (0600) before the first change of a run. With several files in `$KUBECONFIG`, a context changes in the file that defines it, and new ones go to the first.
 - Switch namespaces with `1`–`9`: the config's `favorites`, or without them the namespaces you visited with this context, first seen first (up to nine). The header lists the first eight beside the keys, and `0` shows all namespaces. A hotkey on a digit wins over its favorite.
@@ -220,6 +220,12 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - `:workloads [ns|all]` (or `:wl`) lists deployments, statefulsets, daemonsets, jobs and cronjobs in one table: KIND, NAME, READY, STATUS (`Running`, `NotReady`, `ScaledDown`, `Complete`, `Failed`, `Suspended`, `Active N`, `Scheduled`), INFO (up-to-date and available replicas, a job's completions and duration, a cronjob's schedule and last run) and AGE.
 - Each row takes the keys of its kind: `enter` shows its pods, `l` its logs, `d`/`y`/`e` describe, YAML and edit, `r` restart, `s` scale (or suspend a cronjob), `t` runs a cronjob, `u` rolls a deployment back, `I`/`R` set images and resources, `X` xray, `ctrl-d` delete. Marking rows works only in single-kind lists.
 - `ctrl-z` keeps the faulty ones (`NotReady`, `Failed`, short of replicas), and `0` switches to all namespaces.
+
+**Xray**
+- `:xray [kind] [ns|all]` shows a namespace's workloads as one tree: Deployments → ReplicaSets → Pods → containers, StatefulSets, DaemonSets, CronJobs → Jobs → Pods, and the Jobs, ReplicaSets and Pods nothing owns. Under each pod are the ConfigMaps, Secrets and PVCs it uses, and under each workload the Services that select its pods and the Ingresses that route to them. `:xray deploy`, `:xray svc all` show one kind as the roots; with `all`, the roots are grouped by namespace.
+- Every node is colored by its health: a workload short of ready replicas, a failed job, a pod in CrashLoopBackOff or ImagePullBackOff, a container that exited with an error, a ConfigMap, Secret or PVC a pod references that does not exist (or a PVC not bound), a Service that selects no ready pod. A parent says how many problems are below it, and the branches with problems open by themselves.
+- `→`/`enter` open a node, `←` closes it (or goes to its parent), `*` opens everything below; `/` filters by name and keeps the way to each match; `ctrl-z` shows only the branches with problems.
+- Each node takes its kind's keys, as on a row of its own list: `d` describe, `y` YAML, `e` edit, `l` logs, `s` shell (on a container node, into that container), `r` restart, `ctrl-d` delete and the rest. `ctrl-s` saves the tree as text. It lists again every 5 seconds; open nodes and the cursor stay where they are. Secrets are read as metadata only.
 
 **Helm**
 - `:helm [ns|all]` lists Helm 3 releases with their revision, status, chart and app version.
@@ -297,6 +303,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - What the page covers so far:
   - It opens on the **Overview**: health grade and weakest kinds, nodes, pods, cluster CPU/MEM, every node's usage, monthly and idle cost, and the problems to fix (click one to open its object).
   - **Pulses**: health per kind every 5 seconds, with fault trend lines and cluster CPU/MEM.
+  - **Xray**: a namespace's workloads as a tree colored by health, down to pods, containers and what they use, the broken branches open; pick a kind, open and close nodes, click one to open it. Every 5 seconds.
   - A sidebar with workload kinds, tools and every resource the cluster serves (CRDs included). Pick a context and namespace at the top; **several…** in the namespace box (or `pods shop,shop-db` in **Find a resource**) lists several namespaces together, with a NAMESPACE column and a message naming any that could not be listed; Events, Doctor, Cost, Overview, Pulses, Helm and Who can take one namespace or all.
   - Sortable, filterable tables, kept live by watching the API server (the title says `● live`; lists that cannot be watched, or with auto off, poll every 5 seconds). Click a row for its YAML, describe, events and logs. Logs stream and merge several pods by time, with container, since, previous, timestamps and filter options.
   - Restart, scale and delete, each confirmed first. **More…** has the rest of the terminal UI's actions for the kind: roll back a Deployment (or its owner to a ReplicaSet), set images, CPU/memory requests and limits in a form: a card per container with a stepper for each request and limit (− and +, or ↑ and ↓ in the field), common values to click, **= request** for a limit, the value it opened with next to a changed one, problems shown in place and the kubectl command for the new values (a pod is resized in place), cordon, uncordon and drain a node, trigger, suspend and resume a CronJob, kill a pod (grace period 0), force-finalize an object stuck deleting, and download a kubeconfig for a ServiceAccount with a short-lived token. Every confirm shows the kubectl command that does the same.
@@ -330,9 +337,9 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - It serves `http://127.0.0.1:7787/mcp` (Streamable HTTP; `--mcp-port N`, or `--port N` for `podlight mcp`). Connect Claude Code once with the command `i` shows (`c` copies it):
   `claude mcp add --transport http podlight http://127.0.0.1:7787/mcp --header "Authorization: Bearer TOKEN"`
 - Clients that start the server themselves use stdio: `podlight mcp --stdio [--context NAME] [--readonly]`.
-- Tools (60, grouped):
+- Tools (61, grouped):
   - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), every workload in one table, get as YAML or JSON, describe, events, logs (merged across a workload's pods), containers, decoded Secrets, relations (owner, used-by, xray).
-  - **Health and usage**: doctor, cost, top, pulses, Prometheus history.
+  - **Health and usage**: doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost, top, pulses, Prometheus history.
   - **RBAC, Helm, images**: rules, subjects, policies and who-can; Helm releases, history, values and manifests, charts in the added repositories and the repositories themselves; image vulnerability scans.
   - **Local manifests**: browse a directory, read a file, starter templates, diff against the cluster.
   - **Other**: podlight's history, port-forwards (start, list, stop) and the HTTP benchmark, plugins from the config file, color themes (list, and set: writes only the config file's `theme:` line, so read-only mode allows it).
@@ -378,6 +385,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `:events` / `:warnings` | events, newest first / warnings only |
 | `:who-can VERB RESOURCE` | subjects allowed to do it |
 | `:workloads [ns\|all]` | deployments, statefulsets, daemonsets, jobs and cronjobs in one table, each row with its kind's keys |
+| `:xray [kind] [ns\|all]` | workloads as a live tree colored by health (`→`/`←` open/close, `*` open all below, `ctrl-z` problems only; each node takes its kind's keys) |
 | `:helm [ns\|all]` | Helm releases (Enter history, `v` values, `m` manifest, `r` rollback, `e` edit values and upgrade, `U` upgrade to another version, `i` install, `ctrl-d` uninstall) |
 | `:charts [term]` | charts in the added Helm repositories (Enter installs, `v` default values) |
 | `:repos` | Helm chart repositories (`a` add, `u` update, `ctrl-d` remove) |
@@ -445,7 +453,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | ServiceAccount | `K` | write a kubeconfig with a fresh token |
 | Role, ClusterRole, RoleBinding, ClusterRoleBinding, ServiceAccount | `enter` | rules / subjects / policies |
 | Event | `enter` / `W` | go to the object / warnings only |
-| Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob, Service, Pod | `X` | xray tree |
+| Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob, Service, Pod | `X` | xray view of the object |
 | ConfigMap, Secret, PersistentVolumeClaim, ServiceAccount | `U` | pods that use it |
 
 **Logs and text views**

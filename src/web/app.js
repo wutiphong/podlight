@@ -13,6 +13,7 @@ const FAVORITES = [
 const TOOLS = [
   ['overview', 'Overview'],
   ['pulses', 'Pulses'],
+  ['xray', 'Xray'],
   ['events', 'Events'],
   ['doctor', 'Doctor'],
   ['cost', 'Cost'],
@@ -131,7 +132,7 @@ function oneNs() {
 
 const MAX_NAMESPACES = 20;
 // Pages that take one namespace or all, not several (as in the terminal UI).
-const ONE_NS_TOOLS = ['events', 'doctor', 'cost', 'overview', 'pulses', 'helm', 'whocan'];
+const ONE_NS_TOOLS = ['events', 'doctor', 'cost', 'overview', 'pulses', 'xray', 'helm', 'whocan'];
 
 // Several namespaces as typed (`a, b ,a`) made plain (`a,b`); throws on a bad one.
 function nsSet(text) {
@@ -573,6 +574,10 @@ async function load(quiet) {
       if (state.pulses.length > PULSE_HISTORY) state.pulses.shift();
       table = null;
       summary.push(...pulsesSummary());
+    } else if (v.tool === 'xray') {
+      const out = await api('/api/xray', { ns: nsParam(), kind: state.extra.xkind || '', quiet });
+      table = null;
+      summary.push(...xrayPage(out));
     } else if (v.tool === 'forwards') {
       table = forwardsTable(await api('/api/forwards'));
     } else if (v.tool === 'helm') {
@@ -752,6 +757,10 @@ function renderExtra() {
     x.append(seg([['', 'By kind'], ['objects', 'By object']], state.extra.weight, (val) => { state.extra.weight = val; }));
   } else if (v.tool === 'cost') {
     x.append(seg([['', 'Workloads'], ['true', 'Namespaces']], state.extra.byNs, (val) => { state.extra.byNs = val; }));
+  } else if (v.tool === 'xray') {
+    x.append(seg(XRAY_KINDS, state.extra.xkind, (val) => { state.extra.xkind = val; }));
+    x.append(el('button', { class: 'small ghost', text: 'Open all', onclick: () => xrayOpenAll(true) }),
+      el('button', { class: 'small ghost', text: 'Close all', onclick: () => xrayOpenAll(false) }));
   }
 }
 
@@ -2097,7 +2106,7 @@ function runCommand(input) {
     showNs();
   };
   const tools = {
-    overview: 'overview', home: 'overview', o: 'overview', pulses: 'pulses', pulse: 'pulses',
+    overview: 'overview', home: 'overview', o: 'overview', pulses: 'pulses', pulse: 'pulses', xray: 'xray',
     events: 'events', event: 'events', ev: 'events', warnings: 'events', warn: 'events',
     doctor: 'doctor', dr: 'doctor', cost: 'cost', costs: 'cost', history: 'history', hist: 'history', audit: 'history',
     pf: 'forwards', forwards: 'forwards', 'port-forwards': 'forwards', helm: 'helm', releases: 'helm', hr: 'helm',
@@ -2712,6 +2721,67 @@ async function logsPane(body, d) {
   render();
 }
 
+// ---------- xray ----------
+
+const XRAY_KINDS = [['', 'Workloads'], ['Deployment', 'Deployments'], ['StatefulSet', 'StatefulSets'],
+  ['DaemonSet', 'DaemonSets'], ['CronJob', 'CronJobs'], ['Job', 'Jobs'], ['Service', 'Services'], ['Pod', 'Pods']];
+// Open nodes by path, and every path seen: a new node with problems opens by itself.
+const xray = { open: new Set(), seen: new Set(), last: null };
+
+function xrayPaths(nodes, parent, fn) {
+  for (const n of nodes) {
+    const p = `${parent}\u001f${n.kind ? `${n.kind}/${n.name}` : `#${n.status}`}`;
+    fn(n, p);
+    xrayPaths(n.children, p, fn);
+  }
+}
+
+function xrayOpenAll(open) {
+  if (!xray.last) return;
+  xrayPaths(xray.last.roots, '', (n, p) => { if (n.children.length) { if (open) xray.open.add(p); else xray.open.delete(p); } });
+  $('summary').replaceChildren(...xrayPage(xray.last));
+}
+
+function xrayPage(out) {
+  xray.last = out;
+  xrayPaths(out.roots, '', (n, p) => {
+    if (!xray.seen.has(p)) {
+      xray.seen.add(p);
+      if (n.children.length && n.problems > 0) xray.open.add(p);
+    }
+  });
+  const node = (n, p) => {
+    const kids = n.children.length > 0;
+    const open = kids && xray.open.has(p);
+    const res = n.kind === 'Container' ? resourceOfKind('Pod') : resourceOfKind(n.kind);
+    const label = n.kind ? `${n.kind} ${n.name}` : n.status;
+    const status = n.kind ? [n.status, n.problems ? `${n.problems} problem${n.problems === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · ') : '';
+    const toggle = el('button', { class: 'ghost small xtoggle', text: kids ? (open ? '▾' : '▸') : '', disabled: !kids,
+      onclick: () => { if (open) xray.open.delete(p); else xray.open.add(p); $('summary').replaceChildren(...xrayPage(xray.last)); } });
+    const name = res && n.kind !== 'Namespace'
+      ? el('a', { href: '#', text: label, onclick: (e) => {
+        e.preventDefault();
+        if (n.kind === 'Container') openDetail({ res: res.name, ns: n.namespace || '', name: n.pod, tab: 'logs' });
+        else openDetail({ res: res.name, ns: n.namespace || '', name: n.name });
+      } })
+      : el('span', { text: label });
+    const row = el('div', { class: 'xrow' }, toggle, el('span', { class: `xdot ${n.health}`, text: '●' }), name,
+      el('span', { class: `xstatus ${n.health}`, text: status }));
+    const box = el('div', { class: 'xnode' }, row);
+    if (open) {
+      const sub = el('div', { class: 'xkids' });
+      for (const c of n.children) sub.append(node(c, `${p}\u001f${c.kind ? `${c.kind}/${c.name}` : `#${c.status}`}`));
+      box.append(sub);
+    }
+    return box;
+  };
+  const tree = el('div', { class: 'xtree' }, ...out.roots.map((r) => node(r, `\u001f${r.kind ? `${r.kind}/${r.name}` : `#${r.status}`}`)));
+  const notes = [el('div', { class: 'note', text: 'Workloads down to their pods and containers, the ConfigMaps, Secrets and PVCs they use, and the Services and Ingresses that reach them. Branches with problems open by themselves; click a node to open it.' })];
+  if (out.no_access.length) notes.push(el('div', { class: 'note', text: `Not listed (no access): ${out.no_access.join(', ')}` }));
+  if (!out.roots.length) notes.push(el('div', { class: 'note', text: 'Nothing here.' }));
+  return [...notes, tree];
+}
+
 // ---------- overview & pulses ----------
 
 function bar(pct) {
@@ -3070,6 +3140,7 @@ function help() {
       el('dt', { text: 'Columns' }), el('dd', { text: 'Columns… on a list picks and orders its columns, saved as columns: in the config file (the terminal UI\'s O); Reset goes back to kubectl\'s columns; allowed in read-only mode' }),
       el('dt', { text: 'Overview' }), el('dd', { text: 'health grade, cluster usage, nodes, cost and the problems to fix (the home page)' }),
       el('dt', { text: 'Pulses' }), el('dd', { text: 'live health per kind with fault trends, every 5 seconds' }),
+      el('dt', { text: 'Xray' }), el('dd', { text: 'every workload of a namespace as a tree down to pods, containers and what they use, colored by health; broken branches open by themselves; click a node to open it; every 5 seconds' }),
       el('dt', { text: 'Actions' }), el('dd', { text: 'restart, scale and delete in the panel; More… has rollback, set image, resources, cordon/drain, CronJob trigger/suspend, force finalize and a ServiceAccount kubeconfig. Each confirm shows the kubectl command (hidden in read-only mode)' }),
       el('dt', { text: 'Edit' }), el('dd', { text: 'edit an object\'s YAML and save it; a change made meanwhile is refused' }),
       el('dt', { text: 'Files' }), el('dd', { text: 'a pod\'s Files tab downloads or uploads a file of a container' }),
@@ -3210,7 +3281,7 @@ function bindUI() {
   });
   state.timer = setInterval(() => {
     const v = state.view;
-    const cheap = v && (v.type === 'res' || ['events', 'history', 'pulses', 'forwards', 'metrics'].includes(v.tool));
+    const cheap = v && (v.type === 'res' || ['events', 'history', 'pulses', 'xray', 'forwards', 'metrics'].includes(v.tool));
     // A watched list needs no poll.
     if ($('auto').checked && cheap && !document.hidden && !state.live) load(true);
   }, REFRESH_MS);
