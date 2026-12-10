@@ -121,7 +121,7 @@ Each release archive carries a build attestation. To check that one was built by
 Or build from source with `cargo install --git https://github.com/wutiphong/podlight`, or run from a clone:
 
 ```
-cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c RESOURCE] [--readonly]
+cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c COMMAND] [--readonly]
 ```
 
 `podlight web` serves the same cluster as a web page on 127.0.0.1 (see [Web UI](#features)), and `--web` serves it alongside the terminal UI.
@@ -147,7 +147,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Enter describes the object behind a problem. `D` and `$` open the full doctor and cost reports.
 - It rescans every 60 seconds, and `ctrl-r` rescans now.
 - Other views open on top of the overview, so `esc` returns to it. `:overview [ns]` reopens it, scoped to a namespace if you give one.
-- Start somewhere else with `-c`, for example `podlight -c pods`.
+- Start somewhere else with `-c` and a `:` command, for example `podlight -c pods` or `podlight -c "xray shop"`, or every time with `start:` in the config file. The overview stays underneath, so `esc` goes back to it. Commands that do something rather than open a view (`quit`, `ctx NAME`, `theme NAME`, `mouse`, `web`, `mcp`, `kubectl`, `new`, `pf` with arguments) are refused at startup. `-c overview` opens only the overview.
 
 **Browsing**
 - `ctrl-p` opens the action menu: everything you can do with the selected row, then every command and resource. Type to search; each entry shows its shortcut so you can learn it.
@@ -555,6 +555,7 @@ doctor:
 favorites: [prod, staging, "shop,shop-db"]   # namespaces (or sets) on the keys 1-9 (default: the ones visited)
 watch: false             # lists poll every 2s instead of watching the API server (default true)
 mouse: true              # the terminal UI takes the mouse (default false; :mouse toggles it)
+start: xray              # the first view, as a : command (pods, "xray shop", helm...); -c wins over it
 mcp:                     # the MCP server for AI agents
   readonly: true         # always read-only, as with --readonly (default false)
   port: 7787             # --mcp-port wins

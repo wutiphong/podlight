@@ -1,6 +1,6 @@
 # 53. Start view from the config file
 
-Status: draft · Roadmap: #53 · Branch: `feat/start-view`
+Status: done · Roadmap: #53 · Branch: `feat/start-view`
 
 ## Goal
 
@@ -45,15 +45,15 @@ start: xray            # any : command that opens a view
 
 ## Surfaces
 
-- [ ] Terminal UI: the start command, the `-c` change, and the refusal flash.
-- [ ] `ctrl-p` palette: none. It is a startup setting.
-- [ ] `draw_help`: none. The help lists keys and commands, not config lines.
-- [ ] `ctrl-k` explain: none. The start view's own entry applies.
-- [ ] Read-only mode: nothing new. Commands run under the same `denied()` checks as when typed, and the refused list keeps anything that changes the cluster from running on its own.
-- [ ] Web UI: none. The page has its own landing page and the config editor already shows the whole file. Perhaps later as a separate item.
-- [ ] MCP: none. MCP has no views.
-- [ ] README: the config example (`start:`), the `-c` line in Usage, and the `--help` text.
-- [ ] Config file: `start` (string, optional).
+- [x] Terminal UI: the start command, the `-c` change, and the refusal flash.
+- [x] `ctrl-p` palette: none. It is a startup setting.
+- [x] `draw_help`: none. The help lists keys and commands, not config lines.
+- [x] `ctrl-k` explain: none. The start view's own entry applies.
+- [x] Read-only mode: nothing new. Commands run under the same `denied()` checks as when typed, and the refused list keeps anything that changes the cluster from running on its own.
+- [x] Web UI: none. The page has its own landing page and the config editor already shows the whole file. Perhaps later as a separate item.
+- [x] MCP: none. MCP has no views.
+- [x] README: the config example (`start:`), the `-c` line in Usage, and the `--help` text.
+- [x] Config file: `start` (string, optional).
 
 ## Acceptance criteria
 

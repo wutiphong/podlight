@@ -470,38 +470,7 @@ impl App {
         if input.is_empty() || input.contains(' ') {
             return None;
         }
-        let builtins = [
-            "ctx",
-            "contexts",
-            "cost",
-            "doctor",
-            "events",
-            "dir",
-            "new",
-            "helm",
-            "who-can",
-            "overview",
-            "pf",
-            "portforwards",
-            "top",
-            "pulses",
-            "warnings",
-            "help",
-            "quit",
-            // Added later, so they come after the ones a prefix found before
-            // (`:h` stays helm, `:t` top, `:w` who-can).
-            "theme",
-            "themes",
-            "history",
-            "web",
-            "mcp",
-            "kubectl",
-            "workloads",
-            "charts",
-            "repos",
-            "mouse",
-            "xray",
-        ];
+        let builtins = BUILTIN_COMMANDS;
         builtins
             .iter()
             .map(|s| s.to_string())
@@ -546,6 +515,33 @@ impl App {
             _ => {}
         }
         self.mode = Mode::Command(input);
+    }
+
+    /// The first view (`start:` in the config, or `-c`): a `:` command run on
+    /// top of the overview. Commands that do not open a view are refused, and
+    /// one naming a resource not known yet (a CRD) waits for discovery.
+    pub fn start(&mut self, input: &str) {
+        let input = input.split_whitespace().collect::<Vec<_>>().join(" ");
+        let expanded = self.config.expand_alias(&input).unwrap_or_else(|| input.clone());
+        if start_refused(&expanded) {
+            return self.flash(Level::Warn, format!("start: \"{input}\" does not open a view, showing the overview"));
+        }
+        let cmd = expanded.split_whitespace().next().unwrap_or_default();
+        if matches!(cmd, "" | "overview" | "home" | "o") && expanded.split_whitespace().nth(1).is_none() {
+            return;
+        }
+        if BUILTIN_COMMANDS.contains(&cmd) || self.find_resource(cmd).is_some() {
+            self.run_start(input);
+        } else {
+            self.pending_start = Some(input);
+        }
+    }
+
+    pub(super) fn run_start(&mut self, input: String) {
+        if self.run_command(&input) {
+            self.record(input);
+        }
+        self.sync_metrics_scope();
     }
 
     /// Run a `:` command and remember it, so `[` `]` `-` can go back to it.
@@ -894,6 +890,54 @@ fn join_commas(input: &str) -> String {
     out
 }
 
+/// Whether a start command (`start:`, `-c`) does something other than open a
+/// view: quit, switch the context or theme, start servers, run kubectl.
+fn start_refused(input: &str) -> bool {
+    let mut words = input.split_whitespace();
+    let cmd = words.next().unwrap_or_default();
+    let arg = words.next().is_some();
+    match cmd {
+        "q" | "q!" | "quit" | "exit" | "help" | "mouse" | "web" | "mcp" | "kubectl" | "new" => true,
+        "ctx" | "context" | "contexts" | "theme" | "themes" | "pf" | "portforwards" => arg,
+        _ => false,
+    }
+}
+
+/// The `:` commands that are not resources, for completion; the start view
+/// runs one at once, as it needs no discovery.
+const BUILTIN_COMMANDS: &[&str] = &[
+    "ctx",
+    "contexts",
+    "cost",
+    "doctor",
+    "events",
+    "dir",
+    "new",
+    "helm",
+    "who-can",
+    "overview",
+    "pf",
+    "portforwards",
+    "top",
+    "pulses",
+    "warnings",
+    "help",
+    "quit",
+    // Added later, so they come after the ones a prefix found before
+    // (`:h` stays helm, `:t` top, `:w` who-can).
+    "theme",
+    "themes",
+    "history",
+    "web",
+    "mcp",
+    "kubectl",
+    "workloads",
+    "charts",
+    "repos",
+    "mouse",
+    "xray",
+];
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -901,5 +945,16 @@ mod tests {
         assert_eq!(super::join_commas("pods default, kube-system , default"), "pods default,kube-system,default");
         assert_eq!(super::join_commas("pods a,b"), "pods a,b");
         assert_eq!(super::join_commas("pods"), "pods");
+    }
+
+    #[test]
+    fn start_commands() {
+        for ok in ["pods", "xray", "workloads all", "helm", "pulses", "doctor", "ctx", "overview", "themes", "pf"] {
+            assert!(!super::start_refused(ok), "{ok}");
+        }
+        for no in ["quit", "q", "ctx kind-x", "theme dark", "mouse", "mouse on", "web", "mcp", "new", "kubectl get po"]
+        {
+            assert!(super::start_refused(no), "{no}");
+        }
     }
 }

@@ -5,8 +5,17 @@ use super::*;
 impl App {
     pub fn on_msg(&mut self, msg: Msg) {
         match msg {
-            Msg::Discovered(Ok(list)) => self.resources = list,
-            Msg::Discovered(Err(e)) => self.flash(Level::Error, format!("Discovery failed: {e}")),
+            Msg::Discovered(Ok(list)) => {
+                self.resources = list;
+                if let Some(start) = self.pending_start.take() {
+                    self.run_start(start);
+                }
+            }
+            Msg::Discovered(Err(e)) => {
+                let waiting =
+                    self.pending_start.take().map(|s| format!(" (start: \"{s}\" not run)")).unwrap_or_default();
+                self.flash(Level::Error, format!("Discovery failed: {e}{waiting}"));
+            }
             Msg::Version(v) => self.server_version = v,
             Msg::Web(Ok(running)) => {
                 let _ = open_url(&running.url);
