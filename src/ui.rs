@@ -276,7 +276,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let hints_list: Vec<(String, String)> = key_hints(app).into_iter().map(|(k, d)| (k.into(), d.into())).collect();
     let mut cols = hints_list.chunks(8).map(<[_]>::to_vec).collect::<Vec<_>>();
     // In lists, the namespaces on 1-9 get a column of their own, second.
-    if matches!(app.views.last(), Some(View::Table(t)) if matches!(t.source, Source::List(_) | Source::Workloads { .. }))
+    if matches!(app.views.last(), Some(View::Table(t)) if matches!(t.source, Source::List(_) | Source::Workloads { .. } | Source::Xray { name: None, .. }))
     {
         let favs: Vec<(String, String)> =
             app.favorite_keys().into_iter().take(8).map(|(c, ns)| (c.to_string(), ns)).collect();
@@ -388,7 +388,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             Source::Xray { .. } => {
                 h.extend([("→/←", "open/close"), ("enter", "open/close"), ("*", "open all below")]);
                 h.extend([("ctrl-z", "problems only"), ("d", "describe"), ("y", "yaml"), ("l", "logs")]);
-                h.extend([("s", "shell (container)"), ("ctrl-d", "delete"), ("ctrl-s", "save tree"), ("esc", "back")]);
+                h.extend([("s", "shell/scale"), ("ctrl-d", "delete"), ("ctrl-s", "save tree"), ("esc", "back")]);
             }
             Source::Containers { .. } => {
                 h.extend([("enter/l", "logs"), ("p", "logs-prev"), ("a", "all-containers"), ("s", "shell")]);

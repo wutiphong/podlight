@@ -2726,7 +2726,8 @@ async function logsPane(body, d) {
 const XRAY_KINDS = [['', 'Workloads'], ['Deployment', 'Deployments'], ['StatefulSet', 'StatefulSets'],
   ['DaemonSet', 'DaemonSets'], ['CronJob', 'CronJobs'], ['Job', 'Jobs'], ['Service', 'Services'], ['Pod', 'Pods']];
 // Open nodes by path, and every path seen: a new node with problems opens by itself.
-const xray = { open: new Set(), seen: new Set(), last: null };
+// A node opens by itself when its problems begin, unless the user closed it.
+const xray = { open: new Set(), closed: new Set(), troubled: new Set(), last: null };
 
 // A node's path: its root's namespace, then kind/name at each level.
 function xrayPaths(nodes, parent, fn) {
@@ -2739,22 +2740,27 @@ function xrayPaths(nodes, parent, fn) {
 
 function xrayOpenAll(open) {
   if (!xray.last) return;
-  xrayPaths(xray.last.roots, null, (n, p) => { if (n.children.length) { if (open) xray.open.add(p); else xray.open.delete(p); } });
+  xrayPaths(xray.last.roots, null, (n, p) => {
+    if (!n.children.length) return;
+    if (open) { xray.open.add(p); xray.closed.delete(p); } else { xray.open.delete(p); xray.closed.add(p); }
+  });
   $('summary').replaceChildren(...xrayPage(xray.last));
 }
 
 function xrayPage(out) {
   xray.last = out;
   const now = new Set();
+  const troubled = new Set();
   xrayPaths(out.roots, null, (n, p) => {
     now.add(p);
-    if (!xray.seen.has(p)) {
-      xray.seen.add(p);
-      if (n.children.length && n.problems > 0) xray.open.add(p);
+    if (n.problems > 0) {
+      troubled.add(p);
+      if (n.children.length && !xray.troubled.has(p) && !xray.closed.has(p)) xray.open.add(p);
     }
   });
+  xray.troubled = troubled;
   // Forget the nodes that are gone, so the sets do not grow for ever.
-  for (const s of [xray.seen, xray.open]) for (const p of [...s]) if (!now.has(p)) s.delete(p);
+  for (const s of [xray.open, xray.closed]) for (const p of [...s]) if (!now.has(p)) s.delete(p);
   const node = (n, p) => {
     const kids = n.children.length > 0;
     const open = kids && xray.open.has(p);
@@ -2762,7 +2768,10 @@ function xrayPage(out) {
     const label = n.kind ? `${n.kind} ${n.name}` : n.status;
     const status = n.kind ? [n.status, n.problems ? `${n.problems} problem${n.problems === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · ') : '';
     const toggle = el('button', { class: 'ghost small xtoggle', text: kids ? (open ? '▾' : '▸') : '', disabled: !kids,
-      onclick: () => { if (open) xray.open.delete(p); else xray.open.add(p); $('summary').replaceChildren(...xrayPage(xray.last)); } });
+      onclick: () => {
+        if (open) { xray.open.delete(p); xray.closed.add(p); } else { xray.open.add(p); xray.closed.delete(p); }
+        $('summary').replaceChildren(...xrayPage(xray.last));
+      } });
     const name = res && n.kind !== 'Namespace'
       ? el('a', { href: '#', text: label, onclick: (e) => {
         e.preventDefault();

@@ -26,10 +26,6 @@ pub(crate) fn uid(o: &Value) -> &str {
     s(&o["metadata"]["uid"])
 }
 
-pub(crate) fn owned_by(o: &Value, owner_uid: &str) -> bool {
-    o["metadata"]["ownerReferences"].as_array().into_iter().flatten().any(|r| s(&r["uid"]) == owner_uid)
-}
-
 pub(crate) fn containers(spec: &Value) -> impl Iterator<Item = &Value> {
     ["initContainers", "containers"].into_iter().flat_map(move |k| spec[k].as_array().into_iter().flatten())
 }

@@ -41,9 +41,12 @@ pub struct XrayState {
     /// What could not be listed, for the title.
     pub no_access: Vec<String>,
     open: HashSet<String>,
-    /// Every path shown so far: a new one with problems opens by itself, a
-    /// known one keeps what the user chose.
+    /// Every path shown so far, the ones the user closed, and the ones that
+    /// had problems last time: a node opens by itself when it is new or its
+    /// problems begin, unless the user closed it.
     seen: HashSet<String>,
+    closed: HashSet<String>,
+    troubled: HashSet<String>,
     /// Opened with `X` on one object: everything starts open.
     open_all: bool,
     /// What the lines were built from: (filter, faults, open/close changes, tree version).
@@ -60,18 +63,25 @@ impl XrayState {
     /// A new tree: open the new nodes that have problems below them (all of
     /// them for a single object), keep the rest as they were.
     pub fn set_roots(&mut self, roots: Vec<Node>, no_access: Vec<String>) {
-        fn walk(n: &Node, parent: &str, x: &mut XrayState) {
+        fn walk(n: &Node, parent: &str, x: &mut XrayState, troubled: &mut HashSet<String>) {
             let path = format!("{parent}{SEP}{}", n.key());
-            if x.seen.insert(path.clone()) && !n.children.is_empty() && (x.open_all || n.problems > 0) {
+            let new = x.seen.insert(path.clone());
+            let began = n.problems > 0 && !x.troubled.contains(&path);
+            if !n.children.is_empty() && !x.closed.contains(&path) && ((new && x.open_all) || began) {
                 x.open.insert(path.clone());
             }
+            if n.problems > 0 {
+                troubled.insert(path.clone());
+            }
             for c in &n.children {
-                walk(c, &path, x);
+                walk(c, &path, x, troubled);
             }
         }
+        let mut troubled = HashSet::new();
         for r in &roots {
-            walk(r, &root_prefix(r), self);
+            walk(r, &root_prefix(r), self, &mut troubled);
         }
+        self.troubled = troubled;
         // Forget the nodes that are gone, so the sets do not grow for ever.
         let mut now = HashSet::new();
         fn paths(n: &Node, parent: &str, out: &mut HashSet<String>) {
@@ -86,6 +96,7 @@ impl XrayState {
         }
         self.seen.retain(|p| now.contains(p));
         self.open.retain(|p| now.contains(p));
+        self.closed.retain(|p| now.contains(p));
         self.roots = roots;
         self.no_access = no_access;
         self.version += 1;
@@ -99,8 +110,10 @@ impl XrayState {
     fn set_open(&mut self, path: &str, open: bool) {
         if open {
             self.open.insert(path.to_string());
+            self.closed.remove(path);
         } else {
             self.open.remove(path);
+            self.closed.insert(path.to_string());
         }
         self.changes += 1;
     }
@@ -261,7 +274,7 @@ impl App {
         let narrowed = !t.filter.is_empty() || t.faults;
         let child_next = x.lines.get(i + 1).is_some_and(|l| l.path.starts_with(&format!("{}{SEP}", line.path)));
         match key.code {
-            KeyCode::Right if line.has_children && !line.open => x.set_open(&line.path, true),
+            KeyCode::Right if line.has_children && !line.open && !narrowed => x.set_open(&line.path, true),
             // Open: on to its first child.
             KeyCode::Right if child_next => t.state.select(Some(i + 1)),
             KeyCode::Right => {}
@@ -474,6 +487,20 @@ mod tests {
         let l = labels(&x, None, false);
         assert_eq!(l[0], "▸ Deployment bad");
         assert_eq!(l[1], "▾ Deployment good");
+    }
+
+    #[test]
+    fn a_branch_opens_when_its_problems_begin_unless_closed() {
+        let healthy = |h| vec![node("Deployment", "web", h, vec![node("Pod", "web-a", h, vec![])])];
+        let mut x = XrayState::new(false);
+        x.set_roots(healthy(Health::Ok), vec![]);
+        assert_eq!(labels(&x, None, false), ["▸ Deployment web"]);
+        x.set_roots(healthy(Health::Error), vec![]);
+        assert_eq!(labels(&x, None, false)[0], "▾ Deployment web");
+        // Closed by the user while still broken: it stays closed.
+        x.set_open(&format!("app{SEP}Deployment/web"), false);
+        x.set_roots(healthy(Health::Error), vec![]);
+        assert_eq!(labels(&x, None, false), ["▸ Deployment web"]);
     }
 
     #[test]

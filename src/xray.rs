@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::k8s::Kube;
-use crate::relations::{containers, ingress_backends, name, owned_by, pod_refs, s, selects, uid};
+use crate::relations::{containers, ingress_backends, name, pod_refs, s, selects, uid};
 
 /// How a node is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -175,20 +175,29 @@ pub async fn fetch(kube: &Kube, ns: Option<&str>) -> Result<Objects> {
     let (pods, rss, deps, stss, dss, jobs, cjs, svcs, ings, cms, secrets, pvcs) =
         tokio::join!(get(0), get(1), get(2), get(3), get(4), get(5), get(6), get(7), get(8), get(9), get(10), get(11));
     let mut o = Objects { pods: pods?, ..Default::default() };
-    let mut take = |r: Result<Vec<Value>>, what: &str| -> Option<Vec<Value>> {
-        r.map_err(|_| o.no_access.push(what.to_string())).ok()
+    // Refused (401/403, or not served): left out and named. Any other failure
+    // (a timeout, a 500) fails the whole tree, rather than draw it without the owners.
+    let mut take = |r: Result<Vec<Value>>, what: &str| -> Result<Option<Vec<Value>>> {
+        match r {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if refused(&e) => {
+                o.no_access.push(what.to_string());
+                Ok(None)
+            }
+            Err(e) => Err(e.context(format!("listing {what}"))),
+        }
     };
-    let rss = take(rss, "replicasets");
-    let deps = take(deps, "deployments");
-    let stss = take(stss, "statefulsets");
-    let dss = take(dss, "daemonsets");
-    let jobs = take(jobs, "jobs");
-    let cjs = take(cjs, "cronjobs");
-    let svcs = take(svcs, "services");
-    let ings = take(ings, "ingresses");
-    let cms = take(cms, "configmaps");
-    let secrets = take(secrets, "secrets");
-    let pvcs = take(pvcs, "persistentvolumeclaims");
+    let rss = take(rss, "replicasets")?;
+    let deps = take(deps, "deployments")?;
+    let stss = take(stss, "statefulsets")?;
+    let dss = take(dss, "daemonsets")?;
+    let jobs = take(jobs, "jobs")?;
+    let cjs = take(cjs, "cronjobs")?;
+    let svcs = take(svcs, "services")?;
+    let ings = take(ings, "ingresses")?;
+    let cms = take(cms, "configmaps")?;
+    let secrets = take(secrets, "secrets")?;
+    let pvcs = take(pvcs, "persistentvolumeclaims")?;
     let names = |l: Vec<Value>| l.iter().map(|x| (ns_of(x).to_string(), name(x).to_string())).collect();
     o.rss = rss.unwrap_or_default();
     o.deps = deps.unwrap_or_default();
@@ -204,6 +213,14 @@ pub async fn fetch(kube: &Kube, ns: Option<&str>) -> Result<Objects> {
         l.iter().map(|x| ((ns_of(x).to_string(), name(x).to_string()), s(&x["status"]["phase"]).to_string())).collect()
     });
     Ok(o)
+}
+
+/// Did the API server refuse the request (401, 403), or does it not serve
+/// that collection (404, an old cluster without networking.k8s.io/v1)?
+fn refused(e: &anyhow::Error) -> bool {
+    e.chain().any(
+        |c| matches!(c.downcast_ref::<kube::Error>(), Some(kube::Error::Api(s)) if matches!(s.code, 401 | 403 | 404)),
+    )
 }
 
 fn ns_of(o: &Value) -> &str {
@@ -233,7 +250,17 @@ const WORKLOAD_KINDS: [&str; 7] = ["Deployment", "StatefulSet", "DaemonSet", "Cr
 /// with no kind every workload that nothing else owns. With `group`, the roots
 /// are put under one node per namespace.
 pub fn build(o: &Objects, kind: Option<&str>, only: Option<&str>, group: bool) -> Result<Vec<Node>> {
-    let b = Builder { o };
+    let mut pods_by_ns: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for p in &o.pods {
+        pods_by_ns.entry(ns_of(p)).or_default().push(p);
+    }
+    let b = Builder {
+        o,
+        pods_by_owner: by_owner(&o.pods),
+        rss_by_owner: by_owner(&o.rss),
+        jobs_by_owner: by_owner(&o.jobs),
+        pods_by_ns,
+    };
     let mut roots = Vec::new();
     match kind {
         Some(kind) => {
@@ -299,6 +326,22 @@ fn worst(nodes: &[Node]) -> Health {
 
 struct Builder<'a> {
     o: &'a Objects,
+    /// Objects by the uid of each owner, and pods by namespace, so each
+    /// join is a lookup rather than a scan.
+    pods_by_owner: HashMap<&'a str, Vec<&'a Value>>,
+    rss_by_owner: HashMap<&'a str, Vec<&'a Value>>,
+    jobs_by_owner: HashMap<&'a str, Vec<&'a Value>>,
+    pods_by_ns: HashMap<&'a str, Vec<&'a Value>>,
+}
+
+fn by_owner(list: &[Value]) -> HashMap<&str, Vec<&Value>> {
+    let mut m: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for x in list {
+        for r in x["metadata"]["ownerReferences"].as_array().into_iter().flatten() {
+            m.entry(s(&r["uid"])).or_default().push(x);
+        }
+    }
+    m
 }
 
 impl<'a> Builder<'a> {
@@ -341,7 +384,11 @@ impl<'a> Builder<'a> {
     }
 
     fn pods_of(&self, owner: &Value) -> Vec<&'a Value> {
-        self.o.pods.iter().filter(|p| owned_by(p, uid(owner))).collect()
+        self.pods_by_owner.get(uid(owner)).cloned().unwrap_or_default()
+    }
+
+    fn pods_in(&self, ns: &str) -> &[&'a Value] {
+        self.pods_by_ns.get(ns).map_or(&[], Vec::as_slice)
     }
 
     fn root(&self, kind: &str, x: &Value) -> Node {
@@ -368,6 +415,7 @@ impl<'a> Builder<'a> {
             node.children.push(Node::note("no pods"));
         }
         node.children.extend(self.exposure(&pods));
+        settle(&mut node);
         node
     }
 
@@ -376,7 +424,7 @@ impl<'a> Builder<'a> {
         let rev = |r: &Value| -> i64 {
             s(&r["metadata"]["annotations"]["deployment.kubernetes.io/revision"]).parse().unwrap_or(0)
         };
-        let mut owned: Vec<&Value> = self.o.rss.iter().filter(|r| owned_by(r, uid(d))).collect();
+        let mut owned: Vec<&Value> = self.rss_by_owner.get(uid(d)).cloned().unwrap_or_default();
         owned.sort_by_key(|r| std::cmp::Reverse(rev(r)));
         let (mut all, mut old) = (Vec::new(), 0);
         for r in owned {
@@ -399,7 +447,7 @@ impl<'a> Builder<'a> {
     }
 
     fn cronjob(&self, cj: &Value) -> (Node, Vec<&'a Value>) {
-        let mut jobs: Vec<&Value> = self.o.jobs.iter().filter(|j| owned_by(j, uid(cj))).collect();
+        let mut jobs: Vec<&Value> = self.jobs_by_owner.get(uid(cj)).cloned().unwrap_or_default();
         jobs.sort_by(|a, b| s(&b["metadata"]["creationTimestamp"]).cmp(s(&a["metadata"]["creationTimestamp"])));
         let newest_failed = jobs.first().is_some_and(|j| job_health(j).0 == Health::Error);
         let suspended = cj["spec"]["suspend"].as_bool() == Some(true);
@@ -427,7 +475,7 @@ impl<'a> Builder<'a> {
     fn service_root(&self, svc: &Value) -> Node {
         let mut node = self.service(svc);
         let pods: Vec<&Value> =
-            self.o.pods.iter().filter(|p| ns_of(p) == ns_of(svc) && selects(svc, &p["metadata"]["labels"])).collect();
+            self.pods_in(ns_of(svc)).iter().copied().filter(|p| selects(svc, &p["metadata"]["labels"])).collect();
         node.children.extend(pods.iter().map(|p| self.pod(p)));
         if pods.is_empty() && svc["spec"]["selector"].as_object().is_some_and(|m| !m.is_empty()) {
             node.children.push(Node::note("no pods match the selector"));
@@ -438,8 +486,7 @@ impl<'a> Builder<'a> {
     fn service(&self, svc: &Value) -> Node {
         let ns = ns_of(svc);
         let sel = svc["spec"]["selector"].as_object().is_some_and(|m| !m.is_empty());
-        let ready =
-            self.o.pods.iter().any(|p| ns_of(p) == ns && selects(svc, &p["metadata"]["labels"]) && pod_ready(p));
+        let ready = self.pods_in(ns).iter().any(|p| selects(svc, &p["metadata"]["labels"]) && pod_ready(p));
         let status = format!("{} {}", s(&svc["spec"]["type"]), s(&svc["spec"]["clusterIP"]));
         let (status, health) = match (sel, ready) {
             // ExternalName, or endpoints managed by hand.
@@ -479,7 +526,8 @@ impl<'a> Builder<'a> {
         let restarts: i64 = main.iter().filter_map(|c| c["restartCount"].as_i64()).sum();
         let phase = s(&p["status"]["phase"]);
         let reason = statuses.iter().find_map(|c| bad_reason(&c["state"]));
-        let mut status = format!("{phase} {ready}/{}", main.len());
+        let want = p["spec"]["containers"].as_array().map_or(main.len(), Vec::len);
+        let mut status = format!("{phase} {ready}/{want}");
         if let Some(r) = &reason {
             status = format!("{status} · {r}");
         }
@@ -488,7 +536,7 @@ impl<'a> Builder<'a> {
         }
         let health = if phase == "Failed" || reason.is_some() {
             Health::Error
-        } else if phase == "Succeeded" || (phase == "Running" && ready == main.len()) {
+        } else if phase == "Succeeded" || (phase == "Running" && ready == want) {
             Health::Ok
         } else {
             Health::Warn
@@ -502,8 +550,19 @@ impl<'a> Builder<'a> {
             cn.pod = Some(name(p).to_string());
             node.children.push(cn);
         }
+        // A missing pull secret only warns in the kubelet's log; public images still pull.
+        let pull: HashSet<&str> =
+            p["spec"]["imagePullSecrets"].as_array().into_iter().flatten().map(|x| s(&x["name"])).collect();
         for (kind, set) in [("ConfigMap", &self.o.cms), ("Secret", &self.o.secrets)] {
-            let optional = optional_refs(&p["spec"], kind);
+            let mut optional = optional_refs(&p["spec"], kind);
+            if kind == "Secret" {
+                let other: HashSet<String> = pod_refs(&p["spec"], "Secret")
+                    .into_iter()
+                    .filter(|(_, how)| how != "imagePullSecret")
+                    .map(|(n, _)| n)
+                    .collect();
+                optional.extend(pull.iter().filter(|n| !other.contains(**n)).map(|n| n.to_string()));
+            }
             let mut names: Vec<String> =
                 pod_refs(&p["spec"], kind).into_iter().map(|(n, _)| n).filter(|n| n != "kube-root-ca.crt").collect();
             names.sort();
@@ -536,6 +595,35 @@ impl<'a> Builder<'a> {
             node.children.push(Node::new("ServiceAccount", ns, sa, "", Health::Muted));
         }
         node
+    }
+}
+
+/// What is left over from the past is not a problem now: failed or evicted
+/// pods of a workload that has all its replicas ready (or of a Job that
+/// completed), and older failed Jobs of a CronJob whose newest Job did not fail.
+fn settle(n: &mut Node) {
+    let workload = matches!(n.kind.as_str(), "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job");
+    if workload && n.health == Health::Ok {
+        for c in n.children.iter_mut().filter(|c| c.kind == "Pod" && c.status.starts_with("Failed")) {
+            mute(c);
+        }
+    }
+    if n.kind == "CronJob" && n.health != Health::Error {
+        for j in n.children.iter_mut().filter(|c| c.kind == "Job").skip(1) {
+            mute(j);
+        }
+    }
+    for c in &mut n.children {
+        settle(c);
+    }
+}
+
+fn mute(n: &mut Node) {
+    if n.health.is_problem() {
+        n.health = Health::Muted;
+    }
+    for c in &mut n.children {
+        mute(c);
     }
 }
 
@@ -766,6 +854,32 @@ mod tests {
         let grouped = build(&o, None, None, true).unwrap();
         assert_eq!(grouped[0].label(), "Namespace app");
         assert_eq!(grouped[0].children.len(), 1);
+    }
+
+    #[test]
+    fn leftovers_and_pull_secrets_are_not_problems() {
+        let mut d = Node::new("Deployment", "app", "web", "2/2 ready", Health::Ok);
+        let mut evicted = Node::new("Pod", "app", "web-x", "Failed 0/1 · Evicted", Health::Error);
+        evicted.children.push(Node::new("Container", "app", "c", "Error", Health::Error));
+        d.children.push(evicted);
+        settle(&mut d);
+        assert_eq!(d.children[0].health, Health::Muted);
+        assert_eq!(d.children[0].children[0].health, Health::Muted);
+        // A CronJob whose newest Job succeeded: an older failed one is history.
+        let mut cj = Node::new("CronJob", "app", "nightly", "@daily", Health::Ok);
+        cj.children.push(Node::new("Job", "app", "nightly-2", "complete", Health::Ok));
+        cj.children.push(Node::new("Job", "app", "nightly-1", "failed", Health::Error));
+        settle(&mut cj);
+        assert_eq!(cj.children[1].health, Health::Muted);
+        // A missing pull secret is muted; a missing env secret is an error.
+        let mut o = objects();
+        o.pods[0]["spec"]["imagePullSecrets"] = json!([{"name": "regcred"}]);
+        o.pods[0]["spec"]["containers"][0]["env"] =
+            json!([{"name": "PW", "valueFrom": {"secretKeyRef": {"name": "db", "key": "pw"}}}]);
+        let roots = build(&o, Some("Pod"), Some("web-a"), false).unwrap();
+        let secret = |n: &str| roots[0].children.iter().find(|c| c.kind == "Secret" && c.name == n).unwrap().health;
+        assert_eq!(secret("regcred"), Health::Muted);
+        assert_eq!(secret("db"), Health::Error);
     }
 
     #[test]

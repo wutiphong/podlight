@@ -37,11 +37,12 @@ Each line is the tree prefix, a colored health mark, the kind, the name and a sh
 - Job: complete → healthy; running → muted; failed → error. CronJob: suspended → muted; its newest Job failed → error.
 - Pod: running and ready, or succeeded → healthy; pending or running but not ready → warn; a container waiting with a failure reason (CrashLoopBackOff, ImagePullBackOff, ErrImagePull, CreateContainerConfigError and the like), or the pod failed → error.
 - Container: running and ready → healthy; waiting or terminated with a failure reason → error; otherwise warn.
-- ConfigMap, Secret, PVC: exists → healthy; does not exist → error ("not found"), or muted when the reference is `optional`; a PVC not bound → warn.
+- ConfigMap, Secret, PVC: exists → healthy; does not exist → error ("not found"), or muted when the reference is `optional` or the Secret is only an `imagePullSecret` (the kubelet only logs a warning for a missing one); a PVC not bound → warn.
+- What is left over is not a problem now: failed or evicted pods of a workload with all its replicas ready (or of a completed Job), and older failed Jobs of a CronJob whose newest Job did not fail, are muted.
 - Service: selects no ready pod → error. Ingress: muted (no health of its own).
 - A parent whose subtree has problems says so: `● Deployment bad-image  0/2 ready · 4 problems`.
 
-**Open and closed.** On opening, branches with a warn or error node are open down to it, healthy branches are closed to one line. A view opened with `X` (one root) starts fully open.
+**Open and closed.** On opening, branches with a warn or error node are open down to it, healthy branches are closed to one line. A branch whose problems begin later opens by itself too, unless the user closed it. A view opened with `X` (one root) starts fully open. Under a filter or `ctrl-z` the matches decide what is open: `→` and `enter` do not open or close, `←` goes to the parent.
 
 **Keys:**
 - `j`/`k`, `↑`/`↓`, `g`/`G`, page keys: move.
@@ -52,7 +53,7 @@ Each line is the tree prefix, a colored health mark, the kind, the name and a sh
 
 **Live.** The view lists again every 5 seconds while it is on top (the tree is many lists joined, so it polls, as lists that cannot be watched do). Open and closed nodes, the cursor (by node identity) and the filter stay as they are; a node that is gone moves the cursor to its parent. The title shows `every 5s`.
 
-**Loading and errors.** "Loading..." until the first answer. A kind the user cannot list is left out, and the title says which (`no access: secrets`); missing Secret references are then muted instead of errors, since they cannot be checked. Pods that cannot be listed is an error for the whole view.
+**Loading and errors.** "Loading..." until the first answer. A kind the user cannot list (401, 403, or not served: 404) is left out, and the title says which (`no access: secrets`); missing Secret references are then muted instead of errors, since they cannot be checked, and objects whose owner kind could not be listed become roots. Any other failure (a timeout, a 500), and pods that cannot be listed, is an error for the whole view.
 
 ## Surfaces
 
