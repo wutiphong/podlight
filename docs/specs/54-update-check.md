@@ -15,26 +15,28 @@ podlight ships often, and nothing tells a user that the binary they run is behin
   - It goes straight to GitHub, not through the cluster's proxy settings, with a 5 s timeout and `User-Agent: podlight/<version>`.
   - It carries no token, no context, cluster or user name, and nothing else about the user.
 - The newest release is the highest version among releases that are neither drafts nor (while the running version is a stable one) pre-releases. Versions compare as semver: `0.1.0-alpha.9 < 0.1.0-alpha.14 < 0.1.0`.
-- The result and the time are saved to `update.json` in the state dir (`$XDG_STATE_HOME/podlight` or `~/.local/state/podlight`). Within 24 hours of the last check, podlight uses the saved result and does not ask GitHub again, so many podlight processes do not mean many requests.
+- The result and the time are saved to `update.json` in the state dir (`$XDG_STATE_HOME/podlight` or `~/.local/state/podlight`, made 0700, the file 0600 as the other state files). Within 24 hours of the last check, podlight uses the saved result and does not ask GitHub again, so many podlight processes do not mean many requests.
+  - The file keeps both answers, the newest stable release and the newest counting pre-releases, so a stable build never hears of a pre-release that a pre-release build saved.
+- One process checks once: the terminal UI and the web server it starts (`--web`, `:web`) share the answer.
 
 ### What the user sees
 
 When a newer version exists:
 
 - Terminal UI:
-  - The header's `Podlight:` line reads `v0.1.0-alpha.14 → alpha.15`, with the new version in the warning color. Only the pre-release part is shown when the rest is the same, so it fits the header; otherwise the whole version.
+  - The header's `Podlight:` line reads `v0.1.0-alpha.14 → alpha.15`, with the new version in the warning color. Only the pre-release part is shown when the rest is the same, so it fits the header; otherwise the line reads `v0.2.0 is out`.
   - Once per run, a flash says how to upgrade: `podlight v0.1.0-alpha.15 is out: brew upgrade podlight`. It is skipped when another flash is still showing (the web UI's URL, a warning); the header still shows the update.
 - How to upgrade is picked from where the binary is:
   - Under a Homebrew prefix (`/Cellar/podlight/` in its real path): `brew upgrade podlight`.
   - Otherwise, the release page URL `https://github.com/wutiphong/podlight/releases/tag/v…`.
-- Web UI: the header's version gets the same `→ v…` note, a link to the release page.
+- Web UI: the header's version gets the same `→ v…` note, a link to the release page. When the page loads before GitHub has answered, it asks the server once more 8 seconds later.
 - `podlight --version` prints the version as today and does not check.
 
 When the running version is the newest, or the check failed: nothing changes on screen.
 
 ### Turning it off
 
-- `update_check: false` in the config file, or `PODLIGHT_NO_UPDATE_CHECK=1` in the environment, stops every request and hides any saved result.
+- `update_check: false` in the config file, or `PODLIGHT_NO_UPDATE_CHECK=1` in the environment (any value but empty, `0` or `false`), stops every request and hides any saved result.
 - `podlight doctor`, `cost` and `mcp` never check: they are run by scripts and agents, which should not reach the internet on their own.
 
 ## Surfaces

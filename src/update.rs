@@ -32,7 +32,7 @@ pub struct Update {
 
 /// Whether to check: not turned off in the config file or the environment.
 pub fn enabled(config: Option<bool>) -> bool {
-    let env_off = std::env::var("PODLIGHT_NO_UPDATE_CHECK").is_ok_and(|v| !v.is_empty() && v != "0");
+    let env_off = std::env::var("PODLIGHT_NO_UPDATE_CHECK").is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "false"));
     config != Some(false) && !env_off
 }
 
@@ -102,27 +102,30 @@ pub fn newer(a: &str, b: &str) -> bool {
     matches!((Version::parse(a), Version::parse(b)), (Some(a), Some(b)) if a > b)
 }
 
-/// The newest release in GitHub's list: drafts skipped, and pre-releases
-/// too while the running version is a stable one.
-fn pick(releases: &Value, current: &str) -> Option<String> {
-    let stable = Version::parse(current).is_some_and(|v| v.pre.is_empty());
+/// The newest release in GitHub's list, drafts skipped, and pre-releases
+/// counted only when `pre` (for a build that is a pre-release itself).
+fn pick(releases: &Value, pre: bool) -> Option<String> {
     releases
         .as_array()?
         .iter()
-        .filter(|r| r["draft"] != true && !(stable && r["prerelease"] == true))
+        .filter(|r| r["draft"] != true && (pre || r["prerelease"] != true))
         .filter_map(|r| r["tag_name"].as_str())
         .filter_map(|t| Version::parse(t).map(|v| (v, t)))
         .max_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, t)| t.to_string())
 }
 
-/// The last check, saved so that GitHub is asked at most once a day.
+/// The last check, saved so that GitHub is asked at most once a day. Both
+/// answers are kept, so a stable build and a pre-release one can share it.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Saved {
     /// Unix seconds.
     checked: i64,
-    /// The newest release then, if any.
-    latest: Option<String>,
+    /// The newest stable release then, if any.
+    stable: Option<String>,
+    /// The newest release counting pre-releases.
+    any: Option<String>,
 }
 
 impl Saved {
@@ -130,25 +133,29 @@ impl Saved {
     fn fresh(&self, now: i64) -> bool {
         now >= self.checked && now - self.checked < FRESH_SECS
     }
+
+    /// The answer for a build of `current`.
+    fn latest_for(self, current: &str) -> Option<String> {
+        if is_pre(current) { self.any } else { self.stable }
+    }
+}
+
+fn is_pre(version: &str) -> bool {
+    Version::parse(version).is_some_and(|v| !v.pre.is_empty())
 }
 
 fn saved_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state")))?;
-    Some(base.join("podlight").join("update.json"))
+    crate::mcp::log::state_dir().map(|d| d.join("update.json"))
 }
 
 fn read_saved(path: &Path) -> Option<Saved> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// Written as the other state files are: the directory 0700, the file 0600.
 fn write_saved(path: &Path, s: &Saved) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(text) = serde_json::to_vec(s) {
-        let _ = std::fs::write(path, text);
+    if let Ok(text) = serde_json::to_string(s) {
+        let _ = crate::mcp::write_private(&path.to_path_buf(), &text);
     }
 }
 
@@ -168,17 +175,29 @@ fn update_for(latest: Option<String>, current: &str, exe: &Path) -> Option<Updat
     Some(Update { url: release_url(&tag), hint: hint(exe, &tag), version: tag })
 }
 
+/// The check's answer, shared by everything in this process (the terminal UI
+/// and its web server), so one process asks GitHub at most once.
+static CHECKED: tokio::sync::OnceCell<Option<Update>> = tokio::sync::OnceCell::const_new();
+
 /// Check for a newer release, from the saved result when it is fresh.
 /// Any failure (offline, a timeout, the rate limit) is `None`, said nowhere.
 pub async fn check() -> Option<Update> {
+    CHECKED.get_or_init(check_once).await.clone()
+}
+
+async fn check_once() -> Option<Update> {
     let now = jiff::Timestamp::now().as_second();
     let path = saved_path();
-    let latest = match path.as_deref().and_then(read_saved).filter(|s| s.fresh(now)) {
-        Some(s) => s.latest,
+    let read = path.clone();
+    let saved = tokio::task::spawn_blocking(move || read.as_deref().and_then(read_saved)).await.ok().flatten();
+    let latest = match saved.filter(|s| s.fresh(now)) {
+        Some(s) => s.latest_for(CURRENT),
         None => {
-            let latest = fetch().await.ok()?;
-            if let Some(p) = &path {
-                write_saved(p, &Saved { checked: now, latest: latest.clone() });
+            let (stable, any) = fetch().await.ok()?;
+            let saved = Saved { checked: now, stable, any };
+            let latest = if is_pre(CURRENT) { saved.any.clone() } else { saved.stable.clone() };
+            if let Some(p) = path {
+                let _ = tokio::task::spawn_blocking(move || write_saved(&p, &saved)).await;
             }
             latest
         }
@@ -189,10 +208,13 @@ pub async fn check() -> Option<Update> {
 
 /// Ask GitHub for the releases; straight there, without the cluster's
 /// settings, a token or anything about the user.
-async fn fetch() -> Result<Option<String>> {
+/// The newest stable release, and the newest counting pre-releases.
+async fn fetch() -> Result<(Option<String>, Option<String>)> {
     use http_body_util::{BodyExt, Empty};
+    // Reading the system's certificates can take a while (the macOS keychain).
+    let certs = tokio::task::spawn_blocking(|| rustls_native_certs::load_native_certs().certs).await?;
     let mut roots = rustls::RootCertStore::empty();
-    for cert in rustls_native_certs::load_native_certs().certs {
+    for cert in certs {
         let _ = roots.add(cert);
     }
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -211,7 +233,8 @@ async fn fetch() -> Result<Option<String>> {
         bail!("GitHub answered {}", res.status());
     }
     let body = tokio::time::timeout(TIMEOUT, res.into_body().collect()).await??.to_bytes();
-    Ok(pick(&serde_json::from_slice(&body)?, CURRENT))
+    let list: Value = serde_json::from_slice(&body)?;
+    Ok((pick(&list, false), pick(&list, true)))
 }
 
 #[cfg(test)]
@@ -241,23 +264,35 @@ mod tests {
             { "tag_name": "v0.0.9", "draft": false, "prerelease": false },
             { "tag_name": "nightly", "draft": false, "prerelease": true },
         ]);
-        assert_eq!(pick(&list, "0.1.0-alpha.14").as_deref(), Some("v0.1.0-alpha.15"));
-        // A stable build only hears of stable releases.
-        assert_eq!(pick(&list, "0.0.8").as_deref(), Some("v0.0.9"));
-        assert_eq!(pick(&json!({"message": "rate limited"}), "0.1.0"), None);
+        assert_eq!(pick(&list, true).as_deref(), Some("v0.1.0-alpha.15"));
+        // A stable build only hears of stable releases, even from a result a pre-release build saved.
+        assert_eq!(pick(&list, false).as_deref(), Some("v0.0.9"));
+        assert_eq!(pick(&json!({"message": "rate limited"}), true), None);
+        let saved = || Saved { checked: 0, stable: Some("v0.0.9".into()), any: Some("v0.1.0-alpha.15".into()) };
+        assert_eq!(saved().latest_for("0.0.8").as_deref(), Some("v0.0.9"));
+        assert_eq!(saved().latest_for("0.1.0-alpha.14").as_deref(), Some("v0.1.0-alpha.15"));
     }
 
     #[test]
     fn saved_results_last_a_day() {
-        let s = Saved { checked: 1_000_000, latest: None };
+        let s = Saved { checked: 1_000_000, stable: None, any: None };
         assert!(s.fresh(1_000_000 + 3600));
         assert!(!s.fresh(1_000_000 + FRESH_SECS));
         assert!(!s.fresh(1_000_000 - 1), "a clock set back");
         let dir = std::env::temp_dir().join(format!("podlight-update-{}", std::process::id()));
         let path = dir.join("update.json");
         assert!(read_saved(&path).is_none(), "missing");
-        write_saved(&path, &Saved { checked: 5, latest: Some("v1.0.0".into()) });
-        assert_eq!(read_saved(&path).and_then(|s| s.latest).as_deref(), Some("v1.0.0"));
+        write_saved(&path, &Saved { checked: 5, stable: Some("v1.0.0".into()), any: None });
+        assert_eq!(read_saved(&path).and_then(|s| s.stable).as_deref(), Some("v1.0.0"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // The format before both answers were kept is asked again.
+        std::fs::write(&path, r#"{"checked":5,"latest":"v1.0.0"}"#).unwrap();
+        assert!(read_saved(&path).is_none(), "old format");
         std::fs::write(&path, "{broken").unwrap();
         assert!(read_saved(&path).is_none(), "broken");
         let _ = std::fs::remove_dir_all(dir);

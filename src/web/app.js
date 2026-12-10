@@ -386,6 +386,15 @@ function renderHeader() {
   $('cluster').textContent = `${i.cluster} · ${i.server_version} · podlight ${i.version}`;
   if (i.update) {
     $('cluster').append(' ', el('a', { href: i.update.url, target: '_blank', rel: 'noopener', class: 'update', text: `→ ${i.update.version}`, title: `A newer podlight is out: ${i.update.hint}` }));
+  } else if (!state.updateAsked) {
+    // The server's update check may still be waiting on GitHub (up to 5 s): ask once more.
+    state.updateAsked = true;
+    setTimeout(async () => {
+      try {
+        const again = await api('/api/info');
+        if (again.update) { state.info.update = again.update; renderHeader(); }
+      } catch { /* the header stays as it is */ }
+    }, 8000);
   }
 }
 

@@ -304,11 +304,21 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         kv("Namespace:", ns),
         kv("K8s Rev:", &app.server_version),
         Line::from(match &app.update {
-            Some(u) => vec![
-                Span::styled(format!(" {:<12}", "Podlight:"), Style::new().fg(label_color()).bold()),
-                Span::raw(concat!("v", env!("CARGO_PKG_VERSION"))),
-                Span::styled(format!(" → {}", short_update(&u.version)), Style::new().fg(pal().warn).bold()),
-            ],
+            // `v0.1.0-alpha.14 → alpha.15`; when the core differs, only the new one fits.
+            Some(u) => {
+                let short = short_update(&u.version);
+                let label = Span::styled(format!(" {:<12}", "Podlight:"), Style::new().fg(label_color()).bold());
+                let new = Style::new().fg(pal().warn).bold();
+                if short.len() < u.version.len() {
+                    vec![
+                        label,
+                        Span::raw(concat!("v", env!("CARGO_PKG_VERSION"))),
+                        Span::styled(format!(" → {short}"), new),
+                    ]
+                } else {
+                    vec![label, Span::styled(format!("{} is out", u.version), new)]
+                }
+            }
             None => kv("Podlight:", concat!("v", env!("CARGO_PKG_VERSION"))).spans,
         }),
         gauge_line("CPU:", &app.metrics, |u| u.cpu),

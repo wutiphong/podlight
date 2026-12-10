@@ -318,7 +318,7 @@ fn token() -> Result<String> {
 
 /// Write a file only its owner can read, from its creation on (a chmod after
 /// writing leaves a moment when others can open it).
-fn write_private(path: &PathBuf, text: &str) -> Result<()> {
+pub(crate) fn write_private(path: &PathBuf, text: &str) -> Result<()> {
     use std::io::Write as _;
     if let Some(dir) = path.parent() {
         let mut mkdir = std::fs::DirBuilder::new();
