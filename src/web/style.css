@@ -451,3 +451,16 @@ pre.output { font: 12px/1.5 var(--mono); background: var(--code); color: var(--c
 .datarow { display: flex; align-items: flex-start; gap: 6px; }
 .datarow .datakey { width: 30%; min-width: 120px; font-family: var(--mono, monospace); }
 .datarow .dataval { flex: 1; font-family: var(--mono, monospace); resize: vertical; }
+/* The xray tree. */
+.xtree { padding: 4px 16px 16px; width: 100%; font-size: 13px; }
+.xrow { display: flex; align-items: baseline; gap: 6px; padding: 1px 0; }
+.xrow a { color: inherit; text-decoration: none; }
+.xrow a:hover { text-decoration: underline; }
+.xtoggle { width: 22px; padding: 0; }
+.xkids { margin-left: 11px; padding-left: 12px; border-left: 1px solid var(--line); }
+.xdot.ok, .xstatus.ok { color: var(--ok); }
+.xdot.warn, .xstatus.warn { color: var(--warn); }
+.xdot.error, .xstatus.error { color: var(--bad); }
+.xdot.muted { color: var(--muted); }
+.xstatus { color: var(--muted); font-size: 12px; }
+.xstatus.ok { color: var(--muted); }

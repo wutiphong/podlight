@@ -183,6 +183,26 @@ impl App {
                     Msg::Table { id, seq: 0, result: result.map_err(|e| e.to_string()) }
                 });
             }
+            Source::Xray { kind, namespace, name } => {
+                t.inflight = true;
+                t.load_seq += 1;
+                t.load_started = Some(Instant::now());
+                let seq = t.load_seq;
+                let (kind, ns, name) = (kind.clone(), namespace.clone(), name.clone());
+                self.spawn(async move {
+                    let result = async {
+                        if ns.as_deref().is_some_and(|n| n.contains(',')) {
+                            anyhow::bail!("xray shows one namespace or all, not several");
+                        }
+                        let objects = crate::xray::fetch(&kube, ns.as_deref()).await?;
+                        let roots = crate::xray::build(&objects, kind.as_deref(), name.as_deref(), ns.is_none())?;
+                        Ok((roots, objects.no_access))
+                    }
+                    .await
+                    .map_err(|e: anyhow::Error| format!("{e:#}"));
+                    Msg::Xray { id, seq, result }
+                });
+            }
             Source::Workloads { namespace } => {
                 t.inflight = true;
                 // Numbered like a list, so an answer for the namespace before a switch is dropped.

@@ -276,7 +276,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let hints_list: Vec<(String, String)> = key_hints(app).into_iter().map(|(k, d)| (k.into(), d.into())).collect();
     let mut cols = hints_list.chunks(8).map(<[_]>::to_vec).collect::<Vec<_>>();
     // In lists, the namespaces on 1-9 get a column of their own, second.
-    if matches!(app.views.last(), Some(View::Table(t)) if matches!(t.source, Source::List(_) | Source::Workloads { .. }))
+    if matches!(app.views.last(), Some(View::Table(t)) if matches!(t.source, Source::List(_) | Source::Workloads { .. } | Source::Xray { name: None, .. }))
     {
         let favs: Vec<(String, String)> =
             app.favorite_keys().into_iter().take(8).map(|(c, ns)| (c.to_string(), ns)).collect();
@@ -384,6 +384,11 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 }
                 h.extend([("ctrl-d", "delete"), ("0", "all ns"), ("w", "wide")]);
                 h.extend([("N", "sort name"), ("A", "sort age"), ("</>", "sort column"), ("esc", "back")]);
+            }
+            Source::Xray { .. } => {
+                h.extend([("→/←", "open/close"), ("enter", "open/close"), ("*", "open all below")]);
+                h.extend([("ctrl-z", "problems only"), ("d", "describe"), ("y", "yaml"), ("l", "logs")]);
+                h.extend([("s", "shell/scale"), ("ctrl-d", "delete"), ("ctrl-s", "save tree"), ("esc", "back")]);
             }
             Source::Containers { .. } => {
                 h.extend([("enter/l", "logs"), ("p", "logs-prev"), ("a", "all-containers"), ("s", "shell")]);
@@ -610,8 +615,12 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
         }
     }))
     .style(Style::new().fg(pal().bright).bold());
+    let xray = t.xray.as_deref();
     let rows = vis.iter().map(|&r| {
         let row = &t.data.rows[r];
+        if let Some(line) = xray.and_then(|x| x.lines.get(r)) {
+            return xray_row(line);
+        }
         let marked = t.marked.contains(&(row.namespace.clone(), row.name.clone()));
         let style = if marked {
             Style::new().fg(mark()).add_modifier(Modifier::BOLD)
@@ -630,6 +639,25 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
     let names = cols.iter().map(|&i| t.data.columns[i].name.clone()).collect();
     let widths: Vec<u16> = widths.iter().map(|&w| w as u16).collect();
     t.hit = Some(crate::app::TableHit::new(inner, t.state.offset(), names, &widths));
+}
+
+/// A line of the xray tree: the branches dim, the health mark and status in
+/// the node's color.
+fn xray_row(l: &crate::app::XLine) -> Row<'static> {
+    use crate::xray::Health;
+    let color = match l.health {
+        Health::Ok => pal().healthy,
+        Health::Warn => pal().warn,
+        Health::Error => pal().error,
+        Health::Muted => pal().muted,
+    };
+    let tree = Line::from(vec![
+        Span::styled(l.prefix.clone(), Style::new().fg(pal().dim)),
+        Span::styled("● ", Style::new().fg(color)),
+        Span::styled(l.label.clone(), Style::new().fg(pal().bright)),
+    ]);
+    let status = Style::new().fg(if l.health.is_problem() { color } else { pal().muted });
+    Row::new([Cell::from(tree), Cell::from(Span::styled(l.status.clone(), status))])
 }
 
 /// Narrow the widest columns first until they fit in `room`, so a long
@@ -914,6 +942,10 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":charts [term]", "charts in the added helm repositories; enter installs one"),
                 (":repos", "helm chart repositories: a add, u update, ctrl-d remove"),
                 (":workloads [ns|all]", "deployments, statefulsets, daemonsets, jobs and cronjobs in one table"),
+                (
+                    ":xray [kind] [ns|all]",
+                    "workloads as a live tree by health (→/← open/close, * all, ctrl-z problems)",
+                ),
                 (":events [ns|all]", "events, newest first (:warnings for warnings only)"),
                 (":who-can V R [ns]", "who may do verb V on resource R, through which binding"),
                 (":pf", "active port-forwards"),

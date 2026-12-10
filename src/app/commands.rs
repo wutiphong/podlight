@@ -40,6 +40,8 @@ impl App {
             cmd("Cost: monthly estimate by namespace", "cost all"),
             cmd("Workloads: deployments, statefulsets, daemonsets, jobs, cronjobs", "workloads"),
             cmd("Workloads in all namespaces", "workloads all"),
+            cmd("Xray: every workload of this namespace as a tree, by health", "xray"),
+            cmd("Xray: every workload in all namespaces", "xray all"),
             cmd("Helm releases in this namespace", "helm"),
             cmd("Helm releases in all namespaces", "helm all"),
             cmd("Helm charts: search the added repositories, install one", "charts"),
@@ -228,6 +230,7 @@ impl App {
                             a.push(k('M', "M", "Sort by memory"));
                         }
                     }
+                    Source::Xray { .. } => a.extend(self.xray_actions()),
                     Source::Workloads { .. } => {
                         let kind = t
                             .data
@@ -495,6 +498,7 @@ impl App {
             "charts",
             "repos",
             "mouse",
+            "xray",
         ];
         builtins
             .iter()
@@ -653,7 +657,7 @@ impl App {
     /// The namespace a command argument names: all (`None`), a namespace or a
     /// set (`a,b`, made plain), or without one the current namespace. A set is
     /// refused (flashed) where only one namespace works (`several` false).
-    fn ns_arg(&mut self, arg: Option<&str>, several: bool) -> Option<Option<String>> {
+    pub(super) fn ns_arg(&mut self, arg: Option<&str>, several: bool) -> Option<Option<String>> {
         let ns = match arg {
             Some("all" | "-A" | "*") => return Some(None),
             Some(a) => match k8s::namespace_set(a) {
@@ -846,6 +850,10 @@ impl App {
             "help" | "h" | "?" => {
                 self.views.push(View::Help);
                 return false;
+            }
+            "xray" if !self.resources.iter().any(|r| r.matches(cmd)) => {
+                let args: Vec<&str> = input.split_whitespace().skip(1).collect();
+                return self.open_xray(&args);
             }
             "mouse" if !self.resources.iter().any(|r| r.matches(cmd)) => {
                 self.set_mouse(arg);

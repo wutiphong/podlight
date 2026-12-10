@@ -221,6 +221,7 @@ fn router(srv: Arc<Srv>) -> Router {
         )
         .route("/api/overview", get(overview))
         .route("/api/pulses", get(pulses_sample))
+        .route("/api/xray", get(xray_tree))
         .route("/api/term", get(terminal))
         .route("/api/forwards", get(forwards_list))
         .route("/api/forward", post(forward_start))
@@ -828,6 +829,7 @@ async fn explain_view(
         "doctor" => ("doctor".into(), explain::scans(&cmds, ns.as_deref(), "Doctor")),
         "overview" => ("overview".into(), explain::scans(&cmds, ns.as_deref(), "Overview")),
         "pulses" => ("pulses".into(), explain::scans(&cmds, ns.as_deref(), "Pulses")),
+        "xray" => ("xray".into(), explain::xray(&cmds, ns.as_deref())),
         "forwards" => {
             let mut items = vec![explain::note(
                 "podlight listens on 127.0.0.1 and opens a port-forward stream to the pod for each connection, as kubectl does:",
@@ -1064,6 +1066,24 @@ async fn pulses_sample(State(srv): S, Query(t): Query<Target>) -> ApiResult {
         json!({ "cpu": metrics::pct(u.cpu, a.cpu), "mem": metrics::pct(u.mem, a.mem) })
     });
     Ok(Json(json!({ "kinds": kinds, "usage": usage, "at": jiff::Timestamp::now() })))
+}
+
+/// The xray tree of a namespace (all for none): every workload, or every
+/// object of `kind` (Deployment, Service...), each node with its health.
+async fn xray_tree(State(srv): S, Query(t): Query<Target>) -> ApiResult {
+    let kube = srv.conn.read().await.kube.clone();
+    let ns = ns_param(&t.ns);
+    if ns.as_deref().is_some_and(|n| n.contains(',')) {
+        return Err(bad("xray shows one namespace or all, not several"));
+    }
+    let kind = t.kind.clone().filter(|k| !k.is_empty());
+    if !t.quiet.unwrap_or(false) {
+        let items = explain::xray(&explain::Cmds { context: &kube.context }, ns.as_deref());
+        note_read(&kube.context, "xray", &items);
+    }
+    let objects = crate::xray::fetch(&kube, ns.as_deref()).await?;
+    let roots = crate::xray::build(&objects, kind.as_deref(), None, ns.is_none()).map_err(|e| bad(format!("{e:#}")))?;
+    Ok(Json(json!({ "roots": roots, "no_access": objects.no_access })))
 }
 
 /// A terminal over a WebSocket: shell, attach or debug. Refused in read-only mode.

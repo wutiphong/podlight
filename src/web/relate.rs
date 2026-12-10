@@ -48,7 +48,7 @@ pub async fn relations(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     Ok(Json(json!({
         "owner": owner,
         "used_by": users.map(|r| r.map(|t| table_json(&t)).unwrap_or_else(err)),
-        "xray": tree.map(|r| r.map(|t| json!({ "text": t.replace(relations::ROLLBACK_HINT, "") })).unwrap_or_else(err)),
+        "xray": tree.map(|r| r.map(|t| json!({ "text": t })).unwrap_or_else(err)),
     })))
 }
 

@@ -26,6 +26,7 @@ mod vulns;
 mod watch;
 mod web;
 mod workloads;
+mod xray;
 
 use std::{io::stdout, time::Duration};
 

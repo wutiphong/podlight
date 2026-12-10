@@ -112,6 +112,7 @@ impl App {
                         }
                         items
                     }
+                    Source::Xray { namespace, .. } => explain::xray(&c, namespace.as_deref()),
                     Source::HelmHistory { ns, name } => explain::helm_history(&c, ns, name),
                     Source::Charts { term } => {
                         explain::charts(&c, term, row.map(|r| (r.name.as_str(), r.cells.get(1).map(String::as_str).unwrap_or(""))))

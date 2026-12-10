@@ -8,6 +8,7 @@ impl App {
     pub fn on_key(&mut self, key: KeyEvent) {
         let before = self.read_signature();
         self.on_key_inner(key);
+        self.sync_xray();
         self.remember_namespace();
         self.note_read(before);
         self.preview_theme();
@@ -436,6 +437,9 @@ impl App {
     }
 
     pub(super) fn on_table_key(&mut self, key: KeyEvent) {
+        if matches!(self.views.last(), Some(View::Table(t)) if t.xray.is_some()) && self.on_xray_key(key) {
+            return;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let i = self.views.len() - 1;
         let Some(View::Table(t)) = self.views.last_mut() else { return };
@@ -619,6 +623,10 @@ impl App {
                     self.load(i);
                 }
                 Source::Workloads { namespace } => {
+                    *namespace = ns.clone();
+                    self.load(i);
+                }
+                Source::Xray { namespace, name: None, .. } => {
                     *namespace = ns.clone();
                     self.load(i);
                 }
@@ -894,31 +902,11 @@ impl App {
             }
             Source::Containers { ns, pod } => {
                 let (ns, pod) = (ns.clone(), pod.clone());
-                let pods = self.pods();
-                match key.code {
-                    KeyCode::Enter | KeyCode::Char('l' | 'p') => self.open_logs(LogSpec {
-                        ns,
-                        target: LogTarget::Pod { pod, container: Some(row.name) },
-                        all_containers: false,
-                        previous: key.code == KeyCode::Char('p'),
-                        since: None,
-                    }),
-                    KeyCode::Char('a') => self.open_logs(LogSpec {
-                        ns,
-                        target: LogTarget::Pod { pod, container: None },
-                        all_containers: true,
-                        previous: false,
-                        since: None,
-                    }),
-                    KeyCode::Char('s') => self.shell(ns, pod, Some(row.name)),
-                    KeyCode::Char('T') => self.attach(ns, pod, Some(row.name)),
-                    KeyCode::Char('t') if ctrl => self.begin_copy(ns, pod, Some(row.name)),
-                    KeyCode::Char('D') => self.debug(ns, pod, Some(row.name)),
-                    KeyCode::Char('F') => self.begin_forward("Pod".into(), ns, pod, Some(row.name)),
-                    KeyCode::Char('y') => self.open_yaml(pods, Some(ns), pod),
-                    KeyCode::Char('d') => self.open_describe(pods, Some(ns), pod),
-                    _ => {}
-                }
+                self.on_container_key(key, ns, pod, row.name);
+            }
+            Source::Xray { namespace, .. } => {
+                let ns = namespace.clone();
+                self.on_xray_row_key(key, ns);
             }
             Source::List(q) => {
                 let q = q.clone();
@@ -936,9 +924,39 @@ impl App {
         }
     }
 
+    /// Keys on a container of a pod (the containers list, an xray node).
+    pub(super) fn on_container_key(&mut self, key: KeyEvent, ns: String, pod: String, container: String) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let pods = self.pods();
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('l' | 'p') => self.open_logs(LogSpec {
+                ns,
+                target: LogTarget::Pod { pod, container: Some(container) },
+                all_containers: false,
+                previous: key.code == KeyCode::Char('p'),
+                since: None,
+            }),
+            KeyCode::Char('a') => self.open_logs(LogSpec {
+                ns,
+                target: LogTarget::Pod { pod, container: None },
+                all_containers: true,
+                previous: false,
+                since: None,
+            }),
+            KeyCode::Char('s') => self.shell(ns, pod, Some(container)),
+            KeyCode::Char('T') => self.attach(ns, pod, Some(container)),
+            KeyCode::Char('t') if ctrl => self.begin_copy(ns, pod, Some(container)),
+            KeyCode::Char('D') => self.debug(ns, pod, Some(container)),
+            KeyCode::Char('F') => self.begin_forward("Pod".into(), ns, pod, Some(container)),
+            KeyCode::Char('y') => self.open_yaml(pods, Some(ns), pod),
+            KeyCode::Char('d') => self.open_describe(pods, Some(ns), pod),
+            _ => {}
+        }
+    }
+
     /// Keys on one object of a list (`q`): drill down, logs, describe, delete,
     /// restart... The workloads view sends its rows here too, with their kind's list.
-    fn on_object_key(&mut self, key: KeyEvent, q: &ListQuery, row: Row) {
+    pub(super) fn on_object_key(&mut self, key: KeyEvent, q: &ListQuery, row: Row) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let res = q.resource.clone();
         let ns = row.namespace.clone().or_else(|| q.namespace.clone());
@@ -1064,13 +1082,7 @@ impl App {
                 self.push_table(Source::UsedBy { ns: ns.unwrap_or_default(), kind: res.kind.clone(), name })
             }
             KeyCode::Char('X') if relations::xrayable(&res.kind) => {
-                let ns = ns.unwrap_or_default();
-                let id = self.open_text(format!("Xray {} {ns}/{name}", res.kind), TextKind::Describe);
-                let k = self.kube.clone();
-                self.spawn(async move {
-                    let result = relations::xray(&k, &ns, &res.kind, &name).await.map_err(|e| e.to_string());
-                    Msg::Text { id, result }
-                });
+                self.push_table(Source::Xray { kind: Some(res.kind), namespace: ns, name: Some(name) });
             }
             // Core v1 only: a CRD of kind Secret in another group is not one.
             KeyCode::Char('v') if crate::data::editable(&res) => {

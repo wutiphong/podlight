@@ -10,6 +10,7 @@ mod contexts;
 mod edit;
 pub use contexts::CtxOp;
 pub use mouse::TableHit;
+pub use tree::{XLine, XrayState};
 mod how;
 mod keys;
 mod live;
@@ -17,6 +18,7 @@ mod load;
 mod mouse;
 mod msg;
 mod servers;
+mod tree;
 
 use std::{
     collections::BTreeSet,
@@ -85,6 +87,12 @@ pub enum Msg {
     Text {
         id: u64,
         result: Result<String, String>,
+    },
+    /// An xray tree, and what could not be listed.
+    Xray {
+        id: u64,
+        seq: u64,
+        result: Result<(Vec<crate::xray::Node>, Vec<String>), String>,
     },
     LogLines {
         id: u64,
@@ -278,6 +286,13 @@ pub enum Source {
     Workloads {
         namespace: Option<String>,
     },
+    /// The xray tree: every workload (`kind` `None`), every object of a
+    /// kind, or one object (`name`), in a namespace (`None` = all).
+    Xray {
+        kind: Option<String>,
+        namespace: Option<String>,
+        name: Option<String>,
+    },
     /// Pods that use a ConfigMap, Secret, PVC or ServiceAccount.
     UsedBy {
         ns: String,
@@ -363,6 +378,8 @@ pub struct TableView {
     resume: bool,
     /// Where it was drawn last, for the mouse.
     pub hit: Option<TableHit>,
+    /// The xray view's tree; its rows are the tree's visible lines.
+    pub xray: Option<Box<XrayState>>,
 }
 
 /// How a list is kept up to date.
@@ -398,11 +415,16 @@ impl TableView {
         match &self.source {
             Source::List(q) => q.resource.namespaced,
             Source::Workloads { .. } => true,
+            Source::Xray { name, .. } => name.is_none(),
             _ => false,
         }
     }
 
     fn new(id: u64, source: Source) -> Self {
+        let xray = match &source {
+            Source::Xray { name, .. } => Some(Box::new(XrayState::new(name.is_some()))),
+            _ => None,
+        };
         Self {
             id,
             source,
@@ -437,11 +459,16 @@ impl TableView {
             no_watch: None,
             resume: false,
             hit: None,
+            xray,
         }
     }
 
     /// How the title says the list keeps up to date (resource lists only).
     pub fn refresh_label(&self) -> Option<String> {
+        if matches!(self.source, Source::Xray { .. }) {
+            let every = (self.load_took * POLL_LOAD_FACTOR).max(tree::XRAY_EVERY);
+            return Some(format!("every {}s", every.as_secs_f64().round() as u64));
+        }
         let (Source::List(_) | Source::Workloads { .. }) = self.source else { return None };
         Some(match self.live {
             Live::Watching => "live".into(),
@@ -478,6 +505,10 @@ impl TableView {
     /// (thousands of pods, a slow API server) waits several times as long as
     /// it took, so polling never keeps the API server or podlight busy.
     fn poll_due(&self) -> bool {
+        if matches!(self.source, Source::Xray { .. }) {
+            let every = (self.load_took * POLL_LOAD_FACTOR).max(tree::XRAY_EVERY);
+            return self.load_started.is_none_or(|at| at.elapsed() >= every);
+        }
         let (Source::List(_) | Source::Workloads { .. }) = self.source else { return true };
         match self.live {
             Live::Watching => return false,
@@ -517,6 +548,22 @@ impl TableView {
             }
             Source::Helm { namespace } => format!("Helm({})", namespace.as_deref().unwrap_or("all")),
             Source::Workloads { namespace } => format!("Workloads({})", namespace.as_deref().unwrap_or("all")),
+            Source::Xray { kind, namespace, name } => {
+                let ns = namespace.as_deref().unwrap_or("all");
+                let what = match (kind, name) {
+                    (Some(k), Some(n)) => format!(" {k} {n}"),
+                    (Some(k), None) => format!(
+                        " {}",
+                        crate::xray::ROOT_KINDS.iter().find(|(x, _)| x == k).map_or(k.as_str(), |(_, p)| p)
+                    ),
+                    _ => String::new(),
+                };
+                let mut title = format!("Xray{what}({ns})");
+                if let Some(x) = self.xray.as_ref().filter(|x| !x.no_access.is_empty()) {
+                    title.push_str(&format!(" no access: {}", x.no_access.join(",")));
+                }
+                title
+            }
             Source::HelmHistory { ns, name } => format!("History({ns}/{name})"),
             Source::Charts { term } if term.is_empty() => "Charts".into(),
             Source::Charts { term } => format!("Charts({term})"),
@@ -556,6 +603,7 @@ impl TableView {
             Source::Cost { .. } => "cost".into(),
             Source::Helm { .. } => "helm".into(),
             Source::Workloads { .. } => "workloads".into(),
+            Source::Xray { .. } => "xray".into(),
             Source::HelmHistory { .. } => "history".into(),
             Source::Charts { .. } => "charts".into(),
             Source::Repos => "repos".into(),
@@ -584,6 +632,10 @@ impl TableView {
 
     /// Indices of rows after filtering and sorting.
     pub fn visible(&self) -> Vec<usize> {
+        // The tree filters itself and keeps its order.
+        if self.xray.is_some() {
+            return (0..self.data.rows.len()).collect();
+        }
         let filter = RowFilter::parse(&self.filter);
         let mut scores = std::collections::HashMap::new();
         let mut idx: Vec<usize> = (0..self.data.rows.len())
@@ -1987,6 +2039,10 @@ fn add_metric_columns(m: &Metrics, kind: &str, data: &mut TableData) {
 }
 
 fn toggle_sort(t: &mut TableView, key: SortKey) {
+    // A tree keeps its order.
+    if t.xray.is_some() {
+        return;
+    }
     t.sort = match t.sort.take() {
         // `N` after `>` landed on NAME reverses it too.
         // CPU/MEM keys sort heaviest first where a column sorts lightest
@@ -2002,6 +2058,9 @@ fn toggle_sort(t: &mut TableView, key: SortKey) {
 /// `>` / `<`: sort by the next or previous column on screen, ascending,
 /// starting from the one sorted by now (or the first or last column).
 pub(crate) fn step_sort(t: &mut TableView, forward: bool) {
+    if t.xray.is_some() {
+        return;
+    }
     let names: Vec<String> = t.visible_columns().into_iter().map(|i| t.data.columns[i].name.clone()).collect();
     if names.is_empty() {
         return;
@@ -2018,6 +2077,9 @@ pub(crate) fn step_sort(t: &mut TableView, forward: bool) {
 
 /// `S`: reverse the current order (with none, sort by the first column, descending).
 pub(crate) fn reverse_sort(t: &mut TableView) {
+    if t.xray.is_some() {
+        return;
+    }
     t.sort = match t.sort.take() {
         Some((k, desc)) => Some((k, !desc)),
         None => t.visible_columns().first().map(|&i| (SortKey::Column(t.data.columns[i].name.clone()), true)),
