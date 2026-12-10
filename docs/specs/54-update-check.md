@@ -17,7 +17,8 @@ podlight ships often, and nothing tells a user that the binary they run is behin
 - The newest release is the highest version among releases that are neither drafts nor (while the running version is a stable one) pre-releases. Versions compare as semver: `0.1.0-alpha.9 < 0.1.0-alpha.14 < 0.1.0`.
 - The result and the time are saved to `update.json` in the state dir (`$XDG_STATE_HOME/podlight` or `~/.local/state/podlight`, made 0700, the file 0600 as the other state files). Within 24 hours of the last check, podlight uses the saved result and does not ask GitHub again, so many podlight processes do not mean many requests.
   - The file keeps both answers, the newest stable release and the newest counting pre-releases, so a stable build never hears of a pre-release that a pre-release build saved.
-- One process checks once: the terminal UI and the web server it starts (`--web`, `:web`) share the answer.
+- One process checks once: the terminal UI and the web server it starts (`--web`, `:web`) share the answer. Only an answer is kept: after a failure (offline at launch), the next check in that process (`:web` later) tries again.
+- The whole request, the system's certificates included, has one 5 s limit.
 
 ### What the user sees
 
@@ -47,7 +48,7 @@ When the running version is the newest, or the check failed: nothing changes on 
 - [x] `ctrl-k` explain: none. This is not a view.
 - [x] Read-only mode: nothing to refuse. It reads from GitHub and writes only podlight's own state file.
 - [x] Web UI: `/api/info` gains `update: {version, url}` (or `null`); the header shows it.
-- [x] MCP: none.
+- [x] MCP: none. The MCP server already reports its version in `serverInfo`, and `podlight mcp` must not reach the internet on its own, so a tool that asks GitHub would break that rule. A tool that only read `update.json` would give an agent nothing to act on.
 - [x] README:
   - a short "Update check" paragraph: what is sent, where, how often, and how to turn it off
   - the config example
@@ -82,6 +83,9 @@ When the running version is the newest, or the check failed: nothing changes on 
 - The state dir cannot be written: the check still works and the result still shows; it is only asked again next start.
 - A clock set back: a saved time in the future counts as stale.
 - A build from source (`cargo run`) that is ahead of the latest release: nothing shown.
+- `update_check: false` added while podlight runs: the header stops showing the update once the config file is read again (a theme or columns change).
+- The repository moved: GitHub answers the old path with a redirect, which is not followed, so checks fail without a word. A release that moves it also changes `REPO`.
+- `update.json` from a later podlight with more fields is read; the format from before `v` is asked again.
 
 ## Out of scope
 

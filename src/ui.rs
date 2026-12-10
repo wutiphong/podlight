@@ -303,7 +303,8 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         kv("User:", &app.kube.user),
         kv("Namespace:", ns),
         kv("K8s Rev:", &app.server_version),
-        Line::from(match &app.update {
+        // Turned off later in the config file: no longer shown.
+        Line::from(match app.update.as_ref().filter(|_| crate::update::enabled(app.config.update_check)) {
             // `v0.1.0-alpha.14 → alpha.15`; when the core differs, only the new one fits.
             Some(u) => {
                 let short = short_update(&u.version);
