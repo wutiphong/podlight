@@ -853,8 +853,7 @@ impl App {
             }
             "xray" if !self.resources.iter().any(|r| r.matches(cmd)) => {
                 let args: Vec<&str> = input.split_whitespace().skip(1).collect();
-                self.open_xray(&args);
-                return true;
+                return self.open_xray(&args);
             }
             "mouse" if !self.resources.iter().any(|r| r.matches(cmd)) => {
                 self.set_mouse(arg);

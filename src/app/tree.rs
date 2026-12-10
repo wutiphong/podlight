@@ -72,6 +72,20 @@ impl XrayState {
         for r in &roots {
             walk(r, &root_prefix(r), self);
         }
+        // Forget the nodes that are gone, so the sets do not grow for ever.
+        let mut now = HashSet::new();
+        fn paths(n: &Node, parent: &str, out: &mut HashSet<String>) {
+            let p = format!("{parent}{SEP}{}", n.key());
+            for c in &n.children {
+                paths(c, &p, out);
+            }
+            out.insert(p);
+        }
+        for r in &roots {
+            paths(r, &root_prefix(r), &mut now);
+        }
+        self.seen.retain(|p| now.contains(p));
+        self.open.retain(|p| now.contains(p));
         self.roots = roots;
         self.no_access = no_access;
         self.version += 1;
@@ -243,12 +257,17 @@ impl App {
         let Some(i) = t.state.selected() else { return false };
         let Some(x) = t.xray.as_mut() else { return false };
         let Some(line) = x.line_at(i).cloned() else { return false };
+        // Under a filter or ctrl-z the matches decide what is open.
+        let narrowed = !t.filter.is_empty() || t.faults;
+        let child_next = x.lines.get(i + 1).is_some_and(|l| l.path.starts_with(&format!("{}{SEP}", line.path)));
         match key.code {
             KeyCode::Right if line.has_children && !line.open => x.set_open(&line.path, true),
             // Open: on to its first child.
-            KeyCode::Right if line.open => t.state.select(Some(i + 1)),
-            KeyCode::Enter if line.has_children => x.set_open(&line.path, !line.open),
-            KeyCode::Left if line.open => x.set_open(&line.path, false),
+            KeyCode::Right if child_next => t.state.select(Some(i + 1)),
+            KeyCode::Right => {}
+            KeyCode::Enter if line.has_children && !narrowed => x.set_open(&line.path, !line.open),
+            KeyCode::Enter if line.has_children => {}
+            KeyCode::Left if line.open && !narrowed => x.set_open(&line.path, false),
             KeyCode::Left => {
                 let parent = line.path.rsplit_once(SEP).map(|(a, _)| a);
                 if let Some(p) = x.lines.iter().position(|l| Some(l.path.as_str()) == parent) {
@@ -284,7 +303,10 @@ impl App {
             kind => {
                 let Some(resource) = self.find_resource(kind) else { return };
                 let q = ListQuery { resource, namespace: ns.clone(), label_selector: None, field_selector: None };
-                let row = Row { name: line.name, namespace: ns, ..Default::default() };
+                // Cells as the table's TREE and STATUS, the way row keys read them
+                // (a suspended CronJob's `s` resumes it).
+                let status = if line.status.contains("· suspended") { "Suspended".to_string() } else { line.status };
+                let row = Row { name: line.name, namespace: ns, cells: vec![line.label, status], ..Default::default() };
                 self.on_object_key(key, &q, row);
             }
         }
@@ -348,30 +370,34 @@ impl App {
             .then(|| (line.namespace.clone(), line.name.clone()))
     }
 
-    /// `:xray [KIND] [ns|all]`.
-    pub(super) fn open_xray(&mut self, args: &[&str]) {
+    /// `:xray [KIND] [ns|all]`; false when refused.
+    pub(super) fn open_xray(&mut self, args: &[&str]) -> bool {
         let mut args = args.iter().copied().peekable();
+        // An exact kind name only: a namespace may start like a kind (`api`, `config`).
         let kind = match args.peek() {
-            Some(a) if !matches!(*a, "all" | "-A" | "*") => match self.find_resource(a) {
+            Some(a) if !matches!(*a, "all" | "-A" | "*") => match self.resources.iter().find(|r| r.matches(a)).cloned()
+            {
                 Some(r) if crate::xray::rootable(&r.kind) => {
                     args.next();
                     Some(r.kind)
                 }
                 Some(r) => {
                     let kinds: Vec<&str> = crate::xray::ROOT_KINDS.iter().map(|(_, p)| *p).collect();
-                    return self.flash(
+                    self.flash(
                         Level::Error,
                         format!("xray cannot start from {}; it can from {}", r.kind, kinds.join(", ")),
                     );
+                    return false;
                 }
                 // Not a kind: a namespace.
                 None => None,
             },
             _ => None,
         };
-        let Some(namespace) = self.ns_arg(args.next(), false) else { return };
+        let Some(namespace) = self.ns_arg(args.next(), false) else { return false };
         self.views.truncate(1);
         self.push_table(Source::Xray { kind, namespace, name: None });
+        true
     }
 }
 

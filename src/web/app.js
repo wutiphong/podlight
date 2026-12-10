@@ -2728,9 +2728,10 @@ const XRAY_KINDS = [['', 'Workloads'], ['Deployment', 'Deployments'], ['Stateful
 // Open nodes by path, and every path seen: a new node with problems opens by itself.
 const xray = { open: new Set(), seen: new Set(), last: null };
 
+// A node's path: its root's namespace, then kind/name at each level.
 function xrayPaths(nodes, parent, fn) {
   for (const n of nodes) {
-    const p = `${parent}\u001f${n.kind ? `${n.kind}/${n.name}` : `#${n.status}`}`;
+    const p = `${parent === null ? n.namespace || '' : parent}\u001f${n.kind ? `${n.kind}/${n.name}` : `#${n.status}`}`;
     fn(n, p);
     xrayPaths(n.children, p, fn);
   }
@@ -2738,18 +2739,22 @@ function xrayPaths(nodes, parent, fn) {
 
 function xrayOpenAll(open) {
   if (!xray.last) return;
-  xrayPaths(xray.last.roots, '', (n, p) => { if (n.children.length) { if (open) xray.open.add(p); else xray.open.delete(p); } });
+  xrayPaths(xray.last.roots, null, (n, p) => { if (n.children.length) { if (open) xray.open.add(p); else xray.open.delete(p); } });
   $('summary').replaceChildren(...xrayPage(xray.last));
 }
 
 function xrayPage(out) {
   xray.last = out;
-  xrayPaths(out.roots, '', (n, p) => {
+  const now = new Set();
+  xrayPaths(out.roots, null, (n, p) => {
+    now.add(p);
     if (!xray.seen.has(p)) {
       xray.seen.add(p);
       if (n.children.length && n.problems > 0) xray.open.add(p);
     }
   });
+  // Forget the nodes that are gone, so the sets do not grow for ever.
+  for (const s of [xray.seen, xray.open]) for (const p of [...s]) if (!now.has(p)) s.delete(p);
   const node = (n, p) => {
     const kids = n.children.length > 0;
     const open = kids && xray.open.has(p);
@@ -2775,7 +2780,7 @@ function xrayPage(out) {
     }
     return box;
   };
-  const tree = el('div', { class: 'xtree' }, ...out.roots.map((r) => node(r, `\u001f${r.kind ? `${r.kind}/${r.name}` : `#${r.status}`}`)));
+  const tree = el('div', { class: 'xtree' }, ...out.roots.map((r) => node(r, `${r.namespace || ''}\u001f${r.kind ? `${r.kind}/${r.name}` : `#${r.status}`}`)));
   const notes = [el('div', { class: 'note', text: 'Workloads down to their pods and containers, the ConfigMaps, Secrets and PVCs they use, and the Services and Ingresses that reach them. Branches with problems open by themselves; click a node to open it.' })];
   if (out.no_access.length) notes.push(el('div', { class: 'note', text: `Not listed (no access): ${out.no_access.join(', ')}` }));
   if (!out.roots.length) notes.push(el('div', { class: 'note', text: 'Nothing here.' }));

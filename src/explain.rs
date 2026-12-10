@@ -445,11 +445,7 @@ pub fn relations(c: &Cmds, res: &Resource, ns: Option<&str>, name: &str, used_by
         out.push(c.kubectl(&format!("get pods{} -o yaml", ns_flag(true, ns))));
     }
     if xray {
-        out.push(note("Xray: podlight joins these lists by owner references, selectors and pod spec references:"));
-        out.push(c.kubectl(&format!(
-            "get deployments,replicasets,statefulsets,daemonsets,jobs,cronjobs,pods,services,ingresses{} -o yaml",
-            ns_flag(true, ns)
-        )));
+        out.extend(self::xray(c, ns));
     }
     out
 }

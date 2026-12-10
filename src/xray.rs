@@ -318,15 +318,26 @@ impl<'a> Builder<'a> {
 
     /// Is `x` a workload nothing in the tree owns? A ReplicaSet of a
     /// Deployment, a Job of a CronJob and a pod of a known controller are not.
+    /// An owner that could not be listed does not count: its objects are roots,
+    /// so they still show.
     fn is_root_workload(&self, kind: &str, x: &Value) -> bool {
-        let owners: Vec<&str> =
-            x["metadata"]["ownerReferences"].as_array().into_iter().flatten().map(|r| s(&r["kind"])).collect();
-        match kind {
-            "ReplicaSet" => !owners.contains(&"Deployment"),
-            "Job" => !owners.contains(&"CronJob"),
-            "Pod" => !owners.iter().any(|k| matches!(*k, "ReplicaSet" | "StatefulSet" | "DaemonSet" | "Job")),
-            _ => true,
-        }
+        let listed = |owner: &str| match ROOT_KINDS.iter().find(|(k, _)| *k == owner) {
+            Some((_, plural)) => !self.o.no_access.iter().any(|n| n == plural),
+            None => false,
+        };
+        let owned = x["metadata"]["ownerReferences"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| s(&r["kind"]))
+            .filter(|k| listed(k))
+            .any(|k| match kind {
+                "ReplicaSet" => k == "Deployment",
+                "Job" => k == "CronJob",
+                "Pod" => matches!(k, "ReplicaSet" | "StatefulSet" | "DaemonSet" | "Job"),
+                _ => false,
+            });
+        !owned
     }
 
     fn pods_of(&self, owner: &Value) -> Vec<&'a Value> {
@@ -755,6 +766,17 @@ mod tests {
         let grouped = build(&o, None, None, true).unwrap();
         assert_eq!(grouped[0].label(), "Namespace app");
         assert_eq!(grouped[0].children.len(), 1);
+    }
+
+    #[test]
+    fn pods_of_an_unlisted_owner_are_roots() {
+        let mut o = objects();
+        o.rss.clear();
+        o.no_access.push("replicasets".into());
+        let roots = build(&o, None, None, false).unwrap();
+        // The Deployment, and its two pods, whose ReplicaSet could not be listed.
+        assert_eq!(roots.iter().filter(|r| r.kind == "Pod").count(), 2);
+        assert!(roots.iter().any(|r| r.kind == "Deployment"));
     }
 
     #[test]
