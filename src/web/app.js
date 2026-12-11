@@ -531,7 +531,13 @@ function mergeLogLines(lines, batch) {
   }
 }
 
+// The refresh button (r) scans anew; opening a view reuses a recent report.
+let freshLoad = false;
+const fresh = () => { const f = freshLoad; freshLoad = false; return f; };
+
 async function load(quiet) {
+  // Taken first, so a refresh never carries over to a later load of another view.
+  const freshNow = fresh();
   const v = state.view;
   if (!v || (quiet && state.inflight)) return;
   // A new list (another view, namespace, or r) replaces the watch of the last one.
@@ -569,15 +575,15 @@ async function load(quiet) {
       table = out.table;
       summary.push(el('div', { class: 'note', text: out.file ? `Kept in ${out.file}` : 'Not written to a file (PODLIGHT_HISTORY=off)' }));
     } else if (v.tool === 'doctor') {
-      const out = await api('/api/doctor', { ns: nsParam(), weight: state.extra.weight });
+      const out = await api('/api/doctor', { ns: nsParam(), weight: state.extra.weight, fresh: freshNow });
       table = out.table;
       summary.push(...doctorSummary(out.report));
     } else if (v.tool === 'cost') {
-      const out = await api('/api/cost', { ns: nsParam(), by_namespace: state.extra.byNs });
+      const out = await api('/api/cost', { ns: nsParam(), by_namespace: state.extra.byNs, fresh: freshNow });
       table = out.table;
       summary.push(...costSummary(out));
     } else if (v.tool === 'overview') {
-      const out = await api('/api/overview', { ns: nsParam(), weight: state.extra.weight });
+      const out = await api('/api/overview', { ns: nsParam(), weight: state.extra.weight, fresh: freshNow });
       table = out.problems;
       summary.push(...overviewSummary(out));
     } else if (v.tool === 'pulses') {
@@ -3252,7 +3258,7 @@ function bindUI() {
   });
   $('filter').addEventListener('input', renderTable);
   $('wide').addEventListener('change', renderTable);
-  $('refresh').addEventListener('click', () => load(false));
+  $('refresh').addEventListener('click', () => { freshLoad = true; load(false); });
   // A hidden tab stops its stream (as it stops polling) and lists again when shown.
   document.addEventListener('visibilitychange', () => {
     // Only a stream hiding stopped comes back: a page that polls on purpose stays polling.
@@ -3341,7 +3347,7 @@ function bindUI() {
     switch (e.key) {
       case '/': e.preventDefault(); $('filter').focus(); break;
       case '?': help(); break;
-      case 'r': load(false); break;
+      case 'r': freshLoad = true; load(false); break;
       case 'w': $('wide').checked = !$('wide').checked; renderTable(); break;
       case 'j': case 'ArrowDown': e.preventDefault(); moveSelection(1); break;
       case 'k': case 'ArrowUp': e.preventDefault(); moveSelection(-1); break;
