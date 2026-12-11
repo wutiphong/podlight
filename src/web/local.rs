@@ -87,7 +87,9 @@ pub async fn dir(Query(q): Query<DirQuery>) -> ApiResult {
     if !p.is_dir() {
         return Err(bad(format!("{} is not a directory", p.display())));
     }
-    let t = listing(&p)?;
+    // Reading and parsing every file is blocking work: off the async workers.
+    let dir = p.clone();
+    let t = tokio::task::spawn_blocking(move || listing(&dir)).await.map_err(|e| bad(e.to_string()))??;
     Ok(Json(json!({ "path": p.display().to_string(), "table": table_json(&t) })))
 }
 
@@ -101,8 +103,22 @@ pub fn listing(dir: &Path) -> Result<crate::k8s::TableData, ApiError> {
 
 pub async fn file(Query(q): Query<DirQuery>) -> ApiResult {
     let p = manifest_file(q.path.as_deref())?;
-    let text = std::fs::read_to_string(&p).map_err(|e| bad(format!("{}: {e}", p.display())))?;
-    Ok(Json(json!({ "path": p.display().to_string(), "text": text, "objects": manifests::objects_in(&text) })))
+    let read = p.clone();
+    let (text, objects) = tokio::task::spawn_blocking(move || {
+        let text = crate::yamlsafe::read_file(&read).map_err(|e| bad(format!("{}: {e}", read.display())))?;
+        // Shown even when its objects cannot be read; the page says why.
+        let objects = manifests::objects_in(&text);
+        Ok::<_, ApiError>((text, objects))
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))??;
+    let (objects, objects_error) = match objects {
+        Ok(o) => (o, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    Ok(Json(
+        json!({ "path": p.display().to_string(), "text": text, "objects": objects, "objects_error": objects_error }),
+    ))
 }
 
 #[derive(Deserialize)]

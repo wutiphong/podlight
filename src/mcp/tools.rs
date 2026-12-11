@@ -1198,12 +1198,17 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "list_manifests" => {
             let dir = local::resolve(a.opt("path").as_deref()).map_err(api_err)?;
-            let t = local::listing(&dir).map_err(api_err)?;
+            // Reading and parsing every file is blocking work: off the async workers.
+            let read = dir.clone();
+            let t = tokio::task::spawn_blocking(move || local::listing(&read))
+                .await
+                .map_err(|err| err.to_string())?
+                .map_err(api_err)?;
             Ok(format!("{}\n{}", dir.display(), table_text(&t, DEFAULT_ROWS)))
         }
         "read_manifest" => {
             let p = local::manifest_file(Some(&a.req("path")?)).map_err(api_err)?;
-            std::fs::read_to_string(&p).map_err(|err| format!("{}: {err}", p.display()))
+            crate::yamlsafe::read_file(&p).map_err(|err| format!("{}: {err}", p.display()))
         }
         "manifest_template" => {
             let kind = a.req("kind")?;
@@ -1402,7 +1407,11 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 Some(Value::Object(m)) => Value::Object(m.clone()).to_string(),
                 _ => a.opt("set").unwrap_or_default(),
             };
-            let set = crate::data::parse(&set).map_err(|e| format!("set: {e:#}"))?;
+            // Parsed on a blocking thread, so a slow text does not hold an async worker.
+            let set = tokio::task::spawn_blocking(move || crate::data::parse(&set))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("set: {e:#}"))?;
             let remove: Vec<String> = a
                 .opt("remove")
                 .unwrap_or_default()
