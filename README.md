@@ -349,7 +349,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Clients that start the server themselves use stdio: `podlight mcp --stdio [--context NAME] [--readonly]`.
 - Tools (61, grouped):
   - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), every workload in one table, get as YAML or JSON, describe, events, logs (merged across a workload's pods, with a line filter and a jq filter over JSON lines), containers, decoded Secrets, relations (owner, used-by, xray).
-  - **Health and usage**: doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost, top, pulses, Prometheus history.
+  - **Health and usage**: doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost (usage averaged over 15 s of samples by default; `sample_seconds`, 0 for one sample, at most 300), top, pulses, Prometheus history.
   - **RBAC, Helm, images**: rules, subjects, policies and who-can; Helm releases, history, values and manifests, charts in the added repositories and the repositories themselves; image vulnerability scans.
   - **Local manifests**: browse a directory, read a file, starter templates, diff against the cluster.
   - **Other**: podlight's history, port-forwards (start, list, stop) and the HTTP benchmark, plugins from the config file, color themes (list, and set: writes only the config file's `theme:` line, so read-only mode allows it).

@@ -51,6 +51,13 @@ fn t(
 fn str_p(d: &str) -> Value {
     json!({ "type": "string", "description": d })
 }
+/// The cost tool's sampling window: 15 s by default, none (one sample) for 0,
+/// at most 5 minutes.
+fn cost_window(secs: Option<i64>) -> Option<Duration> {
+    let secs = secs.unwrap_or(15).clamp(0, 300);
+    (secs > 0).then(|| Duration::from_secs(secs as u64))
+}
+
 fn int_p(d: &str) -> Value {
     json!({ "type": "integer", "description": d })
 }
@@ -202,9 +209,10 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "cost",
-            "Monthly cost estimate per workload (or per namespace) from requests and live usage.",
+            "Monthly cost estimate per workload (or per namespace) from requests and live usage. Usage is averaged over metrics-server samples taken every 5s for sample_seconds.",
             json!({
                 "namespace": str_p(NS_ANY), "by_namespace": bool_p("Group by namespace"), "format": enum_p("text (default) or json", &["text", "json"]),
+                "sample_seconds": int_p("How long to average usage over: default 15 (3 samples), 0 for one sample, max 300"),
             }),
             &[],
             false,
@@ -1044,7 +1052,20 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             }
         }
         "cost" => {
-            let r = cost::run(k, a.ns_any()?.as_deref(), srv.prices.clone(), None).await;
+            let ns = a.ns_any()?;
+            let averaged = match cost_window(a.int("sample_seconds")) {
+                Some(window) => {
+                    let scope = match &ns {
+                        Some(n) => metrics::PodScope::Namespace(n.clone()),
+                        None => metrics::PodScope::All,
+                    };
+                    // A failed sampling falls back to one sample, as the CLI does;
+                    // the report says which.
+                    metrics::Averaged::sample(k, &scope, window).await.ok()
+                }
+                None => None,
+            };
+            let r = cost::run(k, ns.as_deref(), srv.prices.clone(), averaged).await;
             if a.opt("format").as_deref() == Some("json") {
                 serde_json::to_string_pretty(&r).map_err(e)
             } else {
@@ -1725,6 +1746,15 @@ async fn exec(k: &Kube, ns: &str, pod: &str, container: Option<String>, command:
 mod tests {
     use super::*;
     use crate::k8s::{Column, Row};
+
+    #[test]
+    fn cost_samples_15s_unless_told() {
+        assert_eq!(cost_window(None), Some(Duration::from_secs(15)));
+        assert_eq!(cost_window(Some(0)), None);
+        assert_eq!(cost_window(Some(-5)), None);
+        assert_eq!(cost_window(Some(60)), Some(Duration::from_secs(60)));
+        assert_eq!(cost_window(Some(9999)), Some(Duration::from_secs(300)));
+    }
 
     #[test]
     fn tools_are_well_formed() {
