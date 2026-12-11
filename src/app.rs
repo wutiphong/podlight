@@ -337,10 +337,56 @@ impl SortKey {
     }
 }
 
+/// A value that counts its changes: every mutable access bumps the version,
+/// so what is computed from it (the rows a table shows) is computed again
+/// only after it may have changed.
+pub struct Versioned<T> {
+    inner: T,
+    version: u64,
+}
+
+impl<T> Versioned<T> {
+    pub fn new(inner: T) -> Self {
+        Self { inner, version: 0 }
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+}
+
+impl<T> std::ops::Deref for Versioned<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T> std::ops::DerefMut for Versioned<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.version += 1;
+        &mut self.inner
+    }
+}
+
+/// What the rows a table shows were computed from.
+#[derive(PartialEq)]
+struct VisibleKey {
+    data: u64,
+    filter: String,
+    faults: bool,
+    min_level: Severity,
+    sort: Option<(SortKey, bool)>,
+}
+
 pub struct TableView {
     pub id: u64,
     pub source: Source,
-    pub data: TableData,
+    pub data: Versioned<TableData>,
+    /// The rows shown, filtered and sorted, and what they were computed from:
+    /// `visible` runs on every frame and key, and with thousands of rows the
+    /// regex filter and the sort are too slow to repeat each time.
+    visible_cache: std::cell::RefCell<Option<(VisibleKey, Vec<usize>)>>,
     pub loaded: bool,
     pub error: Option<String>,
     pub filter: String,
@@ -441,7 +487,8 @@ impl TableView {
         Self {
             id,
             source,
-            data: TableData::default(),
+            data: Versioned::new(TableData::default()),
+            visible_cache: Default::default(),
             loaded: false,
             error: None,
             filter: String::new(),
@@ -497,7 +544,7 @@ impl TableView {
     fn replace_data(&mut self, data: TableData) {
         let key = self.selected().map(|r| self.row_key(r));
         self.marked.retain(|m| data.rows.iter().any(|r| r.namespace == m.0 && r.name == m.1));
-        self.data = data;
+        *self.data = data;
         self.select_by_key(key);
     }
 
@@ -643,12 +690,31 @@ impl TableView {
         (0..self.data.columns.len()).filter(|&i| self.wide || self.data.columns[i].priority == 0).collect()
     }
 
-    /// Indices of rows after filtering and sorting.
+    /// Indices of rows after filtering and sorting, computed again only when
+    /// the data, the filter, the faults toggle, the doctor level or the sort changed.
     pub fn visible(&self) -> Vec<usize> {
         // The tree filters itself and keeps its order.
         if self.xray.is_some() {
             return (0..self.data.rows.len()).collect();
         }
+        let key = VisibleKey {
+            data: self.data.version(),
+            filter: self.filter.clone(),
+            faults: self.faults,
+            min_level: self.min_level,
+            sort: self.sort.clone(),
+        };
+        if let Some((k, rows)) = self.visible_cache.borrow().as_ref()
+            && *k == key
+        {
+            return rows.clone();
+        }
+        let rows = self.compute_visible();
+        *self.visible_cache.borrow_mut() = Some((key, rows.clone()));
+        rows
+    }
+
+    fn compute_visible(&self) -> Vec<usize> {
         let filter = RowFilter::parse(&self.filter);
         let mut scores = std::collections::HashMap::new();
         let mut idx: Vec<usize> = (0..self.data.rows.len())
@@ -2489,7 +2555,7 @@ mod tests {
         assert!(parse_copy(":/a").is_err());
 
         let mut t = TableView::new(1, Source::Contexts);
-        t.data = TableData {
+        *t.data = TableData {
             columns: ["NAME", "MSG"].map(|n| Column { name: n.into(), priority: 0 }).to_vec(),
             rows: vec![Row { cells: vec!["a".into(), "x, \"y\"".into()], ..Default::default() }],
         };
@@ -2536,7 +2602,7 @@ mod tests {
     #[test]
     fn sort_steps_through_columns() {
         let mut t = TableView::new(1, Source::Contexts);
-        t.data = TableData {
+        *t.data = TableData {
             columns: ["NAME", "STATUS", "RESTARTS"].map(|n| Column { name: n.into(), priority: 0 }).to_vec(),
             rows: [("b", "Running", "12"), ("a", "Pending", ""), ("c", "Error", "3 (5m ago)")]
                 .map(|(n, s, r)| Row {
@@ -2563,6 +2629,65 @@ mod tests {
         toggle_sort(&mut t, SortKey::Name);
         step_sort(&mut t, true);
         assert_eq!(t.sort.as_ref().map(|(k, _)| k.column()), Some("STATUS"), "N counts as the NAME column");
+    }
+
+    #[test]
+    fn visible_rows_follow_every_change() {
+        let mut t = TableView::new(1, Source::Contexts);
+        *t.data = TableData {
+            columns: ["NAME", "STATUS"].map(|n| Column { name: n.into(), priority: 0 }).to_vec(),
+            rows: [("web-1", "Running"), ("db-1", "Error"), ("web-2", "Running")]
+                .map(|(n, s)| Row { name: n.into(), cells: vec![n.into(), s.into()], ..Default::default() })
+                .to_vec(),
+        };
+        let names = |t: &TableView| t.visible().iter().map(|&i| t.data.rows[i].name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&t), ["web-1", "db-1", "web-2"]);
+        t.filter = "web".into();
+        assert_eq!(names(&t), ["web-1", "web-2"], "the filter");
+        // A change to a row through the data counts, however it is made.
+        t.data.rows[1].name = "web-0".into();
+        t.data.rows[1].cells[0] = "web-0".into();
+        assert_eq!(names(&t), ["web-1", "web-0", "web-2"], "a row changed in place");
+        toggle_sort(&mut t, SortKey::Name);
+        assert_eq!(names(&t), ["web-0", "web-1", "web-2"], "the sort");
+        t.faults = true;
+        assert_eq!(names(&t), ["web-0"], "faults only");
+        t.faults = false;
+        t.data.rows.push(Row {
+            name: "web-3".into(),
+            cells: vec!["web-3".into(), "Running".into()],
+            ..Default::default()
+        });
+        assert_eq!(names(&t).len(), 4, "a row added");
+    }
+
+    #[test]
+    fn many_rows_are_filtered_once() {
+        let mut t = TableView::new(1, Source::Contexts);
+        *t.data = TableData {
+            columns: ["NAME", "STATUS", "IP"].map(|n| Column { name: n.into(), priority: 0 }).to_vec(),
+            rows: (0..20_000)
+                .map(|i| {
+                    let n = format!("pod-{i:05}");
+                    Row {
+                        name: n.clone(),
+                        cells: vec![n, "Running".into(), format!("10.0.{}.{}", i / 256, i % 256)],
+                        ..Default::default()
+                    }
+                })
+                .collect(),
+        };
+        t.filter = "pod-1.*9$".into();
+        toggle_sort(&mut t, SortKey::Name);
+        let first = std::time::Instant::now();
+        let n = t.visible().len();
+        let once = first.elapsed();
+        let again = std::time::Instant::now();
+        for _ in 0..100 {
+            assert_eq!(t.visible().len(), n);
+        }
+        // 100 frames reuse the first answer: far less than computing it 100 times.
+        assert!(again.elapsed() < once * 20, "cached: {:?} for 100, {:?} for one", again.elapsed(), once);
     }
 
     #[test]

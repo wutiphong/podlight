@@ -383,7 +383,7 @@ impl App {
                     t.inflight = false;
                     t.loaded = true;
                     let by_ns = matches!(t.source, Source::Cost { by_namespace: true, .. });
-                    t.data = report.to_table(by_ns);
+                    *t.data = report.to_table(by_ns);
                     t.error = None;
                     t.cost = Some(*report);
                     t.select_by_key(key);
@@ -396,7 +396,7 @@ impl App {
                     let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
                     t.inflight = false;
                     t.loaded = true;
-                    t.data = report.to_table();
+                    *t.data = report.to_table();
                     t.error = None;
                     t.report = Some(*report);
                     t.select_by_key(key);

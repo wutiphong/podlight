@@ -181,7 +181,11 @@ impl App {
             return self.load(top);
         }
         crate::watch::refresh_ages(&mut t.base);
-        crate::watch::refresh_ages(&mut t.data);
+        // Only when an age moved on: a change to the data makes the shown
+        // rows be filtered and sorted again.
+        if crate::watch::ages_stale(&t.data) {
+            crate::watch::refresh_ages(&mut t.data);
+        }
         if t.decorated_at.is_none_or(|at| at.elapsed() >= DECORATE_EVERY) {
             t.decorate(&self.metrics);
             // One events list at a time: a slow one is not stacked with more.

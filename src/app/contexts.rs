@@ -166,7 +166,7 @@ impl App {
         let columns = names.iter().map(|n| Column { name: n.to_string(), priority: 0 }).collect();
         let key =
             t.selected().map(|r| r.name.clone()).filter(|n| entries.iter().any(|e| e.name == *n)).unwrap_or(current);
-        t.data = TableData { columns, rows };
+        *t.data = TableData { columns, rows };
         t.select_by_key(Some((None, key)));
         self.contexts_seen = entries;
     }
