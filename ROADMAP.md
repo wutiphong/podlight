@@ -111,6 +111,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Start view | The first view as a `:` command: `start:` in the config file, or `-c` for one run, on top of the overview; commands that do not open a view are refused ([spec](docs/specs/53-start-view.md)) | `start:` `-c` | `107800d` |
 | Update check | At most once a day, ask GitHub for a newer release; a footer badge and the header show it, and a flash says how to upgrade (brew or the release page); TUI and web UI, off with `update_check: false` ([spec](docs/specs/54-update-check.md)) | `update_check:` | `69628af`, badge `24526f8` |
 | Autocomplete | The `:` prompt lists the candidates for the word being typed (commands, aliases, resources, then namespaces, contexts, kinds, themes, verbs); `tab`/`shift-tab` walk them ([spec](docs/specs/55-autocomplete.md)) | `:` `tab` | `f3f477d` |
+| Lists in pages | Lists are read in pages of 500 (`limit`/`continue`, as kubectl): the first rows show at once with `loading … of ~N`, the watch starts once the list is whole; web UI and MCP page too ([spec](docs/specs/56-list-paging.md)) | automatic | `13065f5` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -121,7 +122,7 @@ Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15�
 
 ### Next features (2026-12-09)
 
-Items 39–55 are done (in the table above).
+Items 39–56 are done (in the table above).
 
 ### Web UI: the rest of the terminal UI
 
@@ -159,4 +160,4 @@ Underway: `v0.1.0-alpha.1` is out. The release workflow (`release.yml`) and `pac
 - [x] `podlight doctor` graded A and exited 0 when it could not list anything (expired token, API server down). Fixed: it grades `?` and exits 2 (`0caa690`)
 - [x] Tables filtered and sorted every row on each frame and key press (`TableView::visible`), so typing a filter in a list of many thousands lagged. Fixed: the shown rows are kept until the data (whose every change bumps a version), the filter, the faults toggle, the doctor level or the sort changes, and watched lists rewrite AGE cells only when one moved on (`e00317c`)
 - [x] Local manifests (`manifests::objects_in`, the files in the browsed folder) and the web UI's YAML edit (`web/act.rs` `put_yaml`) handed YAML straight to serde_yaml, whose time grows with the square of `[`/`{` nesting, so a crafted file could stall the view. Fixed: `yamlsafe` refuses text over 8 MiB or nested past 1000 (a cheap first filter: brackets in quotes can fool a count), and every parse runs on its own thread for at most 2 seconds; at most two past their time may still run per source, and files in a browsed folder are counted apart from the user's own edits (ConfigMap/Secret data, Helm values, the web YAML edit). Files are read only if regular and within the size, and the web and MCP parse off the async workers. The terminal UI still waits up to 2 seconds for a slow edit it checks (`962f33b`, `d4b0e75`, and the pools in the commit after)
-- [ ] List views load the whole collection (no `limit`/`continue` paging). Lists are watched (#49), so only the first list, a resync every 5 minutes and lists that cannot be watched are one large response; a namespace with tens of thousands of objects still waits for that.
+- [x] List views loaded the whole collection (no `limit`/`continue` paging), so a namespace with tens of thousands of objects waited for one large response. Fixed: lists are read in pages of 500 and the first rows show at once (`13065f5`)

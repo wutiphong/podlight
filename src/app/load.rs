@@ -93,29 +93,52 @@ impl App {
                 let seq = t.load_seq;
                 let q = q.clone();
                 let tx = self.tx.clone();
-                tokio::spawn(async move {
-                    let list = kube.list_table_versions(&q);
+                // A view that never had a whole list shows this load's pages again,
+                // and so does one whose query changed (namespace, label selector).
+                let key =
+                    format!("{}|{:?}|{:?}|{:?}", q.resource.plural, q.namespace, q.label_selector, q.field_selector);
+                if t.whole_for != key {
+                    t.whole = false;
+                    t.whole_for = key;
+                }
+                t.paging = None;
+                let task = tokio::spawn(async move {
+                    // The first page shows at once; later ones add their rows.
+                    let page_tx = tx.clone();
+                    let on_page = move |table: k8s::TableData, first: bool, remaining: Option<u64>| {
+                        let _ = page_tx.send(Msg::TablePage { id, seq, table, first, remaining });
+                    };
+                    let list = kube.list_table_paged(&q, Some(&on_page));
                     let result = if q.resource.kind == "Pod" && q.resource.group.is_empty() {
                         // Mark pods with recent warning events; a failed event list just skips it.
                         // A set (`a,b`) is read one namespace at a time by pod_warnings.
                         let ns = q.namespace.as_deref();
-                        let (table, warnings) = tokio::join!(list, events::pod_warnings(&kube, ns));
-                        // Before the rows, so they are shown with them.
-                        let _ = tx.send(Msg::Warnings { id, seq, warnings: warnings.ok(), refresh: false });
+                        // Sent as soon as they are in, so the pages still to come show WARN,
+                        // and always before the whole list, so it is shown with them.
+                        let warn = async {
+                            let warnings = events::pod_warnings(&kube, ns).await;
+                            let _ = tx.send(Msg::Warnings { id, seq, warnings: warnings.ok(), refresh: false });
+                        };
+                        let (table, ()) = tokio::join!(list, warn);
                         table
                     } else {
                         list.await
                     };
-                    let (result, versions, failed) = match result {
-                        Ok((t, versions, failed)) => (Ok(t), versions, failed),
-                        Err(e) => (Err(e.to_string()), Vec::new(), Vec::new()),
+                    let (result, versions, failed, incomplete, restarted) = match result {
+                        Ok(l) => (Ok(l.table), l.versions, l.failed, l.incomplete, l.restarted),
+                        Err(e) => (Err(e.to_string()), Vec::new(), Vec::new(), None, false),
                     };
                     // A failed load says nothing about what was left out.
                     let ok = result.is_ok();
                     let _ = tx.send(Msg::Table { id, seq, result });
                     if ok {
                         let _ = tx.send(Msg::LeftOut { id, seq, failed });
-                        if watch {
+                        let cut = incomplete.is_some();
+                        if cut || restarted {
+                            let _ = tx.send(Msg::ListNote { id, seq, incomplete, restarted });
+                        }
+                        // A list cut short cannot be watched from its version: it polls.
+                        if watch && !cut {
                             let set = q.namespace.as_deref().is_none_or(|n| n.contains(','));
                             let shape = crate::watch::Shape { ns_column: q.resource.namespaced && set };
                             let targets = crate::watch::Target::for_list(&q, versions);
@@ -123,6 +146,7 @@ impl App {
                         }
                     }
                 });
+                t.load_task = Watches(vec![task.abort_handle()]);
             }
             Source::Containers { ns, pod } => {
                 t.inflight = true;

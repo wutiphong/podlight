@@ -172,6 +172,23 @@ pub enum Msg {
         /// From a watched list's 5s refresh (not from a list).
         refresh: bool,
     },
+    /// A page of a list read in pages: its rows, to add to those before it
+    /// (the first page's replace them).
+    TablePage {
+        id: u64,
+        seq: u64,
+        table: TableData,
+        first: bool,
+        remaining: Option<u64>,
+    },
+    /// A list read in pages was cut short by a failed page, or read again
+    /// whole after its `continue` token expired.
+    ListNote {
+        id: u64,
+        seq: u64,
+        incomplete: Option<String>,
+        restarted: bool,
+    },
     /// A list of several namespaces left these out (`ns: error`; empty = none).
     LeftOut {
         id: u64,
@@ -424,6 +441,23 @@ pub struct TableView {
     /// Pod lists: warning events per pod, for WARN.
     warnings: Option<std::collections::HashMap<(Option<String>, String), i64>>,
     watches: Watches,
+    /// The list being read in pages: stopped when the view loads again or goes.
+    load_task: Watches,
+    /// While a list's pages are still coming: the rows so far, and the
+    /// server's count of the rest when it gives one.
+    pub paging: Option<(usize, Option<u64>)>,
+    /// A later page failed: the rows are those before it.
+    pub incomplete: bool,
+    /// The view has had a whole list: a reload keeps showing it until the new
+    /// one is whole, rather than shrinking to a page.
+    whole: bool,
+    /// When the pages coming in were last drawn: at most a few times a second.
+    page_drawn: Option<Instant>,
+    /// The query [`Self::whole`] is about: another one shows its pages again.
+    whole_for: String,
+    /// Said already: a list cut short, a list read again whole.
+    was_incomplete: bool,
+    noted_restart: bool,
     /// Watches that failed in a row, and when to try again.
     watch_fails: u32,
     retry_at: Option<Instant>,
@@ -515,6 +549,14 @@ impl TableView {
             base: TableData::default(),
             warnings: None,
             watches: Watches::default(),
+            load_task: Watches::default(),
+            paging: None,
+            incomplete: false,
+            whole: false,
+            page_drawn: None,
+            whole_for: String::new(),
+            was_incomplete: false,
+            noted_restart: false,
             watch_fails: 0,
             retry_at: None,
             watched_at: None,
@@ -534,6 +576,15 @@ impl TableView {
             return Some(format!("every {}s", every.as_secs_f64().round() as u64));
         }
         let (Source::List(_) | Source::Workloads { .. }) = self.source else { return None };
+        if let Some((n, rest)) = self.paging {
+            return Some(match rest {
+                Some(r) => format!("loading {n} of ~{}", n as u64 + r),
+                None => "loading…".into(),
+            });
+        }
+        if self.incomplete {
+            return Some("incomplete".into());
+        }
         Some(match self.live {
             Live::Watching => "live".into(),
             Live::Reconnecting => "reconnecting".into(),
