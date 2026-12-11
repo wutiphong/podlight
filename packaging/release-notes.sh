@@ -14,36 +14,66 @@
 set -euo pipefail
 
 tag=${1:?usage: release-notes.sh TAG [PREVIOUS_TAG]}
-prev=${2:-$(git describe --tags --abbrev=0 "$tag^" 2>/dev/null || true)}
+# A stable release is compared with the previous stable one, so its notes
+# cover every pre-release in between.
+exclude=()
+[[ $tag == *-* ]] || exclude=(--exclude '*-*')
+prev=${2:-$(git describe --tags --abbrev=0 ${exclude[@]+"${exclude[@]}"} "$tag^" 2>/dev/null || true)}
 repo=${GITHUB_REPOSITORY:-wutiphong/podlight}
 range=${prev:+$prev..}$tag
 
 features=() fixes=() other=()
+
+# Where a line goes: by its conventional-commit type, else by the branch's.
+file_line() {
+  local line=$1 branch=$2
+  if [[ $line =~ ^feat(\([^\)]*\))?!?: ]]; then
+    features+=("$line")
+  elif [[ $line =~ ^fix(\([^\)]*\))?!?: ]]; then
+    fixes+=("$line")
+  elif [[ $line =~ ^[a-z]+(\([^\)]*\))?!?: ]]; then
+    other+=("$line")
+  else
+    case "$branch" in
+      feat/*) features+=("$line") ;;
+      fix/*) fixes+=("$line") ;;
+      *) other+=("$line") ;;
+    esac
+  fi
+}
+
 while IFS=$'\t' read -r sha subject; do
   branch=$(sed -nE "s/^Merge branch '([^']+)'.*/\1/p" <<<"$subject")
   [[ $branch == release/* ]] && continue
-  body=$(git log -1 --format=%b "$sha" | grep -v -e '^$' -e '^[A-Za-z-]*-By: ' || true)
-  # A batch lists its changes as `- ` bullets; otherwise the body's first line.
+  # Only the body's first paragraph says what the branch brought; later ones
+  # (the edge cases left after review) and trailers are not release notes.
+  para=$(git log -1 --format=%b "$sha" | grep -viE '^[A-Za-z-]+-by: ' | awk 'NF == 0 && seen { exit } NF { seen = 1; print }' || true)
+  # A batch lists its changes as `- ` bullets, a wrapped one continuing on
+  # indented lines; otherwise the paragraph is one line.
   lines=()
-  while IFS= read -r l; do lines+=("${l%,}"); done < <(sed -nE 's/^- (.+)/\1/p' <<<"$body")
+  while IFS= read -r l; do
+    [ -n "$l" ] && lines+=("$l")
+  done < <(awk '
+    /^- / { if (item != "") print item; item = substr($0, 3); next }
+    /^[ \t]+/ { if (item != "") { sub(/^[ \t]+/, ""); item = item " " $0 }; next }
+    { if (item != "") { print item; item = "" } }
+    END { if (item != "") print item }' <<<"$para")
   if [ ${#lines[@]} -eq 0 ]; then
-    line=$(head -n 1 <<<"$body")
+    line=$(tr '\n' ' ' <<<"$para" | sed -E 's/ +$//')
     [ -n "$line" ] || line=$(sed -nE "s/^Merge branch '[^']+': (.+)/\1/p" <<<"$subject")
     [ -n "$line" ] || line=${branch:-$subject}
     lines=("$line")
   fi
+  # A fix to a feature the same merge brings was never released: left out.
+  scopes=" "
   for line in "${lines[@]}"; do
-    case "$line" in
-      feat*) features+=("$line") ;;
-      fix*) fixes+=("$line") ;;
-      *)
-        case "$branch" in
-          feat/*) features+=("$line") ;;
-          fix/*) fixes+=("$line") ;;
-          *) other+=("$line") ;;
-        esac
-        ;;
-    esac
+    [[ $line =~ ^feat\(([^\)]*)\) ]] && scopes+="${BASH_REMATCH[1]} "
+  done
+  for line in "${lines[@]}"; do
+    if [[ $line =~ ^fix\(([^\)]*)\) ]] && [[ $scopes == *" ${BASH_REMATCH[1]} "* ]]; then
+      continue
+    fi
+    file_line "$line" "$branch"
   done
 done < <(git log --first-parent --merges --reverse --format='%H%x09%s' "$range")
 
@@ -52,7 +82,8 @@ section() {
   shift
   [ $# -eq 0 ] && return 0
   printf '### %s\n\n' "$title"
-  printf -- '- %s\n' "$@"
+  # `(#55)` is a ROADMAP number; written so, GitHub would link issue 55.
+  printf -- '- %s\n' "$@" | sed -E 's/\(#([0-9]+)\)/(roadmap \1)/g'
   printf '\n'
 }
 
