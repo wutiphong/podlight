@@ -93,8 +93,15 @@ impl App {
                 let seq = t.load_seq;
                 let q = q.clone();
                 let tx = self.tx.clone();
-                tokio::spawn(async move {
-                    let list = kube.list_table_versions(&q);
+                t.paging = None;
+                t.incomplete = false;
+                let task = tokio::spawn(async move {
+                    // The first page shows at once; later ones add their rows.
+                    let page_tx = tx.clone();
+                    let on_page = move |table: &k8s::TableData, remaining: Option<u64>| {
+                        let _ = page_tx.send(Msg::TablePage { id, seq, table: table.clone(), remaining });
+                    };
+                    let list = kube.list_table_paged(&q, Some(&on_page));
                     let result = if q.resource.kind == "Pod" && q.resource.group.is_empty() {
                         // Mark pods with recent warning events; a failed event list just skips it.
                         // A set (`a,b`) is read one namespace at a time by pod_warnings.
@@ -106,16 +113,21 @@ impl App {
                     } else {
                         list.await
                     };
-                    let (result, versions, failed) = match result {
-                        Ok((t, versions, failed)) => (Ok(t), versions, failed),
-                        Err(e) => (Err(e.to_string()), Vec::new(), Vec::new()),
+                    let (result, versions, failed, incomplete, restarted) = match result {
+                        Ok(l) => (Ok(l.table), l.versions, l.failed, l.incomplete, l.restarted),
+                        Err(e) => (Err(e.to_string()), Vec::new(), Vec::new(), None, false),
                     };
                     // A failed load says nothing about what was left out.
                     let ok = result.is_ok();
                     let _ = tx.send(Msg::Table { id, seq, result });
                     if ok {
                         let _ = tx.send(Msg::LeftOut { id, seq, failed });
-                        if watch {
+                        let cut = incomplete.is_some();
+                        if cut || restarted {
+                            let _ = tx.send(Msg::ListNote { id, seq, incomplete, restarted });
+                        }
+                        // A list cut short cannot be watched from its version: it polls.
+                        if watch && !cut {
                             let set = q.namespace.as_deref().is_none_or(|n| n.contains(','));
                             let shape = crate::watch::Shape { ns_column: q.resource.namespaced && set };
                             let targets = crate::watch::Target::for_list(&q, versions);
@@ -123,6 +135,7 @@ impl App {
                         }
                     }
                 });
+                t.load_task = Watches(vec![task.abort_handle()]);
             }
             Source::Containers { ns, pod } => {
                 t.inflight = true;

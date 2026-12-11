@@ -87,17 +87,23 @@ pub fn list(c: &Cmds, l: &ListQuery, columns: &[String]) -> Vec<Item> {
         sel.push_str(&format!(" --field-selector {}", q(fs)));
         query.push(format!("fieldSelector={}", crate::k8s::url_escape(fs)));
     }
-    if !query.is_empty() {
-        path = format!("{path}?{}", query.join("&"));
-    }
+    // The raw request below has no limit, so it prints the whole list at once.
+    let raw = if query.is_empty() { path.clone() } else { format!("{path}?{}", query.join("&")) };
+    query.push(format!("limit={}", crate::k8s::PAGE_SIZE));
+    path = format!("{path}?{}", query.join("&"));
     let mut out = vec![
         note(format!("The rows are a list from the API server, GET {path},")),
         note("asked for as a Table, the same server-side columns `kubectl get` prints."),
+        note(format!(
+            "Read in pages of {}: each later page passes the `continue` token the last one returned (kubectl reads in the same pages, --chunk-size {}).",
+            crate::k8s::PAGE_SIZE,
+            crate::k8s::PAGE_SIZE
+        )),
         note(""),
         note("Same table with kubectl:"),
         c.kubectl(&format!("get {}{}{sel}", res.kubectl_name(), ns_flag(res.namespaced, l.namespace.as_deref()))),
-        note("The raw API response (JSON):"),
-        c.raw(&path),
+        note("The raw API response (JSON), whole:"),
+        c.raw(&raw),
     ];
     let has = |name: &str| columns.iter().any(|c| c == name);
     if has("CPU") || has("MEM") {

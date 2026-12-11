@@ -83,6 +83,7 @@ impl App {
                     }
                     t.inflight = false;
                     t.loaded = true;
+                    t.paging = None;
                     match result {
                         // Resource lists keep the rows as listed, for their watches.
                         Ok(data) if matches!(t.source, Source::List(_) | Source::Workloads { .. }) => {
@@ -292,6 +293,42 @@ impl App {
             Msg::WatchRows { id, seq, kind, changes } => self.on_watch_rows(id, seq, kind, changes),
             Msg::WatchEnd { id, seq, end } => self.on_watch_end(id, seq, end),
             Msg::Warnings { id, seq, warnings, refresh } => self.on_warnings(id, seq, warnings, refresh),
+            Msg::TablePage { id, seq, table, remaining } => {
+                let metrics = &self.metrics;
+                let view = self.views.iter_mut().find_map(|v| match v {
+                    View::Table(t) if t.id == id => Some(t),
+                    _ => None,
+                });
+                // Only for the load still running, and only while the view has no
+                // whole list yet: a reload (a poll, a resync) keeps the rows it
+                // shows until the new list is whole, rather than shrinking to a page.
+                if let Some(t) = view
+                    && seq == t.load_seq
+                    && t.inflight
+                    && (!t.loaded || t.paging.is_some())
+                {
+                    t.paging = Some((table.rows.len(), remaining));
+                    t.base = table;
+                    t.error = None;
+                    t.loaded = true;
+                    t.decorate(metrics);
+                }
+            }
+            Msg::ListNote { id, seq, incomplete, restarted } => {
+                let view = self.views.iter_mut().find_map(|v| match v {
+                    View::Table(t) if t.id == id => Some(t),
+                    _ => None,
+                });
+                let Some(t) = view.filter(|t| seq == t.load_seq) else { return };
+                if let Some(e) = incomplete {
+                    // Not watched: it polls, so the next load tries the whole list again.
+                    t.incomplete = true;
+                    t.live = Live::Poll;
+                    self.flash(Level::Warn, format!("The list is incomplete: a page failed ({e})"));
+                } else if restarted {
+                    self.flash(Level::Info, "The list took too long to page through; read it whole");
+                }
+            }
             Msg::LeftOut { id, seq, failed } => {
                 // Said once, not on every poll (it would hide other messages).
                 let view = self.views.iter_mut().find_map(|v| match v {

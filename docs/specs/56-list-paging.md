@@ -1,6 +1,6 @@
 # 56. Lists in pages
 
-Status: draft · Roadmap: #56 (known limitation: "List views load the whole collection") · Branch: `feat/list-paging`
+Status: done · Roadmap: #56 (known limitation: "List views load the whole collection") · Branch: `feat/list-paging`
 
 ## Goal
 
@@ -16,6 +16,7 @@ A list view asks the API server for the whole collection in one response. In a n
 - When the last page is in, the title reads as today, and the watch starts from the list's `resourceVersion` (all pages are one snapshot of that version), so nothing between pages is missed.
 - A list of one page (500 or fewer) behaves exactly as today.
 - Leaving the view, or loading it again (`ctrl-r`, a new filter by label), stops the pages still to come.
+- Only a view's first load shows its pages as they come. A reload of a list already on screen (a poll, the watch's resync every 5 minutes) keeps the rows it shows until the new list is whole, rather than shrinking to a page.
 
 ### When a page fails
 
@@ -29,15 +30,15 @@ A list view asks the API server for the whole collection in one response. In a n
 
 ## Surfaces
 
-- [ ] Terminal UI: pages, the first page at once, the `loading … of ~N` title, `incomplete` on a failed page.
-- [ ] `ctrl-p` palette: none.
-- [ ] `draw_help`: none; nothing new to press.
-- [ ] `ctrl-k` explain: the list request shows `?limit=500` and a note that later pages follow with `continue`, and the kubectl line stays `kubectl get` (kubectl pages the same way, with `--chunk-size=500`).
-- [ ] Read-only mode: nothing; lists only read.
-- [ ] Web UI: pages on the server, no change on the page.
-- [ ] MCP: pages on the server, no change to the tools.
-- [ ] README: a line in the lists section.
-- [ ] Config file: none.
+- [x] Terminal UI: pages, the first page at once, the `loading … of ~N` title, `incomplete` on a failed page.
+- [x] `ctrl-p` palette: none.
+- [x] `draw_help`: none; nothing new to press.
+- [x] `ctrl-k` explain: the list request shows `?limit=500` and a note that later pages follow with `continue`, and the kubectl line stays `kubectl get` (kubectl pages the same way, with `--chunk-size=500`).
+- [x] Read-only mode: nothing; lists only read.
+- [x] Web UI: pages on the server, no change on the page.
+- [x] MCP: pages on the server, no change to the tools.
+- [x] README: a line in the lists section.
+- [x] Config file: none.
 
 ## Acceptance criteria
 
