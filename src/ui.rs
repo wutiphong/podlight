@@ -345,7 +345,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         kv("Namespace:", ns),
         kv("K8s Rev:", &app.server_version),
         // Turned off later in the config file: no longer shown.
-        Line::from(match app.update.as_ref().filter(|_| crate::update::enabled(app.config.update_check)) {
+        Line::from(match app.update_shown() {
             // `v0.1.0-alpha.14 → alpha.15`; when the core differs, only the new one fits.
             Some(u) => {
                 let short = short_update(&u.version);
@@ -932,6 +932,12 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         let ro = if m.readonly() { " ro" } else { "" };
         let text = format!(" MCP{ro} {} ", crate::mcp::log::count());
         spans.push(Span::styled(text, Style::new().bg(pal().badge).fg(pal().on_dark).bold()));
+        spans.push(Span::raw(" "));
+    }
+    // A newer release, on every screen until podlight is upgraded.
+    if let Some(u) = app.update_shown() {
+        let text = format!(" ⬆ {} ", short_update(&u.version));
+        spans.push(Span::styled(text, Style::new().bg(pal().warn).fg(pal().on_light).bold()));
         spans.push(Span::raw(" "));
     }
     for (i, v) in app.views.iter().enumerate() {

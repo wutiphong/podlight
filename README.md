@@ -128,7 +128,7 @@ cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c COMMAND] [--read
 
 `podlight mcp` gives AI agents podlight's features as MCP tools (see [MCP server](#features)), and `--mcp` serves them alongside the terminal UI.
 
-**Update check.** The terminal UI and `podlight web` check for a newer release at most once a day. When there is one, the header shows `→ alpha.15` (the web page links to it) and a flash says how to upgrade (`brew upgrade podlight` for a Homebrew install, otherwise the release page).
+**Update check.** The terminal UI and `podlight web` check for a newer release at most once a day. When there is one, a ` ⬆ alpha.15 ` badge stays in the footer (and the header shows `→ alpha.15`; the web page shows a badge linking to the release notes), and a flash says how to upgrade (`brew upgrade podlight` for a Homebrew install, otherwise the release page).
 - The check is one request to `https://api.github.com/repos/wutiphong/podlight/releases`. It sends no token and nothing about you or your clusters, only the request itself with `User-Agent: podlight/VERSION`.
 - The answer is kept in `~/.local/state/podlight/update.json` (or under `$XDG_STATE_HOME`) for 24 hours.
 - A failure (offline, rate limit) is silent.

@@ -58,6 +58,8 @@ const MAX_LOG_LINES: usize = 10_000;
 /// Image for ephemeral debug containers, unless PODLIGHT_DEBUG_IMAGE says otherwise.
 pub(crate) const DEBUG_IMAGE: &str = "busybox:1.37";
 const FLASH_TTL: Duration = Duration::from_secs(5);
+/// The update's flash stays longer: it is said once a run.
+const UPDATE_FLASH_TTL: Duration = Duration::from_secs(15);
 
 /// Results delivered from background tasks to the UI loop.
 pub enum Msg {
@@ -235,6 +237,8 @@ pub struct Flash {
     pub text: String,
     pub level: Level,
     at: Instant,
+    /// How long it stays: [`FLASH_TTL`], longer for the update news.
+    ttl: Duration,
 }
 
 pub enum Source {
@@ -1682,8 +1686,10 @@ pub struct App {
     /// The kubeconfig's context names, read the first time `:ctx` completes
     /// in a prompt, and dropped when the next one opens.
     ctx_names: std::cell::RefCell<Option<Vec<String>>>,
-    /// A newer podlight release, for the header.
+    /// A newer podlight release, for the header and the footer badge.
     pub update: Option<crate::update::Update>,
+    /// The update's flash is still to be shown, once the flash is free.
+    update_news: bool,
     tx: UnboundedSender<Msg>,
     /// Namespaces visited with this context, in the order first seen: the
     /// keys `1`–`9` when the config has no `favorites`.
@@ -1759,6 +1765,7 @@ impl App {
             cmd_cycle: None,
             ctx_names: Default::default(),
             update: None,
+            update_news: false,
             tx,
             next_id: 0,
         };
@@ -1788,6 +1795,25 @@ impl App {
             let _ = tx.send(msg);
         })
         .abort_handle()
+    }
+
+    /// The update's flash, for [`UPDATE_FLASH_TTL`], once nothing else is in
+    /// the flash (the web UI's URL, a warning): it waits rather than being lost.
+    fn show_update_news(&mut self) {
+        let busy = self.flash.as_ref().is_some_and(|f| f.at.elapsed() < f.ttl);
+        if !self.update_news || busy {
+            return;
+        }
+        self.update_news = false;
+        if let Some(u) = &self.update {
+            let text = format!("podlight {} is out: {}", u.version, u.hint);
+            self.flash = Some(Flash { text, level: Level::Warn, at: Instant::now(), ttl: UPDATE_FLASH_TTL });
+        }
+    }
+
+    /// Whether the update is shown: there is one, and the config has not turned the check off.
+    pub fn update_shown(&self) -> Option<&crate::update::Update> {
+        self.update.as_ref().filter(|_| crate::update::enabled(self.config.update_check))
     }
 
     /// Ask (at most once a day) whether a newer podlight is out.
@@ -1841,7 +1867,7 @@ impl App {
     }
 
     pub fn flash(&mut self, level: Level, text: impl Into<String>) {
-        self.flash = Some(Flash { text: text.into(), level, at: Instant::now() });
+        self.flash = Some(Flash { text: text.into(), level, at: Instant::now(), ttl: FLASH_TTL });
     }
 
     pub fn find_resource(&self, q: &str) -> Option<Resource> {
@@ -2026,9 +2052,10 @@ impl App {
     /// Periodic refresh of the visible table.
     pub fn tick(&mut self) {
         self.remember_namespace();
-        if self.flash.as_ref().is_some_and(|f| f.at.elapsed() > FLASH_TTL) {
+        if self.flash.as_ref().is_some_and(|f| f.at.elapsed() > f.ttl) {
             self.flash = None;
         }
+        self.show_update_news();
         let i = self.views.len() - 1;
         if let Some(View::Overview(o)) = self.views.get(i)
             && o.loaded_at.is_some_and(|t| t.elapsed() > OVERVIEW_REFRESH)

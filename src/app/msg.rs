@@ -22,14 +22,10 @@ impl App {
             }
             Msg::NsNames { .. } => {}
             Msg::Update(update) => {
-                // Said once, unless something else is in the flash (the web UI's URL, a warning).
-                let busy = self.flash.as_ref().is_some_and(|f| f.at.elapsed() < FLASH_TTL);
-                if let Some(u) = &update
-                    && !busy
-                {
-                    self.flash(Level::Info, format!("podlight {} is out: {}", u.version, u.hint));
-                }
+                // Said once, in the flash as soon as it is free; the footer badge stays.
+                self.update_news = update.is_some();
                 self.update = update;
+                self.show_update_news();
             }
             Msg::Web(Ok(running)) => {
                 let _ = open_url(&running.url);
