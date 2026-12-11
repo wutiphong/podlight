@@ -51,6 +51,17 @@ fn t(
 fn str_p(d: &str) -> Value {
     json!({ "type": "string", "description": d })
 }
+/// The cost tool's sampling window: none (one reading) by default or for 0,
+/// at least 10 s (two polls), at most 30 s, so that with the listing after it
+/// the call usually answers within the 60 s many MCP clients wait.
+fn cost_window(secs: Option<i64>) -> Option<Duration> {
+    let secs = match secs.unwrap_or(0) {
+        ..=0 => 0,
+        s => s.clamp(10, 30),
+    };
+    (secs > 0).then(|| Duration::from_secs(secs as u64))
+}
+
 fn int_p(d: &str) -> Value {
     json!({ "type": "integer", "description": d })
 }
@@ -202,9 +213,10 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "cost",
-            "Monthly cost estimate per workload (or per namespace) from requests and live usage.",
+            "Monthly cost estimate per workload (or per namespace) from requests and live usage. Usage is one metrics-server reading, or with sample_seconds an average of readings taken every 5 s for that long (the call takes that long; metrics-server refreshes about every 15 s, so 30 gives the best average).",
             json!({
                 "namespace": str_p(NS_ANY), "by_namespace": bool_p("Group by namespace"), "format": enum_p("text (default) or json", &["text", "json"]),
+                "sample_seconds": int_p("Average usage over this many seconds: default 0 (one reading), 10 to 30"),
             }),
             &[],
             false,
@@ -635,7 +647,10 @@ impl Args<'_> {
     }
     fn int(&self, k: &str) -> Option<i64> {
         match self.0.get(k)? {
-            Value::Number(n) => n.as_i64(),
+            // `30.0` is 30, as some clients send whole numbers.
+            Value::Number(n) => {
+                n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 1e15).map(|f| f as i64))
+            }
             Value::String(s) => s.trim().parse().ok(),
             _ => None,
         }
@@ -1044,7 +1059,20 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             }
         }
         "cost" => {
-            let r = cost::run(k, a.ns_any()?.as_deref(), srv.prices.clone(), None).await;
+            let ns = a.ns_any()?;
+            // A failed sampling falls back to one reading, as the CLI does,
+            // and the report says why.
+            let (averaged, failed) = match cost_window(a.int("sample_seconds")) {
+                Some(window) => match cost::sample_usage(k, ns.as_deref(), window).await {
+                    Ok(avg) => (Some(avg), None),
+                    Err(err) => (None, Some(err)),
+                },
+                None => (None, None),
+            };
+            let mut r = cost::run(k, ns.as_deref(), srv.prices.clone(), averaged).await;
+            if let Some(err) = failed {
+                r.sampling_error = Some(format!("{err:#}"));
+            }
             if a.opt("format").as_deref() == Some("json") {
                 serde_json::to_string_pretty(&r).map_err(e)
             } else {
@@ -1725,6 +1753,19 @@ async fn exec(k: &Kube, ns: &str, pod: &str, container: Option<String>, command:
 mod tests {
     use super::*;
     use crate::k8s::{Column, Row};
+
+    #[test]
+    fn cost_samples_only_when_told() {
+        assert_eq!(cost_window(None), None);
+        assert_eq!(cost_window(Some(0)), None);
+        assert_eq!(cost_window(Some(-5)), None);
+        assert_eq!(cost_window(Some(3)), Some(Duration::from_secs(10)), "two readings at least");
+        assert_eq!(cost_window(Some(20)), Some(Duration::from_secs(20)));
+        assert_eq!(cost_window(Some(9999)), Some(Duration::from_secs(30)));
+        let m = json!({"a": 30.0, "b": 2.5, "c": "7"});
+        let a = Args(m.as_object().unwrap());
+        assert_eq!((a.int("a"), a.int("b"), a.int("c")), (Some(30), None, Some(7)));
+    }
 
     #[test]
     fn tools_are_well_formed() {

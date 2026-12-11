@@ -136,6 +136,9 @@ pub struct CostReport {
     pub has_usage: bool,
     /// How usage was measured: one sample, or an average over time.
     pub usage_basis: String,
+    /// Why averaging usage over time failed, when it was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampling_error: Option<String>,
     pub cluster: ClusterCost,
     /// Per workload, most expensive first.
     pub workloads: Vec<Line>,
@@ -242,6 +245,21 @@ fn or_skip<T>(kind: &str, r: Result<Vec<T>, String>, skipped: &mut Vec<(String, 
     })
 }
 
+/// Average the usage of a namespace's pods (or every pod) over `window`,
+/// polling metrics-server every 5 s, for [`run`]: the CLI's `--sample` and
+/// the MCP tool's `sample_seconds`.
+pub async fn sample_usage(
+    kube: &Kube,
+    namespace: Option<&str>,
+    window: std::time::Duration,
+) -> anyhow::Result<metrics::Averaged> {
+    let scope = match namespace {
+        Some(ns) => PodScope::Namespace(ns.to_string()),
+        None => PodScope::All,
+    };
+    metrics::Averaged::sample(kube, &scope, window).await
+}
+
 /// `averaged`: pod usage averaged over time, when the caller has it; pods it
 /// lacks (or every pod, without it) use one metrics-server sample.
 pub async fn run(
@@ -269,7 +287,12 @@ pub async fn run(
     let nodes: Vec<Node> = or_skip("Node", nodes, &mut skipped);
     let mut usage = usage.ok();
     let mut usage_basis = "one metrics-server sample".to_string();
-    if let (Some(u), Some(avg)) = (&mut usage, averaged.filter(|a| a.samples >= 2)) {
+    let averaged = averaged.filter(|a| a.samples >= 2);
+    // The averages fill in a fresh reading's pods; without one (metrics-server
+    // failed just after sampling) they cannot be used, and the report says so.
+    let sampling_error = (usage.is_none() && averaged.is_some())
+        .then(|| "metrics-server failed after sampling; the averaged usage was not used".to_string());
+    if let (Some(u), Some(avg)) = (&mut usage, averaged) {
         for (key, a) in &avg.pods {
             if let Some(p) = u.pods.get_mut(key) {
                 *p = *a;
@@ -361,6 +384,7 @@ pub async fn run(
         prices,
         has_usage: usage.is_some(),
         usage_basis,
+        sampling_error,
         cluster,
         workloads,
         total,
@@ -390,6 +414,9 @@ pub fn render_text(r: &CostReport, by_namespace: bool) -> String {
         let _ = writeln!(out, "  usage measured as   {}", r.usage_basis);
     } else {
         let _ = writeln!(out, "  requested but idle  {:>10}   (needs metrics-server)", "n/a");
+    }
+    if let Some(e) = &r.sampling_error {
+        let _ = writeln!(out, "  sampling failed     {e}");
     }
     let _ = writeln!(
         out,

@@ -168,21 +168,35 @@ pub struct Averaged {
 }
 
 impl Averaged {
-    /// Poll metrics-server every POLL_INTERVAL for `window` and average each pod.
+    /// Poll metrics-server every POLL_INTERVAL for `window` and average each
+    /// pod. The whole of it is bounded by `window` (two polls' time at least;
+    /// a slow poll cannot stretch it). A failed poll is skipped; it fails when
+    /// fewer than two polls worked, with the last error.
     pub async fn sample(kube: &Kube, scope: &PodScope, window: std::time::Duration) -> Result<Self> {
-        let start = std::time::Instant::now();
         let mut m = Metrics::default();
-        loop {
-            m.ingest(fetch(kube, scope).await.map_err(|e| e.to_string()));
-            if let Some(e) = &m.error {
-                anyhow::bail!("{e}");
+        let mut worked = 0usize;
+        let mut last_error = None;
+        let polls = async {
+            let start = std::time::Instant::now();
+            loop {
+                m.ingest(fetch(kube, scope).await.map_err(|e| e.to_string()));
+                match m.error.take() {
+                    Some(e) => last_error = Some(e),
+                    None => worked += 1,
+                }
+                if start.elapsed() + POLL_INTERVAL > window {
+                    break;
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
             }
-            if start.elapsed() + POLL_INTERVAL > window {
-                break;
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
+        };
+        let limit = window.max(POLL_INTERVAL * 2);
+        let _ = tokio::time::timeout(limit, polls).await;
+        match (worked, last_error) {
+            (2.., _) => Ok(m.pod_averages()),
+            (_, Some(e)) => anyhow::bail!("{e}"),
+            (_, None) => anyhow::bail!("metrics-server answered fewer than two polls in {}s", limit.as_secs()),
         }
-        Ok(m.pod_averages())
     }
 
     /// How the usage was measured, for reports.
