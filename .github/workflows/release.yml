@@ -130,7 +130,7 @@ jobs:
       # Linux binaries are built in AlmaLinux 8 (glibc 2.28), so they run on
       # distributions that old or newer; one built on the runner needed the
       # runner's glibc (2.39). Pinned by digest (both CPUs).
-      LINUX_BUILD_IMAGE: almalinux@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
+      LINUX_BUILD_IMAGE: almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
       MAX_GLIBC: "2.28"
     strategy:
       fail-fast: true
@@ -159,16 +159,19 @@ jobs:
       # must be built only from the tagged source.
       # On Linux, the runner's toolchain (the Rust project's builds need
       # only glibc 2.17) runs inside the build image, with its gcc for ring.
+      # The container sees only the variables passed with -e: a new build
+      # variable must be added there too. Its files go back to the runner
+      # user however the build ends.
       - name: Build
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             docker run --rm -v "$(rustc --print sysroot):/rust:ro" -v "$PWD:/src" -w /src \
-              -e TARGETS -e CARGO_HOME=/src/.cargo-home -e PATH=/rust/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+              -e TARGETS -e CARGO_TERM_COLOR -e CARGO_HOME=/src/.cargo-home -e PATH=/rust/bin:/usr/sbin:/usr/bin:/sbin:/bin \
               -e OWNER="$(id -u):$(id -g)" "$LINUX_BUILD_IMAGE" bash -ec '
+                trap "chown -R \"\$OWNER\" /src" EXIT
                 dnf install -y -q gcc
-                for t in ${TARGETS//,/ }; do cargo build --release --locked --target "$t"; done
-                chown -R "$OWNER" target .cargo-home'
+                for t in ${TARGETS//,/ }; do cargo build --release --locked --target "$t"; done'
           else
             for t in ${TARGETS//,/ }; do
               cargo build --release --locked --target "$t"
