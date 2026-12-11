@@ -201,7 +201,9 @@ const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// retry cannot make worse: 429 for any request (API priority and fairness
 /// refused it unprocessed) and 503 for reads. Never 504, which comes after
 /// the server's own timeout of about a minute, and never a write that may
-/// have been applied. A request that keeps failing fails within seconds.
+/// have been applied. A request that keeps failing fails within seconds. A
+/// PodDisruptionBudget refusing an eviction is also a 429, so a blocked
+/// eviction is reported a second or two later.
 #[derive(Clone)]
 struct ShortRetry(kube::client::retry::RetryPolicy);
 
@@ -279,9 +281,9 @@ impl Kube {
             .await
             .with_context(|| format!("loading context {ctx}"))?;
         let default_ns = config.default_namespace.clone();
-        // A short retry of 429, 503 and 504 (API priority and fairness, a
-        // restarting API server) instead of kube's default, which retries up
-        // to 15 times with backoff up to 1000 s: a down aggregated API
+        // A short retry ([`ShortRetry`]: 429 for any request, 503 for reads)
+        // instead of kube's default, which retries 429, 503 and 504 up to 15
+        // times with backoff up to 1000 s: a down aggregated API
         // (metrics-server answering 503) held a request for many minutes.
         let mut config = config;
         config.default_retry = false;

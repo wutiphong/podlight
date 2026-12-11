@@ -191,7 +191,8 @@ impl Averaged {
                 tokio::time::sleep(POLL_INTERVAL).await;
             }
         };
-        let _ = tokio::time::timeout(limit, polls).await;
+        // A poll's time of slack, so the last poll started is not cut off.
+        let _ = tokio::time::timeout(limit + POLL_INTERVAL, polls).await;
         match (worked, last_error) {
             (2.., _) => Ok(m.pod_averages()),
             (_, Some(e)) => anyhow::bail!("{e}"),

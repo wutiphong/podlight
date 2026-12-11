@@ -71,7 +71,8 @@ OPTIONS:
     -o, --output <fmt>     doctor/cost output: text (default) or json
     --by-namespace         cost: group by namespace instead of workload
     --sample <duration>    cost: average usage over this long (e.g. 30s, 5m),
-                           polling metrics-server every 5s (default: one sample)
+                           polling metrics-server every 5s, 10s at least
+                           (default or 0: one sample)
     --weight <w>           doctor score: kinds (every kind counts the same, default)
                            or objects (every object counts the same)
     --cpu-price <n>        cost per vCPU-hour (default 0.031611, or PODLIGHT_CPU_PRICE)
@@ -194,7 +195,8 @@ fn parse_args() -> Result<Args> {
                     "h" => n * 3600,
                     _ => bail!("--sample takes a duration like 30s or 5m"),
                 };
-                a.sample = Some(Duration::from_secs(secs));
+                // 0 is no sampling; a window under 10s still takes two polls.
+                a.sample = (secs > 0).then(|| Duration::from_secs(secs));
             }
             "--weight" => {
                 let w = val("--weight")?;
@@ -291,8 +293,8 @@ async fn main() -> Result<()> {
             None => (None, None),
         };
         let mut report = cost::run(&kube, namespace.as_deref(), args.prices, averaged).await;
-        // In the JSON too, as the MCP tool reports it.
-        if failed.is_some() {
+        // In the JSON too, as the MCP tool reports it (the text has it on stderr).
+        if args.json && failed.is_some() {
             report.sampling_error = failed;
         }
         if args.json {
