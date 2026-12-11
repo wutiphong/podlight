@@ -84,8 +84,6 @@ pub struct Options {
     pub namespace: Option<String>,
     /// The config file (`--config` or the default), the same one the TUI uses.
     pub config_path: Option<std::path::PathBuf>,
-    /// Ask GitHub (at most every six hours) for a newer podlight, for the page's header.
-    pub update_check: bool,
 }
 
 /// A running server.
@@ -151,6 +149,32 @@ pub(crate) struct Srv {
 
 type S = State<Arc<Srv>>;
 
+/// Check for a newer podlight while the server runs, for the page's header:
+/// every hour of wall-clock time (GitHub itself at most every six hours), as
+/// long as the config file (read each time) and the environment allow it.
+/// Stopping the server ends it.
+async fn check_updates(srv: Arc<Srv>) {
+    let mut stop = srv.shutdown.subscribe();
+    let mut asked = None;
+    loop {
+        let path = srv.settings.path();
+        let cfg =
+            tokio::task::spawn_blocking(move || crate::config::Config::read(path.as_deref()).ok()).await.ok().flatten();
+        if !crate::update::enabled(cfg.and_then(|c| c.update_check)) {
+            *srv.update.lock().unwrap() = None;
+            asked = None;
+        } else if crate::update::due(asked, crate::update::now()) {
+            asked = Some(crate::update::now());
+            let found = crate::update::check().await;
+            *srv.update.lock().unwrap() = found;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+            _ = stop.wait_for(|s| *s) => break,
+        }
+    }
+}
+
 /// Bind to loopback, start serving in the background, and return the URL.
 pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", opts.port)).await {
@@ -180,13 +204,7 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
         settings: settings::Settings::new(opts.config_path),
         update: Default::default(),
     });
-    if opts.update_check {
-        let srv = srv.clone();
-        tokio::spawn(async move {
-            let found = crate::update::check().await;
-            *srv.update.lock().unwrap() = found;
-        });
-    }
+    tokio::spawn(check_updates(srv.clone()));
     tokio::spawn(live::poll(srv.clone(), srv.shutdown.subscribe()));
     let app = router(srv.clone());
     let task = tokio::spawn(async move {

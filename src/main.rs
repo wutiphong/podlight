@@ -312,7 +312,6 @@ async fn main() -> Result<()> {
         weight: args.weight.unwrap_or(config.as_ref().map(|c| c.doctor.weight).unwrap_or_default()),
         namespace: namespace.clone(),
         config_path: config_path.clone(),
-        update_check: update::enabled(config.as_ref().ok().and_then(|c| c.update_check)),
     };
     // The config's mcp section can only make the server stricter, so a broken
     // file stops it from starting rather than being ignored.
