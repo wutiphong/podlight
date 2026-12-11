@@ -719,9 +719,10 @@ impl App {
                 self.spawn(async move {
                     // `--` ends the flags, so no name can be read as one.
                     let args = ["rollback", "-n", &ns, "--", &name, &revision.to_string()].map(String::from);
+                    // The release list and history reload either way: a failed rollback can leave a new revision.
                     match helm::cli(&k, &args).await {
-                        Ok(_) => Msg::Flash(Level::Info, format!("Rolled back {name} to revision {revision}")),
-                        Err(e) => Msg::Flash(Level::Error, format!("helm rollback: {e}")),
+                        Ok(_) => Msg::HelmDone(Level::Info, format!("Rolled back {name} to revision {revision}"), None),
+                        Err(e) => Msg::HelmDone(Level::Error, format!("helm rollback: {e}"), None),
                     }
                 });
             }
@@ -762,8 +763,8 @@ impl App {
                 self.flash(Level::Info, format!("Uninstalling {name}..."));
                 self.spawn(async move {
                     match helm::cli(&k, &["uninstall", "-n", &ns, "--", &name].map(String::from)).await {
-                        Ok(_) => Msg::Flash(Level::Info, format!("Uninstalled {name}")),
-                        Err(e) => Msg::Flash(Level::Error, format!("helm uninstall: {e}")),
+                        Ok(_) => Msg::HelmDone(Level::Info, format!("Uninstalled {name}"), None),
+                        Err(e) => Msg::HelmDone(Level::Error, format!("helm uninstall: {e}"), None),
                     }
                 });
             }
