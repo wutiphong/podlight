@@ -536,10 +536,10 @@ let freshLoad = false;
 const fresh = () => { const f = freshLoad; freshLoad = false; return f; };
 
 async function load(quiet) {
+  // Taken first, so a refresh never carries over to a later load of another view.
+  const freshNow = fresh();
   const v = state.view;
   if (!v || (quiet && state.inflight)) return;
-  // Taken now, so a refresh of another view does not carry over to the next one opened.
-  const freshNow = fresh();
   // A new list (another view, namespace, or r) replaces the watch of the last one.
   if (!quiet) {
     stopLive();
@@ -1074,8 +1074,6 @@ async function act(d, body) {
   try {
     const out = await post('/api/action', { res: d.res, ns: d.ns, name: d.name, ...body });
     toast(out.message || 'Done', out.warn ? 'error' : 'ok');
-    // The cluster changed: the overview, doctor and cost scan anew.
-    freshLoad = true;
     load(true);
     return out;
   } catch (e) {
@@ -2413,8 +2411,6 @@ async function helmAction(body, ok) {
   try {
     const out = await post('/api/helm/action', body);
     toast(out.message || ok, 'ok');
-    // The cluster changed: the overview, doctor and cost scan anew.
-    freshLoad = true;
     load(true);
     return true;
   } catch (e) {

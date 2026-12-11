@@ -107,14 +107,13 @@ impl Live {
 
     /// Pod usage averaged over the history kept, for the cost report, as the
     /// terminal UI does: only the pods of `ns` (a set's namespaces), and only
-    /// those polled lately. Asking keeps the poller on these pods, so the next
-    /// report has more samples. None for all namespaces: polling every pod of
-    /// the cluster for it would weigh on metrics-server.
+    /// those polled lately, which a pods list open on the page keeps polling.
+    /// Asking does not start polling: another namespace would widen the
+    /// poller to every pod of the cluster. None for all namespaces.
     pub fn averages(&self, ns: Option<&str>) -> Option<metrics::Averaged> {
         // All namespaces: the history holds only the pods some page asked
         // for, so an average would cover a few and claim to cover all.
         ns?;
-        self.want(ns);
         let set: Vec<String> = crate::k8s::namespaces(ns).into_iter().map(str::to_string).collect();
         let since =
             jiff::Timestamp::now() - jiff::SignedDuration::try_from(metrics::POLL_INTERVAL * 3).unwrap_or_default();

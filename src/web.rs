@@ -267,6 +267,7 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/local/file", get(local::file))
         .route("/api/local/template", get(local::template))
         .route("/api/local/run", post(local::run))
+        .layer(middleware::from_fn_with_state(srv.clone(), forget_scans))
         .layer(middleware::from_fn_with_state(srv.clone(), guard))
         .with_state(srv)
 }
@@ -353,6 +354,21 @@ fn access(method: &Method, path: &str, query: Option<&str>, headers: &HeaderMap,
         }
     }
     Access::Allow
+}
+
+/// Requests from the page that change the cluster: kept doctor and cost
+/// reports are dropped once one succeeds, so the next view scans anew.
+/// (Changes made elsewhere, by MCP or the terminal UI, show within a minute.)
+const CHANGES_CLUSTER: [&str; 5] =
+    ["/api/action", "/api/helm/action", "/api/plugin", "/api/local/run", "/api/file/upload"];
+
+async fn forget_scans(State(srv): S, req: Request, next: Next) -> Response {
+    let changes = req.method() == Method::POST && CHANGES_CLUSTER.contains(&req.uri().path());
+    let resp = next.run(req).await;
+    if changes && resp.status().is_success() {
+        *srv.scans.lock().unwrap() = Scans::default();
+    }
+    resp
 }
 
 async fn guard(State(srv): S, req: Request, next: Next) -> Response {
@@ -829,7 +845,8 @@ async fn cost_scan(srv: &Srv, kube: &Kube, ns: Option<&str>, fresh: bool) -> (co
         return (r, false);
     }
     let r = cost::run(kube, ns, srv.prices.clone(), srv.live.averages(ns)).await;
-    keep(srv, |s| &mut s.cost, key, r.skipped.is_empty(), r.clone());
+    // Without usage (metrics-server failed this once) it is not kept either.
+    keep(srv, |s| &mut s.cost, key, r.skipped.is_empty() && r.has_usage, r.clone());
     (r, true)
 }
 
@@ -1070,14 +1087,14 @@ async fn overview(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let kube = srv.conn.read().await.kube.clone();
     let ns = ns_param(&t.ns);
     let fresh = t.fresh.unwrap_or(false);
-    let ((mut report, scanned), (cost, _), snap) = tokio::join!(
+    let ((mut report, doctor_scanned), (cost, cost_scanned), snap) = tokio::join!(
         doctor_scan(&srv, &kube, ns.as_deref(), fresh),
         cost_scan(&srv, &kube, ns.as_deref(), fresh),
         metrics::fetch(&kube, &PodScope::None),
     );
     report.weigh(t.weight.as_deref().and_then(Weighting::parse).unwrap_or(srv.weight));
     // The history records reads that reached the cluster, not a kept report.
-    if scanned && !t.quiet.unwrap_or(false) {
+    if (doctor_scanned || cost_scanned) && !t.quiet.unwrap_or(false) {
         let items = explain::scans(&explain::Cmds { context: &kube.context }, ns.as_deref(), "Overview");
         note_read(&kube.context, "overview", &items);
     }
