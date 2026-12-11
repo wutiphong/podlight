@@ -282,7 +282,7 @@ impl App {
             t.saved_selector = Some(q.label_selector.clone());
         }
         q.label_selector = (!sel.is_empty()).then_some(sel);
-        t.data = TableData::default();
+        *t.data = TableData::default();
         t.loaded = false;
         t.marked.clear();
         self.load(i);
@@ -608,7 +608,7 @@ impl App {
                 if let Source::Cost { by_namespace, .. } = &mut t.source {
                     *by_namespace = !*by_namespace;
                     if let Some(r) = &t.cost {
-                        t.data = r.to_table(*by_namespace);
+                        *t.data = r.to_table(*by_namespace);
                     }
                     t.state.select(Some(0));
                 }
@@ -652,7 +652,7 @@ impl App {
                     t.faults = false;
                 } else if let (Some(saved), Source::List(q)) = (t.saved_selector.take(), &mut t.source) {
                     q.label_selector = saved;
-                    t.data = TableData::default();
+                    *t.data = TableData::default();
                     t.loaded = false;
                     self.load(i);
                 } else if !t.marked.is_empty() {
@@ -925,7 +925,7 @@ impl App {
                             && let Source::Events(q) = &mut t.source
                         {
                             q.warnings_only = !q.warnings_only;
-                            t.data = TableData::default();
+                            *t.data = TableData::default();
                             t.loaded = false;
                             let i = self.views.len() - 1;
                             self.load(i);

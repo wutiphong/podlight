@@ -32,7 +32,7 @@ impl App {
             let data = self.mcp_tools_table();
             if let Some(View::Table(t)) = self.views.get_mut(i) {
                 let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
-                t.data = data;
+                *t.data = data;
                 t.loaded = true;
                 t.select_by_key(key);
             }
@@ -42,7 +42,7 @@ impl App {
             && matches!(t.source, Source::Mcp)
         {
             let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
-            t.data = crate::mcp::log::table();
+            *t.data = crate::mcp::log::table();
             t.loaded = true;
             t.select_by_key(key);
             return;
@@ -51,7 +51,7 @@ impl App {
             && let Source::History(kind) = t.source
         {
             let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
-            t.data = history::table(kind);
+            *t.data = history::table(kind);
             t.loaded = true;
             t.select_by_key(key);
             return;
@@ -62,7 +62,7 @@ impl App {
             let data = self.port_forward_rows();
             if let Some(View::Table(t)) = self.views.get_mut(i) {
                 let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
-                t.data = data;
+                *t.data = data;
                 t.loaded = true;
                 t.select_by_key(key);
             }
@@ -155,7 +155,7 @@ impl App {
                 let columns =
                     ["NAME", "KIND", "ABOUT"].iter().map(|n| Column { name: n.to_string(), priority: 0 }).collect();
                 let key = t.selected().map(|r| (None, r.name.clone())).unwrap_or((None, current.to_string()));
-                t.data = TableData { columns, rows };
+                *t.data = TableData { columns, rows };
                 t.loaded = true;
                 t.select_by_key(Some(key));
             }

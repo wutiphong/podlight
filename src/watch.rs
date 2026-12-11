@@ -272,6 +272,20 @@ fn kind_order(r: &Row, kind_at: usize) -> usize {
     crate::workloads::KINDS.iter().position(|(k, _)| *k == kind).unwrap_or(crate::workloads::KINDS.len())
 }
 
+/// Whether [`refresh_ages`] would change a cell: an AGE it keeps that now
+/// reads differently.
+pub fn ages_stale(table: &TableData) -> bool {
+    let Some(i) = table.columns.iter().position(|c| c.name == "AGE") else { return false };
+    let now = jiff::Timestamp::now();
+    table.rows.iter().any(|r| match (r.created, r.cells.get(i)) {
+        (Some(t), Some(cell)) => {
+            let secs = now.duration_since(t).as_secs().max(0);
+            is_age(cell, secs) && *cell != human_duration(secs)
+        }
+        _ => false,
+    })
+}
+
 /// AGE worked out from each row's creation time, so a quiet live list keeps
 /// counting. Only a cell that already says the time since creation: a CRD's
 /// Age column may read another field.
@@ -444,11 +458,14 @@ mod tests {
             }],
         };
         t.rows[0].cells[1] = "5m".into();
+        assert!(!ages_stale(&t), "a cell that is not the age since creation is not refreshed");
         refresh_ages(&mut t);
         assert_eq!(t.rows[0].cells[1], "5m", "a cell that is not the age since creation is kept");
         t.rows[0].cells[1] = "119m".into();
+        assert!(ages_stale(&t));
         refresh_ages(&mut t);
         assert_eq!(t.rows[0].cells[1], "120m");
+        assert!(!ages_stale(&t), "nothing left to refresh");
         for (s, want) in [(45, "45s"), (330, "5m30s"), (600, "10m"), (3 * 3600 + 720, "3h12m"), (30 * 3600, "30h")] {
             assert_eq!(human_duration(s), want);
         }

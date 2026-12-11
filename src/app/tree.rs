@@ -230,7 +230,7 @@ pub(super) fn sync(t: &mut TableView) {
     let at = t.state.selected().and_then(|i| x.line_at(i)).map(|l| l.path.clone());
     x.lines = flatten(x, tree_filter(&filter).as_ref(), faults);
     x.built = Some(sig);
-    t.data = TableData {
+    *t.data = TableData {
         columns: ["TREE", "STATUS"].map(|n| k8s::Column { name: n.into(), priority: 0 }).to_vec(),
         rows: x
             .lines
