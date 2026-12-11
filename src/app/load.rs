@@ -93,13 +93,13 @@ impl App {
                 let seq = t.load_seq;
                 let q = q.clone();
                 let tx = self.tx.clone();
+                // A view that never had a whole list shows this load's pages again.
                 t.paging = None;
-                t.incomplete = false;
                 let task = tokio::spawn(async move {
                     // The first page shows at once; later ones add their rows.
                     let page_tx = tx.clone();
-                    let on_page = move |table: &k8s::TableData, remaining: Option<u64>| {
-                        let _ = page_tx.send(Msg::TablePage { id, seq, table: table.clone(), remaining });
+                    let on_page = move |table: k8s::TableData, first: bool, remaining: Option<u64>| {
+                        let _ = page_tx.send(Msg::TablePage { id, seq, table, first, remaining });
                     };
                     let list = kube.list_table_paged(&q, Some(&on_page));
                     let result = if q.resource.kind == "Pod" && q.resource.group.is_empty() {

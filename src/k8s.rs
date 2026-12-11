@@ -367,9 +367,9 @@ impl Kube {
     }
 
     /// The list read in pages of [`PAGE_SIZE`]. For one namespace, all of them
-    /// or a cluster-scoped kind, `on_page` sees the rows so far after each page
-    /// but the last, with the server's count of those still to come. A set's
-    /// namespaces are read whole and merged; one cut short counts as failed.
+    /// or a cluster-scoped kind, `on_page` sees each page but the last. Each of
+    /// a set's namespaces is read in pages too, without progress, and merged;
+    /// one cut short counts as failed.
     pub async fn list_table_paged(&self, q: &ListQuery, on_page: Option<&OnPage<'_>>) -> Result<Listed> {
         let set = namespaces(q.namespace.as_deref());
         if !q.resource.namespaced || set.len() < 2 {
@@ -435,10 +435,10 @@ impl Kube {
             }
         };
         let ns_column = q.resource.namespaced && q.namespace.is_none();
-        let shown = |t: &TableData| if ns_column { with_ns_column(t.clone()) } else { t.clone() };
-        let progress = |t: &TableData, remaining: Option<u64>| {
+        let progress = |page: &TableData, first: bool, remaining: Option<u64>| {
             if let Some(f) = on_page {
-                f(&shown(t), remaining);
+                let page = page.clone();
+                f(if ns_column { with_ns_column(page) } else { page }, first, remaining);
             }
         };
         let read = read_pages(fetch, progress).await?;
@@ -1096,9 +1096,9 @@ pub type Versions = Vec<(Option<String>, String)>;
 /// Rows a list asks for at once; kubectl's `--chunk-size` default.
 pub const PAGE_SIZE: usize = 500;
 
-/// Told the rows so far after each page of a list, with the server's count of
-/// those still to come (when it gives one).
-pub type OnPage<'a> = dyn Fn(&TableData, Option<u64>) + Send + Sync + 'a;
+/// Told each page of a list but the last (its rows only, `true` for the
+/// first), with the server's count of those still to come when it gives one.
+pub type OnPage<'a> = dyn Fn(TableData, bool, Option<u64>) + Send + Sync + 'a;
 
 /// A list read in pages.
 pub struct Listed {
@@ -1129,7 +1129,7 @@ pub(crate) struct ReadPages {
 /// first page's snapshot, so its `resourceVersion` is the list's. A token
 /// that expired starts over once, whole; another error on a later page keeps
 /// the rows so far and says why.
-pub(crate) async fn read_pages<F, Fut>(fetch: F, progress: impl Fn(&TableData, Option<u64>)) -> Result<ReadPages>
+pub(crate) async fn read_pages<F, Fut>(fetch: F, progress: impl Fn(&TableData, bool, Option<u64>)) -> Result<ReadPages>
 where
     F: Fn(Option<String>, bool) -> Fut,
     Fut: std::future::Future<Output = std::result::Result<Value, PageError>>,
@@ -1146,26 +1146,37 @@ where
     let mut table = parse(&first);
     let mut cont = next(&first);
     let mut left = remaining(&first);
+    let cut = |table, why: String| ReadPages { table, rv: rv.clone(), incomplete: Some(why), restarted: false };
+    if cont.is_some() {
+        progress(&table, true, left);
+    }
     while let Some(c) = cont {
-        progress(&table, left);
-        match fetch(Some(c), true).await {
+        match fetch(Some(c.clone()), true).await {
             Ok(page) => {
-                table.rows.extend(parse(&page).rows);
-                cont = next(&page);
+                let rows = parse(&page);
+                let again = next(&page);
+                // A server that keeps paging without progress (the same token,
+                // or empty pages) would never end the list.
+                if again.as_deref() == Some(c.as_str()) || (rows.rows.is_empty() && again.is_some()) {
+                    return Ok(cut(table, "the server kept paging without progress".into()));
+                }
                 left = remaining(&page);
+                if again.is_some() {
+                    progress(&rows, false, left);
+                }
+                table.rows.extend(rows.rows);
+                cont = again;
             }
-            Err(PageError::Gone) => {
-                let whole = match fetch(None, false).await {
-                    Ok(b) => b,
-                    Err(PageError::Gone) => bail!("the list expired"),
-                    Err(PageError::Other(e)) => return Err(e),
-                };
-                let rv = whole["metadata"]["resourceVersion"].as_str().unwrap_or_default().to_string();
-                return Ok(ReadPages { table: parse(&whole), rv, incomplete: None, restarted: true });
-            }
-            Err(PageError::Other(e)) => {
-                return Ok(ReadPages { table, rv, incomplete: Some(format!("{e:#}")), restarted: false });
-            }
+            Err(PageError::Gone) => match fetch(None, false).await {
+                Ok(whole) => {
+                    let rv = whole["metadata"]["resourceVersion"].as_str().unwrap_or_default().to_string();
+                    return Ok(ReadPages { table: parse(&whole), rv, incomplete: None, restarted: true });
+                }
+                // The whole list failed too: the rows so far, as for any later page.
+                Err(PageError::Gone) => return Ok(cut(table, "the list expired".into())),
+                Err(PageError::Other(e)) => return Ok(cut(table, format!("{e:#}"))),
+            },
+            Err(PageError::Other(e)) => return Ok(cut(table, format!("{e:#}"))),
         }
     }
     Ok(ReadPages { table, rv, incomplete: None, restarted: false })
@@ -1742,30 +1753,52 @@ mod tests {
     #[tokio::test]
     async fn lists_are_read_in_pages() {
         let seen = std::sync::Mutex::new(Vec::new());
-        let r = read_pages(pages(5, None), |t: &TableData, left| seen.lock().unwrap().push((t.rows.len(), left)))
-            .await
-            .unwrap();
+        let r = read_pages(pages(5, None), |t: &TableData, first, left| {
+            seen.lock().unwrap().push((t.rows.len(), first, left))
+        })
+        .await
+        .unwrap();
         let names: Vec<_> = r.table.rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["p0", "p1", "p2", "p3", "p4"]);
         assert_eq!(r.rv, "7", "the first page's version");
-        assert_eq!(*seen.lock().unwrap(), [(2, Some(3)), (4, Some(1))], "each page but the last");
+        assert_eq!(*seen.lock().unwrap(), [(2, true, Some(3)), (2, false, Some(1))], "each page but the last, alone");
         assert!(r.incomplete.is_none() && !r.restarted);
 
         // An expired token starts over once, whole.
-        let r = read_pages(pages(5, Some((1, true))), |_: &TableData, _| {}).await.unwrap();
+        let r = read_pages(pages(5, Some((1, true))), |_: &TableData, _, _| {}).await.unwrap();
         assert_eq!((r.table.rows.len(), r.rv.as_str(), r.restarted), (5, "9", true));
 
         // Another error keeps the rows so far.
-        let r = read_pages(pages(5, Some((1, false))), |_: &TableData, _| {}).await.unwrap();
+        let r = read_pages(pages(5, Some((1, false))), |_: &TableData, _, _| {}).await.unwrap();
         assert_eq!(r.table.rows.len(), 2);
         assert_eq!(r.incomplete.as_deref(), Some("boom"));
 
         // One page: no progress, no continue.
         let seen = std::sync::Mutex::new(0);
-        let r = read_pages(pages(2, None), |_: &TableData, _| *seen.lock().unwrap() += 1).await.unwrap();
+        let r = read_pages(pages(2, None), |_: &TableData, _, _| *seen.lock().unwrap() += 1).await.unwrap();
         assert_eq!((r.table.rows.len(), *seen.lock().unwrap()), (2, 0));
         // A first page that fails is an error.
-        assert!(read_pages(pages(5, Some((0, false))), |_: &TableData, _| {}).await.is_err());
+        assert!(read_pages(pages(5, Some((0, false))), |_: &TableData, _, _| {}).await.is_err());
+
+        // A server that repeats its token never ends the list: cut short.
+        let repeat = |_: Option<String>, _: bool| {
+            std::future::ready(Ok::<_, PageError>(serde_json::json!({
+                "kind": "Table",
+                "metadata": { "resourceVersion": "1", "continue": "same" },
+                "columnDefinitions": [{ "name": "Name", "priority": 0 }],
+                "rows": [{ "cells": ["x"], "object": { "metadata": { "name": "x" } } }],
+            })))
+        };
+        let r = read_pages(repeat, |_: &TableData, _, _| {}).await.unwrap();
+        assert_eq!((r.table.rows.len(), r.incomplete.is_some()), (1, true), "the first page only");
+
+        // The token expired and the whole list failed too: the rows so far.
+        let expired = pages(5, Some((1, true)));
+        let flaky = move |cont: Option<String>, limit: bool| {
+            if limit { expired(cont, limit) } else { std::future::ready(Err(PageError::Other(anyhow!("down")))) }
+        };
+        let r = read_pages(flaky, |_: &TableData, _, _| {}).await.unwrap();
+        assert_eq!((r.table.rows.len(), r.incomplete.as_deref()), (2, Some("down")));
     }
 
     #[test]

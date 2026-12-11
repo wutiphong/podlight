@@ -84,6 +84,12 @@ impl App {
                     t.inflight = false;
                     t.loaded = true;
                     t.paging = None;
+                    t.page_drawn = None;
+                    if result.is_ok() {
+                        // Whole, unless a ListNote that follows says it was cut short.
+                        t.whole = true;
+                        t.incomplete = false;
+                    }
                     match result {
                         // Resource lists keep the rows as listed, for their watches.
                         Ok(data) if matches!(t.source, Source::List(_) | Source::Workloads { .. }) => {
@@ -293,7 +299,7 @@ impl App {
             Msg::WatchRows { id, seq, kind, changes } => self.on_watch_rows(id, seq, kind, changes),
             Msg::WatchEnd { id, seq, end } => self.on_watch_end(id, seq, end),
             Msg::Warnings { id, seq, warnings, refresh } => self.on_warnings(id, seq, warnings, refresh),
-            Msg::TablePage { id, seq, table, remaining } => {
+            Msg::TablePage { id, seq, table, first, remaining } => {
                 let metrics = &self.metrics;
                 let view = self.views.iter_mut().find_map(|v| match v {
                     View::Table(t) if t.id == id => Some(t),
@@ -305,13 +311,21 @@ impl App {
                 if let Some(t) = view
                     && seq == t.load_seq
                     && t.inflight
-                    && (!t.loaded || t.paging.is_some())
+                    && !t.whole
                 {
-                    t.paging = Some((table.rows.len(), remaining));
-                    t.base = table;
+                    if first {
+                        t.base = table;
+                    } else {
+                        t.base.rows.extend(table.rows);
+                    }
+                    t.paging = Some((t.base.rows.len(), remaining));
                     t.error = None;
                     t.loaded = true;
-                    t.decorate(metrics);
+                    // Drawn at most a few times a second: each draw copies the rows so far.
+                    if first || t.page_drawn.is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(250)) {
+                        t.page_drawn = Some(Instant::now());
+                        t.decorate(metrics);
+                    }
                 }
             }
             Msg::ListNote { id, seq, incomplete, restarted } => {
