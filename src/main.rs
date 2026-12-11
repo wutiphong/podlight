@@ -421,7 +421,7 @@ async fn main() -> Result<()> {
         None => {}
     }
 
-    app.update_switch = update::Switch::new(app.config.update_check, update::now());
+    app.update_switch = update::Switch::read_at_start(app.config_path.as_deref(), update::now());
     if app.update_switch.is_on() {
         app.check_update();
     }

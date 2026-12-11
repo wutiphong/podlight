@@ -22,9 +22,9 @@ impl App {
             }
             Msg::NsNames { .. } => {}
             Msg::Update(update) => {
-                // Said once per version, in the flash as soon as it is free;
-                // the footer badge stays.
-                if crate::update::news(self.update.as_ref(), update.as_ref()) {
+                // Said once per version a run, in the flash as soon as it is
+                // free; the footer badge stays.
+                if crate::update::news(self.update_said.as_deref(), update.as_ref()) {
                     self.update_news = true;
                 }
                 self.update = update;

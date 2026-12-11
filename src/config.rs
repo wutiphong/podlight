@@ -120,6 +120,29 @@ impl Config {
         Self::parse(&text).with_context(|| format!("in {}", path.display()))
     }
 
+    /// Only `update_check`, from a file that may not be a valid config
+    /// otherwise (a bad hotkey), so an opt-out holds even then. A missing
+    /// file or line is `None`; YAML that does not parse, or a value that is
+    /// not a bool, is an error.
+    pub fn read_update_check(path: Option<&std::path::Path>) -> Result<Option<bool>> {
+        let Some(path) = path else { return Ok(None) };
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        check_shape(&text)?;
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let doc: serde_yaml::Value = serde_yaml::from_str(&text)?;
+        match doc.get("update_check") {
+            None | Some(serde_yaml::Value::Null) => Ok(None),
+            Some(serde_yaml::Value::Bool(b)) => Ok(Some(*b)),
+            Some(_) => bail!("update_check is not true or false"),
+        }
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         check_shape(text)?;
         let cfg: Config = if text.trim().is_empty() { Config::default() } else { serde_yaml::from_str(text)? };

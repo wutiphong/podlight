@@ -156,9 +156,25 @@ type S = State<Arc<Srv>>;
 async fn check_updates(srv: Arc<Srv>) {
     let mut stop = srv.shutdown.subscribe();
     let mut asked = None;
-    let mut switch = crate::update::Switch::new(srv.settings.config().update_check, crate::update::now());
+    let path = srv.settings.path();
+    let read = path.clone();
+    let start = tokio::task::spawn_blocking(move || {
+        crate::update::Switch::read_at_start(read.as_deref(), crate::update::now())
+    });
+    let Ok(mut switch) = start.await else { return };
     loop {
-        if !switch.on(srv.settings.path().as_deref(), crate::update::now()) {
+        // The file is read off the runtime's threads.
+        let (mut s, read) = (switch.clone(), path.clone());
+        let Ok((s, on)) = tokio::task::spawn_blocking(move || {
+            let on = s.on(read.as_deref(), crate::update::now());
+            (s, on)
+        })
+        .await
+        else {
+            return;
+        };
+        switch = s;
+        if !on {
             *srv.update.lock().unwrap() = None;
             asked = None;
         } else if crate::update::due(asked, crate::update::now()) {

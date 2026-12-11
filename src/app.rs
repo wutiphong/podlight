@@ -1822,6 +1822,9 @@ pub struct App {
     pub update: Option<crate::update::Update>,
     /// The update's flash is still to be shown, once the flash is free.
     update_news: bool,
+    /// The version the flash last said, so turning the check off and on
+    /// again does not say it twice in a run.
+    update_said: Option<String>,
     /// When the update check last started (wall-clock seconds); a running
     /// TUI checks again every hour ([`crate::update::due`]).
     update_asked: Option<i64>,
@@ -1903,8 +1906,9 @@ impl App {
             ctx_names: Default::default(),
             update: None,
             update_news: false,
+            update_said: None,
             update_asked: None,
-            update_switch: crate::update::Switch::new(None, 0),
+            update_switch: crate::update::Switch::read_at_start(None, 0),
             tx,
             next_id: 0,
         };
@@ -1947,6 +1951,7 @@ impl App {
         // Turned off in the config file meanwhile: not said either.
         if let Some(u) = self.update_shown() {
             let text = format!("podlight {} is out: {}", u.version, u.hint);
+            self.update_said = Some(u.version.clone());
             self.flash = Some(Flash { text, level: Level::Warn, at: Instant::now(), ttl: UPDATE_FLASH_TTL });
         }
     }
@@ -2196,7 +2201,6 @@ impl App {
         if self.flash.as_ref().is_some_and(|f| f.at.elapsed() > f.ttl) {
             self.flash = None;
         }
-        self.show_update_news();
         // The config file decides, read again each minute: turned off, what
         // was found is forgotten; turned on again, it checks at once.
         let now = crate::update::now();
@@ -2207,6 +2211,7 @@ impl App {
         } else if crate::update::due(self.update_asked, now) {
             self.check_update();
         }
+        self.show_update_news();
         let i = self.views.len() - 1;
         if let Some(View::Overview(o)) = self.views.get(i)
             && o.loaded_at.is_some_and(|t| t.elapsed() > OVERVIEW_REFRESH)

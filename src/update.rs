@@ -38,19 +38,22 @@ pub fn due(asked: Option<i64>, now: i64) -> bool {
 const SWITCH_READ_SECS: i64 = 60;
 
 /// `update_check` in the config file, followed by a process that stays open
-/// (the terminal UI, the web server): the file is read again each minute. A
-/// file that cannot be read or parsed (a typo while editing) keeps the last
-/// value read, so a check turned off stays off.
-#[derive(Debug)]
+/// (the terminal UI, the web server): the file is read again each minute.
+/// Only that line is read, so a mistake elsewhere in the file does not turn
+/// the check back on; a file that is not YAML keeps the last value read
+/// (and starts off), so a check turned off stays off.
+#[derive(Debug, Clone)]
 pub struct Switch {
     file_on: bool,
     read_at: Option<i64>,
 }
 
 impl Switch {
-    /// From the config already read at start (`update_check`), at `now`.
-    pub fn new(update_check: Option<bool>, now: i64) -> Self {
-        Switch { file_on: update_check != Some(false), read_at: Some(now) }
+    /// Read from the file at start; off when it is not YAML.
+    pub fn read_at_start(path: Option<&Path>, now: i64) -> Self {
+        let mut s = Switch { file_on: false, read_at: Some(now) };
+        s.read(crate::config::Config::read_update_check(path));
+        s
     }
 
     /// The last value read, the environment included.
@@ -63,7 +66,7 @@ impl Switch {
     pub fn on(&mut self, path: Option<&Path>, now: i64) -> bool {
         if self.read_at.is_none_or(|t| now < t || now - t >= SWITCH_READ_SECS) {
             self.read_at = Some(now);
-            self.read(crate::config::Config::read(path).map(|c| c.update_check));
+            self.read(crate::config::Config::read_update_check(path));
         }
         self.is_on()
     }
@@ -77,8 +80,8 @@ impl Switch {
 
 /// Whether a new answer is news to say in a flash: an update, and not the
 /// version already said.
-pub fn news(old: Option<&Update>, new: Option<&Update>) -> bool {
-    new.is_some_and(|n| old.is_none_or(|o| o.version != n.version))
+pub fn news(said: Option<&str>, new: Option<&Update>) -> bool {
+    new.is_some_and(|n| said != Some(n.version.as_str()))
 }
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
@@ -374,7 +377,7 @@ mod tests {
         if !enabled(None) {
             return; // PODLIGHT_NO_UPDATE_CHECK set where the tests run
         }
-        let mut s = Switch::new(Some(false), 100);
+        let mut s = Switch { file_on: false, read_at: Some(100) };
         assert!(!s.is_on());
         s.read(Ok(None));
         assert!(s.is_on(), "the line removed");
@@ -385,8 +388,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("podlight-switch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.yaml");
+        // Only the line is read: a bad hotkey does not turn the check on.
+        std::fs::write(&path, "update_check: false\nhotkeys: {\"ctrl-??\": pods}\n").unwrap();
+        assert!(crate::config::Config::read(Some(&path)).is_err());
+        assert!(!Switch::read_at_start(Some(&path), 100).is_on());
+        std::fs::write(&path, "update_check: [\n").unwrap();
+        assert!(!Switch::read_at_start(Some(&path), 100).is_on(), "not YAML: off");
+        assert!(Switch::read_at_start(Some(&dir.join("missing.yaml")), 100).is_on());
         std::fs::write(&path, "update_check: true\n").unwrap();
-        let mut s = Switch::new(Some(false), 100);
+        let mut s = Switch { file_on: false, read_at: Some(100) };
         assert!(!s.on(Some(&path), 100 + SWITCH_READ_SECS - 1), "not read yet");
         assert!(s.on(Some(&path), 100 + SWITCH_READ_SECS));
         std::fs::write(&path, "update_check: false\n").unwrap();
@@ -410,9 +420,9 @@ mod tests {
         assert_eq!(kept_answer(&None, 1_000), None);
         // The flash: said for a new version, not again for the same one.
         assert!(news(None, Some(&u("v1.0.0"))));
-        assert!(!news(Some(&u("v1.0.0")), Some(&u("v1.0.0"))));
-        assert!(news(Some(&u("v1.0.0")), Some(&u("v1.0.1"))));
-        assert!(!news(Some(&u("v1.0.0")), None));
+        assert!(!news(Some("v1.0.0"), Some(&u("v1.0.0"))));
+        assert!(news(Some("v1.0.0"), Some(&u("v1.0.1"))));
+        assert!(!news(Some("v1.0.0"), None));
     }
 
     #[test]
