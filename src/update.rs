@@ -33,10 +33,55 @@ pub fn due(asked: Option<i64>, now: i64) -> bool {
     asked.is_none_or(|t| now < t || now - t >= RECHECK_SECS)
 }
 
+/// How often (seconds) a process that stays open reads `update_check` from
+/// the config file again.
+const SWITCH_READ_SECS: i64 = 60;
+
+/// `update_check` in the config file, followed by a process that stays open
+/// (the terminal UI, the web server): the file is read again each minute.
+/// Only that line is read, so a mistake elsewhere in the file does not turn
+/// the check back on; a file that is not YAML keeps the last value read
+/// (and starts off), so a check turned off stays off.
+#[derive(Debug, Clone)]
+pub struct Switch {
+    file_on: bool,
+    read_at: Option<i64>,
+}
+
+impl Switch {
+    /// Read from the file at start; off when it is not YAML.
+    pub fn read_at_start(path: Option<&Path>, now: i64) -> Self {
+        let mut s = Switch { file_on: false, read_at: Some(now) };
+        s.read(crate::config::Config::read_update_check(path));
+        s
+    }
+
+    /// The last value read, the environment included.
+    pub fn is_on(&self) -> bool {
+        enabled(Some(self.file_on))
+    }
+
+    /// Read the file again if a minute has passed (or the clock went back),
+    /// then [`Switch::is_on`].
+    pub fn on(&mut self, path: Option<&Path>, now: i64) -> bool {
+        if self.read_at.is_none_or(|t| now < t || now - t >= SWITCH_READ_SECS) {
+            self.read_at = Some(now);
+            self.read(crate::config::Config::read_update_check(path));
+        }
+        self.is_on()
+    }
+
+    fn read(&mut self, read: Result<Option<bool>>) {
+        if let Ok(update_check) = read {
+            self.file_on = update_check != Some(false);
+        }
+    }
+}
+
 /// Whether a new answer is news to say in a flash: an update, and not the
 /// version already said.
-pub fn news(old: Option<&Update>, new: Option<&Update>) -> bool {
-    new.is_some_and(|n| old.is_none_or(|o| o.version != n.version))
+pub fn news(said: Option<&str>, new: Option<&Update>) -> bool {
+    new.is_some_and(|n| said != Some(n.version.as_str()))
 }
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
@@ -207,13 +252,13 @@ fn update_for(latest: Option<String>, current: &str, exe: &Path) -> Option<Updat
 }
 
 /// The last answer, shared by everything in this process (the terminal UI
-/// and its web server), with when it came (wall-clock seconds, so a laptop's
-/// sleep counts). Only an answer is kept: after a failure (offline at
+/// and its web server), with when GitHub gave it (wall-clock seconds, so a
+/// laptop's sleep counts; for a saved result, when it was saved). Only an answer is kept: after a failure (offline at
 /// launch), the next call tries again. The lock also makes callers at the
 /// same moment wait for one check.
 static CHECKED: tokio::sync::Mutex<Option<(i64, Option<Update>)>> = tokio::sync::Mutex::const_new(None);
 
-/// The kept answer while it is younger than six hours.
+/// The kept answer while GitHub gave it less than six hours ago.
 fn kept_answer(kept: &Option<(i64, Option<Update>)>, now: i64) -> Option<Option<Update>> {
     kept.as_ref().filter(|(at, _)| now >= *at && now - at < FRESH_SECS).map(|(_, u)| u.clone())
 }
@@ -228,21 +273,22 @@ pub async fn check() -> Option<Update> {
         return update;
     }
     match check_once().await {
-        Ok(update) => {
-            *kept = Some((now(), update.clone()));
+        Ok((at, update)) => {
+            *kept = Some((at, update.clone()));
             update
         }
         Err(()) => kept.as_ref().and_then(|(_, u)| u.clone()),
     }
 }
 
-async fn check_once() -> Result<Option<Update>, ()> {
+/// The answer, with when GitHub gave it.
+async fn check_once() -> Result<(i64, Option<Update>), ()> {
     let now = now();
     let path = saved_path();
     let read = path.clone();
     let saved = tokio::task::spawn_blocking(move || read.as_deref().and_then(read_saved)).await.ok().flatten();
-    let latest = match saved.filter(|s| s.fresh(now, CURRENT)) {
-        Some(s) => s.latest_for(CURRENT),
+    let (at, latest) = match saved.filter(|s| s.fresh(now, CURRENT)) {
+        Some(s) => (s.checked, s.latest_for(CURRENT)),
         None => {
             // One limit for all of it, the system's certificates included.
             let (stable, any) = tokio::time::timeout(TIMEOUT, fetch()).await.map_err(|_| ())?.map_err(|_| ())?;
@@ -251,11 +297,11 @@ async fn check_once() -> Result<Option<Update>, ()> {
             if let Some(p) = path {
                 let _ = tokio::task::spawn_blocking(move || write_saved(&p, &saved)).await;
             }
-            latest
+            (now, latest)
         }
     };
     let exe = std::env::current_exe().and_then(|p| p.canonicalize()).unwrap_or_default();
-    Ok(update_for(latest, CURRENT, &exe))
+    Ok((at, update_for(latest, CURRENT, &exe)))
 }
 
 /// Ask GitHub for the releases; straight there, without the cluster's
@@ -327,6 +373,38 @@ mod tests {
     }
 
     #[test]
+    fn the_switch_follows_the_file() {
+        if !enabled(None) {
+            return; // PODLIGHT_NO_UPDATE_CHECK set where the tests run
+        }
+        let mut s = Switch { file_on: false, read_at: Some(100) };
+        assert!(!s.is_on());
+        s.read(Ok(None));
+        assert!(s.is_on(), "the line removed");
+        s.read(Ok(Some(false)));
+        s.read(Err(anyhow::anyhow!("a typo")));
+        assert!(!s.is_on(), "a broken file keeps the check off");
+        // Read again each minute, or when the clock went back.
+        let dir = std::env::temp_dir().join(format!("podlight-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        // Only the line is read: a bad hotkey does not turn the check on.
+        std::fs::write(&path, "update_check: false\nhotkeys: {\"ctrl-??\": pods}\n").unwrap();
+        assert!(crate::config::Config::read(Some(&path)).is_err());
+        assert!(!Switch::read_at_start(Some(&path), 100).is_on());
+        std::fs::write(&path, "update_check: [\n").unwrap();
+        assert!(!Switch::read_at_start(Some(&path), 100).is_on(), "not YAML: off");
+        assert!(Switch::read_at_start(Some(&dir.join("missing.yaml")), 100).is_on());
+        std::fs::write(&path, "update_check: true\n").unwrap();
+        let mut s = Switch { file_on: false, read_at: Some(100) };
+        assert!(!s.on(Some(&path), 100 + SWITCH_READ_SECS - 1), "not read yet");
+        assert!(s.on(Some(&path), 100 + SWITCH_READ_SECS));
+        std::fs::write(&path, "update_check: false\n").unwrap();
+        assert!(!s.on(Some(&path), 99));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_open_process_checks_again() {
         let u = |v: &str| Update { version: v.into(), url: String::new(), hint: String::new() };
         // Asked again every hour, and at once when never asked or the clock went back.
@@ -342,9 +420,9 @@ mod tests {
         assert_eq!(kept_answer(&None, 1_000), None);
         // The flash: said for a new version, not again for the same one.
         assert!(news(None, Some(&u("v1.0.0"))));
-        assert!(!news(Some(&u("v1.0.0")), Some(&u("v1.0.0"))));
-        assert!(news(Some(&u("v1.0.0")), Some(&u("v1.0.1"))));
-        assert!(!news(Some(&u("v1.0.0")), None));
+        assert!(!news(Some("v1.0.0"), Some(&u("v1.0.0"))));
+        assert!(news(Some("v1.0.0"), Some(&u("v1.0.1"))));
+        assert!(!news(Some("v1.0.0"), None));
     }
 
     #[test]

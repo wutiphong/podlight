@@ -151,16 +151,30 @@ type S = State<Arc<Srv>>;
 
 /// Check for a newer podlight while the server runs, for the page's header:
 /// every hour of wall-clock time (GitHub itself at most every six hours), as
-/// long as the config file (read each time) and the environment allow it.
+/// long as the config file (read each minute) and the environment allow it.
 /// Stopping the server ends it.
 async fn check_updates(srv: Arc<Srv>) {
     let mut stop = srv.shutdown.subscribe();
     let mut asked = None;
+    let path = srv.settings.path();
+    let read = path.clone();
+    let start = tokio::task::spawn_blocking(move || {
+        crate::update::Switch::read_at_start(read.as_deref(), crate::update::now())
+    });
+    let Ok(mut switch) = start.await else { return };
     loop {
-        let path = srv.settings.path();
-        let cfg =
-            tokio::task::spawn_blocking(move || crate::config::Config::read(path.as_deref()).ok()).await.ok().flatten();
-        if !crate::update::enabled(cfg.and_then(|c| c.update_check)) {
+        // The file is read off the runtime's threads.
+        let (mut s, read) = (switch.clone(), path.clone());
+        let Ok((s, on)) = tokio::task::spawn_blocking(move || {
+            let on = s.on(read.as_deref(), crate::update::now());
+            (s, on)
+        })
+        .await
+        else {
+            return;
+        };
+        switch = s;
+        if !on {
             *srv.update.lock().unwrap() = None;
             asked = None;
         } else if crate::update::due(asked, crate::update::now()) {
