@@ -774,50 +774,76 @@ async fn logs(
 /// the terminal UI refreshes its overview; the refresh button scans anew.
 const SCAN_REUSE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Reports by namespace (`None` = all), with when they were made.
+/// Reports by context and namespace (`None` = all), with when they were made.
 #[derive(Default)]
 struct Scans {
-    doctor: HashMap<Option<String>, (std::time::Instant, doctor::Report)>,
-    cost: HashMap<Option<String>, (std::time::Instant, cost::CostReport)>,
+    doctor: HashMap<(String, Option<String>), (std::time::Instant, doctor::Report)>,
+    cost: HashMap<(String, Option<String>), (std::time::Instant, cost::CostReport)>,
 }
 
-/// A doctor report for `ns`: the kept one if recent and not `fresh`.
-async fn doctor_scan(srv: &Srv, kube: &Kube, ns: Option<&str>, fresh: bool) -> doctor::Report {
-    let key = ns.map(str::to_string);
-    if !fresh
-        && let Some((at, r)) = srv.scans.lock().unwrap().doctor.get(&key)
-        && at.elapsed() < SCAN_REUSE
-    {
-        return r.clone();
+/// A kept report for `key`, if recent.
+fn kept<T: Clone>(
+    map: &HashMap<(String, Option<String>), (std::time::Instant, T)>,
+    key: &(String, Option<String>),
+) -> Option<T> {
+    map.get(key).filter(|(at, _)| at.elapsed() < SCAN_REUSE).map(|(_, r)| r.clone())
+}
+
+/// Keep a report: only a complete one (a report with skipped kinds comes
+/// from a failed list, and is tried again next time), only for the context
+/// still in use (a switch during the scan would mix clusters), dropping old ones.
+fn keep<T>(
+    srv: &Srv,
+    map: impl FnOnce(&mut Scans) -> &mut HashMap<(String, Option<String>), (std::time::Instant, T)>,
+    key: (String, Option<String>),
+    complete: bool,
+    report: T,
+) {
+    let current = srv.conn.try_read().map(|c| c.kube.context == key.0).unwrap_or(false);
+    if !complete || !current {
+        return;
+    }
+    let mut scans = srv.scans.lock().unwrap();
+    let map = map(&mut scans);
+    map.retain(|_, (at, _)| at.elapsed() < SCAN_REUSE);
+    map.insert(key, (std::time::Instant::now(), report));
+}
+
+/// A doctor report for `ns`: the kept one if recent and not `fresh`. True
+/// when it scanned the cluster (for the history).
+async fn doctor_scan(srv: &Srv, kube: &Kube, ns: Option<&str>, fresh: bool) -> (doctor::Report, bool) {
+    let key = (kube.context.clone(), ns.map(str::to_string));
+    if !fresh && let Some(r) = kept(&srv.scans.lock().unwrap().doctor, &key) {
+        return (r, false);
     }
     let r = doctor::run(kube, ns).await;
-    srv.scans.lock().unwrap().doctor.insert(key, (std::time::Instant::now(), r.clone()));
-    r
+    keep(srv, |s| &mut s.doctor, key, r.skipped.is_empty(), r.clone());
+    (r, true)
 }
 
 /// A cost report for `ns`, with usage averaged over the metrics the server
-/// keeps: the kept one if recent and not `fresh`.
-async fn cost_scan(srv: &Srv, kube: &Kube, ns: Option<&str>, fresh: bool) -> cost::CostReport {
-    let key = ns.map(str::to_string);
-    if !fresh
-        && let Some((at, r)) = srv.scans.lock().unwrap().cost.get(&key)
-        && at.elapsed() < SCAN_REUSE
-    {
-        return r.clone();
+/// keeps: the kept one if recent and not `fresh`. True when it scanned.
+async fn cost_scan(srv: &Srv, kube: &Kube, ns: Option<&str>, fresh: bool) -> (cost::CostReport, bool) {
+    let key = (kube.context.clone(), ns.map(str::to_string));
+    if !fresh && let Some(r) = kept(&srv.scans.lock().unwrap().cost, &key) {
+        return (r, false);
     }
     let r = cost::run(kube, ns, srv.prices.clone(), srv.live.averages(ns)).await;
-    srv.scans.lock().unwrap().cost.insert(key, (std::time::Instant::now(), r.clone()));
-    r
+    keep(srv, |s| &mut s.cost, key, r.skipped.is_empty(), r.clone());
+    (r, true)
 }
 
 async fn doctor_report(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let kube = srv.conn.read().await.kube.clone();
     let ns = ns_param(&t.ns);
-    let mut report = doctor_scan(&srv, &kube, ns.as_deref(), t.fresh.unwrap_or(false)).await;
+    let (mut report, scanned) = doctor_scan(&srv, &kube, ns.as_deref(), t.fresh.unwrap_or(false)).await;
     let weight = t.weight.as_deref().and_then(Weighting::parse).unwrap_or(srv.weight);
     report.weigh(weight);
-    let items = explain::scans(&explain::Cmds { context: &kube.context }, ns.as_deref(), "Doctor");
-    note_read(&kube.context, "doctor", &items);
+    // The history records reads that reached the cluster, not a kept report.
+    if scanned {
+        let items = explain::scans(&explain::Cmds { context: &kube.context }, ns.as_deref(), "Doctor");
+        note_read(&kube.context, "doctor", &items);
+    }
     let table = table_json(&report.to_table());
     Ok(Json(json!({ "report": report, "table": table })))
 }
@@ -825,9 +851,11 @@ async fn doctor_report(State(srv): S, Query(t): Query<Target>) -> ApiResult {
 async fn cost_report(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let kube = srv.conn.read().await.kube.clone();
     let ns = ns_param(&t.ns);
-    let report = cost_scan(&srv, &kube, ns.as_deref(), t.fresh.unwrap_or(false)).await;
-    let items = explain::scans(&explain::Cmds { context: &kube.context }, ns.as_deref(), "Cost");
-    note_read(&kube.context, "cost", &items);
+    let (report, scanned) = cost_scan(&srv, &kube, ns.as_deref(), t.fresh.unwrap_or(false)).await;
+    if scanned {
+        let items = explain::scans(&explain::Cmds { context: &kube.context }, ns.as_deref(), "Cost");
+        note_read(&kube.context, "cost", &items);
+    }
     let table = table_json(&report.to_table(t.by_namespace.unwrap_or(false)));
     let money = |v: f64| report.prices.fmt(v);
     let summary = json!({
@@ -1042,13 +1070,14 @@ async fn overview(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let kube = srv.conn.read().await.kube.clone();
     let ns = ns_param(&t.ns);
     let fresh = t.fresh.unwrap_or(false);
-    let (mut report, cost, snap) = tokio::join!(
+    let ((mut report, scanned), (cost, _), snap) = tokio::join!(
         doctor_scan(&srv, &kube, ns.as_deref(), fresh),
         cost_scan(&srv, &kube, ns.as_deref(), fresh),
         metrics::fetch(&kube, &PodScope::None),
     );
     report.weigh(t.weight.as_deref().and_then(Weighting::parse).unwrap_or(srv.weight));
-    if !t.quiet.unwrap_or(false) {
+    // The history records reads that reached the cluster, not a kept report.
+    if scanned && !t.quiet.unwrap_or(false) {
         let items = explain::scans(&explain::Cmds { context: &kube.context }, ns.as_deref(), "Overview");
         note_read(&kube.context, "overview", &items);
     }

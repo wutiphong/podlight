@@ -1074,6 +1074,8 @@ async function act(d, body) {
   try {
     const out = await post('/api/action', { res: d.res, ns: d.ns, name: d.name, ...body });
     toast(out.message || 'Done', out.warn ? 'error' : 'ok');
+    // The cluster changed: the overview, doctor and cost scan anew.
+    freshLoad = true;
     load(true);
     return out;
   } catch (e) {
@@ -2411,6 +2413,8 @@ async function helmAction(body, ok) {
   try {
     const out = await post('/api/helm/action', body);
     toast(out.message || ok, 'ok');
+    // The cluster changed: the overview, doctor and cost scan anew.
+    freshLoad = true;
     load(true);
     return true;
   } catch (e) {

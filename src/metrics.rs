@@ -123,10 +123,19 @@ impl Metrics {
 
     /// Every pod's usage averaged over the history kept (up to 15 minutes).
     pub fn pod_averages(&self) -> Averaged {
+        self.pod_averages_where(|_| true, None)
+    }
+
+    /// [`Self::pod_averages`] for the pods of the namespaces `keep` takes,
+    /// sampled at or after `since` (pods no longer polled are left out).
+    pub fn pod_averages_where(&self, keep: impl Fn(&str) -> bool, since: Option<Timestamp>) -> Averaged {
         let mut avg = Averaged::default();
         let (mut first, mut last): (Option<Timestamp>, Option<Timestamp>) = (None, None);
         for (key, h) in &self.history {
             let MetricKey::Pod(ns, name) = key else { continue };
+            if !keep(ns) || since.is_some_and(|s| h.back().is_none_or(|b| b.at < s)) {
+                continue;
+            }
             let n = h.len() as f64;
             let sum =
                 h.iter().fold(Usage::default(), |a, s| Usage { cpu: a.cpu + s.usage.cpu, mem: a.mem + s.usage.mem });
@@ -417,6 +426,17 @@ mod tests {
         let u = a.pods[&("ns".to_string(), "p".to_string())];
         assert_eq!((u.cpu, u.mem, a.samples), (300.0, 3000.0, 3));
         assert!(a.describe().starts_with("average of 3 metrics-server samples over"));
+
+        // Only the namespaces asked for, and only pods sampled lately.
+        let other = Snapshot {
+            pods: [(("other".to_string(), "q".to_string()), Usage { cpu: 1.0, mem: 1.0 })].into(),
+            ..Default::default()
+        };
+        m.ingest(Ok(other));
+        let only = m.pod_averages_where(|ns| ns == "other", None);
+        assert_eq!((only.pods.len(), only.samples), (1, 1), "ns's history alone: one sample");
+        let later = Timestamp::now() + jiff::SignedDuration::from_secs(60);
+        assert!(m.pod_averages_where(|_| true, Some(later)).pods.is_empty(), "nothing sampled since");
     }
 
     #[test]
