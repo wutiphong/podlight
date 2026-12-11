@@ -303,7 +303,12 @@ fn check_edit(res: &Resource, ns: Option<&str>, name: &str, obj: &Value) -> Resu
 }
 
 pub async fn put_yaml(k: &Kube, res: &Resource, ns: Option<&str>, name: &str, yaml: &str) -> Result<(), ApiError> {
-    let obj: Value = crate::yamlsafe::from_str(yaml).map_err(|e| bad(format!("not valid YAML: {e}")))?;
+    // Parsed on a blocking thread, so a slow text does not hold an async worker.
+    let text = yaml.to_string();
+    let obj: Value = tokio::task::spawn_blocking(move || crate::yamlsafe::from_str(&text))
+        .await
+        .map_err(|e| bad(e.to_string()))?
+        .map_err(bad)?;
     check_edit(res, ns, name, &obj).map_err(bad)?;
     let req = http::Request::put(res.one_path(ns, name).map_err(|e| bad(e.to_string()))?)
         .header(http::header::CONTENT_TYPE, "application/json")

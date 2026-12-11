@@ -13,23 +13,24 @@ fn is_manifest(p: &Path) -> bool {
     matches!(p.extension().and_then(|e| e.to_str()), Some("yaml" | "yml" | "json"))
 }
 
-/// `Kind/name` of every document in a YAML (or JSON) file; none for a file
-/// past [`crate::yamlsafe`]'s limits, which could stall the view.
-pub fn objects_in(text: &str) -> Vec<String> {
-    if crate::yamlsafe::check(text).is_err() {
-        return Vec::new();
-    }
-    serde_yaml::Deserializer::from_str(text)
-        .filter_map(|doc| {
-            let v = serde_yaml::Value::deserialize(doc).ok()?;
-            let kind = v.get("kind")?.as_str()?.to_string();
-            if kind == "List" {
-                return None;
-            }
-            let name = v.get("metadata").and_then(|m| m.get("name")).and_then(|n| n.as_str()).unwrap_or("?");
-            Some(format!("{kind}/{name}"))
-        })
-        .collect()
+/// `Kind/name` of every document in a YAML (or JSON) file, within
+/// [`crate::yamlsafe`]'s limits (a file past them could stall the view).
+pub fn objects_in(text: &str) -> Result<Vec<String>, String> {
+    crate::yamlsafe::check(text)?;
+    let text = text.to_string();
+    crate::yamlsafe::bounded(move || {
+        serde_yaml::Deserializer::from_str(&text)
+            .filter_map(|doc| {
+                let v = serde_yaml::Value::deserialize(doc).ok()?;
+                let kind = v.get("kind")?.as_str()?.to_string();
+                if kind == "List" {
+                    return None;
+                }
+                let name = v.get("metadata").and_then(|m| m.get("name")).and_then(|n| n.as_str()).unwrap_or("?");
+                Some(format!("{kind}/{name}"))
+            })
+            .collect()
+    })
 }
 
 /// The directory as a table: subdirectories first, then manifest files with
@@ -59,22 +60,15 @@ pub fn list_dir(dir: &Path) -> Result<TableData> {
                 ..Default::default()
             });
         } else if is_manifest(&path) {
-            // A file past the size limit is listed without reading it.
-            let small = entry.metadata().is_ok_and(|m| m.len() <= crate::yamlsafe::MAX_BYTES as u64);
-            let objects = if small {
-                std::fs::read_to_string(&path).map(|t| objects_in(&t)).unwrap_or_default()
-            } else {
-                Vec::new()
+            // A file that cannot be read within the limits says why.
+            let (count, contents) = match crate::yamlsafe::read_file(&path).and_then(|t| objects_in(&t)) {
+                Ok(objects) => (objects.len().to_string(), objects.join(", ")),
+                Err(e) => ("-".into(), format!("(not read: {e})")),
             };
             files.push(Row {
                 name: path.display().to_string(),
                 created: modified,
-                cells: vec![
-                    name,
-                    objects.len().to_string(),
-                    objects.join(", "),
-                    modified.map(age_string).unwrap_or_default(),
-                ],
+                cells: vec![name, count, contents, modified.map(age_string).unwrap_or_default()],
                 ..Default::default()
             });
         }
@@ -156,7 +150,7 @@ mod tests {
     fn templates_are_valid_manifests() {
         for kind in TEMPLATE_KINDS {
             let t = template(kind, "apps").unwrap();
-            let objs = objects_in(&t);
+            let objs = objects_in(&t).unwrap();
             assert_eq!(objs.len(), 1, "{kind}: {t}");
             if kind != "namespace" {
                 assert!(t.contains("namespace: apps"), "{kind}");
@@ -168,7 +162,7 @@ mod tests {
     #[test]
     fn lists_objects_and_dirs() {
         assert_eq!(
-            objects_in("kind: ConfigMap\nmetadata: {name: a}\n---\nkind: Service\nmetadata: {name: b}\n"),
+            objects_in("kind: ConfigMap\nmetadata: {name: a}\n---\nkind: Service\nmetadata: {name: b}\n").unwrap(),
             ["ConfigMap/a", "Service/b"]
         );
         let dir = std::env::temp_dir().join(format!("podlight-manifests-{}", std::process::id()));

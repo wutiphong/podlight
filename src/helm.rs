@@ -480,7 +480,7 @@ pub fn check_values(text: &str) -> Result<String> {
     match crate::yamlsafe::from_str::<serde_yaml::Value>(text) {
         Ok(serde_yaml::Value::Mapping(_) | serde_yaml::Value::Null) => Ok(text.to_string()),
         Ok(_) => Err(anyhow!("the values must be a YAML mapping (key: value)")),
-        Err(e) => Err(anyhow!("the values are not valid YAML: {e}")),
+        Err(e) => Err(anyhow!("the values: {e}")),
     }
 }
 

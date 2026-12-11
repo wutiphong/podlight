@@ -103,14 +103,11 @@ pub fn listing(dir: &Path) -> Result<crate::k8s::TableData, ApiError> {
 
 pub async fn file(Query(q): Query<DirQuery>) -> ApiResult {
     let p = manifest_file(q.path.as_deref())?;
-    let size = std::fs::metadata(&p).map_err(|e| bad(format!("{}: {e}", p.display())))?.len();
-    if size > crate::yamlsafe::MAX_BYTES as u64 {
-        return Err(bad(format!("{} is {size} bytes; the limit is {}", p.display(), crate::yamlsafe::MAX_BYTES)));
-    }
     let read = p.clone();
     let (text, objects) = tokio::task::spawn_blocking(move || {
-        let text = std::fs::read_to_string(&read).map_err(|e| bad(format!("{}: {e}", read.display())))?;
-        let objects = manifests::objects_in(&text);
+        let text = crate::yamlsafe::read_file(&read).map_err(|e| bad(format!("{}: {e}", read.display())))?;
+        // Shown even when its objects cannot be read; the page lists none then.
+        let objects = manifests::objects_in(&text).unwrap_or_default();
         Ok::<_, ApiError>((text, objects))
     })
     .await
