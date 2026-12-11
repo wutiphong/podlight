@@ -110,6 +110,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | JSON logs | JSON lines laid out as indented JSON, and a jq filter over them (built-in jaq engine); web logs tab and MCP `logs` too ([spec](docs/specs/52-log-json.md)) | `J` `\|` | `212a9ad` |
 | Start view | The first view as a `:` command: `start:` in the config file, or `-c` for one run, on top of the overview; commands that do not open a view are refused ([spec](docs/specs/53-start-view.md)) | `start:` `-c` | `107800d` |
 | Update check | At most once a day, ask GitHub for a newer release; the header shows it and a flash says how to upgrade (brew or the release page); TUI and web UI, off with `update_check: false` ([spec](docs/specs/54-update-check.md)) | `update_check:` | `69628af` |
+| Autocomplete | The `:` prompt lists the candidates for the word being typed (commands, aliases, resources, then namespaces, contexts, kinds, themes, verbs); `tab`/`shift-tab` walk them ([spec](docs/specs/55-autocomplete.md)) | `:` `tab` | TBD |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -120,7 +121,7 @@ Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15�
 
 ### Next features (2026-12-09)
 
-Items 39–54 are done (in the table above).
+Items 39–55 are done (in the table above).
 
 ### Web UI: the rest of the terminal UI
 

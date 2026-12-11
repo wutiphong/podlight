@@ -292,6 +292,8 @@ impl App {
         match key.code {
             KeyCode::Char(':') => {
                 self.cmd_hist = None;
+                self.cmd_cycle = None;
+                self.refresh_ns_names();
                 return self.mode = Mode::Command(String::new());
             }
             _ if self.config.hotkey(&key).is_some() => {

@@ -1,6 +1,6 @@
 # 55. Autocomplete at the `:` prompt
 
-Status: draft · Roadmap: #55 · Branch: `feat/autocomplete`
+Status: done · Roadmap: #55 · Branch: `feat/autocomplete`
 
 ## Goal
 
@@ -11,14 +11,14 @@ The `:` prompt completes only a command's first word, and only to the first matc
 ### The list
 
 - While the `:` prompt is open, a box under it lists up to 8 candidates for the word being typed. Each row is the candidate and a short note in muted text: `command`, `resource`, `alias → pods kube-system`, `namespace`, `context`, `theme`, `kind`.
-- Candidates that start with the typed text come first, in their natural order. Then come those that contain it anywhere. Matching ignores case.
+- A candidate that is exactly the typed text comes first (`po`, pods' short name). Then come those that start with it, in their natural order, then those that contain it anywhere. Matching ignores case.
 - The first candidate is highlighted, and the rest of it shows in dim text after the cursor, as the single suggestion does today.
 - With nothing typed yet for a word, the list shows the first 8 for that position. With no candidate (free text, an unknown command), there is no box.
 - The list never covers the prompt. When the screen is too short, it shows fewer rows.
 
 ### Keys
 
-- `tab` fills in the highlighted candidate and a space after it, so the next word's list opens at once. Commands that take no more words get no space.
+- `tab` fills in the highlighted candidate and a space after it, so the next word's list opens at once. A word nothing completes after gets no space.
 - `shift-tab` and `tab` again before typing more move the highlight down and up the list, filling each in, as a shell's menu completion does.
 - `→` at the end of the input fills in the highlighted candidate without a space, as today.
 - `↑`/`↓` keep walking the command history, as today. The list follows what the history fills in.
@@ -37,7 +37,7 @@ Arguments, by command:
 | Command | Word 2 | Word 3+ |
 |---|---|---|
 | any resource, `events`, `warnings`, `helm`, `workloads`, `doctor`, `overview`, `pulses`, `top`, `cost` | a namespace or `all` | — |
-| `xray` | a root kind (`deploy`, `sts`, `ds`, `cronjob`, `job`, `svc`, `pod`) or a namespace or `all` | after a kind: a namespace or `all` |
+| `xray` | a root kind (each by its first short name, else its plural: `deploy`, `sts`, `ds`, `rs`, `jobs`, `cj`, `svc`, `po`) or a namespace or `all` | after a kind: a namespace or `all` |
 | `ctx` / `contexts` | a context name, or `add` | — |
 | `theme` / `themes` | a theme name | — |
 | `mouse` | `on`, `off` | — |
@@ -56,15 +56,15 @@ Arguments, by command:
 
 ## Surfaces
 
-- [ ] Terminal UI: the list box, `tab`/`shift-tab`/`→`, and the namespace read.
-- [ ] `ctrl-p` palette: none. The palette already lists commands.
-- [ ] `draw_help`: one line in the help about `tab` completing at the `:` prompt.
-- [ ] `ctrl-k` explain: none. It is not a view; the namespace read is the one `:ns` already shows.
-- [ ] Read-only mode: nothing to refuse.
-- [ ] Web UI: none in this item (its command box and palette are their own). Perhaps later.
-- [ ] MCP: none. Agents call tools with full names.
-- [ ] README: the Keys section (prompt keys) and a line under Features.
-- [ ] Config file: none.
+- [x] Terminal UI: the list box, `tab`/`shift-tab`/`→`, and the namespace read.
+- [x] `ctrl-p` palette: none. The palette already lists commands.
+- [x] `draw_help`: one line in the help about `tab` completing at the `:` prompt.
+- [x] `ctrl-k` explain: none. It is not a view; the namespace read is the one `:ns` already shows.
+- [x] Read-only mode: nothing to refuse.
+- [x] Web UI: none in this item (its command box and palette are their own). Perhaps later.
+- [x] MCP: none. Agents call tools with full names.
+- [x] README: the Keys section (prompt keys) and a line under Features.
+- [x] Config file: none.
 
 ## Acceptance criteria
 
@@ -107,5 +107,6 @@ Arguments, by command:
 ## Notes
 
 - `command_suggestion` becomes `completions(&input) -> (word_start, Vec<Candidate>)`. The ghost text, the box and `tab` all use it.
-- The cycling state (the highlighted index, and the text before the first `tab`) lives in `Mode::Command`, which becomes a small struct.
+- The cycling state (the highlighted index, the text before the first `tab`, and what `tab` filled in) is kept in `App::cmd_cycle`. It counts only while the input is still what `tab` left there, so typing starts over.
+- The candidates come from `complete::Sources` (aliases, resources, namespaces, contexts), so they are unit tested without a cluster. The contexts are read from the kubeconfig only when the command is `:ctx`, as completion runs on every frame the prompt is open.
 - The namespace list is fetched with the metadata-only list that `:ns` uses, through `App::spawn`, and kept with its time.

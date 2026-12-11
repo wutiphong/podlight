@@ -455,32 +455,16 @@ impl App {
         a
     }
 
+    /// The rest of the highlighted candidate, shown dim after the cursor,
+    /// when it starts with what is typed.
     pub fn command_suggestion(&self, input: &str) -> Option<String> {
-        // `:theme <prefix>` completes a theme's name.
-        if let Some((cmd, prefix)) = input.split_once(' ')
-            && matches!(cmd, "theme" | "themes")
-            && !prefix.contains(' ')
-        {
-            return crate::theme::THEMES
-                .iter()
-                .map(|t| t.name)
-                .find(|n| n.starts_with(prefix) && *n != prefix)
-                .map(|n| format!("{cmd} {n}"));
-        }
-        if input.is_empty() || input.contains(' ') {
-            return None;
-        }
-        let builtins = BUILTIN_COMMANDS;
-        builtins
-            .iter()
-            .map(|s| s.to_string())
-            .chain(self.config.aliases.keys().cloned())
-            .chain(
-                self.resources
-                    .iter()
-                    .flat_map(|r| std::iter::once(r.plural.clone()).chain(r.short_names.iter().cloned())),
-            )
-            .find(|c| c.starts_with(input) && c != input)
+        let (start, list) = self.completions(input);
+        let c = list.get(self.completion_index(input))?;
+        let word = &input[start..];
+        // Nothing typed for the word yet: the list shows the choices, no guess in the prompt.
+        let typed = !word.is_empty();
+        (typed && c.text.len() > word.len() && c.text.starts_with(word))
+            .then(|| format!("{}{}", &input[..start], c.text))
     }
 
     pub(super) fn on_command_key(&mut self, key: KeyEvent, mut input: String) {
@@ -501,7 +485,9 @@ impl App {
                 self.cmd_hist = next;
                 input = next.map(|i| self.history[i].clone()).unwrap_or_default();
             }
-            KeyCode::Tab | KeyCode::Right => {
+            KeyCode::Tab => self.cycle_completion(&mut input, false),
+            KeyCode::BackTab => self.cycle_completion(&mut input, true),
+            KeyCode::Right => {
                 if let Some(s) = self.command_suggestion(&input) {
                     input = s;
                 }
@@ -928,7 +914,7 @@ fn start_refused(input: &str) -> bool {
 }
 
 /// The `:` commands that are not resources, for completion.
-const BUILTIN_COMMANDS: &[&str] = &[
+pub(super) const BUILTIN_COMMANDS: &[&str] = &[
     "ctx",
     "contexts",
     "cost",

@@ -15,6 +15,9 @@ impl App {
                 self.run_start();
             }
             Msg::Version(v) => self.server_version = v,
+            // Refused or failed: those visited and the favorites stand in, without a word.
+            Msg::NsNames(Ok(names)) => self.ns_names = Some((Instant::now(), names)),
+            Msg::NsNames(Err(_)) => {}
             Msg::Update(update) => {
                 // Said once, unless something else is in the flash (the web UI's URL, a warning).
                 let busy = self.flash.as_ref().is_some_and(|f| f.at.elapsed() < FLASH_TTL);
