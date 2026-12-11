@@ -277,20 +277,24 @@ async fn main() -> Result<()> {
         std::process::exit(report.exit_code());
     }
     if args.cost {
-        let averaged = match args.sample {
+        let (averaged, failed) = match args.sample {
             Some(window) => {
                 eprintln!("Sampling usage for {}s...", window.as_secs());
                 match cost::sample_usage(&kube, namespace.as_deref(), window).await {
-                    Ok(a) => Some(a),
+                    Ok(a) => (Some(a), None),
                     Err(e) => {
                         eprintln!("Sampling failed ({e}); using one sample");
-                        None
+                        (None, Some(format!("{e:#}")))
                     }
                 }
             }
-            None => None,
+            None => (None, None),
         };
-        let report = cost::run(&kube, namespace.as_deref(), args.prices, averaged).await;
+        let mut report = cost::run(&kube, namespace.as_deref(), args.prices, averaged).await;
+        // In the JSON too, as the MCP tool reports it.
+        if failed.is_some() {
+            report.sampling_error = failed;
+        }
         if args.json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {

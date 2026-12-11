@@ -197,12 +197,46 @@ async fn output_capped_at(cmd: &[String], limit: usize) -> std::io::Result<std::
 /// How long an ordinary request may go without receiving anything.
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Three retries, 100 ms to 1 s apart, ignoring Retry-After: a request that
-/// keeps failing fails within about two seconds.
-fn short_retry() -> kube::client::retry::RetryPolicy {
+/// Up to three retries, 100 ms to 1 s apart (Retry-After ignored), of what a
+/// retry cannot make worse: 429 for any request (API priority and fairness
+/// refused it unprocessed) and 503 for reads. Never 504, which comes after
+/// the server's own timeout of about a minute, and never a write that may
+/// have been applied. A request that keeps failing fails within seconds.
+#[derive(Clone)]
+struct ShortRetry(kube::client::retry::RetryPolicy);
+
+fn short_retry() -> ShortRetry {
     use std::time::Duration;
-    kube::client::retry::RetryPolicy::new(Duration::from_millis(100), Duration::from_secs(1), 3, false)
-        .expect("valid retry policy")
+    ShortRetry(
+        kube::client::retry::RetryPolicy::new(Duration::from_millis(100), Duration::from_secs(1), 3, false)
+            .expect("valid retry policy"),
+    )
+}
+
+/// Whether a request that got `status` may be sent again.
+fn retryable(method: &http::Method, status: http::StatusCode) -> bool {
+    status == http::StatusCode::TOO_MANY_REQUESTS
+        || (status == http::StatusCode::SERVICE_UNAVAILABLE
+            && matches!(*method, http::Method::GET | http::Method::HEAD))
+}
+
+impl<Res> tower::retry::Policy<http::Request<kube::client::Body>, http::Response<Res>, tower::BoxError> for ShortRetry {
+    type Future = tokio::time::Sleep;
+
+    fn retry(
+        &mut self,
+        req: &mut http::Request<kube::client::Body>,
+        result: &mut Result<http::Response<Res>, tower::BoxError>,
+    ) -> Option<Self::Future> {
+        match result {
+            Ok(res) if retryable(req.method(), res.status()) => self.0.retry(req, result),
+            _ => None,
+        }
+    }
+
+    fn clone_request(&mut self, req: &http::Request<kube::client::Body>) -> Option<http::Request<kube::client::Body>> {
+        tower::retry::Policy::<_, http::Response<Res>, tower::BoxError>::clone_request(&mut self.0, req)
+    }
 }
 
 /// A connection to one kubeconfig context.
@@ -1825,6 +1859,17 @@ mod tests {
         };
         let r = read_pages(flaky, |_: &TableData, _, _| {}).await.unwrap();
         assert_eq!((r.table.rows.len(), r.incomplete.as_deref()), (2, Some("down")));
+    }
+
+    #[test]
+    fn retries_only_what_is_safe() {
+        use http::{Method, StatusCode};
+        assert!(retryable(&Method::GET, StatusCode::TOO_MANY_REQUESTS));
+        assert!(retryable(&Method::POST, StatusCode::TOO_MANY_REQUESTS), "429: not processed");
+        assert!(retryable(&Method::GET, StatusCode::SERVICE_UNAVAILABLE));
+        assert!(!retryable(&Method::POST, StatusCode::SERVICE_UNAVAILABLE), "a write may have been applied");
+        assert!(!retryable(&Method::GET, StatusCode::GATEWAY_TIMEOUT), "504 comes after a minute");
+        assert!(!retryable(&Method::GET, StatusCode::INTERNAL_SERVER_ERROR));
     }
 
     #[test]
