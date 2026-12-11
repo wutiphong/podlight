@@ -467,5 +467,5 @@ pre.output { font: 12px/1.5 var(--mono); background: var(--code); color: var(--c
 .xstatus { color: var(--muted); font-size: 12px; }
 .xstatus.ok { color: var(--muted); }
 /* A newer release: a badge in the warning color, a link to its release notes. */
-#cluster a.update { background: var(--warn); color: var(--on-accent); font-weight: 700; text-decoration: none; padding: 1px 8px; border-radius: 10px; margin-left: 6px; white-space: nowrap; }
+#cluster a.update { background: var(--warn); color: var(--panel); font-weight: 700; text-decoration: none; padding: 1px 8px; border-radius: 10px; margin-left: 6px; white-space: nowrap; }
 #cluster a.update:hover { filter: brightness(1.1); }
