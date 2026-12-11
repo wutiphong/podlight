@@ -84,7 +84,7 @@ pub struct Options {
     pub namespace: Option<String>,
     /// The config file (`--config` or the default), the same one the TUI uses.
     pub config_path: Option<std::path::PathBuf>,
-    /// Ask GitHub (at most once a day) for a newer podlight, for the page's header.
+    /// Ask GitHub (at most every six hours) for a newer podlight, for the page's header.
     pub update_check: bool,
 }
 
