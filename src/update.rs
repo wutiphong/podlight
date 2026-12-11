@@ -17,9 +17,27 @@ const API: &str = "https://api.github.com/repos/wutiphong/podlight/releases?per_
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a saved result is used before GitHub is asked again.
 const FRESH_SECS: i64 = 6 * 3600;
-/// How often a process that stays open calls [`check`] again. Most calls end
-/// at the answer it keeps or the saved one; a failed check is retried then.
-pub const RECHECK: Duration = Duration::from_secs(3600);
+/// How often (wall-clock seconds) a process that stays open calls [`check`]
+/// again. Most calls end at the answer it keeps or the saved one; a failed
+/// check is retried then.
+const RECHECK_SECS: i64 = 3600;
+
+/// Wall-clock seconds, which keep counting while a laptop sleeps.
+pub fn now() -> i64 {
+    jiff::Timestamp::now().as_second()
+}
+
+/// Whether a process that last asked at `asked` (or never) should call
+/// [`check`] again; a time in the future (a clock set back) is due too.
+pub fn due(asked: Option<i64>, now: i64) -> bool {
+    asked.is_none_or(|t| now < t || now - t >= RECHECK_SECS)
+}
+
+/// Whether a new answer is news to say in a flash: an update, and not the
+/// version already said.
+pub fn news(old: Option<&Update>, new: Option<&Update>) -> bool {
+    new.is_some_and(|n| old.is_none_or(|o| o.version != n.version))
+}
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 /// A newer release than the one running.
@@ -142,7 +160,8 @@ impl Saved {
     /// older second install keeps it); a time in the future (a clock set
     /// back) is stale.
     fn fresh(&self, now: i64, current: &str) -> bool {
-        let by_newer_or_same = self.by.as_deref().is_some_and(|by| !newer(current, by));
+        let by = self.by.as_deref().and_then(Version::parse);
+        let by_newer_or_same = by.zip(Version::parse(current)).is_some_and(|(by, cur)| cur <= by);
         now >= self.checked && now - self.checked < FRESH_SECS && by_newer_or_same
     }
 
@@ -188,10 +207,16 @@ fn update_for(latest: Option<String>, current: &str, exe: &Path) -> Option<Updat
 }
 
 /// The last answer, shared by everything in this process (the terminal UI
-/// and its web server), with when it came. Only an answer is kept: after a
-/// failure (offline at launch), the next call tries again. The lock also
-/// makes callers at the same moment wait for one check.
-static CHECKED: tokio::sync::Mutex<Option<(std::time::Instant, Option<Update>)>> = tokio::sync::Mutex::const_new(None);
+/// and its web server), with when it came (wall-clock seconds, so a laptop's
+/// sleep counts). Only an answer is kept: after a failure (offline at
+/// launch), the next call tries again. The lock also makes callers at the
+/// same moment wait for one check.
+static CHECKED: tokio::sync::Mutex<Option<(i64, Option<Update>)>> = tokio::sync::Mutex::const_new(None);
+
+/// The kept answer while it is younger than six hours.
+fn kept_answer(kept: &Option<(i64, Option<Update>)>, now: i64) -> Option<Option<Update>> {
+    kept.as_ref().filter(|(at, _)| now >= *at && now - at < FRESH_SECS).map(|(_, u)| u.clone())
+}
 
 /// Check for a newer release: the answer kept in this process while it is
 /// younger than six hours, else the saved result when it is fresh, else
@@ -199,15 +224,12 @@ static CHECKED: tokio::sync::Mutex<Option<(std::time::Instant, Option<Update>)>>
 /// and gives the last answer, if any.
 pub async fn check() -> Option<Update> {
     let mut kept = CHECKED.lock().await;
-    let fresh = Duration::from_secs(FRESH_SECS as u64);
-    if let Some((at, update)) = kept.as_ref()
-        && at.elapsed() < fresh
-    {
-        return update.clone();
+    if let Some(update) = kept_answer(&kept, now()) {
+        return update;
     }
     match check_once().await {
         Ok(update) => {
-            *kept = Some((std::time::Instant::now(), update.clone()));
+            *kept = Some((now(), update.clone()));
             update
         }
         Err(()) => kept.as_ref().and_then(|(_, u)| u.clone()),
@@ -215,7 +237,7 @@ pub async fn check() -> Option<Update> {
 }
 
 async fn check_once() -> Result<Option<Update>, ()> {
-    let now = jiff::Timestamp::now().as_second();
+    let now = now();
     let path = saved_path();
     let read = path.clone();
     let saved = tokio::task::spawn_blocking(move || read.as_deref().and_then(read_saved)).await.ok().flatten();
@@ -305,6 +327,27 @@ mod tests {
     }
 
     #[test]
+    fn an_open_process_checks_again() {
+        let u = |v: &str| Update { version: v.into(), url: String::new(), hint: String::new() };
+        // Asked again every hour, and at once when never asked or the clock went back.
+        assert!(due(None, 100));
+        assert!(!due(Some(100), 100 + RECHECK_SECS - 1));
+        assert!(due(Some(100), 100 + RECHECK_SECS));
+        assert!(due(Some(100), 99));
+        // The answer is kept for six hours of wall-clock time.
+        let kept = Some((1_000, Some(u("v1.0.0"))));
+        assert_eq!(kept_answer(&kept, 1_000 + FRESH_SECS - 1), Some(Some(u("v1.0.0"))));
+        assert_eq!(kept_answer(&kept, 1_000 + FRESH_SECS), None);
+        assert_eq!(kept_answer(&kept, 999), None);
+        assert_eq!(kept_answer(&None, 1_000), None);
+        // The flash: said for a new version, not again for the same one.
+        assert!(news(None, Some(&u("v1.0.0"))));
+        assert!(!news(Some(&u("v1.0.0")), Some(&u("v1.0.0"))));
+        assert!(news(Some(&u("v1.0.0")), Some(&u("v1.0.1"))));
+        assert!(!news(Some(&u("v1.0.0")), None));
+    }
+
+    #[test]
     fn saved_results_last_six_hours() {
         let s = Saved { v: 1, checked: 1_000_000, stable: None, any: None, by: Some("0.1.0-alpha.17".into()) };
         assert!(s.fresh(1_000_000 + 3600, "0.1.0-alpha.17"));
@@ -312,6 +355,9 @@ mod tests {
         assert!(!s.fresh(1_000_000 - 1, "0.1.0-alpha.17"), "a clock set back");
         assert!(!s.fresh(1_000_000 + 3600, "0.1.0-alpha.18"), "checked before an upgrade");
         assert!(s.fresh(1_000_000 + 3600, "0.1.0-alpha.16"), "checked by a newer install");
+        let odd =
+            Saved { by: Some("dev".into()), ..Saved { v: 1, checked: 1_000_000, stable: None, any: None, by: None } };
+        assert!(!odd.fresh(1_000_000 + 3600, "0.1.0-alpha.17"), "a version that does not parse");
         let old = Saved { by: None, ..s };
         assert!(!old.fresh(1_000_000 + 3600, "0.1.0-alpha.17"), "saved before the version was");
         let dir = std::env::temp_dir().join(format!("podlight-update-{}", std::process::id()));

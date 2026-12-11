@@ -24,8 +24,7 @@ impl App {
             Msg::Update(update) => {
                 // Said once per version, in the flash as soon as it is free;
                 // the footer badge stays.
-                let new = update.as_ref().map(|u| &u.version);
-                if new.is_some() && new != self.update.as_ref().map(|u| &u.version) {
+                if crate::update::news(self.update.as_ref(), update.as_ref()) {
                     self.update_news = true;
                 }
                 self.update = update;

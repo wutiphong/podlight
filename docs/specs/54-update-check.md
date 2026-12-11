@@ -82,10 +82,12 @@ When the running version is the newest, or the check failed: nothing changes on 
 - GitHub's rate limit (60 requests an hour without a token): a 403, so the same as offline. With the 6 h cache a person cannot reach it.
 - A saved result written by an older version (after an upgrade) is not used; GitHub is asked again at once.
 - Two versions installed and run in turn: the newer one asks again once after the older one checked; the older one uses the newer one's result.
-- The state dir cannot be written: the check still works and the result still shows; it is only asked again next start.
+- The state dir cannot be written: the check still works and the result still shows; GitHub is asked again at the next start, or after 6 hours by a podlight left open.
 - A clock set back: a saved time in the future counts as stale.
 - A build from source (`cargo run`) that is ahead of the latest release: nothing shown.
-- `update_check: false` added while podlight runs: the header stops showing the update once the config file is read again (a theme or columns change).
+- `update_check: false` added while podlight runs: the terminal UI stops showing the update and checking once the config file is read again (a theme or columns change); the web server reads the file each minute, then clears the badge and stops checking. Removing it again starts the checks.
+- A laptop asleep: the hourly and six-hour times are wall-clock time, so a podlight open across a sleep checks again when it wakes.
+- A saved `by` that is not a version: the result is not used.
 - The repository moved: GitHub answers the old path with a redirect, which is not followed, so checks fail without a word. A release that moves it also changes `REPO`.
 - `update.json` from a later podlight with more fields is read; the format from before `v` is asked again.
 
