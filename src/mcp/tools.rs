@@ -51,10 +51,10 @@ fn t(
 fn str_p(d: &str) -> Value {
     json!({ "type": "string", "description": d })
 }
-/// The cost tool's sampling window: 15 s by default, none (one sample) for 0,
-/// at most 5 minutes.
+/// The cost tool's sampling window: none (one reading) by default or for 0,
+/// at most 50 s, under the 60 s many MCP clients wait for an answer.
 fn cost_window(secs: Option<i64>) -> Option<Duration> {
-    let secs = secs.unwrap_or(15).clamp(0, 300);
+    let secs = secs.unwrap_or(0).clamp(0, 50);
     (secs > 0).then(|| Duration::from_secs(secs as u64))
 }
 
@@ -209,10 +209,10 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "cost",
-            "Monthly cost estimate per workload (or per namespace) from requests and live usage. Usage is averaged over metrics-server samples taken every 5s for sample_seconds.",
+            "Monthly cost estimate per workload (or per namespace) from requests and live usage. Usage is one metrics-server reading, or with sample_seconds an average of readings taken every 5 s for that long (the call takes that long; metrics-server refreshes about every 15 s, so use 30 or more).",
             json!({
                 "namespace": str_p(NS_ANY), "by_namespace": bool_p("Group by namespace"), "format": enum_p("text (default) or json", &["text", "json"]),
-                "sample_seconds": int_p("How long to average usage over: default 15 (3 samples), 0 for one sample, max 300"),
+                "sample_seconds": int_p("Average usage over this many seconds: default 0 (one reading), max 50"),
             }),
             &[],
             false,
@@ -643,7 +643,10 @@ impl Args<'_> {
     }
     fn int(&self, k: &str) -> Option<i64> {
         match self.0.get(k)? {
-            Value::Number(n) => n.as_i64(),
+            // `30.0` is 30, as some clients send whole numbers.
+            Value::Number(n) => {
+                n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 1e15).map(|f| f as i64))
+            }
             Value::String(s) => s.trim().parse().ok(),
             _ => None,
         }
@@ -1053,19 +1056,19 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "cost" => {
             let ns = a.ns_any()?;
-            let averaged = match cost_window(a.int("sample_seconds")) {
-                Some(window) => {
-                    let scope = match &ns {
-                        Some(n) => metrics::PodScope::Namespace(n.clone()),
-                        None => metrics::PodScope::All,
-                    };
-                    // A failed sampling falls back to one sample, as the CLI does;
-                    // the report says which.
-                    metrics::Averaged::sample(k, &scope, window).await.ok()
-                }
-                None => None,
+            // A failed sampling falls back to one reading, as the CLI does,
+            // and the report says why.
+            let (averaged, failed) = match cost_window(a.int("sample_seconds")) {
+                Some(window) => match cost::sample_usage(k, ns.as_deref(), window).await {
+                    Ok(avg) => (Some(avg), None),
+                    Err(err) => (None, Some(err)),
+                },
+                None => (None, None),
             };
-            let r = cost::run(k, ns.as_deref(), srv.prices.clone(), averaged).await;
+            let mut r = cost::run(k, ns.as_deref(), srv.prices.clone(), averaged).await;
+            if let Some(err) = failed {
+                r.usage_basis = format!("{} (sampling failed: {err:#})", r.usage_basis);
+            }
             if a.opt("format").as_deref() == Some("json") {
                 serde_json::to_string_pretty(&r).map_err(e)
             } else {
@@ -1748,12 +1751,15 @@ mod tests {
     use crate::k8s::{Column, Row};
 
     #[test]
-    fn cost_samples_15s_unless_told() {
-        assert_eq!(cost_window(None), Some(Duration::from_secs(15)));
+    fn cost_samples_only_when_told() {
+        assert_eq!(cost_window(None), None);
         assert_eq!(cost_window(Some(0)), None);
         assert_eq!(cost_window(Some(-5)), None);
-        assert_eq!(cost_window(Some(60)), Some(Duration::from_secs(60)));
-        assert_eq!(cost_window(Some(9999)), Some(Duration::from_secs(300)));
+        assert_eq!(cost_window(Some(30)), Some(Duration::from_secs(30)));
+        assert_eq!(cost_window(Some(9999)), Some(Duration::from_secs(50)));
+        let m = json!({"a": 30.0, "b": 2.5, "c": "7"});
+        let a = Args(m.as_object().unwrap());
+        assert_eq!((a.int("a"), a.int("b"), a.int("c")), (Some(30), None, Some(7)));
     }
 
     #[test]

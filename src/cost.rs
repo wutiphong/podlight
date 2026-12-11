@@ -244,6 +244,21 @@ fn or_skip<T>(kind: &str, r: Result<Vec<T>, String>, skipped: &mut Vec<(String, 
 
 /// `averaged`: pod usage averaged over time, when the caller has it; pods it
 /// lacks (or every pod, without it) use one metrics-server sample.
+/// Average the usage of a namespace's pods (or every pod) over `window`,
+/// polling metrics-server every 5 s, for [`run`]: the CLI's `--sample` and
+/// the MCP tool's `sample_seconds`.
+pub async fn sample_usage(
+    kube: &Kube,
+    namespace: Option<&str>,
+    window: std::time::Duration,
+) -> anyhow::Result<metrics::Averaged> {
+    let scope = match namespace {
+        Some(ns) => PodScope::Namespace(ns.to_string()),
+        None => PodScope::All,
+    };
+    metrics::Averaged::sample(kube, &scope, window).await
+}
+
 pub async fn run(
     kube: &Kube,
     namespace: Option<&str>,

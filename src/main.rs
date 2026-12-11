@@ -279,12 +279,8 @@ async fn main() -> Result<()> {
     if args.cost {
         let averaged = match args.sample {
             Some(window) => {
-                let scope = match &namespace {
-                    Some(ns) => metrics::PodScope::Namespace(ns.clone()),
-                    None => metrics::PodScope::All,
-                };
                 eprintln!("Sampling usage for {}s...", window.as_secs());
-                match metrics::Averaged::sample(&kube, &scope, window).await {
+                match cost::sample_usage(&kube, namespace.as_deref(), window).await {
                     Ok(a) => Some(a),
                     Err(e) => {
                         eprintln!("Sampling failed ({e}); using one sample");
