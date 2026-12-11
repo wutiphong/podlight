@@ -1825,6 +1825,8 @@ pub struct App {
     /// When the update check last started (wall-clock seconds); a running
     /// TUI checks again every hour ([`crate::update::due`]).
     update_asked: Option<i64>,
+    /// `update_check` in the config file, read again each minute.
+    pub update_switch: crate::update::Switch,
     tx: UnboundedSender<Msg>,
     /// Namespaces visited with this context, in the order first seen: the
     /// keys `1`–`9` when the config has no `favorites`.
@@ -1902,6 +1904,7 @@ impl App {
             update: None,
             update_news: false,
             update_asked: None,
+            update_switch: crate::update::Switch::new(None, 0),
             tx,
             next_id: 0,
         };
@@ -1950,7 +1953,7 @@ impl App {
 
     /// Whether the update is shown: there is one, and the config has not turned the check off.
     pub fn update_shown(&self) -> Option<&crate::update::Update> {
-        self.update.as_ref().filter(|_| crate::update::enabled(self.config.update_check))
+        self.update.as_ref().filter(|_| self.update_switch.is_on())
     }
 
     /// Ask (GitHub at most every six hours) whether a newer podlight is out.
@@ -2194,10 +2197,14 @@ impl App {
             self.flash = None;
         }
         self.show_update_news();
-        // Also once the check is turned on in the config file while running.
-        if crate::update::due(self.update_asked, crate::update::now())
-            && crate::update::enabled(self.config.update_check)
-        {
+        // The config file decides, read again each minute: turned off, what
+        // was found is forgotten; turned on again, it checks at once.
+        let now = crate::update::now();
+        if !self.update_switch.on(self.config_path.as_deref(), now) {
+            self.update = None;
+            self.update_asked = None;
+            self.update_news = false;
+        } else if crate::update::due(self.update_asked, now) {
             self.check_update();
         }
         let i = self.views.len() - 1;

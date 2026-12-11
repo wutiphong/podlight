@@ -17,7 +17,7 @@ podlight ships often, and nothing tells a user that the binary they run is behin
 - The newest release is the highest version among releases that are neither drafts nor (while the running version is a stable one) pre-releases. Versions compare as semver: `0.1.0-alpha.9 < 0.1.0-alpha.14 < 0.1.0`.
 - The result and the time are saved to `update.json` in the state dir (`$XDG_STATE_HOME/podlight` or `~/.local/state/podlight`, made 0700, the file 0600 as the other state files). Within 6 hours of the last check, podlight uses the saved result and does not ask GitHub again, so many podlight processes do not mean many requests. The file also records the version that checked: a newer version (just upgraded) asks again, so a release that came out after the last check is not hidden by it; an older second install uses a newer one's result.
   - The file keeps both answers, the newest stable release and the newest counting pre-releases, so a stable build never hears of a pre-release that a pre-release build saved.
-- A process that stays open checks again every hour; the terminal UI and the web server it starts (`--web`, `:web`) share one answer, kept in memory for 6 hours, so an open podlight asks GitHub at most every 6 hours as well. Only an answer is kept: after a failure (offline at launch), the next hourly check tries again, and the last answer, if any, stays shown meanwhile.
+- A process that stays open checks again every hour; the terminal UI and the web server it starts (`--web`, `:web`) share one answer, kept in memory until 6 hours after GitHub gave it (a saved result counts from when it was saved), so an open podlight asks GitHub at most every 6 hours as well and sees a release at most 6 hours late. Only an answer is kept: after a failure (offline at launch), the next hourly check tries again, and the last answer, if any, stays shown meanwhile.
 - The whole request, the system's certificates included, has one 5 s limit.
 
 ### What the user sees
@@ -85,7 +85,7 @@ When the running version is the newest, or the check failed: nothing changes on 
 - The state dir cannot be written: the check still works and the result still shows; GitHub is asked again at the next start, or after 6 hours by a podlight left open.
 - A clock set back: a saved time in the future counts as stale.
 - A build from source (`cargo run`) that is ahead of the latest release: nothing shown.
-- `update_check: false` added while podlight runs: the terminal UI stops showing the update and checking once the config file is read again (a theme or columns change); the web server reads the file each minute, then clears the badge and stops checking. Removing it again starts the checks.
+- `update_check: false` added while podlight runs: the terminal UI and the web server read the file each minute, then clear the badge and stop checking. Removing it again checks at once. A file that cannot be read or parsed (a typo while editing) keeps the last value read, so a check turned off stays off.
 - A laptop asleep: the hourly and six-hour times are wall-clock time, so a podlight open across a sleep checks again when it wakes.
 - A saved `by` that is not a version: the result is not used.
 - The repository moved: GitHub answers the old path with a redirect, which is not followed, so checks fail without a word. A release that moves it also changes `REPO`.

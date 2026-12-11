@@ -151,16 +151,14 @@ type S = State<Arc<Srv>>;
 
 /// Check for a newer podlight while the server runs, for the page's header:
 /// every hour of wall-clock time (GitHub itself at most every six hours), as
-/// long as the config file (read each time) and the environment allow it.
+/// long as the config file (read each minute) and the environment allow it.
 /// Stopping the server ends it.
 async fn check_updates(srv: Arc<Srv>) {
     let mut stop = srv.shutdown.subscribe();
     let mut asked = None;
+    let mut switch = crate::update::Switch::new(srv.settings.config().update_check, crate::update::now());
     loop {
-        let path = srv.settings.path();
-        let cfg =
-            tokio::task::spawn_blocking(move || crate::config::Config::read(path.as_deref()).ok()).await.ok().flatten();
-        if !crate::update::enabled(cfg.and_then(|c| c.update_check)) {
+        if !switch.on(srv.settings.path().as_deref(), crate::update::now()) {
             *srv.update.lock().unwrap() = None;
             asked = None;
         } else if crate::update::due(asked, crate::update::now()) {

@@ -421,7 +421,8 @@ async fn main() -> Result<()> {
         None => {}
     }
 
-    if update::enabled(app.config.update_check) {
+    app.update_switch = update::Switch::new(app.config.update_check, update::now());
+    if app.update_switch.is_on() {
         app.check_update();
     }
     // The first view: `-c`, else the config's `start:`, on top of the overview
