@@ -272,9 +272,6 @@ fn kind_order(r: &Row, kind_at: usize) -> usize {
     crate::workloads::KINDS.iter().position(|(k, _)| *k == kind).unwrap_or(crate::workloads::KINDS.len())
 }
 
-/// AGE worked out from each row's creation time, so a quiet live list keeps
-/// counting. Only a cell that already says the time since creation: a CRD's
-/// Age column may read another field.
 /// Whether [`refresh_ages`] would change a cell: an AGE it keeps that now
 /// reads differently.
 pub fn ages_stale(table: &TableData) -> bool {
@@ -289,6 +286,9 @@ pub fn ages_stale(table: &TableData) -> bool {
     })
 }
 
+/// AGE worked out from each row's creation time, so a quiet live list keeps
+/// counting. Only a cell that already says the time since creation: a CRD's
+/// Age column may read another field.
 pub fn refresh_ages(table: &mut TableData) {
     let Some(i) = table.columns.iter().position(|c| c.name == "AGE") else { return };
     for r in &mut table.rows {

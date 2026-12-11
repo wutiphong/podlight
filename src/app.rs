@@ -370,7 +370,6 @@ impl<T> std::ops::DerefMut for Versioned<T> {
 }
 
 /// What the rows a table shows were computed from.
-#[derive(PartialEq)]
 struct VisibleKey {
     data: u64,
     filter: String,
@@ -386,7 +385,10 @@ pub struct TableView {
     /// The rows shown, filtered and sorted, and what they were computed from:
     /// `visible` runs on every frame and key, and with thousands of rows the
     /// regex filter and the sort are too slow to repeat each time.
-    visible_cache: std::cell::RefCell<Option<(VisibleKey, Vec<usize>)>>,
+    visible_cache: std::cell::RefCell<Option<(VisibleKey, std::rc::Rc<[usize]>)>>,
+    /// How many times the rows shown were computed, for the tests.
+    #[cfg(test)]
+    computed: std::cell::Cell<usize>,
     pub loaded: bool,
     pub error: Option<String>,
     pub filter: String,
@@ -489,6 +491,8 @@ impl TableView {
             source,
             data: Versioned::new(TableData::default()),
             visible_cache: Default::default(),
+            #[cfg(test)]
+            computed: Default::default(),
             loaded: false,
             error: None,
             filter: String::new(),
@@ -691,12 +695,28 @@ impl TableView {
     }
 
     /// Indices of rows after filtering and sorting, computed again only when
-    /// the data, the filter, the faults toggle, the doctor level or the sort changed.
-    pub fn visible(&self) -> Vec<usize> {
+    /// the data, the filter, the faults toggle, the doctor level or the sort
+    /// changed. Shared, so the many calls in a frame copy nothing.
+    pub fn visible(&self) -> std::rc::Rc<[usize]> {
         // The tree filters itself and keeps its order.
         if self.xray.is_some() {
             return (0..self.data.rows.len()).collect();
         }
+        let same = |k: &VisibleKey| {
+            k.data == self.data.version()
+                && k.filter == self.filter
+                && k.faults == self.faults
+                && k.min_level == self.min_level
+                && k.sort == self.sort
+        };
+        if let Some((k, rows)) = self.visible_cache.borrow().as_ref()
+            && same(k)
+        {
+            return rows.clone();
+        }
+        #[cfg(test)]
+        self.computed.set(self.computed.get() + 1);
+        let rows: std::rc::Rc<[usize]> = self.compute_visible().into();
         let key = VisibleKey {
             data: self.data.version(),
             filter: self.filter.clone(),
@@ -704,12 +724,6 @@ impl TableView {
             min_level: self.min_level,
             sort: self.sort.clone(),
         };
-        if let Some((k, rows)) = self.visible_cache.borrow().as_ref()
-            && *k == key
-        {
-            return rows.clone();
-        }
-        let rows = self.compute_visible();
         *self.visible_cache.borrow_mut() = Some((key, rows.clone()));
         rows
     }
@@ -1603,7 +1617,8 @@ impl LineFilter {
 
 /// Compile a filter as a case-insensitive regex, or as the literal text
 /// when it is not a valid one (half typed, or meant literally), keeping the
-/// last one: the table is filtered on every frame. The regex crate runs in
+/// last one: a table filters again when its rows change (a watch event, each
+/// key while typing), and text views filter on every frame. The regex crate runs in
 /// time linear in the text, so no pattern can make a frame hang, and the size
 /// limit bounds its memory.
 fn compile_filter(pattern: &str) -> regex::Regex {
@@ -2204,7 +2219,7 @@ fn table_csv(t: &TableView) -> String {
     };
     let line = |cells: Vec<&str>| cells.into_iter().map(field).collect::<Vec<_>>().join(",");
     let mut out = vec![line(cols.iter().map(|&i| t.data.columns[i].name.as_str()).collect())];
-    for r in t.visible() {
+    for &r in t.visible().iter() {
         let row = &t.data.rows[r];
         out.push(line(cols.iter().map(|&i| row.cells.get(i).map(String::as_str).unwrap_or("")).collect()));
     }
@@ -2679,15 +2694,14 @@ mod tests {
         };
         t.filter = "pod-1.*9$".into();
         toggle_sort(&mut t, SortKey::Name);
-        let first = std::time::Instant::now();
         let n = t.visible().len();
-        let once = first.elapsed();
-        let again = std::time::Instant::now();
         for _ in 0..100 {
             assert_eq!(t.visible().len(), n);
         }
-        // 100 frames reuse the first answer: far less than computing it 100 times.
-        assert!(again.elapsed() < once * 20, "cached: {:?} for 100, {:?} for one", again.elapsed(), once);
+        assert_eq!(t.computed.get(), 1, "100 frames reuse the first answer");
+        t.filter = "pod-2.*9$".into();
+        t.visible();
+        assert_eq!(t.computed.get(), 2, "a new filter computes again");
     }
 
     #[test]

@@ -659,7 +659,7 @@ fn draw_table(f: &mut Frame, t: &mut TableView, area: Rect) {
             name.chars().count() + usize::from(sorted.is_some_and(|(c, _)| c == name))
         })
         .collect();
-    for &r in &vis {
+    for &r in vis.iter() {
         for (w, &c) in widths.iter_mut().zip(&cols) {
             let len = t.data.rows[r].cells.get(c).map_or(0, |s| s.chars().count());
             *w = (*w).max(len.min(60));
