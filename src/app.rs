@@ -1679,8 +1679,9 @@ pub struct App {
     ns_names: Option<(Instant, Vec<String>)>,
     /// `tab` walking the completions at the `:` prompt.
     cmd_cycle: Option<complete::Cycle>,
-    /// The kubeconfig's context names, read when the `:` prompt opens.
-    ctx_names: Vec<String>,
+    /// The kubeconfig's context names, read the first time `:ctx` completes
+    /// in a prompt, and dropped when the next one opens.
+    ctx_names: std::cell::RefCell<Option<Vec<String>>>,
     /// A newer podlight release, for the header.
     pub update: Option<crate::update::Update>,
     tx: UnboundedSender<Msg>,
@@ -1756,7 +1757,7 @@ impl App {
             pending_start: None,
             ns_names: None,
             cmd_cycle: None,
-            ctx_names: Vec::new(),
+            ctx_names: Default::default(),
             update: None,
             tx,
             next_id: 0,

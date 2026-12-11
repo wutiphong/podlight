@@ -3,7 +3,8 @@
 //! filled in with `tab`.
 
 use super::*;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 /// How long the cluster's namespace names are reused before reading them again.
 const NS_FRESH: Duration = Duration::from_secs(30);
@@ -25,6 +26,10 @@ pub struct Cycle {
     pub index: usize,
     /// The input as `tab` left it, to tell whether the user typed since.
     pub filled: String,
+    /// The list being walked and where its word starts, as it was at the
+    /// first `tab`, so namespaces arriving meanwhile do not shift it.
+    pub start: usize,
+    pub list: Vec<Candidate>,
 }
 
 /// The verbs `:who-can` takes.
@@ -77,8 +82,8 @@ enum Slot {
 pub struct Sources<'a> {
     pub aliases: &'a HashMap<String, String>,
     pub resources: &'a [Resource],
-    pub namespaces: Vec<String>,
-    pub contexts: Vec<String>,
+    pub namespaces: Cow<'a, [String]>,
+    pub contexts: Cow<'a, [String]>,
 }
 
 impl Sources<'_> {
@@ -106,8 +111,9 @@ impl Sources<'_> {
             _ => (start, word, Vec::new()),
         };
         let mut all: Vec<Candidate> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         let mut add = |text: &str, note: &str| {
-            if !all.iter().any(|c| c.text == text) {
+            if seen.insert(text.to_string()) {
                 all.push(Candidate { text: text.to_string(), note: note.to_string() });
             }
         };
@@ -116,7 +122,7 @@ impl Sources<'_> {
             if !in_set {
                 add("all", "every namespace");
             }
-            for ns in &self.namespaces {
+            for ns in self.namespaces.iter() {
                 if !taken.contains(&ns.as_str()) {
                     add(ns, "namespace");
                 }
@@ -134,6 +140,9 @@ impl Sources<'_> {
                 }
                 for r in self.resources {
                     add(&r.plural, "resource");
+                    if !r.singular.is_empty() {
+                        add(&r.singular, &format!("resource: {}", r.plural));
+                    }
                     for s in &r.short_names {
                         add(s, &format!("resource: {}", r.plural));
                     }
@@ -150,7 +159,7 @@ impl Sources<'_> {
             }
             Slot::Fixed(list) => list.iter().for_each(|(w, n)| add(w, n)),
             Slot::Contexts => {
-                for c in &self.contexts {
+                for c in self.contexts.iter() {
                     add(c, "context");
                 }
                 add("add", "add a kubeconfig's contexts");
@@ -168,13 +177,32 @@ impl Sources<'_> {
         let Some(cmd) = before.first().map(String::as_str) else { return Slot::Command };
         let pos = before.len();
         // A resource of that name wins, as when the command runs.
-        let resource = |name: &str| self.resources.iter().any(|r| r.matches(name));
+        // A resource of that name, as `run_command` finds one: by name, else
+        // as a prefix of a plural (`:deplo`), unless it is a command.
+        let resource = |name: &str| {
+            let lower = name.to_lowercase();
+            self.resources.iter().any(|r| r.matches(name))
+                || (!super::commands::BUILTIN_COMMANDS.contains(&name)
+                    && self.resources.iter().any(|r| r.plural.starts_with(&lower)))
+        };
         match (cmd, pos) {
             ("theme" | "themes", 1) => Slot::Themes,
             ("ctx" | "context" | "contexts", 1) => Slot::Contexts,
             ("mouse", 1) if !resource("mouse") => Slot::Fixed(&[("on", "take the mouse"), ("off", "leave the mouse")]),
             ("web" | "webui", 1) => Slot::Fixed(&[("stop", "stop the web UI")]),
-            ("mcp", 1) => Slot::Fixed(&[("ro", "start it read-only"), ("stop", "stop the MCP server")]),
+            ("mcp", 1) => Slot::Fixed(&[
+                ("ro", "start it read-only"),
+                ("tools", "turn tools on or off"),
+                ("info", "how to connect a client"),
+                ("log", "the calls"),
+                ("stop", "stop the MCP server"),
+            ]),
+            ("history" | "hist" | "audit", 1) => Slot::Fixed(&[
+                ("read", "views opened"),
+                ("write", "changes to the cluster"),
+                ("command", ": commands"),
+                ("all", "everything"),
+            ]),
             ("who-can" | "whocan" | "can", 1) => Slot::Verbs,
             ("who-can" | "whocan" | "can", 2) => Slot::Resources,
             ("who-can" | "whocan" | "can", 3) => Slot::Namespace { several: false },
@@ -202,11 +230,18 @@ impl Sources<'_> {
     }
 
     /// `tab` (`back`: `shift-tab`): the input with the next candidate filled
-    /// in, and where the walk is; `None` when nothing completes.
-    pub fn cycle(&self, input: &str, walk: Option<&Cycle>, back: bool) -> Option<(String, Cycle)> {
+    /// in, and the walk to continue on the next `tab` (none when there was
+    /// only one candidate, so the next `tab` completes the next word);
+    /// `None` when nothing completes.
+    pub fn cycle(&self, input: &str, walk: Option<&Cycle>, back: bool) -> Option<(String, Option<Cycle>)> {
         let walk = walk.filter(|c| c.filled == input);
-        let base = walk.map(|c| c.base.clone()).unwrap_or_else(|| input.to_string());
-        let (start, list) = self.completions(&base);
+        let (base, start, list) = match walk {
+            Some(c) => (c.base.clone(), c.start, c.list.clone()),
+            None => {
+                let (start, list) = self.completions(input);
+                (input.to_string(), start, list)
+            }
+        };
         if list.is_empty() {
             return None;
         }
@@ -219,42 +254,51 @@ impl Sources<'_> {
         };
         let space = if self.takes_more(&base[..start], &list[index].text) { " " } else { "" };
         let filled = format!("{}{}{space}", &base[..start], list[index].text);
-        Some((filled.clone(), Cycle { base, index, filled }))
+        let walk = (n > 1).then(|| Cycle { base, index, filled: filled.clone(), start, list });
+        Some((filled, walk))
     }
 }
 
 impl App {
-    /// What completes the input: the contexts as read when the prompt opened,
-    /// as this runs on every frame the prompt is open.
-    fn sources(&self) -> Sources<'_> {
+    /// What completes `input`. The contexts are read from the kubeconfig only
+    /// for `:ctx`, once per prompt, as this runs on every frame it is open.
+    fn sources(&self, input: &str) -> Sources<'_> {
+        let first = input.split_whitespace().next().unwrap_or_default();
+        let cmd = self.config.aliases.get(first).and_then(|a| a.split_whitespace().next()).unwrap_or(first);
+        let contexts = if input.contains(' ') && matches!(cmd, "ctx" | "context" | "contexts") {
+            let mut cache = self.ctx_names.borrow_mut();
+            Cow::Owned(cache.get_or_insert_with(|| self.kube.contexts().into_iter().map(|c| c.name).collect()).clone())
+        } else {
+            Cow::Borrowed(&[][..])
+        };
         Sources {
             aliases: &self.config.aliases,
             resources: &self.resources,
             namespaces: self.namespace_names(),
-            contexts: self.ctx_names.clone(),
+            contexts,
         }
     }
 
     /// The candidates for the last word of `input`, and where that word starts.
     pub fn completions(&self, input: &str) -> (usize, Vec<Candidate>) {
-        self.sources().completions(input)
+        self.sources(input).completions(input)
     }
 
-    /// The list on screen: while `tab` walks it, the one for the input before
-    /// the first `tab`, so the highlight is the candidate filled in.
+    /// The list on screen: while `tab` walks it, the list being walked, so the
+    /// highlight is the candidate filled in.
     pub fn shown_completions(&self, input: &str) -> (usize, Vec<Candidate>) {
         match self.cmd_cycle.as_ref().filter(|c| c.filled == input) {
-            Some(c) => self.completions(&c.base),
+            Some(c) => (c.start, c.list.clone()),
             None => self.completions(input),
         }
     }
 
     /// The cluster's namespaces when read, else those visited and the favorites.
-    fn namespace_names(&self) -> Vec<String> {
+    fn namespace_names(&self) -> Cow<'_, [String]> {
         if let Some((_, names)) = &self.ns_names
             && !names.is_empty()
         {
-            return names.clone();
+            return Cow::Borrowed(names);
         }
         let mut names: Vec<String> = self
             .recent_ns
@@ -266,7 +310,7 @@ impl App {
             .collect();
         names.sort();
         names.dedup();
-        names
+        Cow::Owned(names)
     }
 
     /// Read the cluster's namespace names for completion, unless read lately.
@@ -286,10 +330,12 @@ impl App {
 
     /// `tab` (`back`: `shift-tab`) at the `:` prompt: fill in the next candidate.
     pub(super) fn cycle_completion(&mut self, input: &mut String, back: bool) {
-        match self.sources().cycle(input, self.cmd_cycle.as_ref(), back) {
+        let base = self.cmd_cycle.as_ref().filter(|c| c.filled == *input).map(|c| c.base.clone());
+        let sources = self.sources(base.as_deref().unwrap_or(input));
+        match sources.cycle(input, self.cmd_cycle.as_ref(), back) {
             Some((filled, walk)) => {
                 *input = filled;
-                self.cmd_cycle = Some(walk);
+                self.cmd_cycle = walk;
             }
             None => self.cmd_cycle = None,
         }
@@ -323,6 +369,11 @@ mod tests {
         Resource::new(plural, kind, "", "v1", true, short)
     }
 
+    #[test]
+    fn singular_names() {
+        with(|s| assert!(texts(s, "deploymen").contains(&"deployment".to_string()), "{:?}", texts(s, "deploymen")));
+    }
+
     fn texts(s: &Sources, input: &str) -> Vec<String> {
         s.completions(input).1.into_iter().map(|c| c.text).collect()
     }
@@ -342,8 +393,8 @@ mod tests {
         let s = Sources {
             aliases: &aliases,
             resources: &resources,
-            namespaces: ["default", "demo", "kube-system", "shop", "shop-db"].map(String::from).to_vec(),
-            contexts: vec!["kind-a".into(), "arn:aws:eks:us-1:cluster/prod".into()],
+            namespaces: Cow::Owned(["default", "demo", "kube-system", "shop", "shop-db"].map(String::from).to_vec()),
+            contexts: Cow::Owned(vec!["kind-a".into(), "arn:aws:eks:us-1:cluster/prod".into()]),
         };
         f(&s)
     }
@@ -398,14 +449,24 @@ mod tests {
             // The exact word first: `po` is pods' short name.
             let (a, walk) = s.cycle("po", None, false).unwrap();
             assert_eq!(a, "po ", "a space, as namespaces follow");
+            let walk = walk.unwrap();
             let (b, walk) = s.cycle(&a, Some(&walk), false).unwrap();
             assert_eq!(b, "portforwards", "no space: nothing follows");
+            let walk = walk.unwrap();
             let (c, _) = s.cycle(&b, Some(&walk), true).unwrap();
             assert_eq!(c, "po ", "shift-tab goes back");
             // Typing after a tab starts over from what is typed.
             let (d, _) = s.cycle("pods sh", Some(&walk), false).unwrap();
             assert_eq!(d, "pods shop");
             assert_eq!(s.cycle("theme nor", None, false).unwrap().0, "theme nord", "nothing follows");
+            // One candidate: no walk, so the next tab completes the next word.
+            let (e, walk) = s.cycle("who-can deletec", None, false).unwrap();
+            assert_eq!((e.as_str(), walk.is_none()), ("who-can deletecollection ", true));
+            assert_eq!(s.cycle(&e, None, false).unwrap().0, "who-can deletecollection pods ");
+            // The words of :mcp and :history, a plural's prefix, a singular.
+            assert!(texts(s, "mcp t").contains(&"tools".to_string()));
+            assert_eq!(texts(s, "history w"), ["write"]);
+            assert_eq!(texts(s, "deplo kube-"), ["kube-system"]);
             assert!(s.cycle("pods demo x", None, false).is_none());
         });
     }

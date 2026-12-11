@@ -491,10 +491,13 @@ impl App {
             }
             KeyCode::Tab => self.cycle_completion(&mut input, false),
             KeyCode::BackTab => self.cycle_completion(&mut input, true),
+            // The highlighted candidate, even one found inside a word (`eks`), without a space.
             KeyCode::Right => {
-                if let Some(s) = self.command_suggestion(&input) {
-                    input = s;
+                let (start, list) = self.shown_completions(&input);
+                if let Some(c) = list.get(self.completion_index(&input)) {
+                    input = format!("{}{}", &input[..start], c.text);
                 }
+                self.cmd_cycle = None;
             }
             KeyCode::Backspace => {
                 if input.pop().is_none() {
