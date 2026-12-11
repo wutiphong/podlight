@@ -145,6 +145,47 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if let Mode::Columns(p) = &app.mode {
         draw_column_picker(f, p);
     }
+    if let Mode::Command(input) = &app.mode {
+        draw_completions(f, app, input, prompt_area, main);
+    }
+}
+
+/// The candidates for the word being typed at the `:` prompt, in a box just
+/// under it, over the view; the highlighted one is what `tab` filled in.
+fn draw_completions(f: &mut Frame, app: &App, input: &str, prompt: Rect, main: Rect) {
+    let (_, list) = app.shown_completions(input);
+    let rows = list.len().min(crate::app::MAX_COMPLETIONS).min(main.height.saturating_sub(2) as usize);
+    if rows == 0 {
+        return;
+    }
+    let selected = app.completion_index(input).min(list.len() - 1);
+    // The rows shown keep the highlighted one in view.
+    let first = selected.saturating_sub(rows - 1);
+    let text_w = list.iter().map(|c| c.text.chars().count()).max().unwrap_or(0).min(40);
+    let note_w = list.iter().map(|c| c.note.chars().count()).max().unwrap_or(0).min(40);
+    let width = ((text_w + note_w + 5) as u16).min(main.width).max(20.min(main.width));
+    let x = prompt.x + 3.min(prompt.width.saturating_sub(width));
+    let area = Rect { x, y: main.y, width, height: rows as u16 + 2 };
+    let lines: Vec<Line> = list
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(rows)
+        .map(|(i, c)| {
+            let style = if i == selected { Style::new().bg(pal().highlight).fg(pal().on_light) } else { Style::new() };
+            Line::from(vec![
+                Span::styled(format!(" {:<text_w$} ", c.text), style.bold()),
+                Span::styled(format!("{} ", c.note), if i == selected { style } else { Style::new().fg(pal().muted) }),
+            ])
+        })
+        .collect();
+    let more = if list.len() > rows { format!(" {} of {} · tab ", selected + 1, list.len()) } else { " tab ".into() };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(pal().dim))
+        .title_bottom(Line::styled(more, Style::new().fg(pal().muted)).right_aligned());
+    clear(f, area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 /// The column picker: one line per column, a checkbox, the cursor reversed.
@@ -1006,6 +1047,10 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
             "GENERAL",
             &[
                 (":<resource> [ns]", "open resource (e.g. :deploy, :po kube-system, :svc all, :po a,b for several)"),
+                (
+                    ": tab / shift-tab",
+                    "complete the word: commands, namespaces, contexts, kinds, themes (→ takes the dim rest)",
+                ),
                 (
                     ":ctx [name]",
                     "list / switch contexts (in the list: R rename, ctrl-d delete, D kubectl's default, a add)",

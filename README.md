@@ -161,6 +161,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - `ctrl-k` (or `:kubectl`) shows how the view on screen gets its data: the API request, and the kubectl (or helm) commands that print the same thing, for the list and for the selected row. Views podlight computes itself (doctor, cost, overview) list the reads they are built from.
 - Lists any resource the cluster serves, CRDs included. It uses the API server's Table format, so columns match `kubectl get`.
 - Resources are found through API discovery, so short names work: `:po`, `:deploy`, `:svc`, `:ns`, `:no`, `:cm`.
+- The `:` prompt lists what completes the word being typed, under the prompt. That covers commands, aliases and resources, then their arguments: namespaces (read from the cluster, or the ones visited if listing them is not allowed), contexts for `:ctx`, kinds for `:xray`, theme names, `on`/`off`, `who-can` verbs and resources. Words starting with what you typed come first, then words containing it. `tab` fills in the highlighted one and steps to the next on each press; `shift-tab` goes back.
 - Lists are live: after the first list, podlight watches it (as `kubectl get -w` does), so a change shows within a second and only the changed rows travel. The title says `live`, or `reconnecting` after the connection drops. AGE keeps counting, CPU/MEM and WARN refresh every 5 seconds, and the list is read again every 5 minutes and whenever the watch ends. Only the view on top watches; a list you come back to is read again.
 - A list that cannot be watched (the server or your RBAC refuses `watch`, or `watch: false` in the config) refreshes every 2 seconds instead, and keeps your selection; the title says `every 2s`. A list that takes long to load (thousands of pods, a slow API server) refreshes less often: no sooner than five times as long as its last load took.
 - The mouse, when turned on (`mouse: true` in the config, or `:mouse` for the session; off by default so the terminal's own text selection keeps working): the wheel scrolls tables, text views (YAML, describe, logs), help, the action menu, the overview and pulses (over the details pane, the pane), a click selects a row, a click on a column header sorts by it (again to reverse), a double click opens the row as Enter does, and a right click opens the action menu for the row. While it is on, select text with Shift-drag (Option-drag in iTerm2, Fn-drag in macOS Terminal).
@@ -381,6 +382,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | --- | --- |
 | `ctrl-p` | action menu and command palette (type to search, enter runs) |
 | `ctrl-k` | how this view gets its data, as kubectl commands |
+| `tab` / `shift-tab` at `:` | fill in the highlighted completion / walk the list up (`→` takes the dim rest) |
 | `:web` / `:web stop` | open the web UI in the browser (starting its server) / stop it |
 | `:mcp` / `:mcp ro` / `:mcp stop` | start the MCP server for AI agents (read-only) and show its calls / stop it |
 | `:mcp tools` | turn MCP tools on or off, and MCP read-only (saved in the config file) |

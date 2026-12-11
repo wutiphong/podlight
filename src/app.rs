@@ -11,6 +11,7 @@ mod edit;
 pub use contexts::CtxOp;
 pub use mouse::TableHit;
 pub use tree::{XLine, XrayState};
+mod complete;
 mod how;
 mod keys;
 mod live;
@@ -19,6 +20,7 @@ mod mouse;
 mod msg;
 mod servers;
 mod tree;
+pub use complete::MAX_SHOWN as MAX_COMPLETIONS;
 
 use std::{
     collections::BTreeSet,
@@ -78,6 +80,11 @@ pub enum Msg {
     },
     Discovered(Result<Vec<Resource>, String>),
     Version(String),
+    /// The cluster's namespace names, for completion, and the context they are from.
+    NsNames {
+        context: String,
+        result: Result<Vec<String>, String>,
+    },
     /// The update check's answer: a newer release, if there is one.
     Update(Option<crate::update::Update>),
     Table {
@@ -1668,6 +1675,13 @@ pub struct App {
     /// The start command (`start:`, `-c`), waiting for discovery to know its resource.
     /// Dropped when the user acts or switches context first.
     pending_start: Option<String>,
+    /// The cluster's namespace names for completion, and when they were read.
+    ns_names: Option<(Instant, Vec<String>)>,
+    /// `tab` walking the completions at the `:` prompt.
+    cmd_cycle: Option<complete::Cycle>,
+    /// The kubeconfig's context names, read the first time `:ctx` completes
+    /// in a prompt, and dropped when the next one opens.
+    ctx_names: std::cell::RefCell<Option<Vec<String>>>,
     /// A newer podlight release, for the header.
     pub update: Option<crate::update::Update>,
     tx: UnboundedSender<Msg>,
@@ -1741,6 +1755,9 @@ impl App {
             log_pretty: false,
             jq_history: Vec::new(),
             pending_start: None,
+            ns_names: None,
+            cmd_cycle: None,
+            ctx_names: Default::default(),
             update: None,
             tx,
             next_id: 0,
