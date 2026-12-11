@@ -4,7 +4,7 @@ Status: done · Roadmap: #54 · Branch: `feat/update-check`
 
 ## Goal
 
-podlight ships often, and nothing tells a user that the binary they run is behind. This feature checks GitHub's releases at most once a day and says when a newer version exists, with the command that upgrades it. Users who do not want podlight to talk to GitHub can turn it off.
+podlight ships often, and nothing tells a user that the binary they run is behind. This feature checks GitHub's releases at most every six hours and says when a newer version exists, with the command that upgrades it. Users who do not want podlight to talk to GitHub can turn it off.
 
 ## Behavior
 
@@ -15,7 +15,7 @@ podlight ships often, and nothing tells a user that the binary they run is behin
   - It goes straight to GitHub, not through the cluster's proxy settings, with a 5 s timeout and `User-Agent: podlight/<version>`.
   - It carries no token, no context, cluster or user name, and nothing else about the user.
 - The newest release is the highest version among releases that are neither drafts nor (while the running version is a stable one) pre-releases. Versions compare as semver: `0.1.0-alpha.9 < 0.1.0-alpha.14 < 0.1.0`.
-- The result and the time are saved to `update.json` in the state dir (`$XDG_STATE_HOME/podlight` or `~/.local/state/podlight`, made 0700, the file 0600 as the other state files). Within 24 hours of the last check, podlight uses the saved result and does not ask GitHub again, so many podlight processes do not mean many requests.
+- The result and the time are saved to `update.json` in the state dir (`$XDG_STATE_HOME/podlight` or `~/.local/state/podlight`, made 0700, the file 0600 as the other state files). Within 6 hours of the last check, podlight uses the saved result and does not ask GitHub again, so many podlight processes do not mean many requests. The file also records the version that checked: a different version (just upgraded, or a second install) asks again, so a release that came out after the last check is not hidden by it.
   - The file keeps both answers, the newest stable release and the newest counting pre-releases, so a stable build never hears of a pre-release that a pre-release build saved.
 - One process checks once: the terminal UI and the web server it starts (`--web`, `:web`) share the answer. Only an answer is kept: after a failure (offline at launch), the next check in that process (`:web` later) tries again.
 - The whole request, the system's certificates included, has one 5 s limit.
@@ -66,20 +66,20 @@ When the running version is the newest, or the check failed: nothing changes on 
    - Drafts are skipped.
    - Pre-releases are skipped for a stable running version and counted for a pre-release one.
 3. Unit tests for the cache:
-   - A result under 24 h old is used.
+   - A result under 6 h old, saved by the same version, is used; one saved by another version is not.
    - An older one asks again.
    - A file that is missing or broken asks again.
 4. A unit test for the upgrade hint: a Homebrew Cellar path gives `brew upgrade podlight`, others the release URL.
 5. By hand, with a binary built as an older version (`CARGO_PKG_VERSION` from an edited Cargo.toml, not committed):
    - The header shows `→ v0.1.0-alpha.14` and the flash appears.
-   - `update.json` is written, and a second start within 24 h makes no request.
+   - `update.json` is written, and a second start within 6 h makes no request.
 6. With `update_check: false` or `PODLIGHT_NO_UPDATE_CHECK=1`: no request (checked with the network off and no `update.json` written), and nothing shown.
 7. `podlight web`: `/api/info` has `update`, and the header shows the link.
 
 ## Edge cases
 
 - Offline or GitHub down: nothing shown. The next start tries again, as there is no fresh saved result.
-- GitHub's rate limit (60 requests an hour without a token): a 403, so the same as offline. With the 24 h cache a person cannot reach it.
+- GitHub's rate limit (60 requests an hour without a token): a 403, so the same as offline. With the 6 h cache a person cannot reach it.
 - A saved result naming a version the running binary already has or passed (after an upgrade): nothing shown, as it is not newer.
 - The state dir cannot be written: the check still works and the result still shows; it is only asked again next start.
 - A clock set back: a saved time in the future counts as stale.

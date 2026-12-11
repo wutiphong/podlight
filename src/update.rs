@@ -1,4 +1,4 @@
-//! The update check: at most once a day, ask GitHub for podlight's releases
+//! The update check: at most every six hours, ask GitHub for podlight's releases
 //! and say when a newer one exists, with how to upgrade. Nothing about the
 //! user or the cluster is sent; `update_check: false` or
 //! `PODLIGHT_NO_UPDATE_CHECK=1` turns it off.
@@ -16,7 +16,7 @@ const REPO: &str = "wutiphong/podlight";
 const API: &str = "https://api.github.com/repos/wutiphong/podlight/releases?per_page=20";
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a saved result is used before GitHub is asked again.
-const FRESH_SECS: i64 = 24 * 3600;
+const FRESH_SECS: i64 = 6 * 3600;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 /// A newer release than the one running.
@@ -115,7 +115,7 @@ fn pick(releases: &Value, pre: bool) -> Option<String> {
         .map(|(_, t)| t.to_string())
 }
 
-/// The last check, saved so that GitHub is asked at most once a day. Both
+/// The last check, saved so that GitHub is asked at most every six hours. Both
 /// answers are kept, so a stable build and a pre-release one can share it.
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -127,12 +127,17 @@ struct Saved {
     stable: Option<String>,
     /// The newest release counting pre-releases.
     any: Option<String>,
+    /// The version that checked. A different one (just upgraded) asks again,
+    /// so a release out since the last check is not hidden until it expires.
+    #[serde(default)]
+    by: Option<String>,
 }
 
 impl Saved {
-    /// Younger than a day; a time in the future (a clock set back) is stale.
-    fn fresh(&self, now: i64) -> bool {
-        now >= self.checked && now - self.checked < FRESH_SECS
+    /// Checked by this version less than six hours ago; a time in the
+    /// future (a clock set back) is stale.
+    fn fresh(&self, now: i64, current: &str) -> bool {
+        now >= self.checked && now - self.checked < FRESH_SECS && self.by.as_deref() == Some(current)
     }
 
     /// The answer for a build of `current`.
@@ -193,12 +198,12 @@ async fn check_once() -> Result<Option<Update>, ()> {
     let path = saved_path();
     let read = path.clone();
     let saved = tokio::task::spawn_blocking(move || read.as_deref().and_then(read_saved)).await.ok().flatten();
-    let latest = match saved.filter(|s| s.fresh(now)) {
+    let latest = match saved.filter(|s| s.fresh(now, CURRENT)) {
         Some(s) => s.latest_for(CURRENT),
         None => {
             // One limit for all of it, the system's certificates included.
             let (stable, any) = tokio::time::timeout(TIMEOUT, fetch()).await.map_err(|_| ())?.map_err(|_| ())?;
-            let saved = Saved { v: 1, checked: now, stable, any };
+            let saved = Saved { v: 1, checked: now, stable, any, by: Some(CURRENT.into()) };
             let latest = if is_pre(CURRENT) { saved.any.clone() } else { saved.stable.clone() };
             if let Some(p) = path {
                 let _ = tokio::task::spawn_blocking(move || write_saved(&p, &saved)).await;
@@ -272,21 +277,25 @@ mod tests {
         // A stable build only hears of stable releases, even from a result a pre-release build saved.
         assert_eq!(pick(&list, false).as_deref(), Some("v0.0.9"));
         assert_eq!(pick(&json!({"message": "rate limited"}), true), None);
-        let saved = || Saved { v: 1, checked: 0, stable: Some("v0.0.9".into()), any: Some("v0.1.0-alpha.15".into()) };
+        let saved =
+            || Saved { v: 1, checked: 0, stable: Some("v0.0.9".into()), any: Some("v0.1.0-alpha.15".into()), by: None };
         assert_eq!(saved().latest_for("0.0.8").as_deref(), Some("v0.0.9"));
         assert_eq!(saved().latest_for("0.1.0-alpha.14").as_deref(), Some("v0.1.0-alpha.15"));
     }
 
     #[test]
-    fn saved_results_last_a_day() {
-        let s = Saved { v: 1, checked: 1_000_000, stable: None, any: None };
-        assert!(s.fresh(1_000_000 + 3600));
-        assert!(!s.fresh(1_000_000 + FRESH_SECS));
-        assert!(!s.fresh(1_000_000 - 1), "a clock set back");
+    fn saved_results_last_six_hours() {
+        let s = Saved { v: 1, checked: 1_000_000, stable: None, any: None, by: Some("0.1.0-alpha.17".into()) };
+        assert!(s.fresh(1_000_000 + 3600, "0.1.0-alpha.17"));
+        assert!(!s.fresh(1_000_000 + FRESH_SECS, "0.1.0-alpha.17"));
+        assert!(!s.fresh(1_000_000 - 1, "0.1.0-alpha.17"), "a clock set back");
+        assert!(!s.fresh(1_000_000 + 3600, "0.1.0-alpha.18"), "checked by another version");
+        let old = Saved { by: None, ..s };
+        assert!(!old.fresh(1_000_000 + 3600, "0.1.0-alpha.17"), "saved before the version was");
         let dir = std::env::temp_dir().join(format!("podlight-update-{}", std::process::id()));
         let path = dir.join("update.json");
         assert!(read_saved(&path).is_none(), "missing");
-        write_saved(&path, &Saved { v: 1, checked: 5, stable: Some("v1.0.0".into()), any: None });
+        write_saved(&path, &Saved { v: 1, checked: 5, stable: Some("v1.0.0".into()), any: None, by: None });
         assert_eq!(read_saved(&path).and_then(|s| s.stable).as_deref(), Some("v1.0.0"));
         #[cfg(unix)]
         {

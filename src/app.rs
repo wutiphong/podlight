@@ -1949,7 +1949,7 @@ impl App {
         self.update.as_ref().filter(|_| crate::update::enabled(self.config.update_check))
     }
 
-    /// Ask (at most once a day) whether a newer podlight is out.
+    /// Ask (at most every six hours) whether a newer podlight is out.
     pub fn check_update(&self) {
         self.spawn(async { Msg::Update(crate::update::check().await) });
     }
