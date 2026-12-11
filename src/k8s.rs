@@ -237,6 +237,12 @@ impl Kube {
             .await
             .with_context(|| format!("loading context {ctx}"))?;
         let default_ns = config.default_namespace.clone();
+        // No automatic retries: kube's default retries 429, 503 and 504 up to
+        // 15 times with backoff up to 1000 s, so a down aggregated API
+        // (metrics-server answering 503) held a request for many minutes.
+        // podlight shows the error and asks again on its own schedule.
+        let mut config = config;
+        config.default_retry = false;
         // Every write request is recorded in the activity history.
         let build = |config: Config| -> Result<Client> {
             Ok(kube::client::ClientBuilder::try_from(config)?
