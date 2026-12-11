@@ -287,7 +287,12 @@ pub async fn run(
     let nodes: Vec<Node> = or_skip("Node", nodes, &mut skipped);
     let mut usage = usage.ok();
     let mut usage_basis = "one metrics-server sample".to_string();
-    if let (Some(u), Some(avg)) = (&mut usage, averaged.filter(|a| a.samples >= 2)) {
+    let averaged = averaged.filter(|a| a.samples >= 2);
+    // The averages fill in a fresh reading's pods; without one (metrics-server
+    // failed just after sampling) they cannot be used, and the report says so.
+    let sampling_error = (usage.is_none() && averaged.is_some())
+        .then(|| "metrics-server failed after sampling; the averaged usage was not used".to_string());
+    if let (Some(u), Some(avg)) = (&mut usage, averaged) {
         for (key, a) in &avg.pods {
             if let Some(p) = u.pods.get_mut(key) {
                 *p = *a;
@@ -379,7 +384,7 @@ pub async fn run(
         prices,
         has_usage: usage.is_some(),
         usage_basis,
-        sampling_error: None,
+        sampling_error,
         cluster,
         workloads,
         total,

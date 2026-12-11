@@ -52,8 +52,8 @@ fn str_p(d: &str) -> Value {
     json!({ "type": "string", "description": d })
 }
 /// The cost tool's sampling window: none (one reading) by default or for 0,
-/// at least 10 s (two readings), at most 30 s, so that the listing after it
-/// still answers within the 60 s many MCP clients wait.
+/// at least 10 s (two polls), at most 30 s, so that with the listing after it
+/// the call usually answers within the 60 s many MCP clients wait.
 fn cost_window(secs: Option<i64>) -> Option<Duration> {
     let secs = match secs.unwrap_or(0) {
         ..=0 => 0,
@@ -1070,7 +1070,9 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 None => (None, None),
             };
             let mut r = cost::run(k, ns.as_deref(), srv.prices.clone(), averaged).await;
-            r.sampling_error = failed.map(|err| format!("{err:#}"));
+            if let Some(err) = failed {
+                r.sampling_error = Some(format!("{err:#}"));
+            }
             if a.opt("format").as_deref() == Some("json") {
                 serde_json::to_string_pretty(&r).map_err(e)
             } else {

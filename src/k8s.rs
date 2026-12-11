@@ -197,6 +197,14 @@ async fn output_capped_at(cmd: &[String], limit: usize) -> std::io::Result<std::
 /// How long an ordinary request may go without receiving anything.
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Three retries, 100 ms to 1 s apart, ignoring Retry-After: a request that
+/// keeps failing fails within about two seconds.
+fn short_retry() -> kube::client::retry::RetryPolicy {
+    use std::time::Duration;
+    kube::client::retry::RetryPolicy::new(Duration::from_millis(100), Duration::from_secs(1), 3, false)
+        .expect("valid retry policy")
+}
+
 /// A connection to one kubeconfig context.
 #[derive(Clone)]
 pub struct Kube {
@@ -237,15 +245,22 @@ impl Kube {
             .await
             .with_context(|| format!("loading context {ctx}"))?;
         let default_ns = config.default_namespace.clone();
-        // No automatic retries: kube's default retries 429, 503 and 504 up to
-        // 15 times with backoff up to 1000 s, so a down aggregated API
+        // A short retry of 429, 503 and 504 (API priority and fairness, a
+        // restarting API server) instead of kube's default, which retries up
+        // to 15 times with backoff up to 1000 s: a down aggregated API
         // (metrics-server answering 503) held a request for many minutes.
-        // podlight shows the error and asks again on its own schedule.
         let mut config = config;
         config.default_retry = false;
         // Every write request is recorded in the activity history.
         let build = |config: Config| -> Result<Client> {
             Ok(kube::client::ClientBuilder::try_from(config)?
+                // Retry needs a service it can clone; the buffer gives one. The
+                // audit wraps the retries, so a retried write is recorded once.
+                .with_layer(
+                    &tower::ServiceBuilder::new()
+                        .layer(tower::retry::RetryLayer::new(short_retry()))
+                        .layer(tower::buffer::BufferLayer::new(1024)),
+                )
                 .with_layer(&crate::history::AuditLayer { context: ctx.clone() })
                 .build())
         };

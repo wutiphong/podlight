@@ -169,9 +169,9 @@ pub struct Averaged {
 
 impl Averaged {
     /// Poll metrics-server every POLL_INTERVAL for `window` and average each
-    /// pod. The whole of it is bounded by `window` (a slow poll cannot stretch
-    /// it), and a poll that fails after one has worked ends it early with the
-    /// samples taken; it fails only when no poll worked.
+    /// pod. The whole of it is bounded by `window` (two polls' time at least;
+    /// a slow poll cannot stretch it). A failed poll is skipped; it fails when
+    /// fewer than two polls worked, with the last error.
     pub async fn sample(kube: &Kube, scope: &PodScope, window: std::time::Duration) -> Result<Self> {
         let mut m = Metrics::default();
         let mut worked = 0usize;
@@ -181,10 +181,7 @@ impl Averaged {
             loop {
                 m.ingest(fetch(kube, scope).await.map_err(|e| e.to_string()));
                 match m.error.take() {
-                    Some(e) => {
-                        last_error = Some(e);
-                        break;
-                    }
+                    Some(e) => last_error = Some(e),
                     None => worked += 1,
                 }
                 if start.elapsed() + POLL_INTERVAL > window {
@@ -193,12 +190,12 @@ impl Averaged {
                 tokio::time::sleep(POLL_INTERVAL).await;
             }
         };
-        // At least one poll's time, so a short window still gets an answer.
-        let _ = tokio::time::timeout(window.max(POLL_INTERVAL * 2), polls).await;
+        let limit = window.max(POLL_INTERVAL * 2);
+        let _ = tokio::time::timeout(limit, polls).await;
         match (worked, last_error) {
-            (0, Some(e)) => anyhow::bail!("{e}"),
-            (0, None) => anyhow::bail!("metrics-server did not answer in {}s", window.as_secs()),
-            _ => Ok(m.pod_averages()),
+            (2.., _) => Ok(m.pod_averages()),
+            (_, Some(e)) => anyhow::bail!("{e}"),
+            (_, None) => anyhow::bail!("metrics-server answered fewer than two polls in {}s", limit.as_secs()),
         }
     }
 
