@@ -71,7 +71,8 @@ OPTIONS:
     -o, --output <fmt>     doctor/cost output: text (default) or json
     --by-namespace         cost: group by namespace instead of workload
     --sample <duration>    cost: average usage over this long (e.g. 30s, 5m),
-                           polling metrics-server every 5s (default: one sample)
+                           polling metrics-server every 5s, 10s at least
+                           (default or 0: one sample)
     --weight <w>           doctor score: kinds (every kind counts the same, default)
                            or objects (every object counts the same)
     --cpu-price <n>        cost per vCPU-hour (default 0.031611, or PODLIGHT_CPU_PRICE)
@@ -194,7 +195,8 @@ fn parse_args() -> Result<Args> {
                     "h" => n * 3600,
                     _ => bail!("--sample takes a duration like 30s or 5m"),
                 };
-                a.sample = Some(Duration::from_secs(secs));
+                // 0 is no sampling; a window under 10s still takes two polls.
+                a.sample = (secs > 0).then(|| Duration::from_secs(secs));
             }
             "--weight" => {
                 let w = val("--weight")?;
@@ -277,20 +279,24 @@ async fn main() -> Result<()> {
         std::process::exit(report.exit_code());
     }
     if args.cost {
-        let averaged = match args.sample {
+        let (averaged, failed) = match args.sample {
             Some(window) => {
                 eprintln!("Sampling usage for {}s...", window.as_secs());
                 match cost::sample_usage(&kube, namespace.as_deref(), window).await {
-                    Ok(a) => Some(a),
+                    Ok(a) => (Some(a), None),
                     Err(e) => {
                         eprintln!("Sampling failed ({e}); using one sample");
-                        None
+                        (None, Some(format!("{e:#}")))
                     }
                 }
             }
-            None => None,
+            None => (None, None),
         };
-        let report = cost::run(&kube, namespace.as_deref(), args.prices, averaged).await;
+        let mut report = cost::run(&kube, namespace.as_deref(), args.prices, averaged).await;
+        // In the JSON too, as the MCP tool reports it (the text has it on stderr).
+        if args.json && failed.is_some() {
+            report.sampling_error = failed;
+        }
         if args.json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {

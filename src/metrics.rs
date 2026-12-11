@@ -176,6 +176,7 @@ impl Averaged {
         let mut m = Metrics::default();
         let mut worked = 0usize;
         let mut last_error = None;
+        let limit = window.max(POLL_INTERVAL * 2);
         let polls = async {
             let start = std::time::Instant::now();
             loop {
@@ -184,14 +185,14 @@ impl Averaged {
                     Some(e) => last_error = Some(e),
                     None => worked += 1,
                 }
-                if start.elapsed() + POLL_INTERVAL > window {
+                if start.elapsed() + POLL_INTERVAL > limit {
                     break;
                 }
                 tokio::time::sleep(POLL_INTERVAL).await;
             }
         };
-        let limit = window.max(POLL_INTERVAL * 2);
-        let _ = tokio::time::timeout(limit, polls).await;
+        // A poll's time of slack, so the last poll started is not cut off.
+        let _ = tokio::time::timeout(limit + POLL_INTERVAL, polls).await;
         match (worked, last_error) {
             (2.., _) => Ok(m.pod_averages()),
             (_, Some(e)) => anyhow::bail!("{e}"),
