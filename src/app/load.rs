@@ -235,12 +235,14 @@ impl App {
             Source::Dir(path) => {
                 t.inflight = true;
                 let path = path.clone();
+                // Reading and parsing every file is blocking work: off the async workers.
                 self.spawn(async move {
-                    Msg::Table {
-                        id,
-                        seq: 0,
-                        result: manifests::list_dir(&path).map_err(|e| format!("{}: {e}", path.display())),
-                    }
+                    let read = path.clone();
+                    let result = tokio::task::spawn_blocking(move || manifests::list_dir(&read))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| format!("{}: {e}", path.display())));
+                    Msg::Table { id, seq: 0, result }
                 });
             }
             Source::Rbac(q) => {

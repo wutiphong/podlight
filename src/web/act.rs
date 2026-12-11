@@ -303,7 +303,7 @@ fn check_edit(res: &Resource, ns: Option<&str>, name: &str, obj: &Value) -> Resu
 }
 
 pub async fn put_yaml(k: &Kube, res: &Resource, ns: Option<&str>, name: &str, yaml: &str) -> Result<(), ApiError> {
-    let obj: Value = serde_yaml::from_str(yaml).map_err(|e| bad(format!("not valid YAML: {e}")))?;
+    let obj: Value = crate::yamlsafe::from_str(yaml).map_err(|e| bad(format!("not valid YAML: {e}")))?;
     check_edit(res, ns, name, &obj).map_err(bad)?;
     let req = http::Request::put(res.one_path(ns, name).map_err(|e| bad(e.to_string()))?)
         .header(http::header::CONTENT_TYPE, "application/json")

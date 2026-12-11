@@ -163,7 +163,7 @@ pub fn valid_key(k: &str) -> bool {
 /// Read the editor's text back: a mapping of keys to text values. Numbers
 /// and booleans become their text; lists and mappings are refused.
 pub fn parse(text: &str) -> Result<BTreeMap<String, String>> {
-    let v: serde_yaml::Value = serde_yaml::from_str(text).map_err(|e| anyhow!("not valid YAML: {e}"))?;
+    let v: serde_yaml::Value = crate::yamlsafe::from_str(text).map_err(|e| anyhow!("not valid YAML: {e}"))?;
     let map = match v {
         serde_yaml::Value::Null => return Ok(BTreeMap::new()),
         serde_yaml::Value::Mapping(m) => m,

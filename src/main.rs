@@ -29,6 +29,7 @@ mod watch;
 mod web;
 mod workloads;
 mod xray;
+mod yamlsafe;
 
 use std::{io::stdout, time::Duration};
 

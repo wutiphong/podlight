@@ -13,8 +13,12 @@ fn is_manifest(p: &Path) -> bool {
     matches!(p.extension().and_then(|e| e.to_str()), Some("yaml" | "yml" | "json"))
 }
 
-/// `Kind/name` of every document in a YAML (or JSON) file.
+/// `Kind/name` of every document in a YAML (or JSON) file; none for a file
+/// past [`crate::yamlsafe`]'s limits, which could stall the view.
 pub fn objects_in(text: &str) -> Vec<String> {
+    if crate::yamlsafe::check(text).is_err() {
+        return Vec::new();
+    }
     serde_yaml::Deserializer::from_str(text)
         .filter_map(|doc| {
             let v = serde_yaml::Value::deserialize(doc).ok()?;
@@ -55,7 +59,13 @@ pub fn list_dir(dir: &Path) -> Result<TableData> {
                 ..Default::default()
             });
         } else if is_manifest(&path) {
-            let objects = std::fs::read_to_string(&path).map(|t| objects_in(&t)).unwrap_or_default();
+            // A file past the size limit is listed without reading it.
+            let small = entry.metadata().is_ok_and(|m| m.len() <= crate::yamlsafe::MAX_BYTES as u64);
+            let objects = if small {
+                std::fs::read_to_string(&path).map(|t| objects_in(&t)).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             files.push(Row {
                 name: path.display().to_string(),
                 created: modified,

@@ -1198,11 +1198,20 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "list_manifests" => {
             let dir = local::resolve(a.opt("path").as_deref()).map_err(api_err)?;
-            let t = local::listing(&dir).map_err(api_err)?;
+            // Reading and parsing every file is blocking work: off the async workers.
+            let read = dir.clone();
+            let t = tokio::task::spawn_blocking(move || local::listing(&read))
+                .await
+                .map_err(|err| err.to_string())?
+                .map_err(api_err)?;
             Ok(format!("{}\n{}", dir.display(), table_text(&t, DEFAULT_ROWS)))
         }
         "read_manifest" => {
             let p = local::manifest_file(Some(&a.req("path")?)).map_err(api_err)?;
+            let size = std::fs::metadata(&p).map_err(|err| format!("{}: {err}", p.display()))?.len();
+            if size > crate::yamlsafe::MAX_BYTES as u64 {
+                return Err(format!("{} is {size} bytes; the limit is {}", p.display(), crate::yamlsafe::MAX_BYTES));
+            }
             std::fs::read_to_string(&p).map_err(|err| format!("{}: {err}", p.display()))
         }
         "manifest_template" => {
