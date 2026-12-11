@@ -127,6 +127,11 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_ANALYTICS: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      # Linux binaries are built in AlmaLinux 8 (glibc 2.28), so they run on
+      # distributions that old or newer; one built on the runner needed the
+      # runner's glibc (2.39). Pinned by digest (both CPUs).
+      LINUX_BUILD_IMAGE: almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
+      MAX_GLIBC: "2.28"
     strategy:
       fail-fast: true
       matrix:
@@ -152,15 +157,30 @@ jobs:
 
       # No build cache here: a cache is shared with CI runs, and a release
       # must be built only from the tagged source.
+      # On Linux, the runner's toolchain (the Rust project's builds need
+      # only glibc 2.17) runs inside the build image, with its gcc for ring.
+      # The container sees only the variables passed with -e: a new build
+      # variable must be added there too. Its files go back to the runner
+      # user however the build ends.
       - name: Build
         shell: bash
         run: |
-          for t in ${TARGETS//,/ }; do
-            cargo build --release --locked --target "$t"
-          done
+          if [ "$RUNNER_OS" = Linux ]; then
+            docker run --rm -v "$(rustc --print sysroot):/rust:ro" -v "$PWD:/src" -w /src \
+              -e TARGETS -e CARGO_TERM_COLOR -e CARGO_HOME=/src/.cargo-home -e PATH=/rust/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+              -e OWNER="$(id -u):$(id -g)" "$LINUX_BUILD_IMAGE" bash -ec '
+                trap "chown -R \"\$OWNER\" /src" EXIT
+                dnf install -y -q gcc
+                for t in ${TARGETS//,/ }; do cargo build --release --locked --target "$t"; done'
+          else
+            for t in ${TARGETS//,/ }; do
+              cargo build --release --locked --target "$t"
+            done
+          fi
 
-      # Each binary is for the right CPU, and where the runner can run it, it
-      # starts and reports the version.
+      # Each binary is for the right CPU, a Linux one needs no glibc newer
+      # than MAX_GLIBC, and where the runner can run it, it starts and
+      # reports the version.
       - name: Check the binaries
         shell: bash
         run: |
@@ -175,6 +195,12 @@ jobs:
             esac
             file "$bin"
             file "$bin" | grep -q "$want" || { echo "not a $t binary" >&2; exit 1; }
+            if [[ $t == *linux* ]]; then
+              need=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+              echo "$t needs glibc $need"
+              [ "$(printf '%s\n' "$need" "$MAX_GLIBC" | sort -V | tail -1)" = "$MAX_GLIBC" ] \
+                || { echo "$t needs glibc $need, newer than $MAX_GLIBC" >&2; exit 1; }
+            fi
             if [ "$host" = "$t" ]; then
               "$bin" --version | grep -Fx "podlight $VERSION"
             fi
