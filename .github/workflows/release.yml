@@ -48,7 +48,10 @@ jobs:
       # The release notes the release job will publish, so a trial run on a
       # branch tries the script too (it reads the tags this checkout has).
       - name: Release notes
-        run: packaging/release-notes.sh HEAD
+        run: |
+          ref=HEAD
+          [ "$GITHUB_REF_TYPE" = tag ] && ref=$GITHUB_REF_NAME
+          packaging/release-notes.sh "$ref"
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
