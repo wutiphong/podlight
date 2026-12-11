@@ -52,9 +52,13 @@ fn str_p(d: &str) -> Value {
     json!({ "type": "string", "description": d })
 }
 /// The cost tool's sampling window: none (one reading) by default or for 0,
-/// at most 50 s, under the 60 s many MCP clients wait for an answer.
+/// at least 10 s (two readings), at most 30 s, so that the listing after it
+/// still answers within the 60 s many MCP clients wait.
 fn cost_window(secs: Option<i64>) -> Option<Duration> {
-    let secs = secs.unwrap_or(0).clamp(0, 50);
+    let secs = match secs.unwrap_or(0) {
+        ..=0 => 0,
+        s => s.clamp(10, 30),
+    };
     (secs > 0).then(|| Duration::from_secs(secs as u64))
 }
 
@@ -209,10 +213,10 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "cost",
-            "Monthly cost estimate per workload (or per namespace) from requests and live usage. Usage is one metrics-server reading, or with sample_seconds an average of readings taken every 5 s for that long (the call takes that long; metrics-server refreshes about every 15 s, so use 30 or more).",
+            "Monthly cost estimate per workload (or per namespace) from requests and live usage. Usage is one metrics-server reading, or with sample_seconds an average of readings taken every 5 s for that long (the call takes that long; metrics-server refreshes about every 15 s, so 30 gives the best average).",
             json!({
                 "namespace": str_p(NS_ANY), "by_namespace": bool_p("Group by namespace"), "format": enum_p("text (default) or json", &["text", "json"]),
-                "sample_seconds": int_p("Average usage over this many seconds: default 0 (one reading), max 50"),
+                "sample_seconds": int_p("Average usage over this many seconds: default 0 (one reading), 10 to 30"),
             }),
             &[],
             false,
@@ -1066,9 +1070,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 None => (None, None),
             };
             let mut r = cost::run(k, ns.as_deref(), srv.prices.clone(), averaged).await;
-            if let Some(err) = failed {
-                r.usage_basis = format!("{} (sampling failed: {err:#})", r.usage_basis);
-            }
+            r.sampling_error = failed.map(|err| format!("{err:#}"));
             if a.opt("format").as_deref() == Some("json") {
                 serde_json::to_string_pretty(&r).map_err(e)
             } else {
@@ -1755,8 +1757,9 @@ mod tests {
         assert_eq!(cost_window(None), None);
         assert_eq!(cost_window(Some(0)), None);
         assert_eq!(cost_window(Some(-5)), None);
-        assert_eq!(cost_window(Some(30)), Some(Duration::from_secs(30)));
-        assert_eq!(cost_window(Some(9999)), Some(Duration::from_secs(50)));
+        assert_eq!(cost_window(Some(3)), Some(Duration::from_secs(10)), "two readings at least");
+        assert_eq!(cost_window(Some(20)), Some(Duration::from_secs(20)));
+        assert_eq!(cost_window(Some(9999)), Some(Duration::from_secs(30)));
         let m = json!({"a": 30.0, "b": 2.5, "c": "7"});
         let a = Args(m.as_object().unwrap());
         assert_eq!((a.int("a"), a.int("b"), a.int("c")), (Some(30), None, Some(7)));

@@ -168,21 +168,38 @@ pub struct Averaged {
 }
 
 impl Averaged {
-    /// Poll metrics-server every POLL_INTERVAL for `window` and average each pod.
+    /// Poll metrics-server every POLL_INTERVAL for `window` and average each
+    /// pod. The whole of it is bounded by `window` (a slow poll cannot stretch
+    /// it), and a poll that fails after one has worked ends it early with the
+    /// samples taken; it fails only when no poll worked.
     pub async fn sample(kube: &Kube, scope: &PodScope, window: std::time::Duration) -> Result<Self> {
-        let start = std::time::Instant::now();
         let mut m = Metrics::default();
-        loop {
-            m.ingest(fetch(kube, scope).await.map_err(|e| e.to_string()));
-            if let Some(e) = &m.error {
-                anyhow::bail!("{e}");
+        let mut worked = 0usize;
+        let mut last_error = None;
+        let polls = async {
+            let start = std::time::Instant::now();
+            loop {
+                m.ingest(fetch(kube, scope).await.map_err(|e| e.to_string()));
+                match m.error.take() {
+                    Some(e) => {
+                        last_error = Some(e);
+                        break;
+                    }
+                    None => worked += 1,
+                }
+                if start.elapsed() + POLL_INTERVAL > window {
+                    break;
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
             }
-            if start.elapsed() + POLL_INTERVAL > window {
-                break;
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
+        };
+        // At least one poll's time, so a short window still gets an answer.
+        let _ = tokio::time::timeout(window.max(POLL_INTERVAL * 2), polls).await;
+        match (worked, last_error) {
+            (0, Some(e)) => anyhow::bail!("{e}"),
+            (0, None) => anyhow::bail!("metrics-server did not answer in {}s", window.as_secs()),
+            _ => Ok(m.pod_averages()),
         }
-        Ok(m.pod_averages())
     }
 
     /// How the usage was measured, for reports.
