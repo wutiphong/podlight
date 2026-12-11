@@ -130,7 +130,7 @@ cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c COMMAND] [--read
 
 **Update check.** The terminal UI and `podlight web` check for a newer release at most every six hours. When there is one, a ` ⬆ alpha.15 ` badge stays in the footer (and the header shows `→ alpha.15`; the web page shows a badge linking to the release notes), and a flash says how to upgrade (`brew upgrade podlight` for a Homebrew install, otherwise the release page).
 - The check is one request to `https://api.github.com/repos/wutiphong/podlight/releases`. It sends no token and nothing about you or your clusters, only the request itself with `User-Agent: podlight/VERSION`.
-- The answer is kept in `~/.local/state/podlight/update.json` (or under `$XDG_STATE_HOME`) for six hours; a different podlight version (after an upgrade) checks again at once.
+- The answer is kept in `~/.local/state/podlight/update.json` (or under `$XDG_STATE_HOME`) for six hours; a newer podlight version (after an upgrade) checks again at once, and a podlight left open checks again as well.
 - A failure (offline, rate limit) is silent.
 - `podlight doctor`, `cost` and `mcp` never check.
 - Turn it off with `update_check: false` in the config file or `PODLIGHT_NO_UPDATE_CHECK=1`.

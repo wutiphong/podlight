@@ -22,8 +22,12 @@ impl App {
             }
             Msg::NsNames { .. } => {}
             Msg::Update(update) => {
-                // Said once, in the flash as soon as it is free; the footer badge stays.
-                self.update_news = update.is_some();
+                // Said once per version, in the flash as soon as it is free;
+                // the footer badge stays.
+                let new = update.as_ref().map(|u| &u.version);
+                if new.is_some() && new != self.update.as_ref().map(|u| &u.version) {
+                    self.update_news = true;
+                }
                 self.update = update;
                 self.show_update_news();
             }

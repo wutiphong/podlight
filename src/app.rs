@@ -1822,6 +1822,9 @@ pub struct App {
     pub update: Option<crate::update::Update>,
     /// The update's flash is still to be shown, once the flash is free.
     update_news: bool,
+    /// When the update check last started; a running TUI checks again every
+    /// [`crate::update::RECHECK`].
+    update_asked: Option<Instant>,
     tx: UnboundedSender<Msg>,
     /// Namespaces visited with this context, in the order first seen: the
     /// keys `1`–`9` when the config has no `favorites`.
@@ -1898,6 +1901,7 @@ impl App {
             ctx_names: Default::default(),
             update: None,
             update_news: false,
+            update_asked: None,
             tx,
             next_id: 0,
         };
@@ -1949,8 +1953,9 @@ impl App {
         self.update.as_ref().filter(|_| crate::update::enabled(self.config.update_check))
     }
 
-    /// Ask (at most every six hours) whether a newer podlight is out.
-    pub fn check_update(&self) {
+    /// Ask (GitHub at most every six hours) whether a newer podlight is out.
+    pub fn check_update(&mut self) {
+        self.update_asked = Some(Instant::now());
         self.spawn(async { Msg::Update(crate::update::check().await) });
     }
 
@@ -2189,6 +2194,11 @@ impl App {
             self.flash = None;
         }
         self.show_update_news();
+        if self.update_asked.is_some_and(|t| t.elapsed() >= crate::update::RECHECK)
+            && crate::update::enabled(self.config.update_check)
+        {
+            self.check_update();
+        }
         let i = self.views.len() - 1;
         if let Some(View::Overview(o)) = self.views.get(i)
             && o.loaded_at.is_some_and(|t| t.elapsed() > OVERVIEW_REFRESH)

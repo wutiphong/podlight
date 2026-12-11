@@ -84,7 +84,7 @@ pub struct Options {
     pub namespace: Option<String>,
     /// The config file (`--config` or the default), the same one the TUI uses.
     pub config_path: Option<std::path::PathBuf>,
-    /// Ask GitHub (at most every six hours) for a newer podlight, for the page's header.
+    /// Check for a newer podlight while the server runs (GitHub at most every six hours), for the page's header.
     pub update_check: bool,
 }
 
@@ -182,9 +182,18 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
     });
     if opts.update_check {
         let srv = srv.clone();
+        // Checked again every hour while the server runs (GitHub itself at
+        // most every six hours); stopping the server ends it.
         tokio::spawn(async move {
-            let found = crate::update::check().await;
-            *srv.update.lock().unwrap() = found;
+            let mut stop = srv.shutdown.subscribe();
+            loop {
+                let found = crate::update::check().await;
+                *srv.update.lock().unwrap() = found;
+                tokio::select! {
+                    _ = tokio::time::sleep(crate::update::RECHECK) => {}
+                    _ = stop.wait_for(|s| *s) => break,
+                }
+            }
         });
     }
     tokio::spawn(live::poll(srv.clone(), srv.shutdown.subscribe()));
