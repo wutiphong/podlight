@@ -277,8 +277,6 @@ impl Kube {
         })
     }
 
-    /// The kubeconfig's contexts, read from its files now (`:ctx` may have
-    /// changed them); what was read at connect when they cannot be read.
     /// The cluster's namespace names, sorted (metadata only).
     pub async fn namespace_names(&self) -> Result<Vec<String>> {
         let api: Api<k8s_openapi::api::core::v1::Namespace> = Api::all(self.client.clone());
@@ -288,6 +286,8 @@ impl Kube {
         Ok(names)
     }
 
+    /// The kubeconfig's contexts, read from its files now (`:ctx` may have
+    /// changed them); what was read at connect when they cannot be read.
     pub fn contexts(&self) -> Vec<ContextInfo> {
         if let Ok(list) = crate::kubeconfig::list() {
             return list

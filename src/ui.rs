@@ -153,7 +153,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 /// The candidates for the word being typed at the `:` prompt, in a box just
 /// under it, over the view; the highlighted one is what `tab` filled in.
 fn draw_completions(f: &mut Frame, app: &App, input: &str, prompt: Rect, main: Rect) {
-    let (_, list) = app.completions(input);
+    let (_, list) = app.shown_completions(input);
     let rows = list.len().min(crate::app::MAX_COMPLETIONS).min(main.height.saturating_sub(2) as usize);
     if rows == 0 {
         return;

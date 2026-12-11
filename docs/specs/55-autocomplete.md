@@ -36,7 +36,7 @@ Arguments, by command:
 
 | Command | Word 2 | Word 3+ |
 |---|---|---|
-| any resource, `events`, `warnings`, `helm`, `workloads`, `doctor`, `overview`, `pulses`, `top`, `cost` | a namespace or `all` | — |
+| any resource, `events`, `warnings`, `helm`, `workloads`, `doctor`, `overview`, `pulses`, `cost` | a namespace or `all` | — |
 | `xray` | a root kind (each by its first short name, else its plural: `deploy`, `sts`, `ds`, `rs`, `jobs`, `cj`, `svc`, `po`) or a namespace or `all` | after a kind: a namespace or `all` |
 | `ctx` / `contexts` | a context name, or `add` | — |
 | `theme` / `themes` | a theme name | — |
@@ -46,7 +46,9 @@ Arguments, by command:
 | `who-can` / `can` | a verb (`get`, `list`, `watch`, `create`, `update`, `patch`, `delete`, `deletecollection`, `impersonate`, `*`) | word 3: a resource; word 4: a namespace or `all` |
 
 - In a namespace set (`:pods shop,shop-db`), the word after the last comma completes as a namespace on its own.
-- Where several namespaces are allowed, the namespaces already in the set are left out.
+- Where several namespaces are allowed (resources, `workloads`), the namespaces already in the set are left out. `events`, `helm` and the other commands take one, so they get no set, as when they run.
+- After a context switch, the namespaces are the new cluster's: the list read before is dropped, and so is a reply from the old cluster.
+- The contexts are read from the kubeconfig when the prompt opens, not on every frame.
 - An alias completes its own first word. Its arguments complete as those of the command it expands to.
 
 ### Namespaces

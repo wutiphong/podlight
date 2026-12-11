@@ -458,8 +458,12 @@ impl App {
     /// The rest of the highlighted candidate, shown dim after the cursor,
     /// when it starts with what is typed.
     pub fn command_suggestion(&self, input: &str) -> Option<String> {
+        // While `tab` walks the list, the input is the candidate already.
+        if self.cmd_cycle.as_ref().is_some_and(|c| c.filled == input) {
+            return None;
+        }
         let (start, list) = self.completions(input);
-        let c = list.get(self.completion_index(input))?;
+        let c = list.first()?;
         let word = &input[start..];
         // Nothing typed for the word yet: the list shows the choices, no guess in the prompt.
         let typed = !word.is_empty();

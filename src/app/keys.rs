@@ -294,6 +294,7 @@ impl App {
                 self.cmd_hist = None;
                 self.cmd_cycle = None;
                 self.refresh_ns_names();
+                self.ctx_names = self.kube.contexts().into_iter().map(|c| c.name).collect();
                 return self.mode = Mode::Command(String::new());
             }
             _ if self.config.hotkey(&key).is_some() => {

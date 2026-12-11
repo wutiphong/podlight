@@ -80,8 +80,11 @@ pub enum Msg {
     },
     Discovered(Result<Vec<Resource>, String>),
     Version(String),
-    /// The cluster's namespace names, for completion.
-    NsNames(Result<Vec<String>, String>),
+    /// The cluster's namespace names, for completion, and the context they are from.
+    NsNames {
+        context: String,
+        result: Result<Vec<String>, String>,
+    },
     /// The update check's answer: a newer release, if there is one.
     Update(Option<crate::update::Update>),
     Table {
@@ -1676,6 +1679,8 @@ pub struct App {
     ns_names: Option<(Instant, Vec<String>)>,
     /// `tab` walking the completions at the `:` prompt.
     cmd_cycle: Option<complete::Cycle>,
+    /// The kubeconfig's context names, read when the `:` prompt opens.
+    ctx_names: Vec<String>,
     /// A newer podlight release, for the header.
     pub update: Option<crate::update::Update>,
     tx: UnboundedSender<Msg>,
@@ -1751,6 +1756,7 @@ impl App {
             pending_start: None,
             ns_names: None,
             cmd_cycle: None,
+            ctx_names: Vec::new(),
             update: None,
             tx,
             next_id: 0,

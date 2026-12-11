@@ -16,8 +16,11 @@ impl App {
             }
             Msg::Version(v) => self.server_version = v,
             // Refused or failed: those visited and the favorites stand in, without a word.
-            Msg::NsNames(Ok(names)) => self.ns_names = Some((Instant::now(), names)),
-            Msg::NsNames(Err(_)) => {}
+            // A reply about the cluster before a context switch is dropped.
+            Msg::NsNames { context, result: Ok(names) } if context == self.kube.context => {
+                self.ns_names = Some((Instant::now(), names))
+            }
+            Msg::NsNames { .. } => {}
             Msg::Update(update) => {
                 // Said once, unless something else is in the flash (the web UI's URL, a warning).
                 let busy = self.flash.as_ref().is_some_and(|f| f.at.elapsed() < FLASH_TTL);
@@ -223,6 +226,8 @@ impl App {
                 self.conn_gen.fetch_add(1, Ordering::SeqCst);
                 // The start view is for the cluster podlight opened on.
                 self.pending_start = None;
+                // Namespaces to complete are the new cluster's.
+                self.ns_names = None;
                 // A question asked about the old cluster must not be answered
                 // against the new one: its action names only namespace/name.
                 let pending = matches!(self.mode, Mode::Confirm { .. } | Mode::Input { .. } | Mode::Resources(_));

@@ -186,7 +186,9 @@ impl Sources<'_> {
                     .any(|(_, p)| self.resources.iter().any(|r| r.plural == *p && r.matches(kind)));
                 if is_kind { Slot::Namespace { several: false } } else { Slot::None }
             }
-            (c, 1) if NS_COMMANDS.contains(&c) && !resource(c) => {
+            // As `run_command` reads them: these before any resource of the
+            // name (`events` is one), except `workloads` (Kueue has one).
+            (c, 1) if NS_COMMANDS.contains(&c) && !(matches!(c, "workloads" | "workload") && resource(c)) => {
                 Slot::Namespace { several: matches!(c, "workloads" | "workload" | "wl") }
             }
             (c, 1) if resource(c) => Slot::Namespace { several: true },
@@ -222,23 +224,29 @@ impl Sources<'_> {
 }
 
 impl App {
-    /// What completes `input`. The contexts are read (from the kubeconfig
-    /// file) only for `:ctx`, as this runs on every frame the prompt is open.
-    fn sources(&self, input: &str) -> Sources<'_> {
-        let first = input.split_whitespace().next().unwrap_or_default();
-        let cmd = self.config.aliases.get(first).and_then(|a| a.split_whitespace().next()).unwrap_or(first);
-        let ctx = input.contains(' ') && matches!(cmd, "ctx" | "context" | "contexts");
+    /// What completes the input: the contexts as read when the prompt opened,
+    /// as this runs on every frame the prompt is open.
+    fn sources(&self) -> Sources<'_> {
         Sources {
             aliases: &self.config.aliases,
             resources: &self.resources,
             namespaces: self.namespace_names(),
-            contexts: if ctx { self.kube.contexts().into_iter().map(|c| c.name).collect() } else { Vec::new() },
+            contexts: self.ctx_names.clone(),
         }
     }
 
     /// The candidates for the last word of `input`, and where that word starts.
     pub fn completions(&self, input: &str) -> (usize, Vec<Candidate>) {
-        self.sources(input).completions(input)
+        self.sources().completions(input)
+    }
+
+    /// The list on screen: while `tab` walks it, the one for the input before
+    /// the first `tab`, so the highlight is the candidate filled in.
+    pub fn shown_completions(&self, input: &str) -> (usize, Vec<Candidate>) {
+        match self.cmd_cycle.as_ref().filter(|c| c.filled == input) {
+            Some(c) => self.completions(&c.base),
+            None => self.completions(input),
+        }
     }
 
     /// The cluster's namespaces when read, else those visited and the favorites.
@@ -270,14 +278,15 @@ impl App {
         let names = self.ns_names.take().map(|(_, n)| n).unwrap_or_default();
         self.ns_names = Some((Instant::now(), names));
         let kube = self.kube.clone();
-        self.spawn(async move { Msg::NsNames(kube.namespace_names().await.map_err(|e| e.to_string())) });
+        self.spawn(async move {
+            let result = kube.namespace_names().await.map_err(|e| e.to_string());
+            Msg::NsNames { context: kube.context.clone(), result }
+        });
     }
 
     /// `tab` (`back`: `shift-tab`) at the `:` prompt: fill in the next candidate.
     pub(super) fn cycle_completion(&mut self, input: &mut String, back: bool) {
-        let base = self.cmd_cycle.as_ref().filter(|c| c.filled == *input).map(|c| c.base.clone());
-        let sources = self.sources(base.as_deref().unwrap_or(input));
-        match sources.cycle(input, self.cmd_cycle.as_ref(), back) {
+        match self.sources().cycle(input, self.cmd_cycle.as_ref(), back) {
             Some((filled, walk)) => {
                 *input = filled;
                 self.cmd_cycle = Some(walk);
@@ -377,6 +386,9 @@ mod tests {
             assert_eq!(texts(s, "dp sh"), ["shop", "shop-db"], "an alias's arguments");
             assert!(texts(s, "pods demo x").is_empty(), "a third word");
             assert!(texts(s, "new x").is_empty(), "free text");
+            // `:events` takes one namespace, though `events` is a resource too.
+            let (at, one) = s.completions("events shop,");
+            assert_eq!((at, one.first().map(|c| c.text.as_str())), (7, None), "no set: {one:?}");
         });
     }
 
