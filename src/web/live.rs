@@ -105,6 +105,14 @@ impl Live {
         result
     }
 
+    /// Pod usage averaged over the history kept, for the cost report, as the
+    /// terminal UI does. Asking keeps the poller on these pods, so the next
+    /// report has more samples.
+    pub fn averages(&self, ns: Option<&str>) -> Option<metrics::Averaged> {
+        self.want(ns);
+        self.state.lock().ok().map(|s| s.metrics.pod_averages())
+    }
+
     /// Add CPU/MEM columns to a pod or node list, when metrics-server answers.
     pub async fn add_columns(&self, kube: &Kube, kind: &str, ns: Option<&str>, table: &mut TableData) {
         // A set (`a,b`) is polled one namespace at a time by metrics::fetch.

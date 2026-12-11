@@ -139,6 +139,9 @@ pub(crate) struct Srv {
     /// Set to true when the server stops; long-lived streams watch it.
     shutdown: watch::Sender<bool>,
     forwards: forward::Forwards,
+    /// Doctor and cost reports, kept a little so that opening the overview,
+    /// doctor or cost again does not scan the cluster again.
+    scans: std::sync::Mutex<Scans>,
     live: live::Live,
     /// The config file: aliases, hotkeys, plugins, skin and columns.
     settings: settings::Settings,
@@ -172,6 +175,7 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
         namespace: opts.namespace,
         shutdown: watch::channel(false).0,
         forwards: forward::Forwards::default(),
+        scans: Default::default(),
         live: live::Live::default(),
         settings: settings::Settings::new(opts.config_path),
         update: Default::default(),
@@ -534,6 +538,7 @@ pub(crate) async fn connect_to(srv: &Srv, name: &str) -> anyhow::Result<()> {
         server_version: version.unwrap_or_else(|_| "n/a".into()),
     };
     srv.live.reset();
+    *srv.scans.lock().unwrap() = Scans::default();
     Ok(())
 }
 
@@ -571,6 +576,8 @@ struct Target {
     by_namespace: Option<bool>,
     /// Refreshes pass this so the history keeps one read per view.
     quiet: Option<bool>,
+    /// Scan anew (the refresh button) rather than reuse a recent report.
+    fresh: Option<bool>,
 }
 
 impl Target {
@@ -763,10 +770,50 @@ async fn logs(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
+/// How long a doctor or cost report is reused when a view opens again, as
+/// the terminal UI refreshes its overview; the refresh button scans anew.
+const SCAN_REUSE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Reports by namespace (`None` = all), with when they were made.
+#[derive(Default)]
+struct Scans {
+    doctor: HashMap<Option<String>, (std::time::Instant, doctor::Report)>,
+    cost: HashMap<Option<String>, (std::time::Instant, cost::CostReport)>,
+}
+
+/// A doctor report for `ns`: the kept one if recent and not `fresh`.
+async fn doctor_scan(srv: &Srv, kube: &Kube, ns: Option<&str>, fresh: bool) -> doctor::Report {
+    let key = ns.map(str::to_string);
+    if !fresh
+        && let Some((at, r)) = srv.scans.lock().unwrap().doctor.get(&key)
+        && at.elapsed() < SCAN_REUSE
+    {
+        return r.clone();
+    }
+    let r = doctor::run(kube, ns).await;
+    srv.scans.lock().unwrap().doctor.insert(key, (std::time::Instant::now(), r.clone()));
+    r
+}
+
+/// A cost report for `ns`, with usage averaged over the metrics the server
+/// keeps: the kept one if recent and not `fresh`.
+async fn cost_scan(srv: &Srv, kube: &Kube, ns: Option<&str>, fresh: bool) -> cost::CostReport {
+    let key = ns.map(str::to_string);
+    if !fresh
+        && let Some((at, r)) = srv.scans.lock().unwrap().cost.get(&key)
+        && at.elapsed() < SCAN_REUSE
+    {
+        return r.clone();
+    }
+    let r = cost::run(kube, ns, srv.prices.clone(), srv.live.averages(ns)).await;
+    srv.scans.lock().unwrap().cost.insert(key, (std::time::Instant::now(), r.clone()));
+    r
+}
+
 async fn doctor_report(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let kube = srv.conn.read().await.kube.clone();
     let ns = ns_param(&t.ns);
-    let mut report = doctor::run(&kube, ns.as_deref()).await;
+    let mut report = doctor_scan(&srv, &kube, ns.as_deref(), t.fresh.unwrap_or(false)).await;
     let weight = t.weight.as_deref().and_then(Weighting::parse).unwrap_or(srv.weight);
     report.weigh(weight);
     let items = explain::scans(&explain::Cmds { context: &kube.context }, ns.as_deref(), "Doctor");
@@ -778,7 +825,7 @@ async fn doctor_report(State(srv): S, Query(t): Query<Target>) -> ApiResult {
 async fn cost_report(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let kube = srv.conn.read().await.kube.clone();
     let ns = ns_param(&t.ns);
-    let report = cost::run(&kube, ns.as_deref(), srv.prices.clone(), None).await;
+    let report = cost_scan(&srv, &kube, ns.as_deref(), t.fresh.unwrap_or(false)).await;
     let items = explain::scans(&explain::Cmds { context: &kube.context }, ns.as_deref(), "Cost");
     note_read(&kube.context, "cost", &items);
     let table = table_json(&report.to_table(t.by_namespace.unwrap_or(false)));
@@ -994,9 +1041,10 @@ async fn explain_view(
 async fn overview(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let kube = srv.conn.read().await.kube.clone();
     let ns = ns_param(&t.ns);
+    let fresh = t.fresh.unwrap_or(false);
     let (mut report, cost, snap) = tokio::join!(
-        doctor::run(&kube, ns.as_deref()),
-        cost::run(&kube, ns.as_deref(), srv.prices.clone(), None),
+        doctor_scan(&srv, &kube, ns.as_deref(), fresh),
+        cost_scan(&srv, &kube, ns.as_deref(), fresh),
         metrics::fetch(&kube, &PodScope::None),
     );
     report.weigh(t.weight.as_deref().and_then(Weighting::parse).unwrap_or(srv.weight));
