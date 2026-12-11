@@ -1805,7 +1805,8 @@ impl App {
             return;
         }
         self.update_news = false;
-        if let Some(u) = &self.update {
+        // Turned off in the config file meanwhile: not said either.
+        if let Some(u) = self.update_shown() {
             let text = format!("podlight {} is out: {}", u.version, u.hint);
             self.flash = Some(Flash { text, level: Level::Warn, at: Instant::now(), ttl: UPDATE_FLASH_TTL });
         }

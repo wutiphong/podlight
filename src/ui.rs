@@ -934,12 +934,6 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::styled(text, Style::new().bg(pal().badge).fg(pal().on_dark).bold()));
         spans.push(Span::raw(" "));
     }
-    // A newer release, on every screen until podlight is upgraded.
-    if let Some(u) = app.update_shown() {
-        let text = format!(" ⬆ {} ", short_update(&u.version));
-        spans.push(Span::styled(text, Style::new().bg(pal().warn).fg(pal().on_light).bold()));
-        spans.push(Span::raw(" "));
-    }
     for (i, v) in app.views.iter().enumerate() {
         let last = i + 1 == app.views.len();
         let style = if last {
@@ -957,6 +951,19 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             Level::Error => pal().error,
         };
         spans.push(Span::styled(format!(" {}", fl.text), Style::new().fg(color).bold()));
+    }
+    // A newer release, at the right end on every screen until podlight is
+    // upgraded; left out where the footer is too narrow to spare it from the flash.
+    let mut area = area;
+    if let Some(u) = app.update_shown() {
+        let text = format!(" ⬆ {} ", short_update(&u.version));
+        let w = text.chars().count() as u16;
+        if area.width >= 100 {
+            let [rest, badge] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(w)]).areas(area);
+            let style = Style::new().bg(pal().warn).fg(pal().on_light).bold();
+            f.render_widget(Paragraph::new(Line::styled(text, style)), badge);
+            area = rest;
+        }
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -1032,7 +1039,8 @@ fn draw_theme_preview(f: &mut Frame, area: Rect) {
             Span::styled(" <deploy> ", Style::new().bg(p.info).fg(p.on_dark)),
             Span::raw(" "),
             Span::styled(" <pods> ", Style::new().bg(p.highlight).fg(p.on_light).bold()),
-            Span::styled(" Restarted web", Style::new().fg(p.ok).bold()),
+            Span::styled(" Restarted web ", Style::new().fg(p.ok).bold()),
+            Span::styled(" ⬆ alpha.15 ", Style::new().bg(p.warn).fg(p.on_light).bold()),
         ]),
     ];
     lines.truncate(area.height.saturating_sub(2) as usize);

@@ -26,7 +26,7 @@ When a newer version exists:
 
 - Terminal UI:
   - The header's `Podlight:` line reads `v0.1.0-alpha.14 → alpha.15`, with the new version in the warning color. Only the pre-release part is shown when the rest is the same, so it fits the header; otherwise the line reads `v0.2.0 is out`.
-  - The footer shows a badge, ` ⬆ alpha.15 `, in the warning color, next to the READ-ONLY and MCP badges. It stays on every screen until podlight is upgraded.
+  - The footer shows a badge, ` ⬆ alpha.15 `, in the warning color, at its right end. It stays on every screen until podlight is upgraded. Below 100 columns it is left out, so the flash keeps its room (the header still shows the update). The themes preview shows it too.
   - Once per run, a flash (a warning) says how to upgrade: `podlight v0.1.0-alpha.15 is out: brew upgrade podlight`. It stays 15 seconds rather than 5. When another flash is showing (the web UI's URL, a warning), it waits until that one has gone instead of being dropped.
 - How to upgrade is picked from where the binary is:
   - Under a Homebrew prefix (`/Cellar/podlight/` in its real path): `brew upgrade podlight`.
