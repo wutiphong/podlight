@@ -255,7 +255,12 @@ async fn release_action(kube: &crate::k8s::Kube, b: HelmAction) -> Result<String
                 values: values.unwrap_or_default(),
             };
             change.args().map_err(|e| bad(e.to_string()))?;
-            helm::check_values(&change.values).map_err(|e| bad(e.to_string()))?;
+            // Parsed on a blocking thread, so a slow text does not hold an async worker.
+            let values = change.values.clone();
+            tokio::task::spawn_blocking(move || helm::check_values(&values))
+                .await
+                .map_err(|e| bad(e.to_string()))?
+                .map_err(|e| bad(e.to_string()))?;
             if b.preview {
                 return Ok(change.command(&kube.context));
             }

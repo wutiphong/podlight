@@ -16,26 +16,40 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 
-/// The deepest `[`/`{` nesting accepted; serde_yaml refuses anything past 128
-/// anyway, so a text over it is refused before the parse is paid for.
-pub const MAX_DEPTH: usize = 128;
+/// The deepest `[`/`{` nesting accepted, counted plainly. A first filter for
+/// the plainest attack, set well above real files, which may hold unbalanced
+/// brackets in strings and comments; the time limit catches what it misses.
+pub const MAX_DEPTH: usize = 1000;
 /// The largest text accepted.
 pub const MAX_BYTES: usize = 8 << 20;
 /// How long a parse may take.
 pub const TIMEOUT: Duration = Duration::from_secs(2);
 /// Parses past their time keep running to their end on their thread; at most
-/// this many at once, so crafted texts cannot pile up threads.
-const MAX_RUNNING: usize = 2;
-static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// this many such per pool, so crafted texts cannot pile up threads.
+const MAX_OVERDUE: usize = 2;
 
-/// Frees a parse's place when its thread ends, however it ends.
-struct Slot;
+/// Where a text comes from. Each has its own count of parses past their
+/// time, so files in a browsed folder cannot keep the user's own edits
+/// (ConfigMap data, Helm values, the web UI's YAML) from being read.
+pub struct Pool {
+    overdue: AtomicUsize,
+}
 
-impl Drop for Slot {
-    fn drop(&mut self) {
-        RUNNING.fetch_sub(1, Ordering::SeqCst);
+impl Pool {
+    const fn new() -> Self {
+        Self { overdue: AtomicUsize::new(0) }
     }
 }
+
+/// Files read from disk: manifests in a browsed folder.
+pub static FILES: Pool = Pool::new();
+/// Text the user edits: ConfigMap and Secret data, Helm values, an object's YAML.
+pub static EDITS: Pool = Pool::new();
+
+/// A parse's state, between its thread and the caller waiting for it.
+const RUNNING: u8 = 0;
+const DONE: u8 = 1;
+const OVERDUE: u8 = 2;
 
 /// Whether the text is within the size limit and, counted plainly (quotes and
 /// comments included), the depth limit. A first filter: see the module doc.
@@ -61,29 +75,58 @@ pub fn check(text: &str) -> Result<(), String> {
 }
 
 /// Run `f` (a parse) on its own thread, waiting at most [`TIMEOUT`] for it.
-pub fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
-    if RUNNING.fetch_add(1, Ordering::SeqCst) >= MAX_RUNNING {
-        RUNNING.fetch_sub(1, Ordering::SeqCst);
-        return Err("earlier YAML is still being read; try again later".into());
+/// Refused only while [`MAX_OVERDUE`] earlier parses of the pool are past
+/// their time and still running.
+pub fn bounded<T: Send + 'static>(pool: &'static Pool, f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    use std::sync::atomic::AtomicU8;
+    use std::sync::mpsc::RecvTimeoutError;
+    if pool.overdue.load(Ordering::SeqCst) >= MAX_OVERDUE {
+        return Err("earlier YAML that took too long is still being read; try again later".into());
     }
-    let slot = Slot;
+    let state = std::sync::Arc::new(AtomicU8::new(RUNNING));
     let (tx, rx) = std::sync::mpsc::channel();
+    let thread_state = state.clone();
     std::thread::Builder::new()
         .name("yaml".into())
         .spawn(move || {
-            let _slot = slot;
+            // Marked done even if `f` panics, so an overdue count is given back.
+            struct Done(std::sync::Arc<AtomicU8>, &'static Pool);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    if self.0.swap(DONE, Ordering::SeqCst) == OVERDUE {
+                        self.1.overdue.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            let _done = Done(thread_state, pool);
             let _ = tx.send(f());
         })
         .map_err(|e| e.to_string())?;
-    rx.recv_timeout(TIMEOUT).map_err(|_| format!("took longer than {}s to read", TIMEOUT.as_secs()))
+    match rx.recv_timeout(TIMEOUT) {
+        Ok(v) => Ok(v),
+        Err(RecvTimeoutError::Disconnected) => Err("the YAML parser failed".into()),
+        Err(RecvTimeoutError::Timeout) => {
+            // Counted as overdue only if it has not finished meanwhile.
+            if state.compare_exchange(RUNNING, OVERDUE, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                pool.overdue.fetch_add(1, Ordering::SeqCst);
+            } else if let Ok(v) = rx.try_recv() {
+                return Ok(v);
+            }
+            Err(format!("took longer than {}s to read", TIMEOUT.as_secs()))
+        }
+    }
 }
 
-/// Parse YAML within the limits. A parse error reads `not valid YAML: ...`,
-/// a refusal says which limit it hit.
+/// Parse YAML the user edits within the limits. A parse error reads `not valid
+/// YAML: ...`, a refusal says which limit it hit.
 pub fn from_str<T: DeserializeOwned + Send + 'static>(text: &str) -> Result<T, String> {
+    from_str_in(&EDITS, text)
+}
+
+pub fn from_str_in<T: DeserializeOwned + Send + 'static>(pool: &'static Pool, text: &str) -> Result<T, String> {
     check(text)?;
     let text = text.to_string();
-    bounded(move || serde_yaml::from_str(&text).map_err(|e| format!("not valid YAML: {e}")))?
+    bounded(pool, move || serde_yaml::from_str(&text).map_err(|e| format!("not valid YAML: {e}")))?
 }
 
 /// Read a file of at most [`MAX_BYTES`]: a regular file (after links), read
@@ -122,9 +165,13 @@ mod tests {
         assert!(from_str::<serde_yaml::Value>(&deep).unwrap_err().contains("nest 64000 deep"));
         assert!(at.elapsed().as_millis() < 500, "refused before parsing");
         let ok = format!("{}1{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+        // Many unbalanced brackets in strings, as a script in a ConfigMap may hold.
+        assert!(check(&"- \"[INFO\"\n".repeat(500)).is_ok());
         assert!(check(&ok).is_ok());
         assert!(check(&format!("[{ok}]")).is_err());
     }
+
+    static TEST: Pool = Pool::new();
 
     #[test]
     fn hidden_nesting_runs_out_of_time() {
@@ -133,10 +180,17 @@ mod tests {
         for text in ["{a: \"}\", b: ".repeat(40_000), "{a: #}\n".repeat(40_000)] {
             assert!(check(&text).is_ok(), "the count is fooled");
             let at = Instant::now();
-            let err = from_str::<serde_yaml::Value>(&text).unwrap_err();
+            let err = from_str_in::<serde_yaml::Value>(&TEST, &text).unwrap_err();
             assert!(at.elapsed() < TIMEOUT + Duration::from_secs(1), "{err}");
         }
+        // Two overdue in this pool: the next is refused at once, other pools are not.
+        assert!(from_str_in::<serde_yaml::Value>(&TEST, "a: 1").unwrap_err().contains("still being read"));
+        assert!(from_str::<serde_yaml::Value>("a: 1").is_ok(), "the user's edits have their own pool");
+        let panicked = bounded(&TEST_PANIC, || -> u8 { panic!("boom") });
+        assert_eq!(panicked.unwrap_err(), "the YAML parser failed");
     }
+
+    static TEST_PANIC: Pool = Pool::new();
 
     #[test]
     fn many_shallow_brackets_are_fine() {

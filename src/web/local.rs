@@ -106,13 +106,19 @@ pub async fn file(Query(q): Query<DirQuery>) -> ApiResult {
     let read = p.clone();
     let (text, objects) = tokio::task::spawn_blocking(move || {
         let text = crate::yamlsafe::read_file(&read).map_err(|e| bad(format!("{}: {e}", read.display())))?;
-        // Shown even when its objects cannot be read; the page lists none then.
-        let objects = manifests::objects_in(&text).unwrap_or_default();
+        // Shown even when its objects cannot be read; the page says why.
+        let objects = manifests::objects_in(&text);
         Ok::<_, ApiError>((text, objects))
     })
     .await
     .map_err(|e| bad(e.to_string()))??;
-    Ok(Json(json!({ "path": p.display().to_string(), "text": text, "objects": objects })))
+    let (objects, objects_error) = match objects {
+        Ok(o) => (o, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    Ok(Json(
+        json!({ "path": p.display().to_string(), "text": text, "objects": objects, "objects_error": objects_error }),
+    ))
 }
 
 #[derive(Deserialize)]

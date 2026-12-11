@@ -237,7 +237,12 @@ pub async fn run(k: &Kube, res: &Resource, b: &ActionBody) -> Result<Value, ApiE
             let version = b.version.as_deref().filter(|v| !v.is_empty()).ok_or_else(|| bad("missing version"))?;
             // No text is not "remove every key": the page always sends a mapping (`{}` for none).
             let text = b.text.as_deref().filter(|t| !t.trim().is_empty()).ok_or_else(|| bad("missing text"))?;
-            let new = crate::data::parse(text).map_err(|e| bad(e.to_string()))?;
+            // Parsed on a blocking thread, so a slow text does not hold an async worker.
+            let owned = text.to_string();
+            let new = tokio::task::spawn_blocking(move || crate::data::parse(&owned))
+                .await
+                .map_err(|e| bad(e.to_string()))?
+                .map_err(|e| bad(e.to_string()))?;
             let mut d = crate::data::load(k, res.kind == "Secret", ns.unwrap_or_default(), name).await?;
             if d.resource_version != version {
                 return Err(ApiError(

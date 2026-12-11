@@ -1913,7 +1913,7 @@ async function showLocalTab(d) {
       const out = await api('/api/local/file', { path: d.path });
       if (state.drawer !== d) return;
       textPane(body, out.text);
-      body.prepend(el('div', { class: 'note', text: `${out.path}: ${out.objects.join(', ') || 'no objects'}` }));
+      body.prepend(el('div', { class: 'note', text: `${out.path}: ${out.objects_error ? `objects not read: ${out.objects_error}` : out.objects.join(', ') || 'no objects'}` }));
     } else if (d.tab === 'edit') {
       const area = el('textarea', { class: 'editor', spellcheck: 'false' });
       area.value = d.text;

@@ -18,7 +18,7 @@ fn is_manifest(p: &Path) -> bool {
 pub fn objects_in(text: &str) -> Result<Vec<String>, String> {
     crate::yamlsafe::check(text)?;
     let text = text.to_string();
-    crate::yamlsafe::bounded(move || {
+    crate::yamlsafe::bounded(&crate::yamlsafe::FILES, move || {
         serde_yaml::Deserializer::from_str(&text)
             .filter_map(|doc| {
                 let v = serde_yaml::Value::deserialize(doc).ok()?;

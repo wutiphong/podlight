@@ -1407,7 +1407,11 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 Some(Value::Object(m)) => Value::Object(m.clone()).to_string(),
                 _ => a.opt("set").unwrap_or_default(),
             };
-            let set = crate::data::parse(&set).map_err(|e| format!("set: {e:#}"))?;
+            // Parsed on a blocking thread, so a slow text does not hold an async worker.
+            let set = tokio::task::spawn_blocking(move || crate::data::parse(&set))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("set: {e:#}"))?;
             let remove: Vec<String> = a
                 .opt("remove")
                 .unwrap_or_default()
