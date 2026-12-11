@@ -93,7 +93,14 @@ impl App {
                 let seq = t.load_seq;
                 let q = q.clone();
                 let tx = self.tx.clone();
-                // A view that never had a whole list shows this load's pages again.
+                // A view that never had a whole list shows this load's pages again,
+                // and so does one whose query changed (namespace, label selector).
+                let key =
+                    format!("{}|{:?}|{:?}|{:?}", q.resource.plural, q.namespace, q.label_selector, q.field_selector);
+                if t.whole_for != key {
+                    t.whole = false;
+                    t.whole_for = key;
+                }
                 t.paging = None;
                 let task = tokio::spawn(async move {
                     // The first page shows at once; later ones add their rows.
@@ -106,9 +113,13 @@ impl App {
                         // Mark pods with recent warning events; a failed event list just skips it.
                         // A set (`a,b`) is read one namespace at a time by pod_warnings.
                         let ns = q.namespace.as_deref();
-                        let (table, warnings) = tokio::join!(list, events::pod_warnings(&kube, ns));
-                        // Before the rows, so they are shown with them.
-                        let _ = tx.send(Msg::Warnings { id, seq, warnings: warnings.ok(), refresh: false });
+                        // Sent as soon as they are in, so the pages still to come show WARN,
+                        // and always before the whole list, so it is shown with them.
+                        let warn = async {
+                            let warnings = events::pod_warnings(&kube, ns).await;
+                            let _ = tx.send(Msg::Warnings { id, seq, warnings: warnings.ok(), refresh: false });
+                        };
+                        let (table, ()) = tokio::join!(list, warn);
                         table
                     } else {
                         list.await

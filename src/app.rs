@@ -453,6 +453,11 @@ pub struct TableView {
     whole: bool,
     /// When the pages coming in were last drawn: at most a few times a second.
     page_drawn: Option<Instant>,
+    /// The query [`Self::whole`] is about: another one shows its pages again.
+    whole_for: String,
+    /// Said already: a list cut short, a list read again whole.
+    was_incomplete: bool,
+    noted_restart: bool,
     /// Watches that failed in a row, and when to try again.
     watch_fails: u32,
     retry_at: Option<Instant>,
@@ -549,6 +554,9 @@ impl TableView {
             incomplete: false,
             whole: false,
             page_drawn: None,
+            whole_for: String::new(),
+            was_incomplete: false,
+            noted_restart: false,
             watch_fails: 0,
             retry_at: None,
             watched_at: None,

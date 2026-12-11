@@ -86,9 +86,10 @@ impl App {
                     t.paging = None;
                     t.page_drawn = None;
                     if result.is_ok() {
-                        // Whole, unless a ListNote that follows says it was cut short.
+                        // Whole, unless a ListNote that follows says it was cut short
+                        // (and then it says so only if the last load was whole).
                         t.whole = true;
-                        t.incomplete = false;
+                        t.was_incomplete = std::mem::take(&mut t.incomplete);
                     }
                     match result {
                         // Resource lists keep the rows as listed, for their watches.
@@ -300,6 +301,16 @@ impl App {
             Msg::WatchEnd { id, seq, end } => self.on_watch_end(id, seq, end),
             Msg::Warnings { id, seq, warnings, refresh } => self.on_warnings(id, seq, warnings, refresh),
             Msg::TablePage { id, seq, table, first, remaining } => {
+                // The config's columns for this list, as for a whole one.
+                let res = self.views.iter().find_map(|v| match v {
+                    View::Table(TableView { id: vid, source: Source::List(q), .. }) if *vid == id => {
+                        Some(q.resource.clone())
+                    }
+                    _ => None,
+                });
+                let picking = matches!(&self.mode, Mode::Columns(p) if p.view == id);
+                let chosen =
+                    res.filter(|_| first && !picking).map(|r| self.config.columns_for(&r).map(|(_, v)| v.clone()));
                 let metrics = &self.metrics;
                 let view = self.views.iter_mut().find_map(|v| match v {
                     View::Table(t) if t.id == id => Some(t),
@@ -313,18 +324,22 @@ impl App {
                     && t.inflight
                     && !t.whole
                 {
+                    if let Some(c) = chosen {
+                        t.columns = c;
+                    }
                     if first {
                         t.base = table;
                     } else {
                         t.base.rows.extend(table.rows);
                     }
-                    t.paging = Some((t.base.rows.len(), remaining));
                     t.error = None;
                     t.loaded = true;
                     // Drawn at most a few times a second: each draw copies the rows so far.
+                    // The count in the title is of the rows drawn.
                     if first || t.page_drawn.is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(250)) {
                         t.page_drawn = Some(Instant::now());
                         t.decorate(metrics);
+                        t.paging = Some((t.base.rows.len(), remaining));
                     }
                 }
             }
@@ -334,12 +349,18 @@ impl App {
                     _ => None,
                 });
                 let Some(t) = view.filter(|t| seq == t.load_seq) else { return };
+                // Said once, not on every poll (it would hide other messages).
                 if let Some(e) = incomplete {
                     // Not watched: it polls, so the next load tries the whole list again.
+                    let was = t.was_incomplete;
                     t.incomplete = true;
+                    t.was_incomplete = true;
                     t.live = Live::Poll;
-                    self.flash(Level::Warn, format!("The list is incomplete: a page failed ({e})"));
-                } else if restarted {
+                    if !was {
+                        self.flash(Level::Warn, format!("The list is incomplete: a page failed ({e})"));
+                    }
+                } else if restarted && !t.noted_restart {
+                    t.noted_restart = true;
                     self.flash(Level::Info, "The list took too long to page through; read it whole");
                 }
             }

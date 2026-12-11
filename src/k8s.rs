@@ -1095,6 +1095,8 @@ pub type Versions = Vec<(Option<String>, String)>;
 
 /// Rows a list asks for at once; kubectl's `--chunk-size` default.
 pub const PAGE_SIZE: usize = 500;
+/// The most pages a list is read in: 5 million rows at [`PAGE_SIZE`].
+const MAX_PAGES: usize = 10_000;
 
 /// Told each page of a list but the last (its rows only, `true` for the
 /// first), with the server's count of those still to come when it gives one.
@@ -1150,14 +1152,17 @@ where
     if cont.is_some() {
         progress(&table, true, left);
     }
+    let mut pages = 1usize;
     while let Some(c) = cont {
         match fetch(Some(c.clone()), true).await {
             Ok(page) => {
                 let rows = parse(&page);
                 let again = next(&page);
-                // A server that keeps paging without progress (the same token,
-                // or empty pages) would never end the list.
-                if again.as_deref() == Some(c.as_str()) || (rows.rows.is_empty() && again.is_some()) {
+                // A server that keeps paging without progress (the same token
+                // again, or more pages than any list needs) would never end it.
+                // An empty page with a new token is allowed: a server may filter after paging.
+                pages += 1;
+                if again.as_deref() == Some(c.as_str()) || pages > MAX_PAGES {
                     return Ok(cut(table, "the server kept paging without progress".into()));
                 }
                 left = remaining(&page);
