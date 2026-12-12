@@ -1,6 +1,6 @@
 # 28. Publish to crates.io
 
-Status: draft · Roadmap: #28 · Branch: `feat/crates-io`
+Status: approved · Roadmap: #28 · Branch: `feat/crates-io`
 
 ## Goal
 
