@@ -118,7 +118,15 @@ podlight is in alpha: things work and are checked against real clusters, but key
 
 Each release archive carries a build attestation. To check that one was built by this repository's release workflow from the tagged source: `gh attestation verify podlight-vVERSION-TARGET.tar.gz --repo wutiphong/podlight`.
 
-Or build from source with `cargo install --git https://github.com/wutiphong/podlight`, or run from a clone:
+With Cargo, from [crates.io](https://crates.io/crates/podlight) (needs Rust 1.95 or newer and a C compiler):
+
+```sh
+cargo install podlight --locked --version 0.1.0-alpha.20
+```
+
+While podlight is in alpha, Cargo installs a version only when it is named, so pick the newest from the [releases](https://github.com/wutiphong/podlight/releases). [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) downloads the release archive instead of compiling (`cargo binstall podlight --version 0.1.0-alpha.20`), and builds from source on platforms without one, such as Windows.
+
+Or build the latest `main` with `cargo install --locked --git https://github.com/wutiphong/podlight`, or run from a clone:
 
 ```
 cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c COMMAND] [--readonly]
@@ -128,7 +136,7 @@ cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c COMMAND] [--read
 
 `podlight mcp` gives AI agents podlight's features as MCP tools (see [MCP server](#features)), and `--mcp` serves them alongside the terminal UI.
 
-**Update check.** The terminal UI and `podlight web` check for a newer release at most every six hours. When there is one, a ` ⬆ alpha.15 ` badge stays in the footer (and the header shows `→ alpha.15`; the web page shows a badge linking to the release notes), and a flash says how to upgrade (`brew upgrade podlight` for a Homebrew install, otherwise the release page).
+**Update check.** The terminal UI and `podlight web` check for a newer release at most every six hours. When there is one, a ` ⬆ alpha.15 ` badge stays in the footer (and the header shows `→ alpha.15`; the web page shows a badge linking to the release notes), and a flash says how to upgrade (`brew upgrade podlight` for a Homebrew install, `cargo install podlight --locked` for one in Cargo's bin folder, otherwise the release page).
 - The check is one request to `https://api.github.com/repos/wutiphong/podlight/releases`. It sends no token and nothing about you or your clusters, only the request itself with `User-Agent: podlight/VERSION`.
 - The answer is kept in `~/.local/state/podlight/update.json` (or under `$XDG_STATE_HOME`) for six hours; a newer podlight version (after an upgrade) checks again at once, and a podlight left open checks again as well.
 - A failure (offline, rate limit) is silent.
@@ -628,6 +636,9 @@ How a release runs:
 3. It builds macOS and Linux binaries (arm64 and x86_64; the Linux ones in AlmaLinux 8, so they need only glibc 2.28, as on RHEL 8, Debian 10 and Ubuntu 20.04 or newer; both macOS ones in one job, since macOS runners are the scarce ones) and checks each is for the right CPU and, where the runner can run it, reports the tagged version. On macOS and on x86_64 Linux the same job then installs the release formula pointed at its own archives (`file://`), runs `brew test` and `brew audit --strict`, so a formula brew users could not install stops the release before anything is published. Each archive gets a build attestation.
 4. Before publishing, it checks every archive against its checksum and attestation and that it holds exactly `podlight`, `LICENSE`, `README.md` and `THIRD_PARTY_THEMES.md`, and that `podlight.rb` (the formula from `packaging/homebrew/formula.sh`) points only at this release's archives with those checksums. Then it publishes the GitHub Release with the archives and the formula. Its notes come from `packaging/release-notes.sh`: the line each branch merged since the previous tag carries (`feat(prompt): autocomplete ... (#55)`), grouped as new, fixes and other changes. Write that line as the merge message's first paragraph after the subject, or as `- ` bullets for a batch; later paragraphs (the edge cases left) are not used. A stable release tag is compared with the previous stable one (anything else with the nearest tag), `#55` is written `roadmap 55` so GitHub does not link an issue, and an unknown ref fails the script. The source job runs the script too, so a trial run on a branch tries it. `packaging/release-notes.sh main` previews the notes of the next release.
 5. The `tap` job then commits the formula to `wutiphong/homebrew-tap`. It runs in the `release` environment, which only `v*` tags may use and which waits for the maintainer's approval (Actions → the run → Review deployments); its `TAP_GITHUB_TOKEN` secret, a fine-grained token that can write only to the tap, exists only there, so no other job can read it. Without the secret, copy `podlight.rb` from the release into the tap's `Formula/` folder.
+6. The `crates` job publishes the crate to crates.io in the same `release` environment, so the one approval covers both. It holds no crates.io token: crates.io Trusted Publishing gives it a short-lived one, for this repository's `release.yml` in the `release` environment only. It first asks crates.io whether the version is already there and, if so, succeeds without publishing, so it can be re-run. A published version can be yanked but never replaced, so a bad one is followed by a new version. CI runs `cargo publish --dry-run --locked` on every change, so a file missing from the package (`include` in `Cargo.toml`) fails there rather than here.
+
+   Trusted Publishing can only be set up for a crate that exists, so the first version was published by hand: after the release, `cargo login` with a token that may publish new crates, `cargo publish --locked` from the tag, then a Trusted Publisher in the crate's settings on crates.io (repository `wutiphong/podlight`, workflow `release.yml`, environment `release`), the token revoked, and the environment approved (the job then finds the version there and skips).
 
 Security checks also run on their own:
 - `.github/workflows/security.yml` runs `cargo audit` (RustSec advisories for every crate in `Cargo.lock`), `cargo deny` (`deny.toml`: the same advisories plus yanked crates, licenses outside an allowed list, and any crate not from crates.io) and `zizmor` (workflow mistakes: injection, leaked credentials, cache poisoning, unpinned actions). zizmor is installed only from the wheels whose hashes `.github/tools/requirements.txt` lists, and runs offline with no token. It runs weekly, on changes to the dependencies or workflows, and before every release.

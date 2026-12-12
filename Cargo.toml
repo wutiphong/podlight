@@ -5,6 +5,18 @@ edition = "2024"
 description = "A terminal UI for Kubernetes"
 repository = "https://github.com/wutiphong/podlight"
 license = "MIT"
+readme = "README.md"
+keywords = ["kubernetes", "k8s", "tui", "terminal", "mcp"]
+categories = ["command-line-utilities", "development-tools"]
+rust-version = "1.95"
+# What crates.io gets: the build's files and the license notices.
+include = ["/src/**", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/THIRD_PARTY_THEMES.md"]
+
+# cargo binstall downloads the release archive (flat, binary at the top).
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
 
 [dependencies]
 anyhow = "1.0.105"

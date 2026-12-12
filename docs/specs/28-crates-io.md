@@ -28,7 +28,7 @@ People who do not use Homebrew (Windows, FreeBSD, Linux without glibc 2.28, or a
 - `rust-version`: the oldest toolchain that builds the crate with the locked dependencies, at least 1.95 (one dependency needs it). Found by building with that toolchain, not guessed.
 - `keywords`: `kubernetes`, `k8s`, `tui`, `terminal`, `mcp`.
 - `categories`: `command-line-utilities`, `development-tools`.
-- `readme = "README.md"` and `homepage` = the repository.
+- `readme = "README.md"`. No `homepage`: Cargo warns that it repeats `repository`.
 - `[package.metadata.binstall]`:
   - `pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"`
   - `pkg-fmt = "tgz"`

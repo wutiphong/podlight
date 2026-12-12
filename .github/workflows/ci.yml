@@ -40,3 +40,8 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+      # Packages the crate as crates.io would get it and builds it from the
+      # package, so a file left out of Cargo.toml's include fails here.
+      - name: Package
+        run: cargo publish --dry-run --locked

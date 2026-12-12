@@ -1,7 +1,8 @@
 name: Release
 
 # Push a tag such as v0.1.0 (matching Cargo.toml's version) to build the
-# binaries, publish a GitHub Release with them, and write the Homebrew formula.
+# binaries, publish a GitHub Release with them, write the Homebrew formula and
+# publish the crate to crates.io.
 # Run it by hand (workflow_dispatch) on a branch for a dry run: it builds and
 # brew-checks the archives, and publishes nothing.
 on:
@@ -10,7 +11,8 @@ on:
   workflow_dispatch:
 
 # Read-only by default: the build jobs run every dependency's build scripts.
-# Only the release job, which builds nothing, may write.
+# Only the release job, which builds nothing, may write to the repository;
+# the crates job may ask GitHub for an OIDC token, for crates.io.
 permissions:
   contents: read
 
@@ -345,3 +347,48 @@ jobs:
           git add Formula/podlight.rb
           git commit -m "podlight $GITHUB_REF_NAME"
           git push
+
+  # Publishes the crate to crates.io, after the GitHub Release (cargo binstall
+  # downloads its archives). Same "release" environment as the tap, so one
+  # approval covers both. No crates.io token is stored: Trusted Publishing
+  # trades this job's GitHub OIDC token for a short-lived one, and crates.io
+  # trusts only release.yml in the "release" environment. A version already
+  # there (a re-run, or the first one, published by hand) is skipped.
+  crates:
+    name: publish to crates.io
+    needs: release
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check whether crates.io has this version
+        id: known
+        run: |
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -A 'podlight-release (https://github.com/wutiphong/podlight)' \
+            "https://crates.io/api/v1/crates/podlight/${GITHUB_REF_NAME#v}")
+          case $code in
+            200) echo "podlight ${GITHUB_REF_NAME#v} is already on crates.io"; echo "done=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "done=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "crates.io answered $code" >&2; exit 1 ;;
+          esac
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: steps.known.outputs.done == 'false'
+        with:
+          toolchain: stable
+
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        if: steps.known.outputs.done == 'false'
+        id: auth
+
+      - name: Publish
+        if: steps.known.outputs.done == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
