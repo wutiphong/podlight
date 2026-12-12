@@ -92,7 +92,7 @@ pub struct Update {
     pub version: String,
     /// Its release page.
     pub url: String,
-    /// How to upgrade: `brew upgrade podlight`, or the release page.
+    /// How to upgrade: `brew upgrade podlight`, `cargo install ...`, or the release page.
     pub hint: String,
 }
 
@@ -239,16 +239,41 @@ fn release_url(tag: &str) -> String {
     format!("https://github.com/{REPO}/releases/tag/{tag}")
 }
 
-/// How to upgrade the binary at `exe`: brew for a Homebrew install, else the release page.
-fn hint(exe: &Path, tag: &str) -> String {
-    if exe.to_string_lossy().contains("/Cellar/podlight/") { "brew upgrade podlight".into() } else { release_url(tag) }
+/// Where `cargo install` puts binaries: `$CARGO_HOME/bin`, else `~/.cargo/bin`.
+fn cargo_bin() -> Option<PathBuf> {
+    let home = std::env::var_os("CARGO_HOME").filter(|h| !h.is_empty()).map(PathBuf::from).or_else(|| {
+        let user = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty())?;
+        Some(PathBuf::from(user).join(".cargo"))
+    })?;
+    Some(home.join("bin"))
+}
+
+/// How to upgrade the binary at `exe`: brew for a Homebrew install, cargo
+/// for one in Cargo's bin folder (`cargo_bin`), else the release page.
+fn hint(exe: &Path, tag: &str, cargo_bin: Option<&Path>) -> String {
+    if exe.to_string_lossy().contains("/Cellar/podlight/") {
+        return "brew upgrade podlight".into();
+    }
+    let dir = exe.parent();
+    let in_cargo =
+        cargo_bin.is_some_and(|bin| dir == Some(bin) || dir.zip(bin.canonicalize().ok()).is_some_and(|(d, b)| d == b));
+    if !in_cargo {
+        return release_url(tag);
+    }
+    // Cargo skips pre-releases unless the version is named.
+    match Version::parse(tag) {
+        Some(v) if !v.pre.is_empty() => {
+            format!("cargo install podlight --locked --version {}", tag.trim_start_matches('v'))
+        }
+        _ => "cargo install podlight --locked".into(),
+    }
 }
 
 /// What to tell the user, given the newest release known.
-fn update_for(latest: Option<String>, current: &str, exe: &Path) -> Option<Update> {
+fn update_for(latest: Option<String>, current: &str, exe: &Path, cargo_bin: Option<&Path>) -> Option<Update> {
     let latest = latest.filter(|l| newer(l, current))?;
     let tag = format!("v{}", latest.trim_start_matches('v'));
-    Some(Update { url: release_url(&tag), hint: hint(exe, &tag), version: tag })
+    Some(Update { url: release_url(&tag), hint: hint(exe, &tag, cargo_bin), version: tag })
 }
 
 /// The last answer, shared by everything in this process (the terminal UI
@@ -301,7 +326,7 @@ async fn check_once() -> Result<(i64, Option<Update>), ()> {
         }
     };
     let exe = std::env::current_exe().and_then(|p| p.canonicalize()).unwrap_or_default();
-    Ok((at, update_for(latest, CURRENT, &exe)))
+    Ok((at, update_for(latest, CURRENT, &exe, cargo_bin().as_deref())))
 }
 
 /// Ask GitHub for the releases; straight there, without the cluster's
@@ -462,12 +487,30 @@ mod tests {
     #[test]
     fn upgrade_hint() {
         let brew = Path::new("/opt/homebrew/Cellar/podlight/0.1.0-alpha.14/bin/podlight");
-        let u = update_for(Some("v0.1.0-alpha.15".into()), "0.1.0-alpha.14", brew).unwrap();
+        let bin = Some(Path::new("/home/me/.cargo/bin"));
+        let u = update_for(Some("v0.1.0-alpha.15".into()), "0.1.0-alpha.14", brew, bin).unwrap();
         assert_eq!(u.hint, "brew upgrade podlight");
         assert_eq!(u.url, "https://github.com/wutiphong/podlight/releases/tag/v0.1.0-alpha.15");
-        let other = update_for(Some("0.1.0-alpha.15".into()), "0.1.0-alpha.14", Path::new("/usr/local/bin/podlight"));
+        let other =
+            update_for(Some("0.1.0-alpha.15".into()), "0.1.0-alpha.14", Path::new("/usr/local/bin/podlight"), bin);
         assert_eq!(other.unwrap().hint, "https://github.com/wutiphong/podlight/releases/tag/v0.1.0-alpha.15");
-        assert_eq!(update_for(Some("v0.1.0-alpha.14".into()), "0.1.0-alpha.14", brew), None, "not newer");
-        assert_eq!(update_for(None, "0.1.0-alpha.14", brew), None);
+        assert_eq!(update_for(Some("v0.1.0-alpha.14".into()), "0.1.0-alpha.14", brew, bin), None, "not newer");
+        assert_eq!(update_for(None, "0.1.0-alpha.14", brew, bin), None);
+    }
+
+    #[test]
+    fn cargo_hint() {
+        let exe = Path::new("/home/me/.cargo/bin/podlight");
+        let bin = Some(Path::new("/home/me/.cargo/bin"));
+        let hint_for =
+            |latest: &str, exe: &Path, bin| update_for(Some(latest.into()), "0.1.0-alpha.20", exe, bin).unwrap().hint;
+        assert_eq!(hint_for("v0.1.0-alpha.21", exe, bin), "cargo install podlight --locked --version 0.1.0-alpha.21");
+        assert_eq!(hint_for("v0.1.0", exe, bin), "cargo install podlight --locked");
+        let custom = Path::new("/opt/cargo/bin/podlight");
+        assert_eq!(hint_for("v0.1.0", custom, Some(Path::new("/opt/cargo/bin"))), "cargo install podlight --locked");
+        assert_eq!(hint_for("v0.1.0", custom, bin), "https://github.com/wutiphong/podlight/releases/tag/v0.1.0");
+        assert_eq!(hint_for("v0.1.0", exe, None), "https://github.com/wutiphong/podlight/releases/tag/v0.1.0");
+        let brew = Path::new("/home/linuxbrew/.linuxbrew/Cellar/podlight/0.1.0/bin/podlight");
+        assert_eq!(hint_for("v0.1.1", brew, bin), "brew upgrade podlight");
     }
 }

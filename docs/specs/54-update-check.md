@@ -30,6 +30,7 @@ When a newer version exists:
   - Once per run, a flash (a warning) says how to upgrade: `podlight v0.1.0-alpha.15 is out: brew upgrade podlight`. It stays 15 seconds rather than 5. A later check that finds the same version does not say it again; one that finds a newer version does. When another flash is showing (the web UI's URL, a warning), it waits until that one has gone instead of being dropped.
 - How to upgrade is picked from where the binary is:
   - Under a Homebrew prefix (`/Cellar/podlight/` in its real path): `brew upgrade podlight`.
+  - In Cargo's bin folder (`$CARGO_HOME/bin`, else `~/.cargo/bin`): `cargo install podlight --locked`, with `--version X` when the new version is a pre-release (added by #28).
   - Otherwise, the release page URL `https://github.com/wutiphong/podlight/releases/tag/v…`.
 - Web UI: a badge, `⬆ v…`, in the warning color after the header's version, a link to the release page and its notes. When the page loads before GitHub has answered, it asks the server once more 8 seconds later.
 - `podlight --version` prints the version as today and does not check.
