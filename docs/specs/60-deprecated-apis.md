@@ -1,6 +1,6 @@
 # 60. Deprecated APIs before a cluster upgrade
 
-Status: approved · Roadmap: #60 · Branch: `feat/insights`
+Status: done · Roadmap: #60 · Branch: `feat/insights`
 
 ## Goal
 
