@@ -865,9 +865,17 @@ impl App {
             }
             Source::Dir(_) => {
                 let path = std::path::PathBuf::from(&row.name);
-                let is_dir = row.cells.get(1).is_some_and(|c| c == "dir");
+                let kind = row.cells.get(1).map(String::as_str);
+                let kustomize = kind == Some("kustomize");
+                let is_dir = kustomize || kind == Some("dir");
                 match key.code {
                     KeyCode::Enter if is_dir => self.push_table(Source::Dir(path)),
+                    KeyCode::Char('y') if kustomize => self.kustomize_build(path),
+                    KeyCode::Char('d') if kustomize => {
+                        let cmd = manifests::Kustomize::Diff.command(self.kube.kubectl_base(), &path);
+                        self.diff_local(format!("Diff {} (kustomize)", path.display()), cmd);
+                    }
+                    KeyCode::Char('a') if kustomize => self.kustomize_apply(path),
                     KeyCode::Enter | KeyCode::Char('y') if !is_dir => {
                         let id = self.open_text(path.display().to_string(), TextKind::Yaml);
                         let result = std::fs::read_to_string(&path).map_err(|e| e.to_string());
@@ -876,20 +884,9 @@ impl App {
                     KeyCode::Char('a') if !is_dir => self
                         .confirm(format!("Apply {} to {}?", path.display(), self.kube.context), Action::Apply { path }),
                     KeyCode::Char('d') if !is_dir => {
-                        let id = self.open_text(format!("Diff {}", path.display()), TextKind::Describe);
                         let mut cmd = self.kube.kubectl_base();
                         cmd.extend(["diff".into(), "-f".into(), path.display().to_string()]);
-                        history::add_command(&self.kube.context, &cmd, "ok");
-                        self.spawn(async move {
-                            let result = match k8s::output_capped(&cmd).await {
-                                // kubectl diff exits 1 when there are differences.
-                                Ok(o) if o.status.code() == Some(0) => Ok("No differences with the cluster.".into()),
-                                Ok(o) if o.status.code() == Some(1) => Ok(String::from_utf8_lossy(&o.stdout).into()),
-                                Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-                                Err(e) => Err(format!("kubectl: {e}")),
-                            };
-                            Msg::Text { id, result }
-                        });
+                        self.diff_local(format!("Diff {}", path.display()), cmd);
                     }
                     KeyCode::Char('e') if !is_dir => self.edit_then_apply(path),
                     _ => {}

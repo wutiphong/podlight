@@ -24,6 +24,25 @@ impl App {
                 }
             }
         }
+        // The directory `:dir` shows, when it is itself a kustomization.
+        if let Some(View::Table(t)) = self.views.last()
+            && let Source::Dir(dir) = &t.source
+            && manifests::is_kustomization(dir)
+        {
+            let d =
+                dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| dir.display().to_string());
+            for (verb, label, keys) in [
+                (manifests::Kustomize::Build, format!("Build this kustomization ({d}/)"), "kubectl kustomize"),
+                (
+                    manifests::Kustomize::Diff,
+                    format!("Diff this kustomization ({d}/) against the cluster"),
+                    "kubectl diff -k",
+                ),
+                (manifests::Kustomize::Apply, format!("Apply this kustomization ({d}/)"), "kubectl apply -k"),
+            ] {
+                items.push(PaletteItem { label, keys: keys.into(), run: PaletteRun::Kustomize(verb, dir.clone()) });
+            }
+        }
         let cmd = |label: &str, cmd: &str| PaletteItem {
             label: label.into(),
             keys: format!(":{cmd}"),
@@ -88,6 +107,14 @@ impl App {
         match run {
             PaletteRun::Key(code, mods) => self.on_normal_key(KeyEvent::new(code, mods)),
             PaletteRun::Command(c) => self.exec_command(&c),
+            PaletteRun::Kustomize(verb, dir) => match verb {
+                manifests::Kustomize::Build => self.kustomize_build(dir),
+                manifests::Kustomize::Diff => {
+                    let cmd = verb.command(self.kube.kubectl_base(), &dir);
+                    self.diff_local(format!("Diff {} (kustomize)", dir.display()), cmd);
+                }
+                manifests::Kustomize::Apply => self.kustomize_apply(dir),
+            },
         }
     }
 
@@ -375,6 +402,20 @@ impl App {
                     }
                     Source::HelmVersions { name, .. } if t.selected().is_some() => {
                         a.push((KeyCode::Enter, none, "enter", format!("Upgrade {name} to version {sel} (helm)")));
+                    }
+                    Source::Dir(_)
+                        if t.selected().is_some_and(|r| r.cells.get(1).is_some_and(|c| c == "kustomize")) =>
+                    {
+                        let name = std::path::Path::new(&sel).file_name().map(|n| n.to_string_lossy().to_string());
+                        let name = name.unwrap_or_else(|| sel.clone());
+                        a.push((KeyCode::Enter, none, "enter", "Open the directory".into()));
+                        a.push(k('y', "y", &format!("Build kustomization {name}/ (kubectl kustomize)")));
+                        a.push(k(
+                            'd',
+                            "d",
+                            &format!("Diff kustomization {name}/ against the cluster (kubectl diff -k)"),
+                        ));
+                        a.push(k('a', "a", &format!("Apply kustomization {name}/ (kubectl apply -k)")));
                     }
                     Source::Dir(_) if t.selected().is_some() => {
                         a.push((KeyCode::Enter, none, "enter", "Open the directory or show the file".into()));

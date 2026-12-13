@@ -220,6 +220,11 @@ pub enum Msg {
     HelmDone(Level, String, Option<(String, String)>),
     /// Open a view found in the background.
     PushTable(Source),
+    /// Ask before running an action prepared in the background.
+    Confirm {
+        message: String,
+        action: Box<Action>,
+    },
     /// Ask before running an interactive command (resolved in the background).
     ConfirmExternal {
         message: String,
@@ -718,6 +723,7 @@ impl TableView {
             Source::HelmVersions { ns, name, chart, .. } => format!("Versions({chart}) for {ns}/{name}"),
             Source::UsedBy { ns, kind, name } => format!("UsedBy({kind} {ns}/{name})"),
             Source::Rbac(q) => q.title(),
+            Source::Dir(p) if manifests::is_kustomization(p) => format!("Dir({}) (kustomize)", p.display()),
             Source::Dir(p) => format!("Dir({})", p.display()),
             Source::Events(q) => {
                 let mut t = format!("Events({})", q.namespace.as_deref().unwrap_or("all"));
@@ -1296,6 +1302,10 @@ pub enum Action {
     Apply {
         path: std::path::PathBuf,
     },
+    /// `kubectl apply -k` a local kustomization.
+    ApplyKustomize {
+        dir: std::path::PathBuf,
+    },
     /// Drop the finalizers of an object stuck in deletion.
     ForceFinalize {
         res: Resource,
@@ -1638,6 +1648,8 @@ pub enum PaletteRun {
     Key(KeyCode, KeyModifiers),
     /// Run a `:` command.
     Command(String),
+    /// Build, diff or apply the kustomization `:dir` shows.
+    Kustomize(manifests::Kustomize, std::path::PathBuf),
 }
 
 /// Rank `label` against a palette query: substring matches first (earlier is

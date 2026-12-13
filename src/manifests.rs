@@ -33,8 +33,45 @@ pub fn objects_in(text: &str) -> Result<Vec<String>, String> {
     })
 }
 
-/// The directory as a table: subdirectories first, then manifest files with
-/// the objects they hold. Row names are full paths.
+/// The names kubectl reads a kustomization from.
+pub const KUSTOMIZATION_FILES: [&str; 3] = ["kustomization.yaml", "kustomization.yml", "Kustomization"];
+
+/// Whether `dir` is a kustomize overlay (or base): it holds a kustomization.
+pub fn is_kustomization(dir: &Path) -> bool {
+    dir.is_dir() && KUSTOMIZATION_FILES.iter().any(|f| dir.join(f).is_file())
+}
+
+/// What podlight does with a kustomization, through kubectl's built-in kustomize.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kustomize {
+    Build,
+    Diff,
+    Apply,
+}
+
+impl Kustomize {
+    /// kubectl's arguments after its `--context`: `kustomize DIR`, `diff -k DIR`
+    /// or `apply -k DIR`. No flag that lets the build do more (plugins, helm
+    /// charts, a looser load restrictor) is passed.
+    pub fn args(self, dir: &str) -> Vec<String> {
+        match self {
+            Kustomize::Build => vec!["kustomize".into(), dir.into()],
+            Kustomize::Diff => vec!["diff".into(), "-k".into(), dir.into()],
+            Kustomize::Apply => vec!["apply".into(), "-k".into(), dir.into()],
+        }
+    }
+
+    /// The whole command line, after `base` (kubectl and its `--context`).
+    pub fn command(self, base: Vec<String>, dir: &Path) -> Vec<String> {
+        let mut cmd = base;
+        cmd.extend(self.args(&dir.display().to_string()));
+        cmd
+    }
+}
+
+/// The directory as a table: subdirectories first (TYPE `dir`, or `kustomize`
+/// for an overlay), then manifest files with the objects they hold. Row names
+/// are full paths.
 pub fn list_dir(dir: &Path) -> Result<TableData> {
     let mut dirs = Vec::new();
     let mut files = Vec::new();
@@ -53,7 +90,7 @@ pub fn list_dir(dir: &Path) -> Result<TableData> {
                 created: modified,
                 cells: vec![
                     format!("{name}/"),
-                    "dir".into(),
+                    if is_kustomization(&path) { "kustomize" } else { "dir" }.into(),
                     String::new(),
                     modified.map(age_string).unwrap_or_default(),
                 ],
@@ -174,5 +211,35 @@ mod tests {
         assert_eq!(names, ["../", "sub/", "app.yaml"]);
         assert_eq!(t.rows[2].cells[2], "Service/my-app");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finds_kustomizations() {
+        let dir = std::env::temp_dir().join(format!("podlight-kustomize-{}", std::process::id()));
+        for (i, file) in KUSTOMIZATION_FILES.iter().enumerate() {
+            let d = dir.join(format!("k{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(file), "resources: []\n").unwrap();
+            assert!(is_kustomization(&d), "{file}");
+        }
+        std::fs::create_dir_all(dir.join("plain")).unwrap();
+        std::fs::write(dir.join("plain/app.yaml"), "kind: ConfigMap\n").unwrap();
+        assert!(!is_kustomization(&dir.join("plain")));
+        assert!(!is_kustomization(&dir.join("k0/kustomization.yaml")), "a file is not an overlay");
+        let t = list_dir(&dir).unwrap();
+        let types: Vec<(&str, &str)> =
+            t.rows.iter().skip(1).map(|r| (r.cells[0].as_str(), r.cells[1].as_str())).collect();
+        assert_eq!(types, [("k0/", "kustomize"), ("k1/", "kustomize"), ("k2/", "kustomize"), ("plain/", "dir")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn kustomize_command_lines() {
+        let base = || vec!["kubectl".to_string(), "--context".into(), "kind-x".into()];
+        let dir = Path::new("/repo/overlays/prod");
+        let line = |k: Kustomize| k.command(base(), dir).join(" ");
+        assert_eq!(line(Kustomize::Build), "kubectl --context kind-x kustomize /repo/overlays/prod");
+        assert_eq!(line(Kustomize::Diff), "kubectl --context kind-x diff -k /repo/overlays/prod");
+        assert_eq!(line(Kustomize::Apply), "kubectl --context kind-x apply -k /repo/overlays/prod");
     }
 }

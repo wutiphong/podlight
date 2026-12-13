@@ -3,7 +3,8 @@
 //! start from a template.
 //!
 //! The page and the MCP tools reach only manifest files (`.yaml`, `.yml`,
-//! `.json`) under [`root`], the directory podlight started in (or
+//! `.json`) and kustomization directories (built, diffed and applied with
+//! kubectl's built-in kustomize) under [`root`], the directory podlight started in (or
 //! `$PODLIGHT_MANIFEST_ROOT`), and never inside a hidden directory such as
 //! `.docker` or `.config`: credential files are JSON or YAML too, and an
 //! agent can be talked into asking for them. Diff only reads; apply is
@@ -77,6 +78,30 @@ fn file_within(root: &Path, path: Option<&str>) -> Result<PathBuf, ApiError> {
     Ok(p)
 }
 
+/// What a manifest path names: a file, or a directory holding a kustomization.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Target {
+    File(PathBuf),
+    Kustomize(PathBuf),
+}
+
+/// A manifest file or kustomization directory under [`root`], with the same
+/// checks as [`manifest_file`].
+pub fn target(path: Option<&str>) -> Result<Target, ApiError> {
+    target_within(root()?, path)
+}
+
+fn target_within(root: &Path, path: Option<&str>) -> Result<Target, ApiError> {
+    let p = within(root, path)?;
+    if manifests::is_kustomization(&p) {
+        return Ok(Target::Kustomize(p));
+    }
+    if !p.is_file() || !is_manifest(&p) {
+        return Err(bad(format!("{} is not a .yaml, .yml or .json file, nor a kustomization directory", p.display())));
+    }
+    Ok(Target::File(p))
+}
+
 #[derive(Deserialize)]
 pub struct DirQuery {
     path: Option<String>,
@@ -90,7 +115,8 @@ pub async fn dir(Query(q): Query<DirQuery>) -> ApiResult {
     // Reading and parsing every file is blocking work: off the async workers.
     let dir = p.clone();
     let t = tokio::task::spawn_blocking(move || listing(&dir)).await.map_err(|e| bad(e.to_string()))??;
-    Ok(Json(json!({ "path": p.display().to_string(), "table": table_json(&t) })))
+    let kustomize = manifests::is_kustomization(&p);
+    Ok(Json(json!({ "path": p.display().to_string(), "table": table_json(&t), "kustomize": kustomize })))
 }
 
 /// The directory's table without the way up out of [`root`].
@@ -139,9 +165,9 @@ pub async fn template(Query(q): Query<TemplateQuery>) -> ApiResult {
 
 #[derive(Deserialize)]
 pub struct RunBody {
-    /// `apply` or `diff`.
+    /// `apply`, `diff`, or `build` (a kustomization only).
     verb: String,
-    /// A manifest file, or else
+    /// A manifest file or kustomization directory, or else
     path: Option<String>,
     /// the manifest itself (a template being edited).
     text: Option<String>,
@@ -154,9 +180,25 @@ fn command(kube: &Kube, verb: &str, file: Option<&Path>) -> Vec<String> {
     cmd
 }
 
+fn kustomize_verb(verb: &str) -> Option<manifests::Kustomize> {
+    match verb {
+        "build" => Some(manifests::Kustomize::Build),
+        "diff" => Some(manifests::Kustomize::Diff),
+        "apply" => Some(manifests::Kustomize::Apply),
+        _ => None,
+    }
+}
+
 pub fn explain(c: &Cmds, verb: &str, path: Option<&str>) -> Vec<Item> {
-    let f = path.map(q).unwrap_or_else(|| "-".into());
     let mut items = vec![note("podlight runs kubectl for this:")];
+    let path = path.filter(|p| !p.trim().is_empty());
+    if let Some(Ok(Target::Kustomize(dir))) = path.map(|p| target(Some(p))) {
+        let verb = kustomize_verb(verb).unwrap_or(manifests::Kustomize::Apply);
+        items.push(note("A kustomization, built with kubectl's built-in kustomize:"));
+        items.push(c.kubectl(&verb.args(&q(&dir.display().to_string())).join(" ")));
+        return items;
+    }
+    let f = path.map(q).unwrap_or_else(|| "-".into());
     match verb {
         "apply" => items.push(c.kubectl(&format!("apply -f {f}"))),
         _ => items.push(c.kubectl(&format!("diff -f {f}"))),
@@ -165,25 +207,44 @@ pub fn explain(c: &Cmds, verb: &str, path: Option<&str>) -> Vec<Item> {
 }
 
 pub async fn run(State(srv): S, Json(b): Json<RunBody>) -> ApiResult {
-    if !matches!(b.verb.as_str(), "apply" | "diff") {
-        return Err(bad("verb must be apply or diff"));
+    if !matches!(b.verb.as_str(), "apply" | "diff" | "build") {
+        return Err(bad("verb must be apply, diff or build"));
     }
     if b.verb == "apply" {
         writable(srv.readonly)?;
     }
-    let file = match (&b.path, &b.text) {
-        (Some(p), _) if !p.is_empty() => Some(manifest_file(Some(p))?),
+    let target = match (&b.path, &b.text) {
+        (Some(p), _) if !p.is_empty() => Some(target(Some(p))?),
         (_, Some(t)) if !t.trim().is_empty() => None,
         _ => return Err(bad("give a manifest file or its text")),
     };
     let kube = srv.conn.read().await.kube.clone();
-    let text = kubectl_run(&kube, &b.verb, file.as_deref(), b.text.as_deref()).await?;
+    let text = match target {
+        Some(Target::Kustomize(dir)) => {
+            let verb = kustomize_verb(&b.verb).ok_or_else(|| bad("verb must be apply, diff or build"))?;
+            kustomize_run(&kube, verb, &dir).await?
+        }
+        _ if b.verb == "build" => return Err(bad("build is for a kustomization directory")),
+        Some(Target::File(f)) => kubectl_run(&kube, &b.verb, Some(&f), None).await?,
+        None => kubectl_run(&kube, &b.verb, None, b.text.as_deref()).await?,
+    };
     Ok(Json(json!({ "output": text })))
 }
 
 /// `kubectl apply|diff -f FILE`, or `-f -` with `text` on stdin; recorded in history.
 pub async fn kubectl_run(kube: &Kube, verb: &str, file: Option<&Path>, text: Option<&str>) -> Result<String, ApiError> {
     let cmd = command(kube, verb, file);
+    run_kubectl(kube, &cmd, verb == "diff", if file.is_none() { text } else { None }).await
+}
+
+/// `kubectl kustomize DIR`, `diff -k DIR` or `apply -k DIR`; recorded in history.
+pub async fn kustomize_run(kube: &Kube, verb: manifests::Kustomize, dir: &Path) -> Result<String, ApiError> {
+    let cmd = verb.command(kube.kubectl_base(), dir);
+    run_kubectl(kube, &cmd, verb == manifests::Kustomize::Diff, None).await
+}
+
+/// Run `cmd` with `stdin` on its input; a diff's exit 1 (differences) is no error.
+async fn run_kubectl(kube: &Kube, cmd: &[String], diff: bool, stdin: Option<&str>) -> Result<String, ApiError> {
     let mut child = tokio::process::Command::new(&cmd[0])
         .args(&cmd[1..])
         .stdin(std::process::Stdio::piped())
@@ -191,14 +252,16 @@ pub async fn kubectl_run(kube: &Kube, verb: &str, file: Option<&Path>, text: Opt
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("kubectl: {e} (is it installed?)")))?;
-    if let (None, Some(text), Some(mut stdin)) = (file, text, child.stdin.take()) {
-        stdin.write_all(text.as_bytes()).await.map_err(|e| bad(e.to_string()))?;
+    if let (Some(text), Some(mut w)) = (stdin, child.stdin.take()) {
+        w.write_all(text.as_bytes()).await.map_err(|e| bad(e.to_string()))?;
     }
+    // Close stdin: kubectl must not wait on it.
+    drop(child.stdin.take());
     let out = child.wait_with_output().await.map_err(|e| bad(e.to_string()))?;
     let code = out.status.code();
     // kubectl diff exits 1 when there are differences.
-    let ok = code == Some(0) || (verb == "diff" && code == Some(1));
-    history::add_command(&kube.context, &cmd, if ok { "ok" } else { "failed" });
+    let ok = code == Some(0) || (diff && code == Some(1));
+    history::add_command(&kube.context, cmd, if ok { "ok" } else { "failed" });
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     if !ok {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -207,10 +270,7 @@ pub async fn kubectl_run(kube: &Kube, verb: &str, file: Option<&Path>, text: Opt
             if err.is_empty() { format!("kubectl exited {code:?}") } else { err },
         ));
     }
-    Ok(match (verb, code) {
-        ("diff", Some(0)) => "No differences with the cluster.".to_string(),
-        _ => stdout,
-    })
+    Ok(if diff && code == Some(0) { "No differences with the cluster.".to_string() } else { stdout })
 }
 
 #[cfg(test)]
@@ -237,6 +297,29 @@ mod tests {
         assert!(file(base.join("outside.yaml").to_str().unwrap()).is_err(), "outside the root");
         assert!(within(&root, None).is_ok());
         assert!(within(&root, Some("..")).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn kustomizations_only_under_the_root() {
+        let base = std::env::temp_dir().join(format!("podlight-local-k-{}", std::process::id()));
+        let root = base.join("root");
+        for d in [root.join("overlay"), root.join(".hidden/overlay"), base.join("outside")] {
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("kustomization.yaml"), "resources: []\n").unwrap();
+        }
+        std::fs::create_dir_all(root.join("plain")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let t = |p: &str| target_within(&root, Some(p));
+        assert!(matches!(t("overlay"), Ok(Target::Kustomize(p)) if p == root.join("overlay")));
+        assert!(matches!(t(root.join("overlay").to_str().unwrap()), Ok(Target::Kustomize(_))));
+        assert!(t("plain").is_err(), "a plain directory");
+        assert!(t(".hidden/overlay").is_err(), "hidden directory");
+        assert!(t("../outside").is_err(), "outside the root");
+        assert!(t(base.join("outside").to_str().unwrap()).is_err(), "outside the root");
+        std::fs::write(root.join("a.yaml"), "kind: ConfigMap\n").unwrap();
+        assert!(matches!(t("a.yaml"), Ok(Target::File(_))));
+        assert!(t("overlay/kustomization.yaml").is_ok(), "the file itself is a manifest");
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

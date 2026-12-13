@@ -511,6 +511,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 h.extend([("enter", "containers"), ("l", "logs"), ("d", "describe"), ("esc", "back")])
             }
             Source::Rbac(_) => h.extend([("enter", "follow"), ("esc", "back")]),
+            Source::Dir(_) if t.selected().is_some_and(|r| r.cells.get(1).is_some_and(|c| c == "kustomize")) => {
+                h.extend([("enter", "open"), ("y", "build"), ("d", "diff -k"), ("a", "apply -k"), ("esc", "back")])
+            }
             Source::Dir(_) => {
                 h.extend([("enter", "open"), ("a", "apply"), ("d", "diff"), ("e", "edit"), ("esc", "back")])
             }
@@ -1230,6 +1233,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":helm", "e edit values and upgrade, U upgrade to another version, i install a chart"),
                 (":charts", "enter install (release, namespace, version, then values in $EDITOR), v values"),
                 (":dir", "enter opens, d diff, a apply, e edit then apply"),
+                (":dir", "kustomize rows: y build, d diff -k, a apply -k (ctrl-p: the directory shown)"),
                 (":pulses", "arrows pick a card, enter opens that kind's faults"),
                 (":history", "t all / reads / writes / commands, enter the full request"),
             ],

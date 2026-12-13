@@ -318,15 +318,15 @@ fn all() -> Vec<Tool> {
         // ----- local manifests -----
         t(
             "list_manifests",
-            "The .yaml/.yml/.json files of a directory under the one podlight started in, and the objects in each.",
+            "The .yaml/.yml/.json files of a directory under the one podlight started in, and the objects in each. Subdirectories are marked dir, or kustomize when they hold a kustomization (kustomization.yaml, .yml or Kustomization).",
             json!({ "path": str_p("Directory, relative to where podlight started or absolute under it (default: that directory). Hidden directories are not readable.") }),
             &[],
             false,
         ),
         t(
             "read_manifest",
-            "A local manifest file (.yaml, .yml or .json only) under the directory podlight started in.",
-            json!({ "path": str_p("File path, relative to where podlight started or absolute under it") }),
+            "A local manifest file (.yaml, .yml or .json only) under the directory podlight started in, or a kustomization directory there, built with kubectl kustomize.",
+            json!({ "path": str_p("File or kustomization directory, relative to where podlight started or absolute under it") }),
             &["path"],
             false,
         ),
@@ -341,8 +341,8 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "diff_manifest",
-            "kubectl diff of a manifest (text or a local file) against the cluster.",
-            json!({ "text": str_p("Manifest YAML"), "path": str_p("Or a local manifest file") }),
+            "kubectl diff of a manifest (text, a local file, or a kustomization directory with diff -k) against the cluster.",
+            json!({ "text": str_p("Manifest YAML"), "path": str_p("Or a local manifest file or kustomization directory") }),
             &[],
             false,
         ),
@@ -484,8 +484,8 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "apply_manifest",
-            "kubectl apply of a manifest (text or a local file).",
-            json!({ "text": str_p("Manifest YAML"), "path": str_p("Or a local manifest file") }),
+            "kubectl apply of a manifest (text, a local file, or a kustomization directory with apply -k).",
+            json!({ "text": str_p("Manifest YAML"), "path": str_p("Or a local manifest file or kustomization directory") }),
             &[],
             true,
         ),
@@ -1292,10 +1292,12 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 .map_err(api_err)?;
             Ok(format!("{}\n{}", dir.display(), table_text(&t, DEFAULT_ROWS)))
         }
-        "read_manifest" => {
-            let p = local::manifest_file(Some(&a.req("path")?)).map_err(api_err)?;
-            crate::yamlsafe::read_file(&p).map_err(|err| format!("{}: {err}", p.display()))
-        }
+        "read_manifest" => match local::target(Some(&a.req("path")?)).map_err(api_err)? {
+            local::Target::File(p) => crate::yamlsafe::read_file(&p).map_err(|err| format!("{}: {err}", p.display())),
+            local::Target::Kustomize(dir) => {
+                local::kustomize_run(k, manifests::Kustomize::Build, &dir).await.map_err(api_err)
+            }
+        },
         "manifest_template" => {
             let kind = a.req("kind")?;
             let ns = ns_one(srv, a).await?;
@@ -1303,8 +1305,13 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "diff_manifest" | "apply_manifest" => {
             let verb = if name == "diff_manifest" { "diff" } else { "apply" };
-            let file = match a.opt("path") {
-                Some(p) => Some(local::manifest_file(Some(&p)).map_err(api_err)?),
+            let file = match a.opt("path").map(|p| local::target(Some(&p))).transpose().map_err(api_err)? {
+                Some(local::Target::Kustomize(dir)) => {
+                    let verb =
+                        if name == "diff_manifest" { manifests::Kustomize::Diff } else { manifests::Kustomize::Apply };
+                    return local::kustomize_run(k, verb, &dir).await.map_err(api_err);
+                }
+                Some(local::Target::File(p)) => Some(p),
                 None => None,
             };
             let text = a.opt("text");

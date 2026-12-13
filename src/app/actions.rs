@@ -838,29 +838,11 @@ impl App {
             Action::Apply { path } => {
                 let mut cmd = self.kube.kubectl_base();
                 cmd.extend(["apply".into(), "-f".into(), path.display().to_string()]);
-                let ctx = self.kube.context.clone();
-                self.flash(Level::Info, format!("Applying {}...", path.display()));
-                self.spawn(async move {
-                    let out = k8s::output_capped(&cmd).await;
-                    let result = match &out {
-                        Ok(o) if o.status.success() => "ok".to_string(),
-                        Ok(o) => o.status.to_string(),
-                        Err(e) => e.to_string(),
-                    };
-                    history::add_command(&ctx, &cmd, &result);
-                    match out {
-                        Ok(o) if o.status.success() => {
-                            let out = String::from_utf8_lossy(&o.stdout);
-                            Msg::Flash(Level::Info, out.lines().collect::<Vec<_>>().join("; "))
-                        }
-                        Ok(o) => {
-                            let err = String::from_utf8_lossy(&o.stderr);
-                            let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed").to_string();
-                            Msg::Flash(Level::Error, format!("Apply failed: {first}"))
-                        }
-                        Err(e) => Msg::Flash(Level::Error, format!("kubectl: {e}")),
-                    }
-                });
+                self.apply_local(cmd, &path);
+            }
+            Action::ApplyKustomize { dir } => {
+                let cmd = manifests::Kustomize::Apply.command(self.kube.kubectl_base(), &dir);
+                self.apply_local(cmd, &dir);
             }
             Action::ForceFinalize { res, ns, name } => {
                 let k = self.kube.clone();
@@ -930,5 +912,110 @@ impl App {
                 self.flash(Level::Error, format!("{e:#}"));
             }
         }
+    }
+
+    /// `kubectl apply` of a local file or kustomization (`cmd`), flashing the outcome.
+    fn apply_local(&mut self, cmd: Vec<String>, path: &std::path::Path) {
+        let ctx = self.kube.context.clone();
+        self.flash(Level::Info, format!("Applying {}...", path.display()));
+        self.spawn(async move {
+            let out = k8s::output_capped(&cmd).await;
+            let result = match &out {
+                Ok(o) if o.status.success() => "ok".to_string(),
+                Ok(o) => o.status.to_string(),
+                Err(e) => e.to_string(),
+            };
+            history::add_command(&ctx, &cmd, &result);
+            match out {
+                Ok(o) if o.status.success() => {
+                    let out = String::from_utf8_lossy(&o.stdout);
+                    Msg::Flash(Level::Info, out.lines().collect::<Vec<_>>().join("; "))
+                }
+                Ok(o) => {
+                    let err = String::from_utf8_lossy(&o.stderr);
+                    let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed").to_string();
+                    Msg::Flash(Level::Error, format!("Apply failed: {first}"))
+                }
+                Err(e) => Msg::Flash(Level::Error, kubectl_error(&e)),
+            }
+        });
+    }
+
+    /// `y` on a kustomization: `kubectl kustomize DIR` into a YAML view.
+    pub(super) fn kustomize_build(&mut self, dir: std::path::PathBuf) {
+        let id = self.open_text(format!("Kustomize({})", dir.display()), TextKind::Yaml);
+        let cmd = manifests::Kustomize::Build.command(self.kube.kubectl_base(), &dir);
+        history::add_command(&self.kube.context, &cmd, "ok");
+        self.spawn(async move { Msg::Text { id, result: kustomize_build(&cmd).await } });
+    }
+
+    /// `d` on a manifest file or kustomization: `kubectl diff` (`cmd`) into a text view.
+    pub(super) fn diff_local(&mut self, title: String, cmd: Vec<String>) {
+        let id = self.open_text(title, TextKind::Describe);
+        history::add_command(&self.kube.context, &cmd, "ok");
+        self.spawn(async move {
+            let result = match k8s::output_capped(&cmd).await {
+                // kubectl diff exits 1 when there are differences.
+                Ok(o) if o.status.code() == Some(0) => Ok("No differences with the cluster.".into()),
+                Ok(o) if o.status.code() == Some(1) => Ok(String::from_utf8_lossy(&o.stdout).into()),
+                Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                Err(e) => Err(kubectl_error(&e)),
+            };
+            Msg::Text { id, result }
+        });
+    }
+
+    /// `a` on a kustomization: build it to count its objects, then confirm
+    /// `kubectl apply -k`. A build that fails is not offered.
+    pub(super) fn kustomize_apply(&mut self, dir: std::path::PathBuf) {
+        if self.denied() {
+            return;
+        }
+        let cmd = manifests::Kustomize::Build.command(self.kube.kubectl_base(), &dir);
+        let ctx = self.kube.context.clone();
+        self.flash(Level::Info, format!("Building {}...", dir.display()));
+        self.spawn(async move {
+            let yaml = match kustomize_build(&cmd).await {
+                Ok(y) => y,
+                Err(e) => {
+                    let first = e.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed").to_string();
+                    return Msg::Flash(Level::Error, format!("Kustomize build failed: {first}"));
+                }
+            };
+            let count = tokio::task::spawn_blocking(move || manifests::objects_in(&yaml).map(|o| o.len()))
+                .await
+                .ok()
+                .and_then(Result::ok);
+            let objects = match count {
+                Some(1) => "1 object".to_string(),
+                Some(n) => format!("{n} objects"),
+                None => "objects not counted".to_string(),
+            };
+            Msg::Confirm {
+                message: format!("Apply kustomization {} ({objects}) to {ctx}?", dir.display()),
+                action: Box::new(Action::ApplyKustomize { dir }),
+            }
+        });
+    }
+}
+
+/// `kubectl kustomize DIR` (`cmd`): the built YAML, or kubectl's error.
+async fn kustomize_build(cmd: &[String]) -> Result<String, String> {
+    match k8s::output_capped(cmd).await {
+        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into()),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            Err(if err.is_empty() { format!("kubectl exited with {}", o.status) } else { err })
+        }
+        Err(e) => Err(kubectl_error(&e)),
+    }
+}
+
+/// Why kubectl did not start: missing, or another error.
+fn kubectl_error(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        "kubectl was not found on PATH (diff, apply and kustomize need it)".into()
+    } else {
+        format!("kubectl: {e}")
     }
 }

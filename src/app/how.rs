@@ -125,9 +125,24 @@ impl App {
                     Source::Rbac(q) => explain::rbac(&c, q),
                     Source::Dir(path) => {
                         let mut items = vec![note("A local directory; each file's objects are read from the YAML:"), Item::Cmd(format!("ls {}", explain::q(&path.display().to_string())))];
-                        if let Some(r) = row.filter(|r| r.cells.get(1).is_some_and(|c| c != "dir")) {
+                        let kind = row.and_then(|r| r.cells.get(1)).map(String::as_str);
+                        let kustomization = match (row, kind) {
+                            (Some(r), Some("kustomize")) => Some(r.name.clone()),
+                            _ if crate::manifests::is_kustomization(path) => Some(path.display().to_string()),
+                            _ => None,
+                        };
+                        if let (Some(r), Some(k)) = (row, kind)
+                            && k != "dir"
+                            && k != "kustomize"
+                        {
                             items.push(c.kubectl(&format!("diff -f {}", explain::q(&r.name))));
                             items.push(c.kubectl(&format!("apply -f {}", explain::q(&r.name))));
+                        }
+                        if let Some(dir) = kustomization {
+                            items.push(note(format!("{dir} is a kustomization; podlight builds, diffs and applies it with kubectl's built-in kustomize:")));
+                            for verb in [crate::manifests::Kustomize::Build, crate::manifests::Kustomize::Diff, crate::manifests::Kustomize::Apply] {
+                                items.push(c.kubectl(&verb.args(&explain::q(&dir)).join(" ")));
+                            }
                         }
                         items
                     }

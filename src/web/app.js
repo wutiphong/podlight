@@ -624,7 +624,11 @@ async function load(quiet) {
       const out = await api('/api/local/dir', { path: state.extra.dir });
       state.extra.dir = out.path;
       table = out.table;
-      summary.push(el('div', { class: 'note', text: `${out.path} — manifests on this machine; click a file to view, diff or apply it.` }));
+      summary.push(el('div', { class: 'note', text: `${out.path} — manifests on this machine; click a file or a kustomize directory to view, diff or apply it.` }));
+      if (out.kustomize) {
+        summary.push(el('div', { class: 'note' }, 'This directory is a kustomization. ',
+          el('button', { class: 'small', text: 'Build, diff or apply it…', onclick: () => openLocal({ path: out.path, kustomize: true }) })));
+      }
     } else if (v.tool === 'metrics') {
       const out = await api('/api/metrics', { kind: 'cluster', quiet });
       table = null;
@@ -985,7 +989,8 @@ function openRow(r) {
   } else if (v.tool === 'whocan') {
     openSubject(cell('KIND'), r.name, r.namespace);
   } else if (v.tool === 'local') {
-    if (cell('OBJECTS') === 'dir') { state.extra.dir = r.name; load(false); } else openLocal({ path: r.name });
+    const type = cell('OBJECTS');
+    if (type === 'dir') { state.extra.dir = r.name; load(false); } else openLocal({ path: r.name, kustomize: type === 'kustomize' });
   } else if (v.tool === 'helm') {
     openHelm({ ns: r.namespace, name: r.name, revision: Number(cell('REVISION')) });
   } else if (v.tool === 'helmrepos') {
@@ -1972,24 +1977,30 @@ function imageVulns(i) {
 
 // ---------- local manifests ----------
 
-// A manifest file ({path}) or a template being written ({text, kind}).
+// A manifest file ({path}), a kustomization directory ({path, kustomize}) or a
+// template being written ({text, kind}).
 function openLocal(m) {
   stopLogs();
   stopTerm();
-  state.drawer = { local: true, path: m.path, text: m.text, tab: m.path ? 'yaml' : 'edit' };
+  const tab = m.kustomize ? 'build' : m.path ? 'yaml' : 'edit';
+  state.drawer = { local: true, path: m.path, text: m.text, kustomize: !!m.kustomize, tab };
   $('drawer').hidden = false;
-  $('dkind').textContent = m.path ? 'Local manifest' : `New ${m.kind}`;
+  $('dkind').textContent = m.kustomize ? 'Kustomization' : m.path ? 'Local manifest' : `New ${m.kind}`;
   $('dname').textContent = m.path ? m.path.split('/').pop() : 'from template';
   renderLocal();
 }
 
 function renderLocal() {
   const d = state.drawer;
-  const tabs = d.path ? [['yaml', 'YAML'], ['diff', 'Diff']] : [['edit', 'Edit'], ['diff', 'Diff']];
+  const tabs = d.kustomize ? [['build', 'Build'], ['diff', 'Diff']]
+    : d.path ? [['yaml', 'YAML'], ['diff', 'Diff']] : [['edit', 'Edit'], ['diff', 'Diff']];
   $('dtabs').replaceChildren(...tabs.map(([t, label]) => el('button', {
     class: d.tab === t ? 'on' : '', text: label, onclick: () => { d.tab = t; renderLocal(); } })));
   const a = $('dactions');
   a.replaceChildren();
+  if (d.kustomize && d.path !== state.extra.dir) {
+    a.append(el('button', { class: 'small', text: 'Open directory', onclick: () => { closeDetail(); state.extra.dir = d.path; load(false); } }));
+  }
   if (!state.info.readonly) a.append(el('button', { class: 'danger small', text: 'Apply', onclick: () => localApply(d) }));
   showLocalTab(d);
 }
@@ -2000,8 +2011,15 @@ function localBody(d) {
 
 async function showLocalTab(d) {
   const body = $('dbody');
-  body.replaceChildren(el('div', { class: 'loading', text: d.tab === 'diff' ? 'kubectl diff…' : 'Loading…' }));
+  const loading = { diff: 'kubectl diff…', build: 'kubectl kustomize…' }[d.tab] || 'Loading…';
+  body.replaceChildren(el('div', { class: 'loading', text: loading }));
   try {
+    if (d.tab === 'build') {
+      const out = await post('/api/local/run', { verb: 'build', path: d.path });
+      if (state.drawer !== d) return;
+      textPane(body, out.output);
+      return;
+    }
     if (d.tab === 'yaml') {
       const out = await api('/api/local/file', { path: d.path });
       if (state.drawer !== d) return;
@@ -2028,7 +2046,7 @@ async function localApply(d) {
     const out = await api('/api/explain', { what: 'local', verb: 'apply', path: d.path });
     how = out.items.filter((i) => i.cmd).map((i) => el('code', { class: 'cmdline', text: i.cmd }));
   } catch { /* only a hint */ }
-  const what = d.path || 'this manifest';
+  const what = d.kustomize ? `kustomization ${d.path}` : d.path || 'this manifest';
   modal('Apply', el('div', {}, el('p', { text: `Apply ${what} to ${state.info.context}?` }), ...how), [
     { label: 'Cancel' },
     {
@@ -3260,7 +3278,7 @@ async function explain() {
   const d = state.drawer;
   let params;
   if (d && d.local) {
-    params = { what: 'local', verb: d.tab === 'diff' ? 'diff' : 'apply', path: d.path };
+    params = { what: 'local', verb: d.tab === 'diff' ? 'diff' : d.tab === 'build' ? 'build' : 'apply', path: d.path };
   } else if (d && d.tab === 'rbac') {
     params = { what: 'rbac', ...rbacParams(d) };
   } else if (d && d.helm && d.tab === 'diff') {

@@ -27,32 +27,32 @@ Read-only mode refuses `a`, as for files.
 ### Web UI
 
 - The local manifests page shows `kustomize` directories.
-- It offers **Build**, **Diff** and **Apply** on them, the same calls behind the same checks as files: the start-directory root, no hidden directories, and read-only refusing Apply.
+- It offers **Build**, **Diff** and **Apply** on them (and, through a button above the table, on the directory shown when it is one), the same calls behind the same checks as files: the start-directory root, no hidden directories, and read-only refusing Apply.
 
 ### MCP
 
 - `list_manifests` marks kustomize directories.
 - `read_manifest` on such a directory returns the built YAML.
-- `apply` accepts a kustomize directory, and refuses it in read-only mode as it refuses files.
+- `diff_manifest` and `apply_manifest` accept a kustomize directory as `path` (`diff -k`, `apply -k`); `apply_manifest` refuses it in read-only mode as it refuses files.
 
 ## Surfaces
 
-- [ ] Terminal UI: `y`, `d`, `a` on kustomize rows.
-- [ ] `ctrl-p` palette: the row actions, as for files.
-- [ ] `draw_help`: a line for kustomize rows.
-- [ ] `ctrl-k` explain: `kubectl kustomize DIR`, `kubectl diff -k DIR` and `kubectl apply -k DIR`.
-- [ ] Read-only mode: Apply is refused (TUI `denied()`, web `act::writable`, MCP write tool).
-- [ ] Web UI: Build, Diff and Apply on kustomize directories.
-- [ ] MCP: `list_manifests`, `read_manifest` and `apply`, extended.
-- [ ] README: the local manifests section.
-- [ ] Config file: none.
+- [x] Terminal UI: `y`, `d`, `a` on kustomize rows.
+- [x] `ctrl-p` palette: the row actions, as for files.
+- [x] `draw_help`: a line for kustomize rows.
+- [x] `ctrl-k` explain: `kubectl kustomize DIR`, `kubectl diff -k DIR` and `kubectl apply -k DIR`.
+- [x] Read-only mode: Apply is refused (TUI `denied()`, web `act::writable`, MCP write tool).
+- [x] Web UI: Build, Diff and Apply on kustomize directories.
+- [x] MCP: `list_manifests`, `read_manifest`, `diff_manifest` and `apply_manifest`, extended.
+- [x] README: the local manifests section.
+- [x] Config file: none.
 
 ## Acceptance criteria
 
 1. Unit tests:
    - finding a kustomization under each of its three names;
    - a plain directory staying `dir`;
-   - the command lines built for build, diff and apply, with `--context` and `--kubeconfig` as other kubectl calls get them;
+   - the command lines built for build, diff and apply, with `--context` as other kubectl calls get it (podlight passes no `--kubeconfig`: kubectl reads the same `$KUBECONFIG` podlight does);
    - the web/MCP path checks refusing a kustomize directory outside the root or under a hidden directory.
 2. On kind, a base with a Deployment and an overlay changing its replicas and adding a label:
    - `y` shows the merged YAML;
@@ -67,7 +67,7 @@ Read-only mode refuses `a`, as for files.
 - **Kustomize plugins and exec functions**: not enabled; kubectl's default leaves them off.
 - **Files outside the overlay** (`../base`): kubectl's default load restrictor allows only paths under the kustomization root, so a `../base` reference is kubectl's to accept or refuse. podlight checks only that the overlay directory itself is under the start directory for web and MCP.
 - **A build that fails**: the text view shows kubectl's error, and `a` refuses to confirm.
-- **Without kubectl**: the flash says kustomize needs kubectl, as file diff and apply already say.
+- **Without kubectl**: `y` and `d` show, and `a` flashes, that kubectl was not found on PATH (file diff and apply now say the same).
 
 ## Out of scope
 

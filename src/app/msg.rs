@@ -422,6 +422,11 @@ impl App {
                     self.external = Some(cmd);
                 }
             }
+            Msg::Confirm { message, action } => {
+                if matches!(self.mode, Mode::Normal) && !self.editing() {
+                    self.confirm(message, *action);
+                }
+            }
             Msg::ConfirmExternal { message, cmd } => {
                 if matches!(self.mode, Mode::Normal) && !self.editing() {
                     self.confirm(message, Action::External { cmd });
