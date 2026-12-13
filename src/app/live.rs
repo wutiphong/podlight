@@ -160,8 +160,8 @@ impl App {
         if !shown || t.expires_inflight || !crate::doctor::is_secrets(&q.resource) {
             return;
         }
-        let same = t.expires.as_ref().is_some_and(|(ns, _)| *ns == q.namespace);
-        if same && t.expires_at.is_some_and(|at| at.elapsed() < EXPIRES_EVERY) {
+        // The same namespace waits [`EXPIRES_EVERY`] after the last try, failed or not.
+        if t.expires_at.as_ref().is_some_and(|(ns, at)| *ns == q.namespace && at.elapsed() < EXPIRES_EVERY) {
             return;
         }
         t.expires_inflight = true;
@@ -182,7 +182,7 @@ impl App {
         };
         t.expires_inflight = false;
         // A failure keeps what was read last, and waits as long to try again.
-        t.expires_at = Some(Instant::now());
+        t.expires_at = Some((ns.clone(), Instant::now()));
         if let Some(e) = expires {
             t.expires = Some((ns, e));
             t.decorate(metrics);

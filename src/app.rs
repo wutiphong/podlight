@@ -460,7 +460,8 @@ pub struct TableView {
     /// Secret lists shown wide: when TLS certificates expire, for the
     /// namespace scope they were read for, and when they were read.
     expires: Option<(Option<String>, crate::doctor::Expiry)>,
-    expires_at: Option<Instant>,
+    /// When EXPIRES was last asked for, and for which namespace (also after a failure).
+    expires_at: Option<(Option<String>, Instant)>,
     expires_inflight: bool,
     watches: Watches,
     /// The list being read in pages: stopped when the view loads again or goes.
