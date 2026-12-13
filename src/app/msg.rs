@@ -183,6 +183,19 @@ impl App {
                     }
                 }
             }
+            Msg::NetPol { id, result } => {
+                if let Some(t) = self.find_text(id) {
+                    t.loading = false;
+                    match result {
+                        Ok((title, text)) => {
+                            t.title = title;
+                            t.lines = text.lines().map(str::to_string).collect();
+                            t.version += 1;
+                        }
+                        Err(e) => t.ended = Some(e),
+                    }
+                }
+            }
             Msg::LogLines { id, lines } => {
                 if let Some(t) = self.find_text(id) {
                     t.loading = false;

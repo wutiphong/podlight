@@ -114,6 +114,12 @@ pub enum Msg {
         id: u64,
         result: Result<Box<why::Report>, String>,
     },
+    /// A NetworkPolicy answer (a pod's policies, or a reach check) for the
+    /// text view `id`, as (title, text).
+    NetPol {
+        id: u64,
+        result: Result<(String, String), String>,
+    },
     /// An xray tree, and what could not be listed.
     Xray {
         id: u64,
@@ -934,6 +940,17 @@ pub enum TextKind {
     Diff,
     /// Why a pod or workload is not running: findings colored by severity.
     Why,
+    /// NetworkPolicies of a pod, or whether one pod may reach another.
+    NetPol,
+}
+
+/// What a NetworkPolicy view works out again on ctrl-r.
+#[derive(Clone, Debug)]
+pub enum NetTarget {
+    /// The policies of a pod, as (namespace, name).
+    Pod(String, String),
+    /// Whether pod `from` may reach pod `to` on `port` (`80`, `53/udp`, `http`).
+    Reach { from: (String, String), to: (String, String), port: String },
 }
 
 pub struct TextView {
@@ -964,6 +981,8 @@ pub struct TextView {
     pub rollback: Option<revdiff::Rollback>,
     /// Why views: what is checked again on ctrl-r.
     pub why: Option<(why::Kind, String, String)>,
+    /// NetworkPolicy views: what is worked out again on ctrl-r.
+    pub netpol: Option<NetTarget>,
     /// Bumped when `lines` change, so the shaped JSON view is built again.
     pub version: u64,
     shaped: std::cell::RefCell<Option<(ShapeKey, std::rc::Rc<JsonRows>)>>,
@@ -1029,6 +1048,7 @@ impl TextView {
             jq: None,
             rollback: None,
             why: None,
+            netpol: None,
             version: 0,
             shaped: Default::default(),
             line_shapes: Default::default(),
@@ -1272,6 +1292,7 @@ impl View {
                 TextKind::Logs => "logs".into(),
                 TextKind::Diff => "diff".into(),
                 TextKind::Why => "why".into(),
+                TextKind::NetPol => "netpol".into(),
             },
             View::Metrics(_) => "metrics".into(),
             View::Overview(_) => "overview".into(),
@@ -1675,6 +1696,8 @@ pub enum PaletteRun {
     Key(KeyCode, KeyModifiers),
     /// Run a `:` command.
     Command(String),
+    /// Open the `:` prompt with this text, for the rest to be typed.
+    Prompt(String),
     /// Build, diff or apply the kustomization `:dir` shows.
     Kustomize(manifests::Kustomize, std::path::PathBuf),
 }

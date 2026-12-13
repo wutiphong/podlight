@@ -23,6 +23,7 @@ mod helm;
 mod listwatch;
 mod live;
 pub(crate) mod local;
+mod netpol;
 mod relate;
 mod revisions;
 mod scan;
@@ -291,6 +292,8 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/relations", get(relate::relations))
         .route("/api/diff", get(revisions::diff))
         .route("/api/why", get(why::why))
+        .route("/api/netpol", get(netpol::netpol))
+        .route("/api/reach", get(netpol::reach))
         .route("/api/metrics", get(live::chart))
         .route("/api/prom", get(live::prom_charts))
         .route("/api/rbac", get(access::table))
@@ -1002,6 +1005,16 @@ async fn explain_view(
         "why" => {
             let (kind, ns, name) = why::WhyQuery::from_raw(&raw).target()?;
             (format!("why {}/{name}", kind.kubectl()), crate::why::explain(&cmds, kind, &ns, &name))
+        }
+        "netpol" => {
+            let (ns, pod) = netpol::netpol_target(&raw)?;
+            let title = pod.as_deref().map(|p| format!("netpol pod/{p}")).unwrap_or_else(|| format!("netpol {ns}"));
+            (title, crate::netpol::explain(&cmds, &ns, pod.as_deref()))
+        }
+        "reach" => {
+            let (from, to, port) = netpol::reach_target(&raw)?;
+            let title = format!("reach {}/{} → {}/{} {port}", from.0, from.1, to.0, to.1);
+            (title, crate::netpol::explain_reach(&cmds, (&from.0, &from.1), (&to.0, &to.1)))
         }
         "doctor" => ("doctor".into(), explain::scans(&cmds, ns.as_deref(), "Doctor")),
         "deprecations" => ("deprecated APIs".into(), crate::deprecations::explain(&cmds, ns.as_deref())),

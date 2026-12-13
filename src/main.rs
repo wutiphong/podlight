@@ -18,6 +18,7 @@ mod logjson;
 mod manifests;
 mod mcp;
 mod metrics;
+mod netpol;
 mod notify;
 mod prom;
 mod pulses;

@@ -244,6 +244,12 @@ pre.text.diff .hunk { color: var(--muted); }
 .whyt.info { color: var(--muted); }
 pre.whye { margin: 4px 0 4px 18px; font: 12px var(--mono); white-space: pre-wrap; word-break: break-word; }
 .whyn { margin-left: 18px; color: var(--accent); }
+pre.text.netpol { background: var(--panel); color: var(--text); }
+pre.text.netpol.wrap { word-break: normal; overflow-wrap: anywhere; }
+pre.text.netpol .ok { color: var(--ok); font-weight: 600; }
+pre.text.netpol .bad { color: var(--bad); font-weight: 600; }
+pre.text.netpol .warn { color: var(--warn); }
+pre.text.netpol .head { color: var(--accent); font-weight: 600; }
 .tablewrap.revs { flex: none; max-height: 35%; overflow: auto; }
 pre.text mark { background: #facc15; color: #000; }
 .loading { padding: 20px; color: var(--muted); }

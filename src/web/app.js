@@ -757,6 +757,20 @@ function renderExtra() {
     el('button', { class: (current ?? '') === val ? 'on' : '', text: label, onclick: () => { set(val); renderExtra(); load(false); } })));
   if (v.type === 'res') {
     x.append(el('button', { class: 'small ghost', text: 'Columns…', title: 'Pick and order this list\'s columns (saved to the config file)', onclick: columnsDialog }));
+    if (resource(v.res)?.kind === 'NetworkPolicy') {
+      // Reach: may pod A reach pod B, worked out from the policies.
+      const r = state.extra.reach || {};
+      const from = el('input', { type: 'text', placeholder: 'pod A (ns/name or name)', value: r.from || '', class: 'short' });
+      const to = el('input', { type: 'text', placeholder: 'pod B', value: r.to || '', class: 'short' });
+      const port = el('input', { type: 'text', placeholder: 'port, e.g. 80, 53/udp', value: r.port || '', class: 'short' });
+      const go = () => {
+        state.extra.reach = { from: from.value.trim(), to: to.value.trim(), port: port.value.trim() };
+        reachCheck(state.extra.reach.from, state.extra.reach.to, state.extra.reach.port);
+      };
+      for (const i of [from, to, port]) i.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+      x.append(el('span', { class: 'muted', text: 'Reach:' }), from, to, port,
+        el('button', { class: 'small', text: 'Can A reach B?', title: 'Worked out from the NetworkPolicies, not tried', onclick: go }));
+    }
     return;
   }
   if (v.tool === 'whocan') {
@@ -1052,7 +1066,8 @@ function openDetail(d) {
   const tabOk = { terminal: res.kind === 'Pod' && !state.info.readonly, files: res.kind === 'Pod' && !state.info.readonly,
     data: DATA_KINDS.includes(res.kind) && res.group === '', edit: res.verbs.includes('update') && !state.info.readonly,
     metrics: res.kind === 'Pod' || res.kind === 'Node', prom: PROM_KINDS.includes(res.kind),
-    rbac: !!RBAC_TABS[res.kind], vulns: EDITABLE.includes(res.kind), revisions: REVISION_KINDS.includes(res.kind), why: whyKind(res) };
+    rbac: !!RBAC_TABS[res.kind], vulns: EDITABLE.includes(res.kind), revisions: REVISION_KINDS.includes(res.kind), why: whyKind(res),
+    network: res.kind === 'Pod' && res.group === '' };
   if (state.drawer.tab in tabOk && !tabOk[state.drawer.tab]) state.drawer.tab = 'yaml';
   $('drawer').hidden = false;
   $('dkind').textContent = `${res.kind}${d.ns ? ` · ${d.ns}` : ''}`;
@@ -1416,6 +1431,7 @@ function renderTabs(res) {
   if (PROM_KINDS.includes(res.kind)) tabs.push(['prom', 'History']);
   if (REVISION_KINDS.includes(res.kind)) tabs.push(['revisions', 'Revisions']);
   if (whyKind(res)) tabs.push(['why', 'Why']);
+  if (res.kind === 'Pod' && res.group === '') tabs.push(['network', 'Network']);
   if (res.verbs.includes('update') && !state.info.readonly) tabs.push(['edit', 'Edit']);
   $('dtabs').replaceChildren(...tabs.map(([t, label]) => el('button', {
     class: state.drawer.tab === t ? 'on' : '',
@@ -1466,6 +1482,8 @@ async function showTab() {
       await revisionsPane(body, d);
     } else if (d.tab === 'why') {
       await whyPane(body, d);
+    } else if (d.tab === 'network') {
+      await networkPane(body, d);
     } else if (d.tab === 'relations') {
       const out = await api('/api/relations', params);
       if (state.drawer !== d) return;
@@ -1498,6 +1516,43 @@ async function whyPane(body, d) {
     el('button', { class: 'ghost small', text: 'Check again', onclick: () => showTab() }),
     el('button', { class: 'ghost small', text: 'Copy', onclick: () => copy(out.text) })),
   el('div', { class: 'why' }, ...items));
+}
+
+// A NetworkPolicy answer (the terminal UI's text): what allows in the ok
+// color, what denies in the bad one, warnings in the warn one, heads bold.
+function netpolPre(text) {
+  const pre = el('pre', { class: 'text netpol wrap' });
+  for (const line of text.split('\n')) {
+    const body = line.trimStart();
+    const cls = body.startsWith('✓ ') ? 'ok' : body.startsWith('✗ ') ? 'bad' : body.startsWith('▲ ') ? 'warn'
+      : line && !line.startsWith(' ') ? 'head' : '';
+    pre.append(el('span', { class: cls, text: `${line}\n` }));
+  }
+  return pre;
+}
+
+// A pod's Network tab: the NetworkPolicies that select it, both ways.
+async function networkPane(body, d) {
+  const out = await api('/api/netpol', { ns: d.ns, name: d.name });
+  if (state.drawer !== d) return;
+  body.replaceChildren(el('div', { class: 'tools' }, el('b', { text: out.title }), el('span', { class: 'spacer' }),
+    el('button', { class: 'ghost small', text: 'Check again', onclick: () => showTab() }),
+    el('button', { class: 'ghost small', text: 'Copy', onclick: () => copy(out.text) })),
+  netpolPre(out.text));
+}
+
+// The Reach form of the NetworkPolicies list: may pod A reach pod B on a port.
+async function reachCheck(from, to, port) {
+  const params = { ns: oneNs() || '', from, to, port };
+  try {
+    const out = await api('/api/reach', params);
+    modal(out.title, el('div', {}, netpolPre(out.text)), [
+      { label: 'kubectl…', run: () => { showExplain({ what: 'reach', ...params }); return false; } },
+      { label: 'Close', primary: true },
+    ]);
+  } catch (e) {
+    toast(e.message, 'error');
+  }
 }
 
 // A unified diff: added lines in the ok color, removed in the bad one,
@@ -3312,6 +3367,8 @@ async function explain() {
       : { what: 'helm', view: 'text', ns: d.ns, name: d.name, revision: d.revision, part: d.tab };
   } else if (d && d.tab === 'why') {
     params = { what: 'why', kind: d.kind, ns: d.ns, name: d.name };
+  } else if (d && d.tab === 'network') {
+    params = { what: 'netpol', ns: d.ns, name: d.name };
   } else if (d && d.tab === 'revisions') {
     params = { what: 'diff', kind: d.kind.toLowerCase(), ns: d.ns, name: d.name, ...(d.diffOpts || {}) };
   } else if (d && d.tab === 'terminal') {
@@ -3336,6 +3393,10 @@ async function explain() {
     if (v.tool === 'config') params = { what: 'config' };
     if (v.tool === 'helmrepos') params = { what: 'helm', view: 'repos' };
   }
+  await showExplain(params);
+}
+
+async function showExplain(params) {
   try {
     const out = await api('/api/explain', params);
     const body = el('div', {}, ...out.items.map((i) => (i.cmd
@@ -3380,6 +3441,7 @@ function help() {
       el('dt', { text: 'Data' }), el('dd', { text: 'a ConfigMap\'s or Secret\'s keys and values (a Secret\'s base64-decoded): edit, add or delete keys, then Save… sends only the changed keys; a change made meanwhile is refused (read-only in read-only mode)' }),
       el('dt', { text: 'Terminal' }), el('dd', { text: 'a pod\'s Terminal tab: shell, attach, or an ephemeral debug container (not in read-only mode)' }),
       el('dt', { text: 'Port-forwards' }), el('dd', { text: 'Port-forward on a pod or service; the Port-forwards page opens, benchmarks and stops them' }),
+      el('dt', { text: 'Network' }), el('dd', { text: 'a pod\'s Network tab: the NetworkPolicies that select it, ingress and egress, with their rules; the NetworkPolicies list has a Reach form (pod A, pod B, port) that says whether A may reach B, worked out from the policies' }),
       el('dt', { text: 'Relations' }), el('dd', { text: 'an object\'s Relations tab: its owner, the pods that use a config, secret, claim or service account, and the xray tree of a workload' }),
       el('dt', { text: 'Deprecated APIs' }), el('dd', { text: 'before an upgrade: what the next Kubernetes (or the version given) removes that Helm releases, last-applied configuration or API clients still use; click a row for the release or the object' }),
       el('dt', { text: 'Helm releases' }), el('dd', { text: 'releases read from helm\'s storage Secrets: history, values, manifest; rollback, uninstall, Edit values / upgrade and Install chart… run helm (not in read-only mode)' }),

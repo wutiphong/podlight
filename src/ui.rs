@@ -408,8 +408,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     match app.views.last() {
         Some(View::Table(t)) => match &t.source {
             Source::List(q) => {
-                h.extend([("enter", "view"), ("d", "describe"), ("y", "yaml"), ("e", "edit")]);
                 let kind = q.resource.kind.as_str();
+                let enter = if kind == "NetworkPolicy" { "pods it selects" } else { "view" };
+                h.extend([("enter", enter), ("d", "describe"), ("y", "yaml"), ("e", "edit")]);
                 if kind == "Pod" {
                     h.extend([("l", "logs"), ("p", "logs-prev"), ("a", "all-containers"), ("s", "shell")]);
                     h.extend([("T", "attach"), ("D", "debug")]);
@@ -555,6 +556,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             }
             if t.kind == TextKind::Why {
                 h.push(("ctrl-r", "check again"));
+            }
+            if t.kind == TextKind::NetPol {
+                h.push(("ctrl-r", "work out again"));
             }
             if t.kind == TextKind::Logs {
                 h.extend([("f", "follow"), ("t", "timestamps"), ("0-5", "tail/1m/5m/15m/30m/1h")]);
@@ -804,6 +808,28 @@ fn why_span(line: String) -> Span<'static> {
     Span::styled(line, style)
 }
 
+/// A line of a NetworkPolicy view: what allows in the ok color, what
+/// denies in the error one, warnings in the warn one, a direction's or
+/// the answer's head line bold.
+fn netpol_span(line: String) -> Span<'static> {
+    let p = pal();
+    let body = line.trim_start();
+    let style = if body.starts_with("✓ ") {
+        Style::new().fg(p.ok).bold()
+    } else if body.starts_with("✗ ") {
+        Style::new().fg(p.error).bold()
+    } else if body.starts_with("▲ ") {
+        Style::new().fg(p.warn)
+    } else if body.starts_with("• ") {
+        Style::new()
+    } else if !line.is_empty() && !line.starts_with(' ') {
+        Style::new().fg(accent()).bold()
+    } else {
+        Style::new().fg(key_color())
+    };
+    Span::styled(line, style)
+}
+
 fn colorize(line: &str) -> Vec<Span<'static>> {
     let trimmed = line.trim_start();
     let body = trimmed.strip_prefix("- ").unwrap_or(trimmed);
@@ -960,6 +986,7 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
                     TextKind::Logs => vec![Span::raw(l)],
                     TextKind::Diff => vec![diff_span(l)],
                     TextKind::Why => vec![why_span(l)],
+                    TextKind::NetPol => vec![netpol_span(l)],
                     _ => colorize(&l),
                 };
                 Line::from(highlight(spans, mark))
@@ -1168,6 +1195,14 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":dir [path]", "local manifests: view, diff, apply, edit"),
                 (":new KIND", "starter manifest in $EDITOR, then offer to apply it"),
                 (":diff KIND/NAME [A [B]]", "diff revisions (deploy, sts, ds, rs, helm): A against B, or the current"),
+                (
+                    ":netpol [POD] [-n NS]",
+                    "NetworkPolicies of a pod (or the one selected): isolation, rules; else the list",
+                ),
+                (
+                    ":reach A B PORT[/PROTO]",
+                    "may pod A reach pod B (ns/name or name), worked out from the NetworkPolicies",
+                ),
                 ("ctrl-p", "action menu: what you can do here, and every command (type to search)"),
                 ("ctrl-k, :kubectl", "how this view gets its data: the API call and kubectl command"),
                 (":history [kind]", "what podlight read, wrote and ran (kind: read, write, command)"),
@@ -1198,7 +1233,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
             "TABLE",
             &[
                 ("j/k ↑/↓ g/G", "move"),
-                ("enter", "drill down (ns→pods, deploy→pods, pod→containers, …)"),
+                ("enter", "drill down (ns→pods, deploy→pods, pod→containers, netpol→the pods it selects, …)"),
                 ("d / y / e", "describe / yaml / edit ($EDITOR via kubectl)"),
                 ("ctrl-d", "delete (with confirmation)"),
                 ("space", "mark rows; ctrl-d / r / c / u act on all marked (esc clears)"),

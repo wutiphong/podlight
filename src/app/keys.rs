@@ -475,6 +475,10 @@ impl App {
                 let id = t.id;
                 self.check_why(id);
             }
+            KeyCode::Char('r') if ctrl && t.kind == TextKind::NetPol => {
+                let id = t.id;
+                self.check_netpol(id);
+            }
             KeyCode::Char('u') if t.kind == TextKind::Diff => match t.rollback.clone() {
                 Some(revdiff::Rollback::Deployment { ns, deploy, rs, revision }) => self.confirm(
                     format!("Roll back Deployment {deploy} to revision {revision} (ReplicaSet {rs})?"),

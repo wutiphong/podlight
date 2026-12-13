@@ -270,6 +270,24 @@ impl App {
                     }
                 });
             }
+            // The pods it selects, by its podSelector as a label selector.
+            "NetworkPolicy" if res.group == "networking.k8s.io" => {
+                let k = self.kube.clone();
+                self.spawn(async move {
+                    let obj = match k.get_json(&res, ns.as_deref(), &name).await {
+                        Ok(o) => o,
+                        Err(e) => return Msg::Flash(Level::Error, e.to_string()),
+                    };
+                    let sel = serde_json::from_value(obj["spec"]["podSelector"].clone()).ok();
+                    let q = crate::netpol::selector_query(sel.as_ref());
+                    Msg::PushList(ListQuery {
+                        resource: pods,
+                        namespace: ns,
+                        label_selector: (!q.is_empty()).then_some(q),
+                        field_selector: None,
+                    })
+                });
+            }
             _ => self.open_yaml(res, ns, name),
         }
     }

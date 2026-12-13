@@ -48,6 +48,25 @@ impl App {
             keys: format!(":{cmd}"),
             run: PaletteRun::Command(cmd.into()),
         };
+        // NetworkPolicies: of the pod selected, or of the namespace.
+        match self.selected_pod() {
+            Some((ns, pod)) => items.extend([
+                cmd("Network policies of this pod", "netpol"),
+                PaletteItem {
+                    label: "Can this pod reach…".into(),
+                    keys: ":reach".into(),
+                    run: PaletteRun::Prompt(format!("reach {ns}/{pod} ")),
+                },
+            ]),
+            None => items.extend([
+                cmd("Network policies of this namespace", "netpol"),
+                PaletteItem {
+                    label: "Can pod A reach pod B… (worked out from the NetworkPolicies)".into(),
+                    keys: ":reach".into(),
+                    run: PaletteRun::Prompt("reach ".into()),
+                },
+            ]),
+        }
         items.extend([
             cmd("How this view gets its data (kubectl equivalent)", "kubectl"),
             cmd("History: everything read, written and typed", "history"),
@@ -114,6 +133,13 @@ impl App {
         match run {
             PaletteRun::Key(code, mods) => self.on_normal_key(KeyEvent::new(code, mods)),
             PaletteRun::Command(c) => self.exec_command(&c),
+            PaletteRun::Prompt(text) => {
+                self.cmd_hist = None;
+                self.cmd_cycle = None;
+                self.refresh_ns_names();
+                self.ctx_names = Default::default();
+                self.mode = Mode::Command(text);
+            }
             PaletteRun::Kustomize(verb, dir) => match verb {
                 manifests::Kustomize::Build => self.kustomize_build(dir),
                 manifests::Kustomize::Diff => {
@@ -152,6 +178,9 @@ impl App {
                                 "Namespace" | "Node" => "Show pods of",
                                 "Pod" => "Show containers of",
                                 k if k8s::has_pod_selector(k) => "Show pods of",
+                                "NetworkPolicy" if q.resource.group == "networking.k8s.io" => {
+                                    "Show the pods selected by"
+                                }
                                 _ => "Show YAML of",
                             };
                             a.push((KeyCode::Enter, none, "enter", format!("{enter} {kind} {sel}")));
@@ -532,6 +561,14 @@ impl App {
                 }
                 if t.kind == TextKind::Why {
                     a.push((KeyCode::Char('r'), ctrl, "ctrl-r", "Check again".into()));
+                }
+                if t.kind == TextKind::NetPol {
+                    a.push((
+                        KeyCode::Char('r'),
+                        ctrl,
+                        "ctrl-r",
+                        "Work it out again (policies and pods read anew)".into(),
+                    ));
                 }
                 a.push((KeyCode::Char('s'), ctrl, "ctrl-s", "Save to a file".into()));
             }
@@ -1003,6 +1040,27 @@ impl App {
                 self.views.push(View::Help);
                 return false;
             }
+            "netpol" => return self.netpol_command(&input),
+            "reach" if self.find_resource(cmd).is_none() => {
+                const USAGE: &str =
+                    "Usage: :reach A B PORT[/PROTO], pods as ns/name or name, e.g. :reach web-1 shop/api-0 8080";
+                let args: Vec<&str> = input.split_whitespace().skip(1).collect();
+                let [a, b, port] = args[..] else {
+                    self.flash(Level::Error, USAGE);
+                    return false;
+                };
+                if let Err(e) = crate::netpol::parse_port(port) {
+                    self.flash(Level::Error, e);
+                    return false;
+                }
+                let ns = self.one_namespace();
+                let (from, to) = (crate::netpol::parse_target(a, &ns), crate::netpol::parse_target(b, &ns));
+                if from.1.is_empty() || to.1.is_empty() {
+                    self.flash(Level::Error, USAGE);
+                    return false;
+                }
+                self.open_netpol(NetTarget::Reach { from, to, port: port.to_string() });
+            }
             "xray" if !self.resources.iter().any(|r| r.matches(cmd)) => {
                 let args: Vec<&str> = input.split_whitespace().skip(1).collect();
                 return self.open_xray(&args);
@@ -1025,6 +1083,72 @@ impl App {
                 }
             },
         }
+        true
+    }
+}
+
+impl App {
+    /// The pod the view on top points at: a selected pod row, or the pod
+    /// whose containers are listed.
+    pub(super) fn selected_pod(&self) -> Option<(String, String)> {
+        let Some(View::Table(t)) = self.views.last() else { return None };
+        match &t.source {
+            Source::List(q) if q.resource.kind == "Pod" && q.resource.group.is_empty() => {
+                let row = t.selected()?;
+                let ns = row.namespace.clone().or_else(|| q.namespace.clone().filter(|n| !n.contains(',')));
+                Some((ns.unwrap_or_else(|| self.one_namespace()), row.name.clone()))
+            }
+            Source::Containers { ns, pod } => Some((ns.clone(), pod.clone())),
+            _ => None,
+        }
+    }
+
+    /// `:netpol [POD] [-n NS] [all]`: the NetworkPolicies of a pod (named, or
+    /// the one selected), else the list of policies.
+    fn netpol_command(&mut self, input: &str) -> bool {
+        const USAGE: &str = "Usage: :netpol [POD] [-n NS], or :netpol all for every namespace's policies";
+        let (mut ns, mut pod, mut all) = (None, None, false);
+        let mut args = input.split_whitespace().skip(1);
+        while let Some(a) = args.next() {
+            match a {
+                "-n" => match args.next() {
+                    Some(n) => ns = Some(n.to_string()),
+                    None => {
+                        self.flash(Level::Error, USAGE);
+                        return false;
+                    }
+                },
+                "all" | "-A" => all = true,
+                p if pod.is_none() => pod = Some(p.to_string()),
+                _ => {
+                    self.flash(Level::Error, USAGE);
+                    return false;
+                }
+            }
+        }
+        let target = match pod {
+            Some(p) => {
+                let default_ns = ns.clone().unwrap_or_else(|| self.one_namespace());
+                Some(crate::netpol::parse_target(&p, &default_ns))
+            }
+            None if ns.is_none() && !all => self.selected_pod(),
+            None => None,
+        };
+        if let Some((ns, name)) = target.filter(|t| !t.1.is_empty()) {
+            self.open_netpol(NetTarget::Pod(ns, name));
+            return true;
+        }
+        let Some(res) = self.find_resource("networkpolicies") else {
+            self.flash(Level::Error, "This cluster serves no NetworkPolicies");
+            return false;
+        };
+        if all || ns.is_some() {
+            let Some(namespace) = self.ns_arg(if all { Some("all") } else { ns.as_deref() }, true) else {
+                return false;
+            };
+            self.namespace = namespace;
+        }
+        self.set_root_list(res);
         true
     }
 }
@@ -1126,6 +1250,7 @@ pub(super) const BUILTIN_COMMANDS: &[&str] = &[
     "xray",
     "diff",
     "notify",
+    "reach",
 ];
 
 /// Commands offered after the resources, so a shared prefix still completes

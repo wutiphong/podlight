@@ -354,6 +354,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - **Helm releases**, read from helm's storage Secrets (no helm binary needed): each release's revision history, and any revision's values and rendered manifest. Roll back (to the previous revision, or to any revision in the history) and uninstall run `helm`, are confirmed first, and are refused in `--readonly`. **Install chart…** searches the added repositories and installs with the values edited on the page; a release's **Edit values / upgrade** upgrades it (to the same or another chart version) with edited values; the **Helm repositories** page adds, updates and removes repositories. Each shows the helm command in its confirm, and all but updating the indexes are refused in `--readonly`.
   - A Deployment's, StatefulSet's or DaemonSet's **Revisions** tab lists its revisions (age, change cause, images) and diffs one with the one before, or two checked ones; a Helm release's **Diff** tab (and a **Diff** button per revision in its history) diffs a revision's values or manifest with the one before, as `=` does.
   - A pod's, Deployment's, StatefulSet's, DaemonSet's, ReplicaSet's or Job's **Why** tab says why it is not running, with the same findings as `!` (the next steps name the page's buttons), and **Check again**.
+  - A pod's **Network** tab shows the NetworkPolicies that select it, as `:netpol` does; the NetworkPolicies list has a **Reach** form (pod A, pod B, port) that answers as `:reach`, with its kubectl commands.
   - Events, doctor (grade, score, findings that open their object), cost (per workload or namespace) and history.
   - **Deprecated APIs**: what the next Kubernetes (or the version typed in its field) removes that Helm releases, last-applied configuration or API clients still use; a row opens the release or the object.
   - `ctrl-k` shows the kubectl command behind the view, as in the terminal.
@@ -372,9 +373,9 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - It serves `http://127.0.0.1:7787/mcp` (Streamable HTTP; `--mcp-port N`, or `--port N` for `podlight mcp`). Connect Claude Code once with the command `i` shows (`c` copies it):
   `claude mcp add --transport http podlight http://127.0.0.1:7787/mcp --header "Authorization: Bearer TOKEN"`
 - Clients that start the server themselves use stdio: `podlight mcp --stdio [--context NAME] [--readonly]`.
-- Tools (64, grouped):
+- Tools (66, grouped):
   - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), every workload in one table, get as YAML or JSON, describe, events, logs (merged across a workload's pods, with a line filter and a jq filter over JSON lines), containers, decoded Secrets, relations (owner, used-by, xray).
-  - **Health and usage**: why a pod or workload is not running (findings with evidence and the tool to call next; agents are told to call it first), doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost (one metrics-server reading, or `sample_seconds` (10 to 30) to average readings taken every 5 s; the call takes that long), top, pulses, Prometheus history, deprecated APIs before an upgrade (with the table's version and the checks that could not run).
+  - **Health and usage**: why a pod or workload is not running (findings with evidence and the tool to call next; agents are told to call it first), doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost (one metrics-server reading, or `sample_seconds` (10 to 30) to average readings taken every 5 s; the call takes that long), top, pulses, Prometheus history, deprecated APIs before an upgrade (with the table's version and the checks that could not run), the NetworkPolicies of a pod or namespace, and whether pod A may reach pod B on a port (worked out from the policies, with what is missing).
   - **RBAC, Helm, images**: rules, subjects, policies and who-can; Helm releases, history, values and manifests, diffs between two revisions of a workload or Helm release, charts in the added repositories and the repositories themselves; image vulnerability scans.
   - **Local manifests**: browse a directory, read a file or build a kustomization, starter templates, diff a file or kustomization against the cluster.
   - **Other**: podlight's history, port-forwards (start, list, stop) and the HTTP benchmark, plugins from the config file, color themes (list, and set: writes only the config file's `theme:` line, so read-only mode allows it).
@@ -400,6 +401,14 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Columns: SOURCE, OBJECT, API, REMOVED IN, REPLACE WITH and NOTE (what changes on the way, e.g. HPA `autoscaling/v2beta2` → `v2`), sorted by removal. The title gives the target and the newest Kubernetes the built-in table was checked against (`table checked through 1.37`); a box above says which checks ran, `nothing found that 1.38 removes`, and that removals after the table's version are not known.
 - Enter on a helm row opens the release's history, on an applied row the object's YAML; `d` describes it. The table is the official [deprecation guide](https://kubernetes.io/docs/reference/using-api/deprecation-guide/), built in, so it works offline.
 - The web UI has a **Deprecated APIs** page with a target version field, and MCP a `deprecated_apis` tool.
+
+**NetworkPolicies** (who may reach a pod)
+- `:netpol` on a selected pod (or its containers), or `:netpol POD [-n NS]` (`ns/name` works too), opens `NetPol(pod/NAME)`: for **Ingress** and **Egress**, whether the pod is isolated (a policy of its namespace selects it with that policy type) and each selecting policy with its rules written out, e.g. `from pods app=frontend in namespaces team=shop, on TCP 8080`. A policy that isolates without rules says `denies all ingress`. When isolated, only what some rule of some selecting policy allows gets through.
+- `:reach A B PORT[/PROTO]` says whether pod A may reach pod B (`ns/name`, or `name` in the current namespace; the port is a number or B's container port name; TCP by default): `allowed` only when A's egress and B's ingress both allow it, with the policies that decide each side and, on a denial, what each allows and what is missing (`policy api-allow allows only from pods app=frontend in shop, on TCP 80; A has app=batch`). A Service's name gets a hint naming its pods.
+- `:netpol` with no pod selected (or `:netpol all`, `:netpol -n NS`) lists the policies; `enter` on one lists the pods it selects (its podSelector as a label selector).
+- Selectors (matchLabels and matchExpressions), namespaceSelector with or without podSelector, ipBlock with `except` (IPv4 and IPv6, against pod IPs), named ports, `endPort` and protocols are worked out by podlight. Namespace labels are read only when a policy has a namespaceSelector. Host-network pods (policies do not apply to them) and pods without an IP yet are said.
+- It is what the policies say, not a test: nothing is sent, and the cluster's network plugin must enforce them (some do not, and that cannot be told from the API), as the top of each view says. `ctrl-r` works it out again; `ctrl-p` has **Network policies of this pod** and **Can this pod reach…** (which fills in `:reach` with the pod).
+- The web UI has a **Network** tab on pods and a **Reach** form on the NetworkPolicies list, and MCP the `network_policies` and `can_reach` tools.
 
 **Reports** (also available as CLI subcommands)
 - **Doctor** scans for problems and risky configuration and grades the cluster from A to F: `:doctor [ns|all]`, or `podlight doctor`. See [Doctor](#doctor).
@@ -430,6 +439,8 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `:pf` | list active port-forwards (`enter` opens in the browser, `b` benchmarks, `ctrl-d` stops one) |
 | `:events` / `:warnings` | events, newest first / warnings only |
 | `:who-can VERB RESOURCE` | subjects allowed to do it |
+| `:netpol [POD] [-n NS]` | the NetworkPolicies of a pod (or the one selected): isolation and rules both ways; with no pod, the policy list (Enter: the pods a policy selects) |
+| `:reach A B PORT[/PROTO]` | whether pod A may reach pod B on the port, worked out from the NetworkPolicies, with what is missing |
 | `:workloads [ns\|all]` | deployments, statefulsets, daemonsets, jobs and cronjobs in one table, each row with its kind's keys |
 | `:xray [kind] [ns\|all]` | workloads as a live tree colored by health (`→`/`←` open/close, `*` open all below, `ctrl-z` problems only; each node takes its kind's keys) |
 | `:helm [ns\|all]` | Helm releases (Enter history, `v` values, `m` manifest, `r` rollback, `e` edit values and upgrade, `U` upgrade to another version, `i` install, `ctrl-d` uninstall) |
@@ -492,6 +503,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | ReplicaSet | `=` | diff with the Deployment's current revision (two marked: with each other) |
 | ReplicaSet | `u` | roll the owning Deployment back to this ReplicaSet |
 | Pod, container, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job | `!` | why it is not running (`ctrl-r` in the view checks again) |
+| NetworkPolicy | Enter | the pods it selects |
 | Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, CronJob | `I` / `R` | set image / resize CPU and memory |
 | Node | `c` `u` `n` | cordon, uncordon, drain (`r` is restart everywhere else, so drain has its own key) |
 | Node | `s` | root shell (temporary privileged pod) |

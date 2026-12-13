@@ -17,7 +17,7 @@ use crate::{
     events::{self, EventQuery},
     helm, history,
     k8s::{self, Kube, ListQuery, LogSpec, LogTarget, Resource, TableData},
-    manifests, metrics, prom, pulses, rbac, relations, revdiff, vulns,
+    manifests, metrics, netpol, prom, pulses, rbac, relations, revdiff, vulns,
     web::{act, files, local, settings},
     why,
 };
@@ -213,6 +213,29 @@ fn all() -> Vec<Tool> {
                 "namespace": str_p(NS_ONE), "name": str_p("Pod or workload name"),
             }),
             &["kind", "name"],
+            false,
+        ),
+        t(
+            "network_policies",
+            "The NetworkPolicies that apply to a pod: whether it is isolated for ingress and for egress, each policy that selects it, and each rule written out (from/to which pods, namespaces or IP blocks, on which ports), with a warning for a policy that denies all. Without a pod: every policy of the namespace, the pods it selects now, its rules, and the pods no policy selects. Worked out from the policies; the network plugin must enforce them.",
+            json!({
+                "namespace": str_p(NS_ONE),
+                "pod": str_p("Pod name (or ns/name); omit for every policy of the namespace"),
+            }),
+            &[],
+            false,
+        ),
+        t(
+            "can_reach",
+            "Whether pod A may open a connection to pod B on a port, worked out from the NetworkPolicies (nothing is sent): allowed only when A's egress and B's ingress both allow it. Returns allowed or denied, and per direction the policies that decide it and, on denial, what each allows and what is missing (A's labels, namespace, IP, or the port). Takes pods, not Services; for a Service, name one of its pods.",
+            json!({
+                "from": str_p("Pod A, as ns/name (or name, in the namespace)"),
+                "to": str_p("Pod B, as ns/name (or name, in the namespace)"),
+                "port": str_p("Port on B: a number, or a container port's name"),
+                "protocol": enum_p("TCP (default), UDP or SCTP", &["TCP", "UDP", "SCTP"]),
+                "namespace": str_p(NS_ONE),
+            }),
+            &["from", "to", "port"],
             false,
         ),
         t(
@@ -1244,6 +1267,33 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                     .ok_or_else(|| format!("no release {name} in {ns}"))?,
             };
             Ok(if a.req("part")? == "manifest" { rel.manifest } else { rel.values_yaml() })
+        }
+        "network_policies" => {
+            let ns = ns_one(srv, a).await?;
+            match a.opt("pod") {
+                Some(p) => {
+                    let (ns, p) = netpol::parse_target(&p, &ns);
+                    let r = netpol::run_pod(k, &ns, &p).await.map_err(e)?;
+                    let json = serde_json::to_string_pretty(&r).map_err(e)?;
+                    Ok(format!("{}\n\n{}\n\nJSON:\n{json}", r.title(), r.render()))
+                }
+                None => {
+                    let r = netpol::run_namespace(k, &ns).await.map_err(e)?;
+                    let json = serde_json::to_string_pretty(&r).map_err(e)?;
+                    Ok(format!("{}\n\nJSON:\n{json}", r.render()))
+                }
+            }
+        }
+        "can_reach" => {
+            let ns = ns_one(srv, a).await?;
+            let mut port = a.req("port")?;
+            if let Some(proto) = a.opt("protocol").filter(|_| !port.contains('/')) {
+                port = format!("{port}/{proto}");
+            }
+            let (from, to) = (netpol::parse_target(&a.req("from")?, &ns), netpol::parse_target(&a.req("to")?, &ns));
+            let r = netpol::run_reach(k, (&from.0, &from.1), (&to.0, &to.1), &port).await.map_err(e)?;
+            let json = serde_json::to_string_pretty(&r).map_err(e)?;
+            Ok(format!("{}\n\n{}\n\nJSON:\n{json}", r.title(), r.render()))
         }
         "deprecated_apis" => {
             let ns = a.ns_any()?;

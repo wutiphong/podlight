@@ -424,6 +424,49 @@ impl App {
         });
     }
 
+    /// `:netpol` on a pod and `:reach`: what the NetworkPolicies say, in a text view.
+    pub(super) fn open_netpol(&mut self, target: NetTarget) {
+        let (title, how) = match &target {
+            NetTarget::Pod(ns, name) => {
+                (format!("NetPol(pod/{name})"), crate::netpol::explain(&self.cmds(), ns, Some(name)))
+            }
+            NetTarget::Reach { from, to, port } => (
+                format!("Reach({}/{} → {}/{} {port})", from.0, from.1, to.0, to.1),
+                crate::netpol::explain_reach(&self.cmds(), (&from.0, &from.1), (&to.0, &to.1)),
+            ),
+        };
+        let id = self.open_text(title, TextKind::NetPol);
+        self.set_how(id, how);
+        if let Some(t) = self.find_text(id) {
+            t.netpol = Some(target);
+            // Rules are long: wrapped, they read whole.
+            t.wrap = true;
+        }
+        self.check_netpol(id);
+    }
+
+    /// Work out (or, on ctrl-r, again) the NetworkPolicy view `id`.
+    pub(super) fn check_netpol(&mut self, id: u64) {
+        let Some(t) = self.find_text(id) else { return };
+        let Some(target) = t.netpol.clone() else { return };
+        t.loading = true;
+        t.ended = None;
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let result = match target {
+                NetTarget::Pod(ns, name) => {
+                    crate::netpol::run_pod(&k, &ns, &name).await.map(|r| (r.title(), r.render()))
+                }
+                NetTarget::Reach { from, to, port } => {
+                    crate::netpol::run_reach(&k, (&from.0, &from.1), (&to.0, &to.1), &port)
+                        .await
+                        .map(|r| (r.title(), r.render()))
+                }
+            };
+            Msg::NetPol { id, result: result.map_err(|e| format!("{e:#}")) }
+        });
+    }
+
     pub(super) fn port_forward_rows(&self) -> TableData {
         let columns = ["NAMESPACE", "TARGET", "POD", "LOCAL", "REMOTE", "AGE"]
             .iter()
@@ -519,6 +562,7 @@ impl App {
             TextKind::Describe => "txt",
             TextKind::Diff => "diff",
             TextKind::Why => "txt",
+            TextKind::NetPol => "txt",
         };
         // As shown: a filtered log saves only the lines it shows.
         // Lines, not rows: a pretty JSON line is one line.

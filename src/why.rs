@@ -592,7 +592,9 @@ fn tolerates(spec: &PodSpec, key: &str, value: &str, effect: &str) -> bool {
     })
 }
 
-fn requirement_ok(op: &str, values: &[String], have: Option<&str>) -> bool {
+/// One selector requirement against a label's value (`None`: no such label).
+/// `Gt` and `Lt` are for node selectors only; `netpol` uses it for label selectors too.
+pub(crate) fn requirement_ok(op: &str, values: &[String], have: Option<&str>) -> bool {
     match op {
         "In" => have.is_some_and(|h| values.iter().any(|v| v == h)),
         "NotIn" => have.is_none_or(|h| !values.iter().any(|v| v == h)),

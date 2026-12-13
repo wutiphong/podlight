@@ -74,6 +74,10 @@ enum Slot {
     Themes,
     Verbs,
     Resources,
+    /// `:netpol`'s first word: a pod, `all` or `-n`.
+    NetpolFirst,
+    /// A pod of the pod list on screen (`:reach`).
+    Pods,
     None,
 }
 
@@ -84,6 +88,9 @@ pub struct Sources<'a> {
     pub resources: &'a [Resource],
     pub namespaces: Cow<'a, [String]>,
     pub contexts: Cow<'a, [String]>,
+    /// The pods of the pod list in the view stack (`ns/name` outside the
+    /// current namespace), for `:netpol` and `:reach`.
+    pub pods: Cow<'a, [String]>,
 }
 
 impl Sources<'_> {
@@ -170,6 +177,12 @@ impl Sources<'_> {
             Slot::Themes => crate::theme::THEMES.iter().for_each(|t| add(t.name, "theme")),
             Slot::Verbs => VERBS.iter().for_each(|v| add(v, "verb")),
             Slot::Resources => self.resources.iter().for_each(|r| add(&r.plural, "resource")),
+            Slot::NetpolFirst => {
+                self.pods.iter().for_each(|p| add(p, "pod"));
+                add("all", "every namespace's policies");
+                add("-n", "a namespace");
+            }
+            Slot::Pods => self.pods.iter().for_each(|p| add(p, "pod")),
             Slot::None => {}
         }
         (start, rank(all, word))
@@ -219,6 +232,11 @@ impl Sources<'_> {
             ("deprecations" | "deprecated", 2) if crate::deprecations::Minor::parse(&before[1]).is_some() => {
                 Slot::Namespace { several: false }
             }
+            ("netpol", _) if before.last().is_some_and(|w| w == "-n") => Slot::Namespace { several: false },
+            ("netpol", 1) => Slot::NetpolFirst,
+            ("netpol", 2) if before[1] != "-n" && before[1] != "all" => Slot::Fixed(&[("-n", "the pod's namespace")]),
+            ("netpol", _) => Slot::None,
+            ("reach", 1 | 2) if !resource("reach") => Slot::Pods,
             ("who-can" | "whocan" | "can", 1) => Slot::Verbs,
             ("who-can" | "whocan" | "can", 2) => Slot::Resources,
             ("who-can" | "whocan" | "can", 3) => Slot::Namespace { several: false },
@@ -287,11 +305,17 @@ impl App {
         } else {
             Cow::Borrowed(&[][..])
         };
+        let pods = if input.contains(' ') && matches!(cmd, "netpol" | "reach") {
+            Cow::Owned(self.pod_names())
+        } else {
+            Cow::Borrowed(&[][..])
+        };
         Sources {
             aliases: &self.config.aliases,
             resources: &self.resources,
             namespaces: self.namespace_names(),
             contexts,
+            pods,
         }
     }
 
@@ -307,6 +331,28 @@ impl App {
             Some(c) => (c.start, c.list.clone()),
             None => self.completions(input),
         }
+    }
+
+    /// The pods of the topmost pod list, by name in the current namespace and
+    /// as `ns/name` in others.
+    fn pod_names(&self) -> Vec<String> {
+        let ns = self.one_namespace();
+        let list = self.views.iter().rev().find_map(|v| match v {
+            View::Table(t) => match &t.source {
+                Source::List(q) if q.resource.kind == "Pod" && q.resource.group.is_empty() => Some((t, q)),
+                _ => None,
+            },
+            _ => None,
+        });
+        let Some((t, q)) = list else { return Vec::new() };
+        t.data
+            .rows
+            .iter()
+            .map(|r| match r.namespace.as_ref().or(q.namespace.as_ref()) {
+                Some(n) if *n != ns => format!("{n}/{}", r.name),
+                _ => r.name.clone(),
+            })
+            .collect()
     }
 
     /// The cluster's namespaces when read, else those visited and the favorites.
@@ -411,8 +457,24 @@ mod tests {
             resources: &resources,
             namespaces: Cow::Owned(["default", "demo", "kube-system", "shop", "shop-db"].map(String::from).to_vec()),
             contexts: Cow::Owned(vec!["kind-a".into(), "arn:aws:eks:us-1:cluster/prod".into()]),
+            pods: Cow::Owned(vec!["web-1".into(), "api-0".into(), "ops/probe".into()]),
         };
         f(&s)
+    }
+
+    #[test]
+    fn netpol_and_reach() {
+        with(|s| {
+            assert_eq!(texts(s, "reac"), ["reach"]);
+            assert_eq!(texts(s, "reach "), ["web-1", "api-0", "ops/probe"]);
+            assert_eq!(texts(s, "reach web-1 a"), ["api-0"]);
+            assert!(texts(s, "reach web-1 api-0 ").is_empty());
+            assert_eq!(texts(s, "netpol "), ["web-1", "api-0", "ops/probe", "all", "-n"]);
+            assert_eq!(texts(s, "netpol web-1 "), ["-n"]);
+            assert_eq!(texts(s, "netpol web-1 -n sh"), ["shop", "shop-db"]);
+            assert_eq!(texts(s, "netpol -n sh"), ["shop", "shop-db"]);
+            assert!(texts(s, "netpol all ").is_empty());
+        });
     }
 
     #[test]
