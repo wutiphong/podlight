@@ -14,7 +14,7 @@ Requests are usually guessed once and never revisited. Requests set too high was
   - CPU: the 95th percentile of the 5-minute rate, `quantile_over_time(0.95, rate(container_cpu_usage_seconds_total{...}[5m])[W:5m])`.
   - Memory: the maximum of `container_memory_working_set_bytes` over the window.
   - The pods of a workload are joined by taking the highest of them. Its pods now are found by owner references (ReplicaSet → Deployment); pods replaced within the window, which Prometheus still has, by the names their controller gives (`NAME-HASH-xxxxx`, `NAME-N`, `NAME-xxxxx`).
-  - When Prometheus is found but a query fails, metrics-server is used and the box above the table says why.
+  - When Prometheus is found but a query fails, or both queries answer with no series for the scope (it does not scrape the cAdvisor metrics), metrics-server is used and the box above the table says why.
 - **Without Prometheus**: metrics-server. The view samples container usage every 15 seconds while it is open, from when it opened (CPU: the p95 of the samples; memory: their maximum). Suggestions show `~` (`~10m`), the WINDOW column the time sampled (`~ 4m`), and the title says suggestions get better with Prometheus. Nothing is suggested before 2 minutes of samples.
 - The web and MCP servers each keep one such sampler: it starts with the first request and samples while requests keep coming, stopping 10 minutes after the last (the page asks again every 15 seconds while it shows metrics-server suggestions; an agent calls the tool again after 2 minutes).
 

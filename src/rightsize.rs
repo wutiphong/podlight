@@ -698,7 +698,19 @@ async fn prom_usage(kube: &Kube, ns: Option<&str>, window: SignedDuration) -> Re
     let ep = prom::locate(kube).await?;
     let [cpu, mem] = queries(ns, window);
     let (cpu, mem) = tokio::join!(prom::query(kube, &ep, &cpu), prom::query(kube, &ep, &mem));
-    Ok((ep.describe(), usage_of(&cpu?, &mem?)))
+    Ok((ep.describe(), usage_found(&cpu?, &mem?)?))
+}
+
+/// [`usage_of`], or an error when Prometheus answered without a series for
+/// the scope (it does not scrape cAdvisor): metrics-server is used then.
+fn usage_found(cpu: &[prom::Sample], mem: &[prom::Sample]) -> Result<HashMap<Key, Used>> {
+    let usage = usage_of(cpu, mem);
+    if usage.is_empty() {
+        bail!(
+            "Prometheus has no container_cpu_usage_seconds_total / container_memory_working_set_bytes series for this scope"
+        );
+    }
+    Ok(usage)
 }
 
 fn containers_of(t: Option<&PodTemplateSpec>) -> Vec<Current> {
@@ -1418,6 +1430,10 @@ mod tests {
         // A series of one resource only: the other is not measured.
         let only_mem = usage_of(&[], &mem);
         assert_eq!(only_mem[&key("web-5d9f8c7b6-abcde")], Used { cpu: None, mem: Some(50.0 * MIB) });
+        // No series at all: a failure, so metrics-server is used.
+        let e = usage_found(&[], &[]).unwrap_err().to_string();
+        assert!(e.starts_with("Prometheus has no container_cpu_usage_seconds_total"), "{e}");
+        assert_eq!(usage_found(&cpu, &mem).unwrap().len(), 1);
         let matrix = r#"{"status":"success","data":{"resultType":"matrix","result":[]}}"#;
         assert!(prom::parse_vector(matrix).is_err());
         let err = r#"{"status":"error","errorType":"bad_data","error":"invalid parameter"}"#;
