@@ -118,6 +118,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Kustomize | `:dir` marks directories holding a kustomization `kustomize`: `y` builds it (`kubectl kustomize`), `d` diffs it against the cluster (`diff -k`), `a` applies it (`apply -k`) after a confirm that counts its objects; `ctrl-p` offers the same for the directory shown; web Build/Diff/Apply, MCP `read_manifest`, `diff_manifest`, `apply_manifest` take one ([spec](docs/specs/64-kustomize.md)) | `y` `d` `a` | `7da6ca8` |
 | Notifications | New Warning events (BackOff, Failed, FailedScheduling, FailedMount, Unhealthy, Evicted, OOMKilling, FailedCreate, NodeNotReady) in the namespace on screen, told by the terminal bell, OSC 9 or the desktop notifier (osascript, notify-send; OSC 9 over SSH); one per object and reason every 10 minutes, joined within 15 seconds; footer mark, `:notify save` writes the `notify:` line ([spec](docs/specs/63-notifications.md)) | `:notify` `notify:` | `e30dc3b` |
 | Deprecated APIs | Before an upgrade, what the next Kubernetes (or a version given) removes that is still used: the deployed manifest of each Helm release, last-applied annotations (metadata-only lists) and `apiserver_requested_deprecated_apis` from `/metrics` with request counts, against a built-in table from the deprecation guide (checked through 1.37) with each replacement and what changes; enter opens the release or the object; web Deprecated APIs page, MCP `deprecated_apis` ([spec](docs/specs/60-deprecated-apis.md)) | `:deprecations` | `ba8f45e` |
+| NetworkPolicy map | The policies that select a pod, both ways, with their rules written out and deny-all warned; whether pod A may reach pod B on a port (A's egress and B's ingress), with what each policy allows and what is missing; enter on a policy lists the pods it selects; selectors, namespace and ipBlock peers, named ports, endPort and protocols worked out from the policies, not tried; web Network tab and Reach form, MCP `network_policies`, `can_reach` ([spec](docs/specs/62-netpol.md)) | `:netpol` `:reach` | `9a7750d` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -132,12 +133,11 @@ Items 39–59 are done (in the table above).
 
 ### Next features (2026-12-13)
 
-Each gets a spec in `docs/specs/` before its code. Items 60, 63 and 64 are done (in the table above).
+Each gets a spec in `docs/specs/` before its code. Items 60, 62, 63 and 64 are done (in the table above).
 
 | # | Feature | Priority | Status |
 |---|---|---|---|
 | 61 | Right-sizing: suggest each container's requests from its metrics-server or Prometheus history, and apply them through the CPU/memory form ([spec](docs/specs/61-rightsize.md)) | P2 | todo |
-| 62 | NetworkPolicy map: the policies that select a pod, who may reach it and where it may go, and whether pod A may reach pod B on a port (worked out from the policies, not tried) ([spec](docs/specs/62-netpol.md)) | P2 | todo |
 
 ### Web UI: the rest of the terminal UI
 
