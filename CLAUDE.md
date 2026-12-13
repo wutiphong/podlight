@@ -42,6 +42,7 @@ cargo test --locked
 - `metrics`: metrics-server polling and the averaged history.
 - `prom`: Prometheus charts.
 - `pulses`, `relations`, `rbac`, `events`, `containers`, `manifests`, `vulns`, `bench`, `clipboard` (OSC 52), `x509` (the DER reader behind doctor's TLS certificate checks and the Secret list's EXPIRES column).
+- `revdiff`: the diff between two revisions of a workload (ReplicaSet or ControllerRevision pod templates) or a Helm release (values, or the manifest document by document), with the `similar` crate; `=` and `:diff` in the TUI, `web/revisions.rs` (`/api/diff`) and the MCP `diff_revisions` tool.
 - `config`: the YAML config file with aliases, hotkeys, plugins, theme and skin, columns, doctor and mcp.
 - `theme`: the built-in color themes. `ui.rs` draws only with roles of the current `theme::Palette` (`pal().error`, `pal().muted`...), never a fixed `Color::`, so every theme covers every view; `theme::set` switches it live, and `theme::css` gives the web UI's CSS variables. A theme taken from another project needs its row (copyright, license) in `THIRD_PARTY_THEMES.md`; a test fails without it, and only MIT/Apache-2.0-style permissive sources are used.
 - `explain`: the `ctrl-k` "kubectl equivalent" for each view.

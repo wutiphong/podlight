@@ -373,6 +373,20 @@ impl App {
         });
     }
 
+    /// Diff two revisions (`=`, `:diff`); the title and `u`'s target come
+    /// with the result.
+    pub(super) fn open_diff(&mut self, req: revdiff::Request) {
+        let title = format!("Diff({}/{})", req.kind.short(), req.name);
+        let id = self.open_text(title, TextKind::Diff);
+        let how = revdiff::explain(&self.cmds(), &req);
+        self.set_how(id, how);
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let result = revdiff::diff(&k, &req).await.map(Box::new).map_err(|e| e.to_string());
+            Msg::Diff { id, result }
+        });
+    }
+
     pub(super) fn port_forward_rows(&self) -> TableData {
         let columns = ["NAMESPACE", "TARGET", "POD", "LOCAL", "REMOTE", "AGE"]
             .iter()
@@ -466,6 +480,7 @@ impl App {
             TextKind::Logs => "log",
             TextKind::Yaml => "yaml",
             TextKind::Describe => "txt",
+            TextKind::Diff => "diff",
         };
         // As shown: a filtered log saves only the lines it shows.
         // Lines, not rows: a pretty JSON line is one line.

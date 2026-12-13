@@ -36,6 +36,7 @@ const RESTARTABLE = ['Deployment', 'StatefulSet', 'DaemonSet'];
 const SCALABLE = ['Deployment', 'StatefulSet', 'ReplicaSet', 'ReplicationController'];
 const DATA_KINDS = ['ConfigMap', 'Secret']; // the Data tab
 const EDITABLE = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'CronJob']; // images and resources
+const REVISION_KINDS = ['Deployment', 'StatefulSet', 'DaemonSet']; // the Revisions tab
 const WITH_LOGS = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Job', 'Service', 'ReplicationController'];
 const BAD = /CrashLoopBackOff|Error|Failed|ImagePull|ErrImage|OOMKilled|Evicted|NotReady|Unknown|Terminating|ContainerCannotRun|Pending|Lost/;
 const MAX_LOG_LINES = 20000;
@@ -1025,7 +1026,7 @@ function openDetail(d) {
   const tabOk = { terminal: res.kind === 'Pod' && !state.info.readonly, files: res.kind === 'Pod' && !state.info.readonly,
     data: DATA_KINDS.includes(res.kind) && res.group === '', edit: res.verbs.includes('update') && !state.info.readonly,
     metrics: res.kind === 'Pod' || res.kind === 'Node', prom: PROM_KINDS.includes(res.kind),
-    rbac: !!RBAC_TABS[res.kind], vulns: EDITABLE.includes(res.kind) };
+    rbac: !!RBAC_TABS[res.kind], vulns: EDITABLE.includes(res.kind), revisions: REVISION_KINDS.includes(res.kind) };
   if (state.drawer.tab in tabOk && !tabOk[state.drawer.tab]) state.drawer.tab = 'yaml';
   $('drawer').hidden = false;
   $('dkind').textContent = `${res.kind}${d.ns ? ` · ${d.ns}` : ''}`;
@@ -1387,6 +1388,7 @@ function renderTabs(res) {
   if (EDITABLE.includes(res.kind)) tabs.push(['vulns', 'Vulns']);
   if (res.kind === 'Pod' || res.kind === 'Node') tabs.push(['metrics', 'Metrics']);
   if (PROM_KINDS.includes(res.kind)) tabs.push(['prom', 'History']);
+  if (REVISION_KINDS.includes(res.kind)) tabs.push(['revisions', 'Revisions']);
   if (res.verbs.includes('update') && !state.info.readonly) tabs.push(['edit', 'Edit']);
   $('dtabs').replaceChildren(...tabs.map(([t, label]) => el('button', {
     class: state.drawer.tab === t ? 'on' : '',
@@ -1433,6 +1435,8 @@ async function showTab() {
       await promPane(body, d);
     } else if (d.tab === 'files') {
       await filesPane(body, d);
+    } else if (d.tab === 'revisions') {
+      await revisionsPane(body, d);
     } else if (d.tab === 'relations') {
       const out = await api('/api/relations', params);
       if (state.drawer !== d) return;
@@ -1441,6 +1445,60 @@ async function showTab() {
   } catch (e) {
     if (state.drawer === d) body.replaceChildren(el('div', { class: 'err', text: e.message }));
   }
+}
+
+// A unified diff: added lines in the ok color, removed in the bad one,
+// headers and hunks muted.
+function diffPre(text) {
+  const pre = el('pre', { class: 'text diff' });
+  for (const line of text.split('\n')) {
+    const cls = /^(\+\+\+ |--- |@@)/.test(line) ? 'hunk' : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'del' : '';
+    pre.append(cls ? el('span', { class: cls, text: line }) : line, '\n');
+  }
+  return pre;
+}
+
+function diffTools(diff, pre) {
+  return el('div', { class: 'tools' }, el('b', { text: diff.title }), el('span', { class: 'spacer' }),
+    el('label', { class: 'chk' }, el('input', { type: 'checkbox', onchange: (e) => pre.classList.toggle('wrap', e.target.checked) }), 'wrap'),
+    el('button', { class: 'ghost small', text: 'Copy', onclick: () => copy(diff.text) }));
+}
+
+// A workload's revisions, newest first, and a diff of two: each row's Diff
+// compares it with the one before; two checked rows compare each other.
+async function revisionsPane(body, d, from, to) {
+  const out = await api('/api/diff', { kind: d.kind.toLowerCase(), ns: d.ns, name: d.name, from, to });
+  if (state.drawer !== d) return;
+  d.diffOpts = out.diff ? { from: out.diff.from, to: out.diff.to } : {};
+  const checked = new Set();
+  const compare = el('button', { class: 'ghost small', text: 'Diff the two checked', disabled: true, onclick: () => {
+    const [a, b] = [...checked].sort((x, y) => x - y);
+    revisionsPane(body, d, a, b).catch((e) => toast(e.message, 'error'));
+  } });
+  const rows = out.revisions.map((r, i) => {
+    const prev = out.revisions[i + 1];
+    const box = el('input', { type: 'checkbox', onchange: (e) => {
+      if (e.target.checked) checked.add(r.number); else checked.delete(r.number);
+      compare.disabled = checked.size !== 2;
+    } });
+    const btn = prev && el('button', { class: 'ghost small', text: 'Diff', onclick: () =>
+      revisionsPane(body, d, prev.number, r.number).catch((e) => toast(e.message, 'error')) });
+    const shown = out.diff && (r.number === out.diff.from || r.number === out.diff.to);
+    return el('tr', { class: shown ? 'sel' : '' }, el('td', {}, box), el('td', { class: 'acts' }, btn),
+      el('td', { text: `${r.number}${r.current ? ' (current)' : ''}` }), el('td', { text: r.age }),
+      el('td', { class: 'wrap', text: r.cause }), el('td', { class: 'wrap', text: r.images }));
+  });
+  const table = el('div', { class: 'tablewrap revs' }, el('table', {},
+    el('thead', {}, el('tr', {}, el('th'), el('th'), ...['REVISION', 'AGE', 'CHANGE-CAUSE', 'IMAGES'].map((c) => el('th', { text: c })))),
+    el('tbody', {}, ...rows)));
+  const parts = [el('div', { class: 'tools' }, compare), table];
+  if (out.diff) {
+    const pre = diffPre(out.diff.text);
+    parts.push(diffTools(out.diff, pre), pre);
+  } else {
+    parts.push(el('div', { class: 'note', text: out.error || '' }));
+  }
+  body.replaceChildren(...parts);
 }
 
 function textPane(body, text) {
@@ -2442,7 +2500,7 @@ function renderHelmActions() {
 
 function renderHelmTabs() {
   const d = state.drawer;
-  const tabs = [['history', 'History'], ['values', 'Values'], ['manifest', 'Manifest']];
+  const tabs = [['history', 'History'], ['values', 'Values'], ['manifest', 'Manifest'], ['diff', 'Diff']];
   $('dtabs').replaceChildren(...tabs.map(([t, label]) => el('button', {
     class: d.tab === t ? 'on' : '',
     text: label,
@@ -2459,6 +2517,8 @@ async function showHelmTab() {
       const t = await api('/api/helm/history', { ns: d.ns, name: d.name });
       if (state.drawer !== d) return;
       helmHistoryPane(body, d, t);
+    } else if (d.tab === 'diff') {
+      await helmDiffPane(body, d);
     } else {
       const out = await api('/api/helm/text', { ns: d.ns, name: d.name, revision: d.revision, part: d.tab });
       if (state.drawer !== d) return;
@@ -2468,6 +2528,19 @@ async function showHelmTab() {
   } catch (e) {
     if (state.drawer === d) body.replaceChildren(el('div', { class: 'err', text: e.message }));
   }
+}
+
+// A release revision (d.diffTo, else the latest) against the one before,
+// values or manifest.
+async function helmDiffPane(body, d) {
+  d.diffPart = d.diffPart || 'values';
+  const out = await api('/api/diff', { kind: 'helm', ns: d.ns, name: d.name, to: d.diffTo, part: d.diffPart });
+  if (state.drawer !== d) return;
+  const pre = diffPre(out.diff.text);
+  const sw = el('select', { onchange: (e) => { d.diffPart = e.target.value; showHelmTab(); } },
+    ...['values', 'manifest'].map((p) => el('option', { value: p, text: p, selected: p === d.diffPart })));
+  body.replaceChildren(el('div', { class: 'tools' }, 'Compare ', sw, el('span', { class: 'muted', text: 'Pick another revision\'s Diff in History.' })),
+    diffTools(out.diff, pre), pre);
 }
 
 function helmHistoryPane(body, d, t) {
@@ -2482,6 +2555,13 @@ function helmHistoryPane(body, d, t) {
     const buttons = el('td', { class: 'acts' },
       el('button', { class: 'ghost small', text: 'Values', onclick: (e) => { e.stopPropagation(); pick(rev, 'values'); } }),
       el('button', { class: 'ghost small', text: 'Manifest', onclick: (e) => { e.stopPropagation(); pick(rev, 'manifest'); } }));
+    if (revs.some((n) => n < rev)) {
+      buttons.append(el('button', { class: 'ghost small', text: 'Diff', onclick: (e) => {
+        e.stopPropagation();
+        d.diffTo = rev;
+        pick(rev, 'diff');
+      } }));
+    }
     if (!state.info.readonly && rev !== d.latest) {
       buttons.append(el('button', { class: 'ghost small', text: 'Roll back here', onclick: (e) => { e.stopPropagation(); helmRollback(d, rev); } }));
     }
@@ -3154,10 +3234,14 @@ async function explain() {
     params = { what: 'local', verb: d.tab === 'diff' ? 'diff' : 'apply', path: d.path };
   } else if (d && d.tab === 'rbac') {
     params = { what: 'rbac', ...rbacParams(d) };
+  } else if (d && d.helm && d.tab === 'diff') {
+    params = { what: 'diff', kind: 'helm', ns: d.ns, name: d.name, to: d.diffTo, part: d.diffPart };
   } else if (d && d.helm) {
     params = d.tab === 'history'
       ? { what: 'helm', view: 'history', ns: d.ns, name: d.name }
       : { what: 'helm', view: 'text', ns: d.ns, name: d.name, revision: d.revision, part: d.tab };
+  } else if (d && d.tab === 'revisions') {
+    params = { what: 'diff', kind: d.kind.toLowerCase(), ns: d.ns, name: d.name, ...(d.diffOpts || {}) };
   } else if (d && d.tab === 'terminal') {
     const o = d.termOpts || {};
     params = { what: 'term', ns: d.ns, name: d.name, mode: o.mode || 'shell', container: o.container, image: o.image };

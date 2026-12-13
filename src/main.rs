@@ -21,6 +21,7 @@ mod prom;
 mod pulses;
 mod rbac;
 mod relations;
+mod revdiff;
 mod theme;
 mod ui;
 mod update;

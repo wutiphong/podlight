@@ -51,7 +51,7 @@ use crate::{
     k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
     manifests,
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot},
-    prom, pulses, rbac, relations, vulns,
+    prom, pulses, rbac, relations, revdiff, vulns,
 };
 
 const MAX_LOG_LINES: usize = 10_000;
@@ -98,6 +98,11 @@ pub enum Msg {
     Text {
         id: u64,
         result: Result<String, String>,
+    },
+    /// A diff between two revisions, for the text view `id`.
+    Diff {
+        id: u64,
+        result: Result<Box<revdiff::Diff>, String>,
     },
     /// An xray tree, and what could not be listed.
     Xray {
@@ -886,6 +891,8 @@ pub enum TextKind {
     Yaml,
     Describe,
     Logs,
+    /// A diff between revisions: `+`, `-` and `@@` lines colored.
+    Diff,
 }
 
 pub struct TextView {
@@ -912,6 +919,8 @@ pub struct TextView {
     /// Logs: JSON lines indented (`J`), and the jq filter (`|`).
     pub pretty: bool,
     pub jq: Option<crate::logjson::Jq>,
+    /// Diffs: what `u` rolls back to (the left-hand revision).
+    pub rollback: Option<revdiff::Rollback>,
     /// Bumped when `lines` change, so the shaped JSON view is built again.
     pub version: u64,
     shaped: std::cell::RefCell<Option<(ShapeKey, std::rc::Rc<JsonRows>)>>,
@@ -975,6 +984,7 @@ impl TextView {
             how: Vec::new(),
             pretty: false,
             jq: None,
+            rollback: None,
             version: 0,
             shaped: Default::default(),
             line_shapes: Default::default(),
@@ -1216,6 +1226,7 @@ impl View {
                 TextKind::Yaml => "yaml".into(),
                 TextKind::Describe => "describe".into(),
                 TextKind::Logs => "logs".into(),
+                TextKind::Diff => "diff".into(),
             },
             View::Metrics(_) => "metrics".into(),
             View::Overview(_) => "overview".into(),
@@ -1331,6 +1342,13 @@ pub enum Action {
         kind: String,
         ns: String,
         name: String,
+    },
+    /// Diff two revisions of a Helm release: values or manifest, typed in.
+    HelmDiff {
+        ns: String,
+        name: String,
+        from: Option<i64>,
+        to: Option<i64>,
     },
     /// An HTTP benchmark against a local port-forward.
     Bench {

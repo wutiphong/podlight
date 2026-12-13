@@ -24,6 +24,7 @@ mod listwatch;
 mod live;
 pub(crate) mod local;
 mod relate;
+mod revisions;
 mod scan;
 pub(crate) mod settings;
 mod term;
@@ -286,6 +287,7 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/helm/chart-values", get(helm::chart_values))
         .route("/api/helm/release-chart", get(helm::release_chart))
         .route("/api/relations", get(relate::relations))
+        .route("/api/diff", get(revisions::diff))
         .route("/api/metrics", get(live::chart))
         .route("/api/prom", get(live::prom_charts))
         .route("/api/rbac", get(access::table))
@@ -974,6 +976,10 @@ async fn explain_view(
             (spec.title(), items)
         }
         "events" => ("events".into(), explain::events(&cmds, &t.event_query())),
+        "diff" => {
+            let req = revisions::DiffQuery::from_raw(&raw).request()?;
+            (format!("diff {}/{}", req.kind.short(), req.name), crate::revdiff::explain(&cmds, &req))
+        }
         "doctor" => ("doctor".into(), explain::scans(&cmds, ns.as_deref(), "Doctor")),
         "overview" => ("overview".into(), explain::scans(&cmds, ns.as_deref(), "Overview")),
         "pulses" => ("pulses".into(), explain::scans(&cmds, ns.as_deref(), "Pulses")),

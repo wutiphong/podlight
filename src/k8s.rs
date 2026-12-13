@@ -1377,13 +1377,13 @@ pub fn encode(s: &str) -> String {
         .collect()
 }
 
-/// Label selector string (`a=b,c=d`) from a workload's spec.
-fn controller_of(meta: &ObjectMeta) -> Option<&OwnerReference> {
+/// The owner reference that is the controller.
+pub(crate) fn controller_of(meta: &ObjectMeta) -> Option<&OwnerReference> {
     meta.owner_references.as_ref()?.iter().find(|o| o.controller == Some(true))
 }
 
 /// The `deployment.kubernetes.io/revision` annotation, 0 when absent.
-fn revision_of(meta: &ObjectMeta) -> i64 {
+pub(crate) fn revision_of(meta: &ObjectMeta) -> i64 {
     meta.annotations
         .as_ref()
         .and_then(|a| a.get("deployment.kubernetes.io/revision"))

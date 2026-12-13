@@ -154,6 +154,22 @@ impl App {
                     }
                 }
             }
+            Msg::Diff { id, result } => {
+                if let Some(t) = self.find_text(id) {
+                    t.loading = false;
+                    match result {
+                        Ok(d) => {
+                            let d = *d;
+                            t.title = d.title;
+                            t.lines = d.text.lines().map(str::to_string).collect();
+                            t.how = d.how;
+                            t.rollback = Some(d.rollback);
+                            t.version += 1;
+                        }
+                        Err(e) => t.ended = Some(e),
+                    }
+                }
+            }
             Msg::LogLines { id, lines } => {
                 if let Some(t) = self.find_text(id) {
                     t.loading = false;

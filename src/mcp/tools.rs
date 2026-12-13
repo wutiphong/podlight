@@ -17,7 +17,7 @@ use crate::{
     events::{self, EventQuery},
     helm, history,
     k8s::{self, Kube, ListQuery, LogSpec, LogTarget, Resource, TableData},
-    manifests, metrics, prom, pulses, rbac, relations, vulns,
+    manifests, metrics, prom, pulses, rbac, relations, revdiff, vulns,
     web::{act, files, local, settings},
 };
 
@@ -282,6 +282,19 @@ fn all() -> Vec<Tool> {
                 "revision": int_p("Revision (default: the latest)"),
             }),
             &["name", "part"],
+            false,
+        ),
+        t(
+            "diff_revisions",
+            "What changed between two revisions, as a unified diff: a Deployment's, StatefulSet's or DaemonSet's pod template (from its ReplicaSets or ControllerRevisions, without the per-revision hash label and revision annotation), or a Helm release's values or rendered manifest (compared document by document). Revision numbers are those of kubectl rollout history and helm_history.",
+            json!({
+                "kind": enum_p("What has the revisions", &["deployment", "statefulset", "daemonset", "helm"]),
+                "namespace": str_p(NS_ONE), "name": str_p("Workload or release name"),
+                "from": int_p("Older revision (default: the one before `to`)"),
+                "to": int_p("Newer revision (default: the current one)"),
+                "part": enum_p("Helm only: values (default) or manifest", &["values", "manifest"]),
+            }),
+            &["kind", "name"],
             false,
         ),
         t(
@@ -1210,6 +1223,31 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                     .ok_or_else(|| format!("no release {name} in {ns}"))?,
             };
             Ok(if a.req("part")? == "manifest" { rel.manifest } else { rel.values_yaml() })
+        }
+        "diff_revisions" => {
+            use revdiff::{Kind, Part};
+            let kind = a.req("kind")?;
+            let kind = match Kind::parse(&kind) {
+                Some(k @ (Kind::Deployment | Kind::StatefulSet | Kind::DaemonSet | Kind::Helm)) => k,
+                _ => return Err(format!("kind must be deployment, statefulset, daemonset or helm, not {kind:?}")),
+            };
+            let part = match (kind, a.opt("part").map(|p| Part::parse(&p))) {
+                (Kind::Helm, None | Some(Some(Part::Values))) => Part::Values,
+                (Kind::Helm, Some(Some(Part::Manifest))) => Part::Manifest,
+                (Kind::Helm, Some(_)) => return Err("part must be values or manifest".into()),
+                (_, Some(_)) => return Err("part is for Helm releases only".into()),
+                (_, None) => Part::Template,
+            };
+            let req = revdiff::Request {
+                kind,
+                ns: ns_one(srv, a).await?,
+                name: a.req("name")?,
+                from: a.int("from"),
+                to: a.int("to"),
+                part,
+                other: None,
+            };
+            Ok(revdiff::diff(k, &req).await.map_err(e)?.text)
         }
         "scan_images" => {
             let scanner =

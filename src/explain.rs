@@ -465,6 +465,52 @@ pub fn helm_text(c: &Cmds, ns: &str, name: &str, revision: i64, manifest: bool) 
     ]
 }
 
+/// A diff between two revisions of a Deployment, StatefulSet or DaemonSet
+/// (`owner`, as kubectl names it); `None` for revisions not known yet.
+pub fn revision_diff(
+    c: &Cmds,
+    owner: &str,
+    ns: &str,
+    name: &str,
+    selector: Option<&str>,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> Vec<Item> {
+    let plural = if owner == "deployment" { "replicasets" } else { "controllerrevisions" };
+    let sel = selector.map(|s| format!(" -l {}", q(s))).unwrap_or_default();
+    let query = selector.map(|s| format!("?labelSelector={}", crate::k8s::url_escape(s))).unwrap_or_default();
+    let rev = |r: Option<i64>, word: &str| r.map(|r| r.to_string()).unwrap_or_else(|| word.into());
+    vec![
+        note(format!(
+            "podlight lists the {plural} with the {owner}'s selector, keeps those it owns (by uid), and diffs the pod templates of two revisions, without the hash label and the revision annotation:"
+        )),
+        c.kubectl(&format!("get {plural}{sel} -n {} -o yaml", q(ns))),
+        c.raw(&format!("/apis/apps/v1/namespaces/{ns}/{plural}{query}")),
+        note("The nearest kubectl, one command per side:"),
+        c.kubectl(&format!("rollout history {owner}/{} -n {} --revision={}", q(name), q(ns), rev(from, "PREVIOUS"))),
+        c.kubectl(&format!("rollout history {owner}/{} -n {} --revision={}", q(name), q(ns), rev(to, "CURRENT"))),
+    ]
+}
+
+/// A diff between two revisions of a Helm release: values or manifest.
+pub fn helm_diff(c: &Cmds, ns: &str, name: &str, from: Option<i64>, to: Option<i64>, manifest: bool) -> Vec<Item> {
+    let sub = if manifest { "manifest" } else { "values" };
+    let rev = |r: Option<i64>, word: &str| r.map(|r| r.to_string()).unwrap_or_else(|| word.into());
+    let (from, to) = (rev(from, "PREVIOUS"), rev(to, "CURRENT"));
+    vec![
+        note(format!(
+            "podlight lists the release's storage Secrets (labels only), decodes the two revisions and diffs their {sub}{}:",
+            if manifest { " document by document (by kind, namespace and name)" } else { "" }
+        )),
+        c.kubectl(&format!("get secrets -n {} -l owner=helm,name={} --show-labels", q(ns), q(name))),
+        note("The nearest helm, one command per side:"),
+        c.helm(&format!("get {sub} {} -n {} --revision {from}", q(name), q(ns))),
+        c.helm(&format!("get {sub} {} -n {} --revision {to}", q(name), q(ns))),
+        note("The helm-diff plugin (not part of helm) shows it in one command:"),
+        c.helm(&format!("diff revision {} {from} {to} -n {}", q(name), q(ns))),
+    ]
+}
+
 /// An object's relations: its owner, the pods that use it, its xray tree.
 pub fn relations(c: &Cmds, res: &Resource, ns: Option<&str>, name: &str, used_by: bool, xray: bool) -> Vec<Item> {
     let nsf = ns_flag(res.namespaced, ns);

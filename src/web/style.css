@@ -230,6 +230,11 @@ pre.text {
   white-space: pre;
 }
 pre.text.wrap { white-space: pre-wrap; word-break: break-all; }
+pre.text.diff { background: var(--panel); color: var(--text); }
+pre.text.diff .add { color: var(--ok); }
+pre.text.diff .del { color: var(--bad); }
+pre.text.diff .hunk { color: var(--muted); }
+.tablewrap.revs { flex: none; max-height: 35%; overflow: auto; }
 pre.text mark { background: #facc15; color: #000; }
 .loading { padding: 20px; color: var(--muted); }
 .err { color: var(--bad); padding: 12px 14px; white-space: pre-wrap; }
