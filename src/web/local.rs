@@ -240,8 +240,9 @@ pub async fn kubectl_run(kube: &Kube, verb: &str, file: Option<&Path>, text: Opt
 /// `kubectl kustomize DIR`, `diff -k DIR` or `apply -k DIR`; recorded in history.
 /// Refused when the kustomization would read a file [`within`] refuses
 /// ([`kustomize_reads`]), and a build's Secret values are hidden
-/// ([`redact_secrets`]): the page and agents read only what `read_manifest`
-/// would give them.
+/// ([`redact_secrets`]). A generator may still inline a non-hidden file under
+/// the root of any type (that is what a configMapGenerator is for), so this
+/// guards hidden files and the outside, not file types.
 pub async fn kustomize_run(kube: &Kube, verb: manifests::Kustomize, dir: &Path) -> Result<String, ApiError> {
     let (root, start) = (root()?.to_path_buf(), dir.to_path_buf());
     tokio::task::spawn_blocking(move || kustomize_reads(&root, &start))
