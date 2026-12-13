@@ -960,6 +960,29 @@ impl App {
                     _ => {}
                 }
             }
+            Source::Rightsize { .. } => {
+                let live = t.rightsize.as_ref().and_then(|l| l.report.as_ref());
+                let Some(l) = live.and_then(|r| r.line(&row)).cloned() else { return };
+                let Some(res) = self.find_resource(&l.kind) else { return };
+                let ns = Some(l.namespace.clone());
+                match key.code {
+                    KeyCode::Enter | KeyCode::Char('R') => {
+                        if !l.suggestion.changes() {
+                            let why = match l.state {
+                                crate::rightsize::State::Waiting => "no suggestion before 2 minutes of samples",
+                                crate::rightsize::State::NoData => "no usage measured for it",
+                                _ => "its requests are within 20% of the suggestion",
+                            };
+                            self.flash(Level::Info, format!("Nothing suggested for {}: {why}", l.container));
+                        }
+                        let values = l.form_values();
+                        self.begin_edit_resources(res, ns, l.workload, false, Some((l.container, values)));
+                    }
+                    KeyCode::Char('d') => self.open_describe(res, ns, l.workload),
+                    KeyCode::Char('y') => self.open_yaml(res, ns, l.workload),
+                    _ => {}
+                }
+            }
             Source::Deprecations { .. } => {
                 let Some(f) = t.deprecations.as_ref().and_then(|r| r.finding(&row)).cloned() else { return };
                 match (f.source, key.code) {

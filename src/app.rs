@@ -76,6 +76,10 @@ pub enum Msg {
         id: u64,
         result: Result<Box<crate::deprecations::Report>, String>,
     },
+    Rightsize {
+        id: u64,
+        loaded: Box<crate::rightsize::Loaded>,
+    },
     Overview {
         id: u64,
         doctor: Box<Report>,
@@ -373,6 +377,12 @@ pub enum Source {
         target: Option<String>,
         namespace: Option<String>,
     },
+    /// Requests suggested from measured usage (`namespace` `None` = all),
+    /// over `window` when Prometheus answers.
+    Rightsize {
+        namespace: Option<String>,
+        window: jiff::SignedDuration,
+    },
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -466,6 +476,8 @@ pub struct TableView {
     pub cost: Option<CostReport>,
     /// Deprecated APIs views: the latest report.
     pub deprecations: Option<crate::deprecations::Report>,
+    /// Right-size views: what was loaded, the metrics-server sampler, the report.
+    pub rightsize: Option<Box<crate::rightsize::Live>>,
     /// Rows marked with space for bulk actions, as (namespace, name).
     pub marked: BTreeSet<(Option<String>, String)>,
     /// ctrl-z: show only rows that look unhealthy.
@@ -590,6 +602,7 @@ impl TableView {
             min_level: Severity::Info,
             cost: None,
             deprecations: None,
+            rightsize: None,
             marked: BTreeSet::new(),
             faults: false,
             saved_selector: None,
@@ -754,6 +767,14 @@ impl TableView {
                     None => format!("Deprecated APIs → {} ({ns})", target.as_deref().unwrap_or("next")),
                 }
             }
+            Source::Rightsize { namespace, window } => match self.rightsize.as_ref().and_then(|r| r.report.as_ref()) {
+                Some(r) => r.title(),
+                None => format!(
+                    "Right-size ({}) · {}",
+                    namespace.as_deref().unwrap_or("all"),
+                    crate::rightsize::fmt_span(*window)
+                ),
+            },
             Source::Rbac(q) => q.title(),
             Source::Dir(p) if manifests::is_kustomization(p) => format!("Dir({}) (kustomize)", p.display()),
             Source::Dir(p) => format!("Dir({})", p.display()),
@@ -795,6 +816,7 @@ impl TableView {
             Source::HelmVersions { .. } => "versions".into(),
             Source::UsedBy { .. } => "used-by".into(),
             Source::Deprecations { .. } => "deprecations".into(),
+            Source::Rightsize { .. } => "rightsize".into(),
             Source::Events(_) => "events".into(),
             Source::Rbac(_) => "rbac".into(),
             Source::Dir(_) => "dir".into(),
@@ -912,6 +934,16 @@ impl TableView {
             }
             _ => (r.namespace.clone(), r.name.clone()),
         }
+    }
+
+    /// Show a right-size report, keeping the selected row.
+    pub(crate) fn show_rightsize(&mut self, report: crate::rightsize::Report) {
+        let key = self.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+        *self.data = report.to_table();
+        if let Some(live) = self.rightsize.as_mut() {
+            live.report = Some(report);
+        }
+        self.select_by_key(key);
     }
 
     fn select_by_key(&mut self, key: Option<(Option<String>, String)>) {
@@ -2341,6 +2373,14 @@ impl App {
             self.load(i);
         }
         self.tick_live();
+        let (kube, prices) = (&self.kube, &self.prices);
+        for v in &mut self.views {
+            if let View::Table(t) = v
+                && let Some(report) = t.rightsize.as_mut().and_then(|l| l.tick(kube, prices)).cloned()
+            {
+                t.show_rightsize(report);
+            }
+        }
         if let Some(View::Table(t)) = self.views.get(i)
             && !t.inflight
             && t.poll_due()
@@ -2351,6 +2391,7 @@ impl App {
                     | Source::Doctor { .. }
                     | Source::Cost { .. }
                     | Source::Deprecations { .. }
+                    | Source::Rightsize { .. }
                     | Source::Helm { .. }
                     | Source::HelmHistory { .. }
                     | Source::Charts { .. }

@@ -232,6 +232,16 @@ impl Sources<'_> {
             ("deprecations" | "deprecated", 2) if crate::deprecations::Minor::parse(&before[1]).is_some() => {
                 Slot::Namespace { several: false }
             }
+            // `[ns|all] [-w WINDOW]`, in either order.
+            ("rightsize" | "rs-suggest", _) if before.last().is_some_and(|w| w == "-w") => {
+                Slot::Fixed(&[("1d", "one day of Prometheus history"), ("7d", "the default"), ("30d", "the most")])
+            }
+            ("rightsize" | "rs-suggest", 1) => Slot::Namespace { several: false },
+            ("rightsize" | "rs-suggest", 2) if before[1] != "-w" => {
+                Slot::Fixed(&[("-w", "the window of Prometheus history (default 7d)")])
+            }
+            ("rightsize" | "rs-suggest", 3) if before[1] == "-w" => Slot::Namespace { several: false },
+            ("rightsize" | "rs-suggest", _) => Slot::None,
             ("netpol", _) if before.last().is_some_and(|w| w == "-n") => Slot::Namespace { several: false },
             ("netpol", 1) => Slot::NetpolFirst,
             ("netpol", 2) if before[1] != "-n" && before[1] != "all" => Slot::Fixed(&[("-n", "the pod's namespace")]),
@@ -486,6 +496,11 @@ mod tests {
             assert_eq!(texts(s, "deprecations "), texts(s, "doctor "));
             assert_eq!(texts(s, "deprecations 1.34 ")[0], "all");
             assert!(texts(s, "deprecations shop ").is_empty());
+            assert_eq!(texts(s, "rig"), ["rightsize"]);
+            assert_eq!(texts(s, "rightsize "), texts(s, "doctor "));
+            assert_eq!(texts(s, "rightsize shop "), ["-w"]);
+            assert_eq!(texts(s, "rightsize -w "), ["1d", "7d", "30d"]);
+            assert_eq!(texts(s, "rightsize -w 1d ")[0], "all");
             // Those starting with the text come before those containing it.
             let ns = texts(s, "ns");
             let pos = |w: &str| ns.iter().position(|t| t == w).unwrap();

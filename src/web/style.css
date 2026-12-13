@@ -490,3 +490,7 @@ pre.output { font: 12px/1.5 var(--mono); background: var(--code); color: var(--c
 /* A newer release: a badge in the warning color, a link to its release notes. */
 #cluster a.update { background: var(--warn); color: var(--panel); font-weight: 700; text-decoration: none; padding: 1px 8px; border-radius: 10px; margin-left: 6px; white-space: nowrap; }
 #cluster a.update:hover { filter: brightness(1.1); }
+/* Right-size: a row's values, now / used / suggested. */
+.rs-table { border-collapse: collapse; margin-bottom: 8px; font-family: var(--mono); font-size: 13px; }
+.rs-table th { color: var(--muted); font-weight: 600; text-align: left; }
+.rs-table th, .rs-table td { padding: 3px 14px 3px 0; border-bottom: 1px solid var(--line); }

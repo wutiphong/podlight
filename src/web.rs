@@ -144,6 +144,8 @@ pub(crate) struct Srv {
     /// doctor or cost again does not scan the cluster again.
     scans: std::sync::Mutex<Scans>,
     live: live::Live,
+    /// metrics-server samples for the Right-size page, while it asks.
+    rightsize: crate::rightsize::Sampler,
     /// The config file: aliases, hotkeys, plugins, skin and columns.
     settings: settings::Settings,
     /// A newer podlight release, if the update check found one.
@@ -218,6 +220,7 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
         forwards: forward::Forwards::default(),
         scans: Default::default(),
         live: live::Live::default(),
+        rightsize: Default::default(),
         settings: settings::Settings::new(opts.config_path),
         update: Default::default(),
     });
@@ -262,6 +265,7 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/doctor", get(doctor_report))
         .route("/api/cost", get(cost_report))
         .route("/api/deprecations", get(deprecations_report))
+        .route("/api/rightsize", get(rightsize_report))
         .route("/api/history", get(history_list))
         .route("/api/explain", get(explain_view))
         .route("/api/action", post(act::action))
@@ -949,6 +953,35 @@ async fn deprecations_report(
     Ok(Json(json!({ "title": r.title(), "summary": r.summary(), "report": r, "table": table })))
 }
 
+/// The window asked for (`window=1d`), else the default.
+fn rightsize_window(raw: &HashMap<String, String>) -> Result<jiff::SignedDuration, ApiError> {
+    match raw.get("window").map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        Some(w) => crate::rightsize::parse_window(w).map_err(|e| bad(format!("window: {e}"))),
+        None => Ok(crate::rightsize::DEFAULT_WINDOW),
+    }
+}
+
+/// Right-size: requests suggested from measured usage. Without Prometheus,
+/// metrics-server is sampled every 15 s while the page keeps asking.
+async fn rightsize_report(
+    State(srv): S,
+    Query(t): Query<Target>,
+    Query(raw): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let kube = srv.conn.read().await.kube.clone();
+    let ns = ns_param(&t.ns);
+    let window = rightsize_window(&raw)?;
+    let r = crate::rightsize::run(&kube, ns.as_deref(), window, &srv.rightsize, &srv.prices).await;
+    let cmds = explain::Cmds { context: &kube.context };
+    note_read(
+        &kube.context,
+        "rightsize",
+        &crate::rightsize::explain(&cmds, ns.as_deref(), window, Some(&r.basis), None),
+    );
+    let table = table_json(&r.to_table());
+    Ok(Json(json!({ "title": r.title(), "summary": r.summary(), "report": r, "table": table })))
+}
+
 async fn history_list(Query(t): Query<Target>) -> Json<Value> {
     let kind = t.kind.as_deref().and_then(history::Kind::parse);
     Json(json!({ "table": table_json(&history::table(kind)), "file": history::file() }))
@@ -1018,6 +1051,12 @@ async fn explain_view(
         }
         "doctor" => ("doctor".into(), explain::scans(&cmds, ns.as_deref(), "Doctor")),
         "deprecations" => ("deprecated APIs".into(), crate::deprecations::explain(&cmds, ns.as_deref())),
+        "rightsize" => {
+            let window = rightsize_window(&raw)?;
+            let basis = (raw.get("source").map(String::as_str) == Some("metrics-server"))
+                .then(|| crate::rightsize::Basis::metrics_server(Default::default(), 0, String::new(), None));
+            ("right-size".into(), crate::rightsize::explain(&cmds, ns.as_deref(), window, basis.as_ref(), None))
+        }
         "overview" => ("overview".into(), explain::scans(&cmds, ns.as_deref(), "Overview")),
         "pulses" => ("pulses".into(), explain::scans(&cmds, ns.as_deref(), "Pulses")),
         "xray" => ("xray".into(), explain::xray(&cmds, ns.as_deref())),

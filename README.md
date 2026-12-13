@@ -356,6 +356,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - A pod's, Deployment's, StatefulSet's, DaemonSet's, ReplicaSet's or Job's **Why** tab says why it is not running, with the same findings as `!` (the next steps name the page's buttons), and **Check again**.
   - A pod's **Network** tab shows the NetworkPolicies that select it, as `:netpol` does; the NetworkPolicies list has a **Reach** form (pod A, pod B, port) that answers as `:reach`, with its kubectl commands.
   - Events, doctor (grade, score, findings that open their object), cost (per workload or namespace) and history.
+  - **Right-size**: requests suggested from measured usage, with a window field; a row shows its values, and **Apply…** opens the CPU/memory form with the suggestion filled in.
   - **Deprecated APIs**: what the next Kubernetes (or the version typed in its field) removes that Helm releases, last-applied configuration or API clients still use; a row opens the release or the object.
   - `ctrl-k` shows the kubectl command behind the view, as in the terminal.
   - The rest of the terminal UI's features are planned (see [ROADMAP.md](ROADMAP.md)).
@@ -373,9 +374,9 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - It serves `http://127.0.0.1:7787/mcp` (Streamable HTTP; `--mcp-port N`, or `--port N` for `podlight mcp`). Connect Claude Code once with the command `i` shows (`c` copies it):
   `claude mcp add --transport http podlight http://127.0.0.1:7787/mcp --header "Authorization: Bearer TOKEN"`
 - Clients that start the server themselves use stdio: `podlight mcp --stdio [--context NAME] [--readonly]`.
-- Tools (66, grouped):
+- Tools (67, grouped):
   - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), every workload in one table, get as YAML or JSON, describe, events, logs (merged across a workload's pods, with a line filter and a jq filter over JSON lines), containers, decoded Secrets, relations (owner, used-by, xray).
-  - **Health and usage**: why a pod or workload is not running (findings with evidence and the tool to call next; agents are told to call it first), doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost (one metrics-server reading, or `sample_seconds` (10 to 30) to average readings taken every 5 s; the call takes that long), top, pulses, Prometheus history, deprecated APIs before an upgrade (with the table's version and the checks that could not run), the NetworkPolicies of a pod or namespace, and whether pod A may reach pod B on a port (worked out from the policies, with what is missing).
+  - **Health and usage**: why a pod or workload is not running (findings with evidence and the tool to call next; agents are told to call it first), doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost (one metrics-server reading, or `sample_seconds` (10 to 30) to average readings taken every 5 s; the call takes that long), top, pulses, Prometheus history, deprecated APIs before an upgrade (with the table's version and the checks that could not run), the NetworkPolicies of a pod or namespace, whether pod A may reach pod B on a port (worked out from the policies, with what is missing), and requests suggested from measured usage (`rightsize`; apply them with `set_resources`).
   - **RBAC, Helm, images**: rules, subjects, policies and who-can; Helm releases, history, values and manifests, diffs between two revisions of a workload or Helm release, charts in the added repositories and the repositories themselves; image vulnerability scans.
   - **Local manifests**: browse a directory, read a file or build a kustomization, starter templates, diff a file or kustomization against the cluster.
   - **Other**: podlight's history, port-forwards (start, list, stop) and the HTTP benchmark, plugins from the config file, color themes (list, and set: writes only the config file's `theme:` line, so read-only mode allows it).
@@ -409,6 +410,15 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Selectors (matchLabels and matchExpressions), namespaceSelector with or without podSelector, ipBlock with `except` (IPv4 and IPv6, against pod IPs), named ports, `endPort` and protocols are worked out by podlight. Namespace labels are read only when a policy has a namespaceSelector. Host-network pods (policies do not apply to them) and pods without an IP yet are said.
 - It is what the policies say, not a test: nothing is sent, and the cluster's network plugin must enforce them (some do not, and that cannot be told from the API), as the top of each view says. `ctrl-r` works it out again; `ctrl-p` has **Network policies of this pod** and **Can this pod reach…** (which fills in `:reach` with the pod).
 - The web UI has a **Network** tab on pods and a **Reach** form on the NetworkPolicies list, and MCP the `network_policies` and `can_reach` tools.
+
+**Right-sizing** (requests from measured usage)
+- `:rightsize [ns|all] [-w WINDOW]` (or `:rs-suggest`) suggests the CPU and memory requests of each container of the Deployments, StatefulSets and DaemonSets in scope, from what it used:
+  - From **Prometheus** when there is one (found as `H` finds it, or `PODLIGHT_PROMETHEUS_URL`), over 7 days (`-w 1d`, at most `30d`): CPU is the 95th percentile of the 5-minute rate, memory the maximum working set, and the pods of a workload (those replaced within the window too) are joined by the highest.
+  - Otherwise from **metrics-server**, sampled every 15 seconds while the view is open: suggestions show `~` and the WINDOW column the time sampled (`~ 4m`); nothing is suggested before 2 minutes, and the title says it gets better with Prometheus.
+- The suggested request is the usage × 1.15, rounded up (CPU to 5m below 100m, else 10m, at least 10m; memory to 1Mi below 128Mi, else 8Mi, at least 16Mi). A request within 20% of it shows `ok`; a container without one always gets a suggestion. A memory limit below the request or below the maximum × 1.3 is raised to the maximum × 1.3 (a higher limit is kept); CPU limits are not changed.
+- Columns: WORKLOAD, CONTAINER, PODS, CPU REQ/P95/SUGGEST, MEM REQ/MAX/SUGGEST, MEM LIM (`→` the raised limit), SAVING (per month for all its pods, priced as `:cost` prices them, with a minus sign for a raise), WINDOW (`3d of 7d` for a younger workload) and NOTE (`HPA scales on CPU`: a lower request makes it scale out sooner). Rows that would change come first, by saving. Jobs and CronJobs are left out, and so are init containers.
+- `enter` or `R` opens the CPU/memory form for that workload with the suggestion in that container's fields, each beside the old value; applying goes through the form (read-only mode refuses it there). `ctrl-r` reads again; `ctrl-k` shows the PromQL (or the metrics-server request) and the `kubectl set resources` line of the selected row.
+- The web UI has a **Right-size** page (its **Apply…** opens the same form), and MCP a `rightsize` tool.
 
 **Reports** (also available as CLI subcommands)
 - **Doctor** scans for problems and risky configuration and grades the cluster from A to F: `:doctor [ns|all]`, or `podlight doctor`. See [Doctor](#doctor).
@@ -450,6 +460,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `:top` | cluster CPU/MEM charts |
 | `:doctor [ns\|all]` | health scan. `v` cycles the levels shown; Enter or `d` describes the object, `y` shows its YAML, `!` says why a pod or workload is not running; `ctrl-r` rescans |
 | `:deprecations [1.34] [ns\|all]` | APIs the next Kubernetes (or the version given) removes that are still used (alias `:deprecated`); Enter opens the Helm release or the object's YAML, `d` describes the object |
+| `:rightsize [ns\|all] [-w 7d]` | requests suggested from measured usage (alias `:rs-suggest`); Enter or `R` opens the CPU/memory form with the suggestion, `d` describes, `y` YAML |
 | `:cost [ns\|all]` | monthly cost estimate. `b` switches between per-namespace and per-workload; Enter opens a namespace or describes a workload; `C`/`M` sort by cost or idle cost |
 | `/` | filter the table (a regex, any case) or search text (`/!x` inverse, `/-f x` fuzzy, `/-l sel` label selector) |
 | `ctrl-z` | toggle faults only |

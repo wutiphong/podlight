@@ -513,6 +513,27 @@ impl App {
                     t.select_by_key(key);
                 }
             }
+            Msg::Rightsize { id, loaded } => {
+                let (kube, prices) = (self.kube.clone(), self.prices.clone());
+                if let Some(t) = self.find_table(id) {
+                    t.inflight = false;
+                    t.loaded = true;
+                    t.error = None;
+                    let live = t.rightsize.get_or_insert_default();
+                    live.loaded = Some(*loaded);
+                    live.seen = usize::MAX;
+                    let ns = live.loaded.as_ref().and_then(|l| l.namespace.clone());
+                    if live.loaded.as_ref().is_some_and(|l| l.uses_metrics_server()) {
+                        live.sampler.want(&kube, ns.as_deref());
+                    }
+                    let sampler = live.sampler.clone();
+                    let report = live.loaded.as_ref().map(|l| l.report(&sampler, &prices));
+                    live.seen = sampler.count();
+                    if let Some(r) = report {
+                        t.show_rightsize(r);
+                    }
+                }
+            }
             Msg::Deprecations { id, result } => {
                 if let Some(t) = self.find_table(id) {
                     let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));

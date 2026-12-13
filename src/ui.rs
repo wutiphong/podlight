@@ -104,6 +104,17 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 draw_deprecations_summary(f, &lines, top);
                 draw_table(f, t, rest);
             }
+            View::Table(t)
+                if matches!(t.source, Source::Rightsize { .. })
+                    && t.rightsize.as_ref().is_some_and(|l| l.report.is_some()) =>
+            {
+                let lines =
+                    t.rightsize.as_ref().and_then(|l| l.report.as_ref()).map(|r| r.summary()).unwrap_or_default();
+                let h = (lines.len() as u16 + 2).min(main.height / 2);
+                let [top, rest] = Layout::vertical([Constraint::Length(h), Constraint::Fill(1)]).areas(main);
+                draw_rightsize_summary(f, &lines, top);
+                draw_table(f, t, rest);
+            }
             View::Table(t) => match &t.report {
                 Some(r) if matches!(t.source, Source::Doctor { .. }) => {
                     let h = doctor_summary_height(r).min(main.height / 2);
@@ -517,6 +528,10 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             }
             Source::Deprecations { .. } => {
                 h.extend([("enter", "release/yaml"), ("d", "describe"), ("ctrl-r", "check again"), ("esc", "back")])
+            }
+            Source::Rightsize { .. } => {
+                h.extend([("enter/R", "resize"), ("d", "describe"), ("y", "yaml"), ("ctrl-r", "read again")]);
+                h.extend([("esc", "back")]);
             }
             Source::UsedBy { .. } => {
                 h.extend([("enter", "containers"), ("l", "logs"), ("d", "describe"), ("esc", "back")])
@@ -1178,6 +1193,10 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":doctor [ns|all]", "scan for problems and grade the cluster"),
                 (":cost [ns|all]", "monthly cost estimate, usage averaged over time"),
                 (
+                    ":rightsize [ns|all] [-w 7d]",
+                    "suggest CPU/memory requests from measured usage (Prometheus or metrics-server)",
+                ),
+                (
                     ":deprecations [1.34] [ns|all]",
                     "APIs the next (or given) Kubernetes removes: helm releases, last-applied, requests",
                 ),
@@ -1286,6 +1305,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":pf", "enter opens in the browser, b benchmarks, ctrl-d stops"),
                 (":doctor", "v lowest level shown, W score by kind or by object, ! why (pods, workloads)"),
                 (":cost", "b group by namespace or workload, C / M sort by cost / idle"),
+                (":rightsize", "enter or R opens the CPU/memory form with the suggestion, d describes, y YAML"),
                 (":deprecations", "enter opens the helm release or the object's YAML, d describes it"),
                 (":events", "enter jumps to the object, W warnings only on/off"),
                 (":helm", "enter history; v values, m manifest, r roll back to a revision"),
@@ -1638,6 +1658,28 @@ fn draw_doctor_summary(f: &mut Frame, r: &Report, min: Severity, area: Rect) {
         lines.push(Line::styled(msg, Style::new().fg(pal().dim)));
     }
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Above the right-size table: where the usage comes from, and the total.
+fn draw_rightsize_summary(f: &mut Frame, lines: &[String], area: Rect) {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(accent()))
+        .title(Line::from(Span::styled(" Usage ", Style::new().fg(accent()).bold())).alignment(Alignment::Center));
+    let text: Vec<Line> = lines
+        .iter()
+        .map(|l| {
+            let color = if l.starts_with("metrics-server:") || l.contains(": not listed") {
+                pal().error
+            } else if l.starts_with("suggestions") {
+                pal().warn
+            } else {
+                pal().muted
+            };
+            Line::from(Span::styled(format!(" {l}"), Style::new().fg(color)))
+        })
+        .collect();
+    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(block), area);
 }
 
 /// Above the deprecated APIs: the table's reach, an empty result, and which checks ran.

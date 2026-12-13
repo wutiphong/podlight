@@ -27,6 +27,8 @@ pub struct Snapshot {
     pub node_alloc: HashMap<String, Usage>,
     /// Keyed by (namespace, name); summed over containers.
     pub pods: HashMap<(String, String), Usage>,
+    /// Keyed by (namespace, pod, container), for right-sizing.
+    pub containers: HashMap<(String, String, String), Usage>,
 }
 
 impl Snapshot {
@@ -292,8 +294,13 @@ pub async fn fetch(kube: &Kube, scope: &PodScope) -> Result<Snapshot> {
     // Pod metrics may be forbidden even when node metrics are not.
     if let Ok(pods) = pods {
         for p in items(&pods) {
+            let (ns, name) = (meta(p, "namespace"), meta(p, "name"));
+            for c in items_of(&p["containers"]) {
+                let key = (ns.clone(), name.clone(), c["name"].as_str().unwrap_or_default().to_string());
+                snap.containers.insert(key, usage_of(&c["usage"]));
+            }
             let usage = sum(items_of(&p["containers"]).map(|c| usage_of(&c["usage"])));
-            snap.pods.insert((meta(p, "namespace"), meta(p, "name")), usage);
+            snap.pods.insert((ns, name), usage);
         }
     }
     if let Ok(alloc) = alloc {

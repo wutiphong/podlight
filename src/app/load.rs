@@ -296,6 +296,14 @@ impl App {
                     Msg::Deprecations { id, result }
                 });
             }
+            Source::Rightsize { namespace, window } => {
+                t.inflight = true;
+                t.rightsize.get_or_insert_default();
+                let (ns, window) = (namespace.clone(), *window);
+                self.spawn(async move {
+                    Msg::Rightsize { id, loaded: Box::new(crate::rightsize::load(&kube, ns.as_deref(), window).await) }
+                });
+            }
             Source::UsedBy { ns, kind, name } => {
                 t.inflight = true;
                 let (ns, kind, name) = (ns.clone(), kind.clone(), name.clone());

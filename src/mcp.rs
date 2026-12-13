@@ -122,6 +122,8 @@ pub(crate) struct Srv {
     /// The config file this server was started with (`--config` or the default).
     pub config_path: Option<PathBuf>,
     pub forwards: web::forward::Forwards,
+    /// metrics-server samples for the `rightsize` tool, while agents ask.
+    pub rightsize: crate::rightsize::Sampler,
     /// Session id → client name, from `initialize`.
     sessions: Mutex<HashMap<String, String>>,
     /// Bumped when the tools a client sees change, for `tools/list_changed`.
@@ -143,6 +145,7 @@ impl Srv {
             namespace: opts.namespace.clone(),
             config_path: opts.config_path.clone(),
             forwards: Default::default(),
+            rightsize: Default::default(),
             sessions: Mutex::default(),
             tools_changed: tokio::sync::watch::channel(0).0,
             shutdown: tokio::sync::watch::channel(false).0,
@@ -633,6 +636,7 @@ mod tests {
             namespace: opts.namespace,
             config_path: opts.config_path,
             forwards: Default::default(),
+            rightsize: Default::default(),
             sessions: Mutex::default(),
             tools_changed: tokio::sync::watch::channel(0).0,
             shutdown: tokio::sync::watch::channel(false).0,

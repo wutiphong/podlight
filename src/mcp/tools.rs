@@ -256,6 +256,16 @@ fn all() -> Vec<Tool> {
             false,
         ),
         t(
+            "rightsize",
+            "Suggest each container's CPU and memory requests from measured usage, for the Deployments, StatefulSets and DaemonSets in scope. From Prometheus when found (CPU p95 of the 5-minute rate and memory maximum over the window, pods of a workload joined by the highest); else from metrics-server, sampled every 15 s from the first call for as long as calls keep coming (nothing is suggested before 2 minutes of samples: call again later). Request = usage x 1.15 rounded up (CPU at least 10m, memory at least 16Mi); within 20% is ok; a memory limit below the request or max x 1.3 is raised. Each row has current values, usage, suggestion, state, monthly saving (negative for a raise) and the window; the answer names the source. Apply a suggestion with set_resources.",
+            json!({
+                "namespace": str_p(NS_ANY),
+                "window": str_p("Prometheus history to use, e.g. 1d or 7d (default 7d, at most 30d)"),
+            }),
+            &[],
+            false,
+        ),
+        t(
             "deprecated_apis",
             "Before a Kubernetes upgrade: what the target version (default: the release after the server's) removes that is still used here. Checks the deployed manifest of each Helm release, the kubectl last-applied-configuration of each kind the table names, and the API server's apiserver_requested_deprecated_apis metric (clients still calling them; needs permission to read /metrics). Each row has the API, the release that removes it, the replacement and what changes; the answer also names the newest Kubernetes the built-in table was checked against and the checks that could not run.",
             json!({
@@ -462,7 +472,7 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "set_resources",
-            "Change container requests/limits; a pod is resized in place. Format: \"app cpu=100m/500m mem=64Mi/128Mi; sidecar cpu=-/-\" (request/limit, - removes).",
+            "Change container requests/limits; a pod is resized in place. Format: \"app cpu=100m/500m mem=64Mi/128Mi; sidecar cpu=-/-\" (request/limit, - removes). Suggested requests from measured usage come from the rightsize tool.",
             object(json!({ "resources": str_p("name cpu=REQ/LIM mem=REQ/LIM; ...") })),
             &["resource", "name", "resources"],
             true,
@@ -1294,6 +1304,16 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let r = netpol::run_reach(k, (&from.0, &from.1), (&to.0, &to.1), &port).await.map_err(e)?;
             let json = serde_json::to_string_pretty(&r).map_err(e)?;
             Ok(format!("{}\n\n{}\n\nJSON:\n{json}", r.title(), r.render()))
+        }
+        "rightsize" => {
+            let ns = a.ns_any()?;
+            let window = match a.opt("window") {
+                Some(w) => crate::rightsize::parse_window(&w).map_err(|err| format!("window: {err}"))?,
+                None => crate::rightsize::DEFAULT_WINDOW,
+            };
+            let r = crate::rightsize::run(k, ns.as_deref(), window, &srv.rightsize, &srv.prices).await;
+            let json = serde_json::to_string_pretty(&r).map_err(e)?;
+            Ok(format!("{}\n\nJSON:\n{json}", r.render_text()))
         }
         "deprecated_apis" => {
             let ns = a.ns_any()?;

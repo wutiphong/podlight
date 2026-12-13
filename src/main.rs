@@ -25,6 +25,7 @@ mod pulses;
 mod rbac;
 mod relations;
 mod revdiff;
+mod rightsize;
 mod theme;
 mod ui;
 mod update;

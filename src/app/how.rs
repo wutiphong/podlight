@@ -88,6 +88,11 @@ impl App {
                     Source::Doctor { namespace } => explain::scans(&c, namespace.as_deref(), "The doctor report"),
                     Source::Cost { namespace, .. } => explain::scans(&c, namespace.as_deref(), "Cost"),
                     Source::Deprecations { namespace, .. } => crate::deprecations::explain(&c, namespace.as_deref()),
+                    Source::Rightsize { namespace, window } => {
+                        let report = t.rightsize.as_ref().and_then(|l| l.report.as_ref());
+                        let line = report.zip(row).and_then(|(r, row)| r.line(row));
+                        crate::rightsize::explain(&c, namespace.as_deref(), *window, report.map(|r| &r.basis), line)
+                    }
                     Source::Helm { namespace } => {
                         let mut items = explain::helm_list(&c, namespace.as_deref());
                         if let Some(r) = row {

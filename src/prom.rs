@@ -141,17 +141,39 @@ pub async fn query_range(
         end.as_second(),
         step.as_secs().max(1)
     );
-    let body = match ep {
-        Endpoint::Url { host, port, base } => http_get(host, *port, &format!("{base}/api/v1/query_range?{qs}")).await?,
-        Endpoint::Service { ns, name, port } => {
-            let path = format!("/api/v1/namespaces/{ns}/services/{name}:{port}/proxy/api/v1/query_range?{qs}");
-            kube.client.request_text(http::Request::get(path).body(Vec::new())?).await?
-        }
-    };
-    parse_matrix(&body)
+    parse_matrix(&get(kube, ep, &format!("query_range?{qs}")).await?)
 }
 
-pub fn parse_matrix(body: &str) -> Result<Vec<(i64, f64)>> {
+/// GET `/api/v1/{what}` from Prometheus, the body.
+async fn get(kube: &Kube, ep: &Endpoint, what: &str) -> Result<String> {
+    Ok(match ep {
+        Endpoint::Url { host, port, base } => http_get(host, *port, &format!("{base}/api/v1/{what}")).await?,
+        Endpoint::Service { ns, name, port } => {
+            let path = format!("/api/v1/namespaces/{ns}/services/{name}:{port}/proxy/api/v1/{what}");
+            kube.client.request_text(http::Request::get(path).body(Vec::new())?).await?
+        }
+    })
+}
+
+/// The path (on the API server for a Service, else on Prometheus itself)
+/// of an instant query, for the `ctrl-k` explanations.
+pub fn query_path(ep: &Endpoint, query: &str) -> String {
+    let what = format!("/api/v1/query?query={}", encode(query));
+    match ep {
+        Endpoint::Url { base, .. } => format!("{base}{what}"),
+        Endpoint::Service { ns, name, port } => format!("/api/v1/namespaces/{ns}/services/{name}:{port}/proxy{what}"),
+    }
+}
+
+/// One series of an instant query: its labels and value.
+pub type Sample = (std::collections::BTreeMap<String, String>, f64);
+
+/// An instant query (`/api/v1/query`) now: each series with its labels.
+pub async fn query(kube: &Kube, ep: &Endpoint, query: &str) -> Result<Vec<Sample>> {
+    parse_vector(&get(kube, ep, &format!("query?query={}", encode(query))).await?)
+}
+
+fn parse_body(body: &str) -> Result<Value> {
     let v: Value = serde_json::from_str(body).with_context(|| {
         let first = body.lines().next().unwrap_or_default();
         format!("not a Prometheus response: {}", first.chars().take(120).collect::<String>())
@@ -159,6 +181,35 @@ pub fn parse_matrix(body: &str) -> Result<Vec<(i64, f64)>> {
     if v["status"] != "success" {
         bail!("{}: {}", v["errorType"].as_str().unwrap_or("error"), v["error"].as_str().unwrap_or("query failed"));
     }
+    Ok(v)
+}
+
+/// The series of an instant query's vector result; NaN and infinite values
+/// are left out.
+pub fn parse_vector(body: &str) -> Result<Vec<Sample>> {
+    let v = parse_body(body)?;
+    if v["data"]["resultType"] != "vector" {
+        bail!("expected a vector result, got {}", v["data"]["resultType"]);
+    }
+    let mut out = Vec::new();
+    for series in v["data"]["result"].as_array().into_iter().flatten() {
+        let val = series["value"][1].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(f64::NAN);
+        if !val.is_finite() {
+            continue;
+        }
+        let labels = series["metric"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
+            .collect();
+        out.push((labels, val));
+    }
+    Ok(out)
+}
+
+pub fn parse_matrix(body: &str) -> Result<Vec<(i64, f64)>> {
+    let v = parse_body(body)?;
     let mut sum: std::collections::BTreeMap<i64, f64> = Default::default();
     for series in v["data"]["result"].as_array().into_iter().flatten() {
         for p in series["values"].as_array().into_iter().flatten() {

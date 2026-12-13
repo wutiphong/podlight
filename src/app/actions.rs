@@ -428,6 +428,20 @@ impl App {
     }
 
     pub(super) fn begin_edit_containers(&mut self, res: Resource, ns: Option<String>, name: String, image: bool) {
+        self.begin_edit_resources(res, ns, name, image, None)
+    }
+
+    /// [`Self::begin_edit_containers`]; `prefill` puts (container, [CPU
+    /// request, memory request, memory limit]) in the resources form, each
+    /// beside the value loaded (right-size suggestions).
+    pub(super) fn begin_edit_resources(
+        &mut self,
+        res: Resource,
+        ns: Option<String>,
+        name: String,
+        image: bool,
+        prefill: Option<(String, [Option<String>; 3])>,
+    ) {
         if self.denied() {
             return;
         }
@@ -437,7 +451,21 @@ impl App {
                 Ok(obj) => {
                     let names = containers::container_names(&obj, &res.kind);
                     if !image {
-                        let rows = containers::resource_rows(&obj, &res.kind);
+                        let orig = containers::resource_rows(&obj, &res.kind);
+                        let mut rows = orig.clone();
+                        let mut row = 0;
+                        if let Some((container, [cpu, mem, lim])) = prefill {
+                            let Some(i) = rows.iter().position(|r| r.name == container) else {
+                                return Msg::Flash(Level::Error, format!("No container {container} in {name}"));
+                            };
+                            row = i;
+                            let r = &mut rows[i];
+                            for (field, v) in [(&mut r.cpu_req, cpu), (&mut r.mem_req, mem), (&mut r.mem_lim, lim)] {
+                                if let Some(v) = v {
+                                    *field = v;
+                                }
+                            }
+                        }
                         let target = match &ns {
                             Some(ns) => format!("{} {ns}/{name}", res.kind),
                             None => format!("{} {name}", res.kind),
@@ -447,9 +475,9 @@ impl App {
                         return Msg::Resources(Box::new(ResForm {
                             target,
                             kind,
-                            orig: rows.clone(),
+                            orig,
                             rows,
-                            row: 0,
+                            row,
                             col: 0,
                             fresh: true,
                             action,

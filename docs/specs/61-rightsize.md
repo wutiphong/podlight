@@ -13,8 +13,10 @@ Requests are usually guessed once and never revisited. Requests set too high was
 - **Prometheus** (found as the `H` charts find it, or `PODLIGHT_PROMETHEUS_URL`), over a window of 7 days by default (`:rightsize -w 1d`), at most 30 days. Per container:
   - CPU: the 95th percentile of the 5-minute rate, `quantile_over_time(0.95, rate(container_cpu_usage_seconds_total{...}[5m])[W:5m])`.
   - Memory: the maximum of `container_memory_working_set_bytes` over the window.
-  - The pods of a workload are joined by taking the highest of them.
-- **Without Prometheus**: metrics-server. The view samples container usage every 15 seconds while it is open, from when it opened. The suggestion column shows `~` and the time sampled (`~ 4m`), and the title says suggestions get better with Prometheus. Nothing is suggested before 2 minutes of samples.
+  - The pods of a workload are joined by taking the highest of them. Its pods now are found by owner references (ReplicaSet → Deployment); pods replaced within the window, which Prometheus still has, by the names their controller gives (`NAME-HASH-xxxxx`, `NAME-N`, `NAME-xxxxx`).
+  - When Prometheus is found but a query fails, metrics-server is used and the box above the table says why.
+- **Without Prometheus**: metrics-server. The view samples container usage every 15 seconds while it is open, from when it opened (CPU: the p95 of the samples; memory: their maximum). Suggestions show `~` (`~10m`), the WINDOW column the time sampled (`~ 4m`), and the title says suggestions get better with Prometheus. Nothing is suggested before 2 minutes of samples.
+- The web and MCP servers each keep one such sampler: it starts with the first request and samples while requests keep coming, stopping 10 minutes after the last (the page asks again every 15 seconds while it shows metrics-server suggestions; an agent calls the tool again after 2 minutes).
 
 ### The suggestion
 
@@ -30,14 +32,16 @@ Requests are usually guessed once and never revisited. Requests set too high was
   - WORKLOAD, CONTAINER, PODS;
   - CPU REQ, CPU P95, CPU SUGGEST;
   - MEM REQ, MEM MAX, MEM SUGGEST, MEM LIM;
-  - SAVING: the monthly cost difference, priced as `:cost` prices them, with a minus sign for raises.
+  - SAVING: the monthly cost difference for all its pods, priced as `:cost` prices them, with a minus sign for raises;
+  - WINDOW: the window used (`7d`, `3d of 7d`) or the time sampled (`~ 4m`); NOTE (`HPA scales on CPU`).
+- A box above the table says where the usage came from, and how many containers would change and the total saving.
 - Rows that would change come first, then by saving.
 - `enter` or `R` opens the existing CPU/memory form for that workload with the suggested values filled in for that container, each beside the old value as the form already shows changes. Applying goes through the form, so read-only mode refuses it there.
-- `ctrl-r` reads again.
+- `ctrl-r` reads again (the metrics-server samples so far are kept). `d` describes the workload, `y` shows its YAML.
 
 ### Web UI
 
-A **Right-size** page with the same table. Its **Apply…** button opens the existing CPU/memory form card for the workload with the values filled in.
+A **Right-size** page with the same table and a window field. Clicking a row shows its values (now, used, suggested); its **Apply…** button opens the existing CPU/memory form card for the workload with the values filled in (hidden in read-only mode).
 
 ### MCP
 
@@ -73,7 +77,7 @@ A read tool, `rightsize`, with arguments namespace (optional) and window (option
 
 - **Containers without a request**: CPU REQ shows `-` and the suggestion is shown, never `ok`.
 - **Init and ephemeral containers**: left out.
-- **A workload younger than the window**: the window used is shown (`3d of 7d`).
+- **A workload younger than the window**: the window used is shown in WINDOW (`3d of 7d`).
 - **CronJobs and Jobs**: left out; their usage comes in bursts that a p95 over days hides.
 - **A workload with an HPA on CPU**: the row notes `HPA scales on CPU`, because a lower request makes it scale out sooner.
 

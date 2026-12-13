@@ -75,6 +75,8 @@ impl App {
             cmd("Doctor: scan this namespace for problems", "doctor"),
             cmd("Doctor: scan all namespaces", "doctor all"),
             cmd("Cost: monthly estimate for this namespace", "cost"),
+            cmd("Right-size requests: suggest CPU/memory from measured usage", "rightsize"),
+            cmd("Right-size requests in all namespaces", "rightsize all"),
             cmd("Cost: monthly estimate by namespace", "cost all"),
             cmd("Deprecated APIs: what the next Kubernetes removes that is still used here", "deprecations"),
             cmd("Deprecated APIs in all namespaces", "deprecations all"),
@@ -916,6 +918,32 @@ impl App {
                 self.push_table(Source::Deprecations { target, namespace });
                 self.flash(Level::Info, "Checking Helm releases, last-applied configuration and API requests...");
             }
+            "rightsize" | "rs-suggest" => {
+                // `[ns|all] [-w WINDOW]`, in either order.
+                let mut words = arg.into_iter().chain(parts.by_ref());
+                let (mut ns, mut window) = (None, crate::rightsize::DEFAULT_WINDOW);
+                while let Some(w) = words.next() {
+                    if w == "-w" {
+                        let Some(v) = words.next() else {
+                            self.flash(Level::Error, "Usage: :rightsize [ns|all] [-w WINDOW], e.g. -w 1d");
+                            return false;
+                        };
+                        match crate::rightsize::parse_window(v) {
+                            Ok(d) => window = d,
+                            Err(e) => {
+                                self.flash(Level::Error, format!("Window: {e}"));
+                                return false;
+                            }
+                        }
+                    } else {
+                        ns = Some(w);
+                    }
+                }
+                let Some(namespace) = self.ns_arg(ns, false) else { return false };
+                self.views.truncate(1);
+                self.push_table(Source::Rightsize { namespace, window });
+                self.flash(Level::Info, "Reading workloads and usage...");
+            }
             "cost" | "costs" => {
                 let Some(namespace) = self.ns_arg(arg, false) else { return false };
                 self.views.truncate(1);
@@ -1255,7 +1283,7 @@ pub(super) const BUILTIN_COMMANDS: &[&str] = &[
 
 /// Commands offered after the resources, so a shared prefix still completes
 /// the resource first (`:dep` → deployments).
-pub(super) const LATE_COMMANDS: &[&str] = &["deprecations"];
+pub(super) const LATE_COMMANDS: &[&str] = &["deprecations", "rightsize"];
 
 #[cfg(test)]
 mod tests {
