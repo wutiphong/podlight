@@ -67,6 +67,7 @@ Read-only mode refuses `a`, as for files.
 - **Kustomize plugins and exec functions**: not enabled; kubectl's default leaves them off.
 - **Files outside the overlay** (`../base`): kubectl's default load restrictor allows only paths under the kustomization root, so a `../base` reference is kubectl's to accept or refuse. podlight checks only that the overlay directory itself is under the start directory for web and MCP.
 - **A build that fails**: the text view shows kubectl's error, and `a` refuses to confirm.
+- **The context changes while `a` builds** (`:ctx` before the confirm comes up): the confirm is for the context the build started on, so it is not shown, and nothing is applied; a flash says the kustomization was built for another context. The same check runs again when the apply starts.
 - **Without kubectl**: `y` and `d` show, and `a` flashes, that kubectl was not found on PATH (file diff and apply now say the same).
 
 ## Out of scope

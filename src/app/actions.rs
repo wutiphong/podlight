@@ -740,6 +740,10 @@ impl App {
         if self.readonly && !matches!(action, Action::Plugin { .. }) && !action.local() {
             return;
         }
+        if let Some(why) = action.other_context(&self.kube.context) {
+            self.flash(Level::Error, why);
+            return;
+        }
         match action {
             Action::Context(op) => self.run_context_op(op, None),
             Action::Delete { res, targets } => {
@@ -886,7 +890,7 @@ impl App {
                 cmd.extend(["apply".into(), "-f".into(), path.display().to_string()]);
                 self.apply_local(cmd, &path);
             }
-            Action::ApplyKustomize { dir } => {
+            Action::ApplyKustomize { dir, .. } => {
                 let cmd = manifests::Kustomize::Apply.command(self.kube.kubectl_base(), &dir);
                 self.apply_local(cmd, &dir);
             }
@@ -1039,7 +1043,7 @@ impl App {
             };
             Msg::Confirm {
                 message: format!("Apply kustomization {} ({objects}) to {ctx}?", dir.display()),
-                action: Box::new(Action::ApplyKustomize { dir }),
+                action: Box::new(Action::ApplyKustomize { dir, context: ctx }),
             }
         });
     }

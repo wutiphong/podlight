@@ -437,7 +437,9 @@ impl App {
                 }
             }
             Msg::Confirm { message, action } => {
-                if matches!(self.mode, Mode::Normal) && !self.editing() {
+                if let Some(why) = action.other_context(&self.kube.context) {
+                    self.flash(Level::Error, why);
+                } else if matches!(self.mode, Mode::Normal) && !self.editing() {
                     self.confirm(message, *action);
                 }
             }

@@ -1382,9 +1382,11 @@ pub enum Action {
     Apply {
         path: std::path::PathBuf,
     },
-    /// `kubectl apply -k` a local kustomization.
+    /// `kubectl apply -k` a local kustomization, confirmed for `context`
+    /// (built in the background, so the context may have changed since).
     ApplyKustomize {
         dir: std::path::PathBuf,
+        context: String,
     },
     /// Drop the finalizers of an object stuck in deletion.
     ForceFinalize {
@@ -1486,6 +1488,17 @@ impl Action {
     /// Changes only local files (the kubeconfig), so read-only mode allows it.
     fn local(&self) -> bool {
         matches!(self, Action::Context(_))
+    }
+
+    /// Why it may not run on `current`: it was confirmed for another context.
+    fn other_context(&self, current: &str) -> Option<String> {
+        match self {
+            Action::ApplyKustomize { dir, context } if context != current => Some(format!(
+                "Not applied: kustomization {} was built for context {context}, now on {current}",
+                dir.display()
+            )),
+            _ => None,
+        }
     }
 }
 
@@ -2782,6 +2795,17 @@ mod tests {
         t.load_started = Some(Instant::now() - Duration::from_secs(6));
         assert!(t.poll_due());
         assert!(TableView::new(2, Source::Contexts).poll_due(), "only lists back off");
+    }
+
+    #[test]
+    fn kustomize_apply_refused_on_another_context() {
+        let a = Action::ApplyKustomize { dir: "overlays/prod".into(), context: "kind-a".into() };
+        assert_eq!(a.other_context("kind-a"), None);
+        assert_eq!(
+            a.other_context("prod").as_deref(),
+            Some("Not applied: kustomization overlays/prod was built for context kind-a, now on prod")
+        );
+        assert_eq!(Action::Apply { path: "x.yaml".into() }.other_context("prod"), None);
     }
 
     #[test]
