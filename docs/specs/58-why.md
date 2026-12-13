@@ -1,6 +1,6 @@
 # 58. Why a pod is not running
 
-Status: approved · Roadmap: #58 · Branch: `feat/troubleshoot`
+Status: done · Roadmap: #58 · Branch: `feat/troubleshoot`
 
 ## Goal
 
