@@ -1,6 +1,6 @@
 # 61. Right-sizing
 
-Status: approved · Roadmap: #61 · Branch: `feat/insights`
+Status: done · Roadmap: #61 · Branch: `feat/insights`
 
 ## Goal
 
