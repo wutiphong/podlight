@@ -28,6 +28,7 @@ mod vulns;
 mod watch;
 mod web;
 mod workloads;
+mod x509;
 mod xray;
 mod yamlsafe;
 

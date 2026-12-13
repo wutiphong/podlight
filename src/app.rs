@@ -172,6 +172,13 @@ pub enum Msg {
         /// From a watched list's 5s refresh (not from a list).
         refresh: bool,
     },
+    /// When the TLS Secrets of `ns` expire, for a Secret list's EXPIRES column.
+    Expires {
+        id: u64,
+        ns: Option<String>,
+        /// `None`: the Secrets could not be listed.
+        expires: Option<crate::doctor::Expiry>,
+    },
     /// A page of a list read in pages: its rows, to add to those before it
     /// (the first page's replace them).
     TablePage {
@@ -440,6 +447,11 @@ pub struct TableView {
     base: TableData,
     /// Pod lists: warning events per pod, for WARN.
     warnings: Option<std::collections::HashMap<(Option<String>, String), i64>>,
+    /// Secret lists shown wide: when TLS certificates expire, for the
+    /// namespace scope they were read for, and when they were read.
+    expires: Option<(Option<String>, crate::doctor::Expiry)>,
+    expires_at: Option<Instant>,
+    expires_inflight: bool,
     watches: Watches,
     /// The list being read in pages: stopped when the view loads again or goes.
     load_task: Watches,
@@ -548,6 +560,9 @@ impl TableView {
             live: Live::Poll,
             base: TableData::default(),
             warnings: None,
+            expires: None,
+            expires_at: None,
+            expires_inflight: false,
             watches: Watches::default(),
             load_task: Watches::default(),
             paging: None,
@@ -608,6 +623,12 @@ impl TableView {
         let mut data = self.base.clone();
         if let Some(w) = &self.warnings {
             events::add_warn_column(&mut data, w);
+        }
+        if let (Source::List(q), Some((ns, e))) = (&self.source, &self.expires)
+            && doctor::is_secrets(&q.resource)
+            && *ns == q.namespace
+        {
+            doctor::add_expires_column(&mut data, e, jiff::Timestamp::now());
         }
         if let Source::List(q) = &self.source {
             add_metric_columns(m, &q.resource.kind, &mut data);
@@ -2273,6 +2294,8 @@ const POLL_LOAD_FACTOR: u32 = 5;
 const RESYNC: Duration = Duration::from_secs(300);
 /// WARN and CPU/MEM on a watched list are refreshed this often.
 const DECORATE_EVERY: Duration = Duration::from_secs(5);
+/// How often a Secret list shown wide reads its TLS certificates' expiry again.
+const EXPIRES_EVERY: Duration = Duration::from_secs(30);
 /// Watches failing this many times in a row: the list polls instead.
 const WATCH_TRIES: u32 = 3;
 const CONFIRM_SETTLE: Duration = Duration::from_millis(400);

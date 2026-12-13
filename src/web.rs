@@ -701,6 +701,13 @@ async fn list_json(
     failed: Vec<String>,
 ) -> (Value, Vec<String>) {
     srv.live.add_columns(kube, &q.resource.kind, q.namespace.as_deref(), &mut table).await;
+    // TLS Secrets: when their certificates expire, as a wide column (cached
+    // for 30s, so the page's refreshes do not list them each time).
+    if doctor::is_secrets(&q.resource)
+        && let Ok(e) = doctor::tls_expiry(kube, q.namespace.as_deref()).await
+    {
+        doctor::add_expires_column(&mut table, &e, jiff::Timestamp::now());
+    }
     // Every column, before the config picks some, for the page's Columns… dialog.
     let all: Vec<Value> = table
         .columns

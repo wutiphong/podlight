@@ -206,7 +206,7 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "doctor",
-            "Scan for problems (crash loops, pending pods, missing probes and limits, bad images, unready workloads...) with a score and grade.",
+            "Scan for problems (crash loops, pending pods, missing probes and limits, bad images, unready workloads, TLS certificates expired or expiring within 30 days, cert-manager Certificates not ready...) with a score and grade.",
             json!({ "namespace": str_p(NS_ANY), "format": enum_p("text (default) or json", &["text", "json"]) }),
             &[],
             false,

@@ -261,6 +261,8 @@ pub struct Kube {
     pub(crate) node_alloc: crate::metrics::AllocCache,
     /// Warning counts for pod lists ([`crate::events::pod_warnings`]).
     pub(crate) pod_warnings: crate::events::WarnCache,
+    /// TLS Secrets' expiry for Secret lists ([`crate::doctor::tls_expiry`]).
+    pub(crate) tls_expiry: crate::doctor::ExpiryCache,
 }
 
 impl Kube {
@@ -314,6 +316,7 @@ impl Kube {
             kubeconfig: Arc::new(kc),
             node_alloc: Default::default(),
             pod_warnings: Default::default(),
+            tls_expiry: Default::default(),
         })
     }
 
@@ -331,6 +334,7 @@ impl Kube {
             kubeconfig: Arc::new(Kubeconfig::default()),
             node_alloc: Default::default(),
             pod_warnings: Default::default(),
+            tls_expiry: Default::default(),
         })
     }
 

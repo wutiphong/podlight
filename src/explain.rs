@@ -121,7 +121,27 @@ pub fn list(c: &Cmds, l: &ListQuery, columns: &[String]) -> Vec<Item> {
             ns_flag(true, l.namespace.as_deref())
         )));
     }
+    if has("EXPIRES") {
+        out.push(note(""));
+        out.push(note("EXPIRES reads the first certificate in each TLS Secret's tls.crt:"));
+        out.push(c.kubectl(&format!(
+            "get secrets{} --field-selector type=kubernetes.io/tls -o yaml",
+            ns_flag(true, l.namespace.as_deref())
+        )));
+        out.push(tls_enddate(c, l.namespace.as_deref()));
+    }
     out
+}
+
+/// One TLS Secret's certificate end date, with openssl (SECRET and, for
+/// all namespaces, NAMESPACE to fill in).
+fn tls_enddate(c: &Cmds, ns: Option<&str>) -> Item {
+    Item::Cmd(format!(
+        "kubectl --context {} get secret SECRET -n {} -o jsonpath={} | base64 -d | openssl x509 -noout -enddate",
+        q(c.context),
+        q(ns.unwrap_or("NAMESPACE")),
+        q(r"{.data.tls\.crt}")
+    ))
 }
 
 /// How a live list keeps up: a watch from the list's `resourceVersion`
@@ -493,6 +513,10 @@ pub fn scans(c: &Cmds, ns: Option<&str>, what: &str) -> Vec<Item> {
             out.push(c.kubectl("get nodes -o yaml"));
             out.push(c.kubectl(&format!("top pods{nsf}")));
             out.push(c.kubectl("top nodes"));
+            out.push(note("cert-manager Certificates, when the cluster serves them:"));
+            out.push(c.kubectl(&format!("get certificates.cert-manager.io{nsf} -o yaml")));
+            out.push(note("A TLS Secret's certificate end date:"));
+            out.push(tls_enddate(c, ns));
         }
     }
     out
@@ -522,6 +546,25 @@ mod tests {
 
     fn cmd_lines(items: &[Item]) -> Vec<&str> {
         items.iter().filter_map(|i| if let Item::Cmd(c) = i { Some(c.as_str()) } else { None }).collect()
+    }
+
+    #[test]
+    fn explains_tls_expiry() {
+        let secrets = Resource::new("secrets", "Secret", "", "v1", true, &[]);
+        let q1 =
+            ListQuery { resource: secrets, namespace: Some("shop".into()), label_selector: None, field_selector: None };
+        let items = list(&cmds(), &q1, &["NAME".to_string(), "EXPIRES".into()]);
+        let cmds_ = cmd_lines(&items);
+        assert!(cmds_.contains(
+            &"kubectl --context kind-dev get secrets -n shop --field-selector type=kubernetes.io/tls -o yaml"
+        ));
+        assert!(cmds_.contains(
+            &r"kubectl --context kind-dev get secret SECRET -n shop -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -enddate"
+        ));
+        let doctor = scans(&cmds(), None, "Doctor");
+        let cmds_ = cmd_lines(&doctor);
+        assert!(cmds_.contains(&"kubectl --context kind-dev get certificates.cert-manager.io -A -o yaml"));
+        assert!(cmds_.iter().any(|c| c.contains("SECRET -n NAMESPACE") && c.ends_with("-enddate")));
     }
 
     #[test]

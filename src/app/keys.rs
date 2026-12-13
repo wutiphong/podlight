@@ -576,7 +576,10 @@ impl App {
                 }
             }
             KeyCode::Char('u') if matches!(t.source, Source::Repos) => self.helm_repo_update(),
-            KeyCode::Char('w') => t.wide = !t.wide,
+            KeyCode::Char('w') => {
+                t.wide = !t.wide;
+                self.refresh_expires(i);
+            }
             KeyCode::Char('O') if matches!(t.source, Source::List(_)) => self.open_column_picker(),
             KeyCode::Char('N') => toggle_sort(t, SortKey::Name),
             KeyCode::Char('A') => toggle_sort(t, SortKey::Age),

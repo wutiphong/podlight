@@ -303,6 +303,7 @@ impl App {
             Msg::WatchRows { id, seq, kind, changes } => self.on_watch_rows(id, seq, kind, changes),
             Msg::WatchEnd { id, seq, end } => self.on_watch_end(id, seq, end),
             Msg::Warnings { id, seq, warnings, refresh } => self.on_warnings(id, seq, warnings, refresh),
+            Msg::Expires { id, ns, expires } => self.on_expires(id, ns, expires),
             Msg::TablePage { id, seq, table, first, remaining } => {
                 // The config's columns for this list, as for a whole one.
                 let res = self.views.iter().find_map(|v| match v {

@@ -498,6 +498,10 @@ podlight doctor -A -o json > report.json
 | Deployment, StatefulSet, DaemonSet | no replicas available; rollout stalled | some replicas unavailable; DaemonSet pods misscheduled | scaled to 0 |
 | Service | selector matches no pods; named target port not found | no ready pods | no selector; LoadBalancer has no address yet |
 | Ingress | backend service missing; TLS secret missing | | |
+| Secret (`kubernetes.io/tls`) | certificate expired | certificate expires within 14 days; not valid yet | certificate expires within 30 days (left out when cert-manager renews it); `tls.crt` unreadable |
+| Certificate (cert-manager, when installed) | | `Ready` is `False` (with its reason) | |
+
+For a TLS Secret, podlight reads the first certificate in `tls.crt` (the leaf) itself, with no openssl needed; the finding names its CN (or first DNS name), the Ingresses that use it and the cert-manager Certificate that manages it. The Secret list's wide columns (`w` in the terminal, **wide** in the web UI) add `EXPIRES` for TLS Secrets: `in 9d`, `3d ago`, `?` when unreadable.
 | PersistentVolumeClaim | volume lost | claim not bound | not mounted by any pod |
 | ConfigMap, Secret | | | not referenced by any pod (or by an ingress, for secrets) |
 | Job, CronJob | | job failed | cronjob suspended |
@@ -657,6 +661,7 @@ What is done, what is planned and known limitations: [ROADMAP.md](ROADMAP.md).
 - `src/relations.rs`: owner, used-by and xray lookups
 - `src/helm.rs`: reads Helm releases from their storage Secrets, runs `helm` for install, upgrade, rollback, uninstall, chart search and repositories
 - `src/doctor.rs`: health checks, scoring, and the text report
+- `src/x509.rs`: the small DER reader behind the certificate checks (validity dates, CN, first DNS name)
 - `src/main.rs`: arguments, event loop, and suspending the terminal for shell and edit
 - `src/web.rs`: the web UI server (127.0.0.1, token, JSON API, log streaming); `src/web/`: the page it embeds
 
