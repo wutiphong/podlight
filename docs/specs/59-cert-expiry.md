@@ -1,6 +1,6 @@
 # 59. Certificates about to expire
 
-Status: draft · Roadmap: #59 · Branch: `feat/troubleshoot`
+Status: approved · Roadmap: #59 · Branch: `feat/troubleshoot`
 
 ## Goal
 
