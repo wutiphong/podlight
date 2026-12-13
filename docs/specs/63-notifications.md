@@ -1,6 +1,6 @@
 # 63. Notifications
 
-Status: approved · Roadmap: #63 · Branch: `feat/insights`
+Status: done · Roadmap: #63 · Branch: `feat/insights`
 
 ## Goal
 
