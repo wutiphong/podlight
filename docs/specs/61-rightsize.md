@@ -79,6 +79,7 @@ A read tool, `rightsize`, with arguments namespace (optional) and window (option
 - **Init and ephemeral containers**: left out.
 - **A workload younger than the window**: the window used is shown in WINDOW (`3d of 7d`).
 - **CronJobs and Jobs**: left out; their usage comes in bursts that a p95 over days hides.
+- **Only one resource measured** (Prometheus has the CPU series of a container but not its memory, or the reverse): only the measured resource gets a suggestion; the other shows `-` (not `ok`, and never a cut to the minimum).
 - **A workload with an HPA on CPU**: the row notes `HPA scales on CPU`, because a lower request makes it scale out sooner.
 
 ## Out of scope

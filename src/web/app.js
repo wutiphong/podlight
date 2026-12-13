@@ -1424,11 +1424,13 @@ function rightsizeDialog(l) {
   const mem = (b) => (b == null ? '-' : `${Math.round(b / 1048576)}Mi`);
   const s = l.suggestion; const c = l.current;
   const row = (label, now, used, next) => el('tr', {}, el('td', { text: label }), el('td', { text: now }), el('td', { text: used }), el('td', { text: next }));
-  const ok = l.state === 'change' || l.state === 'ok' ? 'ok' : '-';
+  // `ok` only for a resource that was measured.
+  const ok = (used) => (used != null && (l.state === 'change' || l.state === 'ok') ? 'ok' : '-');
+  const u = l.used || {};
   const table = el('table', { class: 'rs-table' },
     el('tr', {}, el('th', { text: '' }), el('th', { text: 'Now' }), el('th', { text: 'Used' }), el('th', { text: 'Suggested' })),
-    row('CPU request', cpu(c.cpu_request), `${cpu(l.used && l.used.cpu)} p95`, s.cpu_request != null ? cpu(s.cpu_request) : ok),
-    row('Memory request', mem(c.mem_request), `${mem(l.used && l.used.mem)} max`, s.mem_request != null ? mem(s.mem_request) : ok),
+    row('CPU request', cpu(c.cpu_request), `${cpu(u.cpu)} p95`, s.cpu_request != null ? cpu(s.cpu_request) : ok(u.cpu)),
+    row('Memory request', mem(c.mem_request), `${mem(u.mem)} max`, s.mem_request != null ? mem(s.mem_request) : ok(u.mem)),
     row('Memory limit', mem(c.mem_limit), '', s.mem_limit != null ? mem(s.mem_limit) : (c.mem_limit != null ? 'kept' : '-')));
   const why = { waiting: 'No suggestion before 2 minutes of metrics-server samples.', 'no-data': 'No usage was measured for it.',
     ok: 'Its requests are within 20% of the suggestion.' }[l.state];

@@ -97,16 +97,36 @@ pub fn mem_quantity(b: f64) -> String {
     format!("{}Mi", (b / MI).round() as i64)
 }
 
-/// What a container uses: CPU p95 in millicores, memory maximum in bytes.
+/// What a container uses: CPU p95 in millicores, memory maximum in bytes;
+/// `None` when that resource was not measured (a series missing).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct Used {
-    pub cpu: f64,
-    pub mem: f64,
+    pub cpu: Option<f64>,
+    pub mem: Option<f64>,
+}
+
+impl Used {
+    pub fn both(cpu: f64, mem: f64) -> Self {
+        Used { cpu: Some(cpu), mem: Some(mem) }
+    }
+
+    fn any(&self) -> bool {
+        self.cpu.is_some() || self.mem.is_some()
+    }
+}
+
+/// The highest of two measures; one missing leaves the other.
+fn higher(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// The pods of a workload joined: the highest of each.
 pub fn join(it: impl IntoIterator<Item = Used>) -> Option<Used> {
-    it.into_iter().fold(None, |a, u| Some(a.map_or(u, |a: Used| Used { cpu: a.cpu.max(u.cpu), mem: a.mem.max(u.mem) })))
+    it.into_iter()
+        .fold(None, |a, u| Some(a.map_or(u, |a: Used| Used { cpu: higher(a.cpu, u.cpu), mem: higher(a.mem, u.mem) })))
 }
 
 /// A container's requests and limits (millicores, bytes); `None` when unset.
@@ -140,16 +160,19 @@ impl Suggestion {
 /// - memory limit (only when there is one): raised to max × 1.3 (rounded,
 ///   and at least the request) when below the request or below max × 1.3;
 /// - CPU limit: never changed.
+///
+/// A resource not measured gets no suggestion.
 pub fn suggest(cur: &Current, used: Used) -> Suggestion {
-    let cpu = round_cpu(used.cpu * MARGIN);
-    let mem = round_mem(used.mem * MARGIN);
+    let cpu_request = used.cpu.map(|u| round_cpu(u * MARGIN)).filter(|&cpu| !ok(cur.cpu_request, cpu));
+    let Some(max) = used.mem else { return Suggestion { cpu_request, ..Default::default() } };
+    let mem = round_mem(max * MARGIN);
     let mem_request = (!ok(cur.mem_request, mem)).then_some(mem);
     let request = mem_request.or(cur.mem_request).unwrap_or(mem);
     let mem_limit = cur.mem_limit.and_then(|lim| {
-        let floor = used.mem * LIMIT_MARGIN;
+        let floor = max * LIMIT_MARGIN;
         (lim < request || lim < floor).then(|| round_mem(floor).max(request))
     });
-    Suggestion { cpu_request: (!ok(cur.cpu_request, cpu)).then_some(cpu), mem_request, mem_limit }
+    Suggestion { cpu_request, mem_request, mem_limit }
 }
 
 /// The monthly saving of `s` for `pods` pods, priced as `:cost` does;
@@ -359,7 +382,7 @@ fn build_at(
             Basis::MetricsServer { sampled, .. } => format!("~ {}", fmt_span(*sampled)),
         };
         for c in &w.containers {
-            let used = by.get(&(i, c.name.as_str())).and_then(|v| join(v.iter().copied()));
+            let used = by.get(&(i, c.name.as_str())).and_then(|v| join(v.iter().copied())).filter(Used::any);
             let suggestion = match used {
                 Some(u) if ready => suggest(c, u),
                 _ => Suggestion::default(),
@@ -495,9 +518,10 @@ impl Report {
             .map(|l| {
                 let c = &l.current;
                 let opt = |v: Option<f64>, f: fn(f64) -> String| v.map(f).unwrap_or_else(|| "-".into());
-                let sug = |v: Option<f64>, f: fn(f64) -> String| match (l.state, v) {
+                // `ok` only for a resource measured.
+                let sug = |v: Option<f64>, measured: Option<f64>, f: fn(f64) -> String| match (l.state, v) {
                     (_, Some(v)) => format!("{tilde}{}", f(v)),
-                    (State::Change | State::Ok, None) => "ok".into(),
+                    (State::Change | State::Ok, None) if measured.is_some() => "ok".into(),
                     _ => "-".into(),
                 };
                 let mut lim = opt(c.mem_limit, fmt_mem);
@@ -513,11 +537,11 @@ impl Report {
                     l.container.clone(),
                     l.pods.to_string(),
                     opt(c.cpu_request, fmt_cpu),
-                    opt(l.used.map(|u| u.cpu), fmt_cpu),
-                    sug(l.suggestion.cpu_request, fmt_cpu),
+                    opt(l.used.and_then(|u| u.cpu), fmt_cpu),
+                    sug(l.suggestion.cpu_request, l.used.and_then(|u| u.cpu), fmt_cpu),
                     opt(c.mem_request, fmt_mem),
-                    opt(l.used.map(|u| u.mem), fmt_mem),
-                    sug(l.suggestion.mem_request, fmt_mem),
+                    opt(l.used.and_then(|u| u.mem), fmt_mem),
+                    sug(l.suggestion.mem_request, l.used.and_then(|u| u.mem), fmt_mem),
                     lim,
                     if l.saving.abs() < 0.005 { String::new() } else { signed(&self.prices, l.saving, "", "") },
                     l.window.clone(),
@@ -645,10 +669,10 @@ pub fn usage_of(cpu: &[prom::Sample], mem: &[prom::Sample]) -> HashMap<Key, Used
     };
     let mut out: HashMap<Key, Used> = HashMap::new();
     for (l, v) in cpu {
-        out.entry(key(l)).or_default().cpu = v * 1000.0;
+        out.entry(key(l)).or_default().cpu = Some(v * 1000.0);
     }
     for (l, v) in mem {
-        out.entry(key(l)).or_default().mem = *v;
+        out.entry(key(l)).or_default().mem = Some(*v);
     }
     out.retain(|(ns, pod, c), _| !ns.is_empty() && !pod.is_empty() && !c.is_empty());
     out
@@ -958,7 +982,7 @@ impl Sampler {
         let usage = s
             .series
             .iter()
-            .filter_map(|(k, v)| Some((k.clone(), Used { cpu: p95(v.cpu.iter().copied())?, mem: v.mem_max })))
+            .filter_map(|(k, v)| Some((k.clone(), Used::both(p95(v.cpu.iter().copied())?, v.mem_max))))
             .collect();
         let span = s.first.zip(s.last).map(|(a, b)| b.duration_since(a)).unwrap_or_default();
         Sampled { usage, span, samples: s.samples, error: s.error.clone() }
@@ -1108,18 +1132,18 @@ mod tests {
         assert_eq!(round_mem(129.0 * MIB), 136.0 * MIB);
         assert_eq!(round_mem(512.0 * MIB), 512.0 * MIB);
         // An idle container: the minimums.
-        let s = suggest(&cur(Some(500.0), Some(512.0 * MIB), None), Used { cpu: 0.5, mem: 3.0 * MIB });
+        let s = suggest(&cur(Some(500.0), Some(512.0 * MIB), None), Used::both(0.5, 3.0 * MIB));
         assert_eq!(s, Suggestion { cpu_request: Some(10.0), mem_request: Some(16.0 * MIB), mem_limit: None });
         assert_eq!((cpu_quantity(10.0), mem_quantity(16.0 * MIB)), ("10m".into(), "16Mi".into()));
         // 100m × 1.15 = 115m → 120m; 200Mi × 1.15 = 230Mi → 232Mi.
-        let s = suggest(&cur(None, None, None), Used { cpu: 100.0, mem: 200.0 * MIB });
+        let s = suggest(&cur(None, None, None), Used::both(100.0, 200.0 * MIB));
         assert_eq!((s.cpu_request, s.mem_request), (Some(120.0), Some(232.0 * MIB)));
     }
 
     #[test]
     fn ok_band() {
         // Suggestion 120m: 96m..144m is ok.
-        let used = Used { cpu: 100.0, mem: 100.0 * MIB };
+        let used = Used::both(100.0, 100.0 * MIB);
         for (req, is_ok) in [(144.0, true), (96.0, true), (145.0, false), (95.0, false), (120.0, true)] {
             let s = suggest(&cur(Some(req), Some(115.0 * MIB), None), used);
             assert_eq!(s.cpu_request.is_none(), is_ok, "{req}m");
@@ -1131,7 +1155,7 @@ mod tests {
 
     #[test]
     fn memory_limit() {
-        let used = Used { cpu: 10.0, mem: 100.0 * MIB };
+        let used = Used::both(10.0, 100.0 * MIB);
         // max × 1.15 = 115Mi; max × 1.3 = 130Mi → 136Mi.
         // No limit: none suggested.
         assert_eq!(suggest(&cur(None, Some(115.0 * MIB), None), used).mem_limit, None);
@@ -1149,8 +1173,8 @@ mod tests {
 
     #[test]
     fn joins_by_maximum() {
-        let j = join([Used { cpu: 10.0, mem: 50.0 }, Used { cpu: 30.0, mem: 20.0 }, Used { cpu: 5.0, mem: 40.0 }]);
-        assert_eq!(j, Some(Used { cpu: 30.0, mem: 50.0 }));
+        let j = join([Used::both(10.0, 50.0), Used::both(30.0, 20.0), Used::both(5.0, 40.0)]);
+        assert_eq!(j, Some(Used::both(30.0, 50.0)));
         assert_eq!(join([]), None);
         assert_eq!(p95([1.0, 2.0, 3.0, 100.0]), Some(100.0));
         assert_eq!(p95((1..=100).map(f64::from)), Some(95.0));
@@ -1178,19 +1202,19 @@ mod tests {
         let prices = Prices::default();
         let w = vec![web(&["web-5d9f8c7b6-abcde", "web-5d9f8c7b6-fghij"])];
         let usage: HashMap<Key, Used> = [
-            (key("web-5d9f8c7b6-abcde"), Used { cpu: 20.0, mem: 30.0 * MIB }),
-            (key("web-5d9f8c7b6-fghij"), Used { cpu: 40.0, mem: 10.0 * MIB }),
+            (key("web-5d9f8c7b6-abcde"), Used::both(20.0, 30.0 * MIB)),
+            (key("web-5d9f8c7b6-fghij"), Used::both(40.0, 10.0 * MIB)),
             // A pod of an earlier rollout, gone: matched by its name.
-            (key("web-6c4b5f9d8-zzzzz"), Used { cpu: 60.0, mem: 5.0 * MIB }),
+            (key("web-6c4b5f9d8-zzzzz"), Used::both(60.0, 5.0 * MIB)),
             // Another workload's pod.
-            (key("web-api-6c4b5f9d8-zzzzz"), Used { cpu: 900.0, mem: 900.0 * MIB }),
+            (key("web-api-6c4b5f9d8-zzzzz"), Used::both(900.0, 900.0 * MIB)),
         ]
         .into();
         let basis = Basis::prometheus("x".into(), DEFAULT_WINDOW);
         let rows = build(&w, &usage, &basis, &prices);
         assert_eq!(rows.len(), 1);
         let l = &rows[0];
-        assert_eq!(l.used, Some(Used { cpu: 60.0, mem: 30.0 * MIB }));
+        assert_eq!(l.used, Some(Used::both(60.0, 30.0 * MIB)));
         // 60 × 1.15 = 69 → 70m; 30Mi × 1.15 = 34.5 → 35Mi.
         assert_eq!(l.suggestion.cpu_request, Some(70.0));
         assert_eq!(l.suggestion.mem_request, Some(35.0 * MIB));
@@ -1200,7 +1224,7 @@ mod tests {
         // A raise is negative.
         let mut low = web(&["web-5d9f8c7b6-abcde"]);
         low.containers = vec![cur(Some(10.0), Some(16.0 * MIB), None)];
-        let usage: HashMap<Key, Used> = [(key("web-5d9f8c7b6-abcde"), Used { cpu: 400.0, mem: 300.0 * MIB })].into();
+        let usage: HashMap<Key, Used> = [(key("web-5d9f8c7b6-abcde"), Used::both(400.0, 300.0 * MIB))].into();
         let rows = build(&[low], &usage, &basis, &prices);
         assert!(rows[0].saving < 0.0);
         let t = Report {
@@ -1228,8 +1252,8 @@ mod tests {
         a.containers.push(Current { name: "side".into(), ..cur(Some(10.0), Some(16.0 * MIB), None) });
         a.containers.push(Current { name: "none".into(), ..Default::default() });
         let usage: HashMap<Key, Used> = [
-            (key("web-5d9f8c7b6-abcde"), Used { cpu: 1.0, mem: 1.0 * MIB }),
-            (("shop".into(), "web-5d9f8c7b6-abcde".into(), "side".into()), Used { cpu: 1.0, mem: 1.0 * MIB }),
+            (key("web-5d9f8c7b6-abcde"), Used::both(1.0, 1.0 * MIB)),
+            (("shop".into(), "web-5d9f8c7b6-abcde".into(), "side".into()), Used::both(1.0, 1.0 * MIB)),
         ]
         .into();
         let rows = build(&[a], &usage, &Basis::prometheus("x".into(), DEFAULT_WINDOW), &prices);
@@ -1252,7 +1276,7 @@ mod tests {
     fn nothing_before_two_minutes_of_samples() {
         let prices = Prices::default();
         let w = vec![web(&["web-5d9f8c7b6-abcde"])];
-        let usage: HashMap<Key, Used> = [(key("web-5d9f8c7b6-abcde"), Used { cpu: 1.0, mem: 1.0 * MIB })].into();
+        let usage: HashMap<Key, Used> = [(key("web-5d9f8c7b6-abcde"), Used::both(1.0, 1.0 * MIB))].into();
         let early = Basis::metrics_server(SignedDuration::from_secs(105), 8, "none found".into(), None);
         let rows = build(&w, &usage, &early, &prices);
         assert_eq!((rows[0].state, rows[0].suggestion.changes()), (State::Waiting, false));
@@ -1282,7 +1306,7 @@ mod tests {
         let sampler = Sampler(Arc::new(Mutex::new(s)));
         let r = sampler.read();
         assert_eq!((r.samples, r.span, r.error), (2, MIN_SAMPLED, None));
-        assert_eq!(r.usage[&key("p")], Used { cpu: 9.0, mem: 9.0 * MIB });
+        assert_eq!(r.usage[&key("p")], Used::both(9.0, 9.0 * MIB));
     }
 
     #[test]
@@ -1297,6 +1321,34 @@ mod tests {
         assert_eq!(rows[0].notes, ["HPA scales on CPU"]);
         assert_eq!(parse_window("1d").unwrap(), SignedDuration::from_hours(24));
         assert!(parse_window("31d").is_err());
+    }
+
+    #[test]
+    fn a_resource_not_measured_gets_no_suggestion() {
+        // Memory only: no CPU suggestion (not `ok`, not a cut to 10m).
+        let c = cur(Some(500.0), Some(512.0 * MIB), Some(512.0 * MIB));
+        let s = suggest(&c, Used { cpu: None, mem: Some(100.0 * MIB) });
+        assert_eq!(s, Suggestion { cpu_request: None, mem_request: Some(115.0 * MIB), mem_limit: None });
+        // CPU only: no memory request nor limit.
+        let s = suggest(&c, Used { cpu: Some(100.0), mem: None });
+        assert_eq!(s, Suggestion { cpu_request: Some(120.0), mem_request: None, mem_limit: None });
+        // Joined: one pod's CPU, another's memory.
+        let j = join([Used { cpu: Some(5.0), mem: None }, Used { cpu: None, mem: Some(7.0) }]);
+        assert_eq!(j, Some(Used::both(5.0, 7.0)));
+
+        let prices = Prices::default();
+        let basis = Basis::prometheus("x".into(), DEFAULT_WINDOW);
+        let w = vec![web(&["web-5d9f8c7b6-abcde"])];
+        let usage: HashMap<Key, Used> =
+            [(key("web-5d9f8c7b6-abcde"), Used { cpu: None, mem: Some(500.0 * MIB) })].into();
+        let rows = build(&w, &usage, &basis, &prices);
+        // 500Mi × 1.15 → 576Mi: the 512Mi request is within 20%, so ok.
+        assert_eq!((rows[0].state, rows[0].suggestion.changes()), (State::Ok, false));
+        let r = Report { namespace: Some("shop".into()), basis, rows, skipped: vec![], prices };
+        let t = r.to_table();
+        let cell = |n: &str| t.rows[0].cells[t.columns.iter().position(|c| c.name == n).unwrap()].clone();
+        assert_eq!((cell("CPU P95"), cell("CPU SUGGEST")), ("-".into(), "-".into()));
+        assert_eq!(cell("MEM SUGGEST"), "ok");
     }
 
     #[test]
@@ -1322,7 +1374,10 @@ mod tests {
         assert_eq!(cpu.len(), 1, "NaN left out");
         let u = usage_of(&cpu, &mem);
         let got = u[&key("web-5d9f8c7b6-abcde")];
-        assert!((got.cpu - 12.3).abs() < 1e-9 && got.mem == 50.0 * MIB);
+        assert!((got.cpu.unwrap() - 12.3).abs() < 1e-9 && got.mem == Some(50.0 * MIB));
+        // A series of one resource only: the other is not measured.
+        let only_mem = usage_of(&[], &mem);
+        assert_eq!(only_mem[&key("web-5d9f8c7b6-abcde")], Used { cpu: None, mem: Some(50.0 * MIB) });
         let matrix = r#"{"status":"success","data":{"resultType":"matrix","result":[]}}"#;
         assert!(prom::parse_vector(matrix).is_err());
         let err = r#"{"status":"error","errorType":"bad_data","error":"invalid parameter"}"#;
