@@ -76,7 +76,7 @@ The notification text is `podlight: web-1 in shop: BackOff — Back-off restarti
 ## Edge cases
 
 - **The watch ends** (a timeout, a resync): it is started again from the last resourceVersion. A `410 Gone` starts from now, and nothing is replayed.
-- **Changing namespace**: the old watch stops and a new one starts from now. What was told in the last 10 minutes stays told, so coming back to a namespace does not repeat it. Changing the mode keeps the watch.
+- **Changing namespace**: the old watch stops and a new one starts from now. What was told in the last 10 minutes stays told, so coming back to a namespace does not repeat it. Problems still waiting to be joined into the next notification are dropped and not held as told, so their next event is told. Changing the mode keeps the watch.
 - **No access** (403 on events): a flash says so, and that watch stops until the namespace or context changes, or `:notify off` and on again.
 - **podlight suspended** for a shell or an editor: events during that time are not replayed.
 - **The text** comes from the cluster, so control characters are stripped before writing it to the terminal or passing it to `osascript` (as an argument, never through a shell).

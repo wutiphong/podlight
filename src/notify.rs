@@ -124,10 +124,13 @@ impl Grouper {
     }
 
     /// Events before `since` no longer count (the watch started again). What
-    /// was told stays told.
+    /// was told stays told; what was waiting is dropped and forgotten, so the
+    /// next event of it is told.
     pub fn restart(&mut self, since: Timestamp) {
         self.since = since;
-        self.pending.clear();
+        for p in self.pending.drain(..) {
+            self.seen.remove(&p.key());
+        }
     }
 
     /// Take an event; true when it will be told.
@@ -388,6 +391,23 @@ mod tests {
         g.restart(Timestamp::from_second(1_000_100).unwrap());
         assert!(g.due(t0).is_none());
         assert!(!g.add(problem("web-2", "BackOff", 50), t0));
+    }
+
+    #[test]
+    fn a_restart_does_not_suppress_what_was_never_told() {
+        let mut g = grouper();
+        let t0 = Instant::now();
+        assert!(g.add(problem("web-1", "BackOff", 1), t0));
+        assert!(g.due(t0).is_some());
+        // Waiting (within 15s of the last one) when the watch restarts.
+        let t1 = t0 + Duration::from_secs(3);
+        assert!(g.add(problem("web-2", "BackOff", 2), t1));
+        g.restart(Timestamp::from_second(1_000_010).unwrap());
+        let t2 = t0 + Duration::from_secs(60);
+        // Never told, so its next event is; what was told stays told.
+        assert!(g.add(problem("web-2", "BackOff", 30), t2));
+        assert!(!g.add(problem("web-1", "BackOff", 30), t2));
+        assert_eq!(g.due(t2).unwrap(), "podlight: web-2 in shop: BackOff — Back-off restarting failed container app");
     }
 
     #[test]
