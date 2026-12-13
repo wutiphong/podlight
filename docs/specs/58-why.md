@@ -107,6 +107,7 @@ A new read tool, `why`, with arguments kind, namespace and name. It returns the 
 
 ## Edge cases
 
+- **A container whose log is gone** (an evicted pod, a node shut down or lost, `ContainerStatusUnknown`): its log is not read. A log read that gets no answer in 10 s (a kubelet that cannot be reached) is given up, and the finding says so.
 - **No permission to list nodes** (a namespace-scoped user): the Pending check gives the scheduler's message only, and says the per-node numbers need permission to list nodes.
 - **No permission on Secrets**: `cannot check Secret x: forbidden`, and the check goes on.
 - **Events are gone** (kept about an hour by default): findings that need them say `no recent events`, and the status checks still run.

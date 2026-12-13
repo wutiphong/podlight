@@ -35,6 +35,9 @@ use crate::{
     metrics::{fmt_mem, parse_quantity},
 };
 
+/// How long to wait for a crashed container's log.
+const LOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Lines of the crashed container's log shown with a crash.
 pub const LOG_LINES: i64 = 20;
 /// Nodes listed one by one for a pod that is not scheduled; the rest are counted.
@@ -405,10 +408,19 @@ pub fn needs(p: &Pod, now: Timestamp) -> Needs {
         }
     }
     if !matches!(phase(p), "Succeeded") {
+        let gone = p
+            .status
+            .as_ref()
+            .and_then(|s| s.reason.as_deref())
+            .is_some_and(|r| matches!(r, "Evicted" | "Terminated" | "NodeShutdown" | "NodeLost" | "Shutdown"));
         for (c, _) in statuses(p) {
             // A container that failed and was not restarted (`restartPolicy: Never`)
             // still has the run that ended as its current log.
-            let failed_now = terminated(c).is_some_and(|t| t.exit_code != 0);
+            // Not when the container is gone with its log: an evicted pod, or a
+            // node shut down or lost.
+            let failed_now = terminated(c)
+                .is_some_and(|t| t.exit_code != 0 && t.reason.as_deref() != Some("ContainerStatusUnknown"))
+                && !gone;
             if c.restart_count > 0 || last_terminated(c).is_some() || failed_now {
                 let again = c.state.as_ref().is_some_and(|s| s.running.is_some());
                 n.previous.push((c.name.clone(), again));
@@ -1878,8 +1890,11 @@ async fn gather(kube: &Kube, ns: &str, pods: Vec<Pod>, now: Timestamp) -> (Vec<P
                     tail_lines: Some(LOG_LINES),
                     ..Default::default()
                 };
-                let r =
-                    api.logs(&name, &lp).await.map(|t| t.lines().map(str::to_string).collect()).map_err(short_error);
+                // A kubelet that cannot be reached must not hold up the report.
+                let r = match tokio::time::timeout(LOG_TIMEOUT, api.logs(&name, &lp)).await {
+                    Ok(r) => r.map(|t| t.lines().map(str::to_string).collect()).map_err(short_error),
+                    Err(_) => Err(format!("no answer in {}s", LOG_TIMEOUT.as_secs())),
+                };
                 (container.clone(), r)
             }
         }));
@@ -2304,11 +2319,21 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_run_never_restarted_reads_its_log() {
+    fn a_failed_run_never_restarted_reads_its_log_unless_gone() {
         let p = pod(json!({ "spec": { "restartPolicy": "Never" },
             "status": { "phase": "Failed", "containerStatuses": [{ "name": "app", "image": "nginx:1.27", "imageID": "", "ready": false, "restartCount": 0,
                 "state": { "terminated": { "reason": "Error", "exitCode": 1, "finishedAt": "2026-12-13T11:58:00Z" } } }] } }));
         assert_eq!(needs(&p, now()).previous, [("app".to_string(), false)]);
+        let evicted = pod(
+            json!({ "status": { "phase": "Failed", "reason": "Evicted", "containerStatuses": [{ "name": "app", "image": "nginx:1.27", "imageID": "", "ready": false, "restartCount": 0,
+                "state": { "terminated": { "reason": "Error", "exitCode": 137 } } }] } }),
+        );
+        assert!(needs(&evicted, now()).previous.is_empty(), "evicted: its log is gone");
+        let unknown = pod(
+            json!({ "status": { "phase": "Failed", "containerStatuses": [{ "name": "app", "image": "nginx:1.27", "imageID": "", "ready": false, "restartCount": 0,
+                "state": { "terminated": { "reason": "ContainerStatusUnknown", "exitCode": 137 } } }] } }),
+        );
+        assert!(needs(&unknown, now()).previous.is_empty(), "the node lost the container");
     }
 
     #[test]
