@@ -23,7 +23,7 @@ Requests are usually guessed once and never revisited. Requests set too high was
 - **CPU request**: p95 × 1.15, rounded up to 5m (below 100m) or 10m, at least 10m.
 - **Memory request**: max × 1.15, rounded up to 1Mi (below 128Mi) or 8Mi, at least 16Mi.
 - **Memory limit**: when the container has one below the suggested request, or below max × 1.3, the suggestion raises it to max × 1.3, rounded the same way. A higher limit is kept.
-- **CPU limit**: never changed.
+- **CPU limit**: never changed. A suggested CPU request above the container's CPU limit is capped at the limit, and the row notes `at its CPU limit: throttled, raise the limit to know its need` (a throttled container's usage says less than its need).
 - A request within 20% of the suggestion is shown as `ok`, and nothing is suggested.
 
 ### Terminal UI

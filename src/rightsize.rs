@@ -159,11 +159,18 @@ impl Suggestion {
 /// - either left alone when the request is within 20% of it;
 /// - memory limit (only when there is one): raised to max × 1.3 (rounded,
 ///   and at least the request) when below the request or below max × 1.3;
-/// - CPU limit: never changed.
+/// - CPU limit: never changed; a CPU request above it is capped at it
+///   ([`at_cpu_limit`]).
 ///
 /// A resource not measured gets no suggestion.
 pub fn suggest(cur: &Current, used: Used) -> Suggestion {
-    let cpu_request = used.cpu.map(|u| round_cpu(u * MARGIN)).filter(|&cpu| !ok(cur.cpu_request, cpu));
+    let cpu_request = used
+        .cpu
+        .map(|u| {
+            let cpu = round_cpu(u * MARGIN);
+            cur.cpu_limit.map_or(cpu, |lim| cpu.min(lim))
+        })
+        .filter(|&cpu| !ok(cur.cpu_request, cpu));
     let Some(max) = used.mem else { return Suggestion { cpu_request, ..Default::default() } };
     let mem = round_mem(max * MARGIN);
     let mem_request = (!ok(cur.mem_request, mem)).then_some(mem);
@@ -173,6 +180,12 @@ pub fn suggest(cur: &Current, used: Used) -> Suggestion {
         (lim < request || lim < floor).then(|| round_mem(floor).max(request))
     });
     Suggestion { cpu_request, mem_request, mem_limit }
+}
+
+/// Whether the CPU request the usage asks for is above the CPU limit: the
+/// container is throttled, so its usage says less than its need.
+pub fn at_cpu_limit(cur: &Current, used: Used) -> bool {
+    matches!((cur.cpu_limit, used.cpu), (Some(lim), Some(u)) if round_cpu(u * MARGIN) > lim)
 }
 
 /// The monthly saving of `s` for `pods` pods, priced as `:cost` does;
@@ -394,6 +407,9 @@ fn build_at(
                 Some(_) => State::Ok,
             };
             let mut notes = Vec::new();
+            if used.is_some_and(|u| at_cpu_limit(c, u)) {
+                notes.push("at its CPU limit: throttled, raise the limit to know its need".to_string());
+            }
             if w.hpa_cpu {
                 notes.push("HPA scales on CPU".to_string());
             }
@@ -1090,7 +1106,7 @@ pub fn explain(
         }
     }
     out.push(note(""));
-    out.push(note("Suggestion: request = usage × 1.15 rounded up (CPU to 5m/10m, at least 10m; memory to 1Mi/8Mi, at least 16Mi); within 20% is ok. A memory limit below the request or max × 1.3 is raised to max × 1.3."));
+    out.push(note("Suggestion: request = usage × 1.15 rounded up (CPU to 5m/10m, at least 10m; memory to 1Mi/8Mi, at least 16Mi); within 20% is ok. A memory limit below the request or max × 1.3 is raised to max × 1.3. A CPU request is capped at the CPU limit."));
     if let Some(args) = row.and_then(Line::kubectl_args) {
         out.push(note("The selected row's suggestion (enter or R opens the CPU/memory form with it):"));
         out.push(c.kubectl(&args));
@@ -1169,6 +1185,30 @@ mod tests {
         assert_eq!((s.mem_request, s.mem_limit), (None, Some(138.0 * MIB)));
         // A higher limit is kept.
         assert_eq!(suggest(&cur(None, Some(115.0 * MIB), Some(1024.0 * MIB)), used).mem_limit, None);
+    }
+
+    #[test]
+    fn cpu_request_capped_at_the_limit() {
+        let mut c = cur(Some(100.0), None, None);
+        c.cpu_limit = Some(200.0);
+        // 190m × 1.15 → 220m, above the 200m limit: capped there, noted.
+        let used = Used::both(190.0, 10.0 * MIB);
+        assert_eq!(suggest(&c, used).cpu_request, Some(200.0));
+        assert!(at_cpu_limit(&c, used));
+        // Below the limit: as usual.
+        let used = Used::both(150.0, 10.0 * MIB);
+        assert_eq!(suggest(&c, used).cpu_request, Some(180.0));
+        assert!(!at_cpu_limit(&c, used));
+        // Already requesting its limit: nothing to change, still noted.
+        c.cpu_request = Some(200.0);
+        let used = Used::both(400.0, 10.0 * MIB);
+        assert_eq!(suggest(&c, used).cpu_request, None);
+        let mut w = web(&["web-5d9f8c7b6-abcde"]);
+        w.containers = vec![c];
+        let usage: HashMap<Key, Used> = [(key("web-5d9f8c7b6-abcde"), used)].into();
+        let rows = build(&[w], &usage, &Basis::prometheus("x".into(), DEFAULT_WINDOW), &Prices::default());
+        assert_eq!(rows[0].notes, ["at its CPU limit: throttled, raise the limit to know its need"]);
+        assert_eq!(rows[0].suggestion.cpu_request, None);
     }
 
     #[test]
