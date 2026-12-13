@@ -51,7 +51,7 @@ use crate::{
     k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
     manifests,
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot},
-    prom, pulses, rbac, relations, vulns,
+    prom, pulses, rbac, relations, revdiff, vulns, why,
 };
 
 const MAX_LOG_LINES: usize = 10_000;
@@ -98,6 +98,16 @@ pub enum Msg {
     Text {
         id: u64,
         result: Result<String, String>,
+    },
+    /// A diff between two revisions, for the text view `id`.
+    Diff {
+        id: u64,
+        result: Result<Box<revdiff::Diff>, String>,
+    },
+    /// Why a pod or workload is not running, for the text view `id`.
+    Why {
+        id: u64,
+        result: Result<Box<why::Report>, String>,
     },
     /// An xray tree, and what could not be listed.
     Xray {
@@ -171,6 +181,13 @@ pub enum Msg {
         warnings: Option<std::collections::HashMap<(Option<String>, String), i64>>,
         /// From a watched list's 5s refresh (not from a list).
         refresh: bool,
+    },
+    /// When the TLS Secrets of `ns` expire, for a Secret list's EXPIRES column.
+    Expires {
+        id: u64,
+        ns: Option<String>,
+        /// `None`: the Secrets could not be listed.
+        expires: Option<crate::doctor::Expiry>,
     },
     /// A page of a list read in pages: its rows, to add to those before it
     /// (the first page's replace them).
@@ -440,6 +457,12 @@ pub struct TableView {
     base: TableData,
     /// Pod lists: warning events per pod, for WARN.
     warnings: Option<std::collections::HashMap<(Option<String>, String), i64>>,
+    /// Secret lists shown wide: when TLS certificates expire, for the
+    /// namespace scope they were read for, and when they were read.
+    expires: Option<(Option<String>, crate::doctor::Expiry)>,
+    /// When EXPIRES was last asked for, and for which namespace (also after a failure).
+    expires_at: Option<(Option<String>, Instant)>,
+    expires_inflight: bool,
     watches: Watches,
     /// The list being read in pages: stopped when the view loads again or goes.
     load_task: Watches,
@@ -548,6 +571,9 @@ impl TableView {
             live: Live::Poll,
             base: TableData::default(),
             warnings: None,
+            expires: None,
+            expires_at: None,
+            expires_inflight: false,
             watches: Watches::default(),
             load_task: Watches::default(),
             paging: None,
@@ -608,6 +634,12 @@ impl TableView {
         let mut data = self.base.clone();
         if let Some(w) = &self.warnings {
             events::add_warn_column(&mut data, w);
+        }
+        if let (Source::List(q), Some((ns, e))) = (&self.source, &self.expires)
+            && doctor::is_secrets(&q.resource)
+            && *ns == q.namespace
+        {
+            doctor::add_expires_column(&mut data, e, jiff::Timestamp::now());
         }
         if let Source::List(q) = &self.source {
             add_metric_columns(m, &q.resource.kind, &mut data);
@@ -865,6 +897,10 @@ pub enum TextKind {
     Yaml,
     Describe,
     Logs,
+    /// A diff between revisions: `+`, `-` and `@@` lines colored.
+    Diff,
+    /// Why a pod or workload is not running: findings colored by severity.
+    Why,
 }
 
 pub struct TextView {
@@ -891,6 +927,10 @@ pub struct TextView {
     /// Logs: JSON lines indented (`J`), and the jq filter (`|`).
     pub pretty: bool,
     pub jq: Option<crate::logjson::Jq>,
+    /// Diffs: what `u` rolls back to (the left-hand revision).
+    pub rollback: Option<revdiff::Rollback>,
+    /// Why views: what is checked again on ctrl-r.
+    pub why: Option<(why::Kind, String, String)>,
     /// Bumped when `lines` change, so the shaped JSON view is built again.
     pub version: u64,
     shaped: std::cell::RefCell<Option<(ShapeKey, std::rc::Rc<JsonRows>)>>,
@@ -954,6 +994,8 @@ impl TextView {
             how: Vec::new(),
             pretty: false,
             jq: None,
+            rollback: None,
+            why: None,
             version: 0,
             shaped: Default::default(),
             line_shapes: Default::default(),
@@ -1195,6 +1237,8 @@ impl View {
                 TextKind::Yaml => "yaml".into(),
                 TextKind::Describe => "describe".into(),
                 TextKind::Logs => "logs".into(),
+                TextKind::Diff => "diff".into(),
+                TextKind::Why => "why".into(),
             },
             View::Metrics(_) => "metrics".into(),
             View::Overview(_) => "overview".into(),
@@ -1310,6 +1354,13 @@ pub enum Action {
         kind: String,
         ns: String,
         name: String,
+    },
+    /// Diff two revisions of a Helm release: values or manifest, typed in.
+    HelmDiff {
+        ns: String,
+        name: String,
+        from: Option<i64>,
+        to: Option<i64>,
     },
     /// An HTTP benchmark against a local port-forward.
     Bench {
@@ -2273,6 +2324,8 @@ const POLL_LOAD_FACTOR: u32 = 5;
 const RESYNC: Duration = Duration::from_secs(300);
 /// WARN and CPU/MEM on a watched list are refreshed this often.
 const DECORATE_EVERY: Duration = Duration::from_secs(5);
+/// How often a Secret list shown wide reads its TLS certificates' expiry again.
+const EXPIRES_EVERY: Duration = Duration::from_secs(30);
 /// Watches failing this many times in a row: the list polls instead.
 const WATCH_TRIES: u32 = 3;
 const CONFIRM_SETTLE: Duration = Duration::from_millis(400);

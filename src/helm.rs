@@ -172,6 +172,21 @@ pub async fn releases(kube: &Kube, ns: Option<&str>) -> Result<Vec<Release>> {
     Ok(fetched.into_iter().flatten().collect())
 }
 
+/// The revision numbers stored for one release, oldest first: only the
+/// Secrets' labels are listed, not their payloads.
+pub async fn revision_numbers(kube: &Kube, ns: &str, name: &str) -> Result<Vec<i64>> {
+    if !valid_release_name(name) {
+        return Err(anyhow!("{name:?} is not a valid release name"));
+    }
+    let api: Api<Secret> = Api::namespaced(kube.client.clone(), ns);
+    let list = api.list_metadata(&ListParams::default().labels(&format!("owner=helm,name={name}"))).await?;
+    let mut out: Vec<i64> =
+        list.items.iter().filter_map(|m| m.metadata.labels.as_ref()?.get("version")?.parse().ok()).collect();
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
 /// One revision, fetched by its Secret name.
 pub async fn revision(kube: &Kube, ns: &str, name: &str, revision: i64) -> Result<Release> {
     let api: Api<Secret> = Api::namespaced(kube.client.clone(), ns);

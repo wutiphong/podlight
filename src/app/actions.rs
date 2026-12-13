@@ -26,6 +26,33 @@ impl App {
         }
     }
 
+    /// `=` on a workload row: its current revision against the one before; on
+    /// a ReplicaSet, that one against its Deployment's current one, or two
+    /// marked ReplicaSets against each other.
+    pub(super) fn diff_row(&mut self, kind: revdiff::Kind, ns: String, name: String) {
+        let mut req =
+            revdiff::Request { kind, ns, name, from: None, to: None, part: revdiff::Part::Template, other: None };
+        if kind == revdiff::Kind::ReplicaSet
+            && let Some(View::Table(t)) = self.views.last()
+            && matches!(t.source, Source::List(_))
+        {
+            let marked: Vec<Target> = t.marked.iter().cloned().collect();
+            match &marked[..] {
+                [] => {}
+                [(a_ns, a), (b_ns, b)] if a_ns == b_ns => {
+                    if let Some(ns) = a_ns {
+                        req.ns = ns.clone();
+                    }
+                    req.name = a.clone();
+                    req.other = Some(b.clone());
+                }
+                [_, _] => return self.flash(Level::Warn, "The two marked ReplicaSets are in different namespaces"),
+                _ => return self.flash(Level::Warn, "Mark two ReplicaSets to compare them (space)"),
+            }
+        }
+        self.open_diff(req);
+    }
+
     /// Clear marks once a bulk action has been started.
     pub(super) fn clear_marks(&mut self) {
         for v in &mut self.views {
@@ -473,8 +500,10 @@ impl App {
     }
 
     pub(super) fn run_input(&mut self, action: Action, input: &str) {
-        if !matches!(action, Action::PortForward { .. } | Action::Bench { .. } | Action::PromChart { .. })
-            && !action.local()
+        if !matches!(
+            action,
+            Action::PortForward { .. } | Action::Bench { .. } | Action::PromChart { .. } | Action::HelmDiff { .. }
+        ) && !action.local()
             && self.denied()
         {
             return;
@@ -499,6 +528,20 @@ impl App {
                     }
                 });
             }
+            Action::HelmDiff { ns, name, from, to } => match revdiff::Part::parse(input)
+                .or(input.trim().is_empty().then_some(revdiff::Part::Values))
+            {
+                Some(part @ (revdiff::Part::Values | revdiff::Part::Manifest)) => self.open_diff(revdiff::Request {
+                    kind: revdiff::Kind::Helm,
+                    ns,
+                    name,
+                    from,
+                    to,
+                    part,
+                    other: None,
+                }),
+                _ => self.flash(Level::Error, format!("Type values or manifest, not {:?}", input.trim())),
+            },
             Action::PromChart { kind, ns, name } => {
                 let range = match prom::parse_range(input) {
                     Ok(r) => r,
@@ -790,7 +833,8 @@ impl App {
             | Action::SaKubeconfig { .. }
             | Action::CopyFiles { .. }
             | Action::Bench { .. }
-            | Action::PromChart { .. } => {}
+            | Action::PromChart { .. }
+            | Action::HelmDiff { .. } => {}
             Action::Apply { path } => {
                 let mut cmd = self.kube.kubectl_base();
                 cmd.extend(["apply".into(), "-f".into(), path.display().to_string()]);

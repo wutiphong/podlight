@@ -151,10 +151,49 @@ impl App {
         }
     }
 
+    /// A Secret list shown wide (or with EXPIRES picked): read when its TLS
+    /// certificates expire, and again every [`EXPIRES_EVERY`].
+    pub(super) fn refresh_expires(&mut self, i: usize) {
+        let Some(View::Table(t)) = self.views.get_mut(i) else { return };
+        let Source::List(q) = &t.source else { return };
+        let shown = t.wide || t.columns.as_ref().is_some_and(|c| c.iter().any(|n| n == "EXPIRES"));
+        if !shown || t.expires_inflight || !crate::doctor::is_secrets(&q.resource) {
+            return;
+        }
+        // The same namespace waits [`EXPIRES_EVERY`] after the last try, failed or not.
+        if t.expires_at.as_ref().is_some_and(|(ns, at)| *ns == q.namespace && at.elapsed() < EXPIRES_EVERY) {
+            return;
+        }
+        t.expires_inflight = true;
+        let (id, ns, kube) = (t.id, q.namespace.clone(), self.kube.clone());
+        self.spawn(async move {
+            let expires = crate::doctor::tls_expiry(&kube, ns.as_deref()).await.ok();
+            Msg::Expires { id, ns, expires }
+        });
+    }
+
+    pub(super) fn on_expires(&mut self, id: u64, ns: Option<String>, expires: Option<crate::doctor::Expiry>) {
+        let metrics = &self.metrics;
+        let Some(t) = self.views.iter_mut().find_map(|v| match v {
+            View::Table(t) if t.id == id => Some(t),
+            _ => None,
+        }) else {
+            return;
+        };
+        t.expires_inflight = false;
+        // A failure keeps what was read last, and waits as long to try again.
+        t.expires_at = Some((ns.clone(), Instant::now()));
+        if let Some(e) = expires {
+            t.expires = Some((ns, e));
+            t.decorate(metrics);
+        }
+    }
+
     /// The tick's part for live lists: stop the watches of lists another view
     /// covers, and keep the one on top fresh (ages, WARN, CPU/MEM, resync).
     pub(super) fn tick_live(&mut self) {
         let top = self.views.len().saturating_sub(1);
+        self.refresh_expires(top);
         for v in &mut self.views[..top] {
             if let View::Table(t) = v
                 && !t.watches.is_empty()

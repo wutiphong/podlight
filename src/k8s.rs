@@ -261,6 +261,8 @@ pub struct Kube {
     pub(crate) node_alloc: crate::metrics::AllocCache,
     /// Warning counts for pod lists ([`crate::events::pod_warnings`]).
     pub(crate) pod_warnings: crate::events::WarnCache,
+    /// TLS Secrets' expiry for Secret lists ([`crate::doctor::tls_expiry`]).
+    pub(crate) tls_expiry: crate::doctor::ExpiryCache,
 }
 
 impl Kube {
@@ -314,6 +316,7 @@ impl Kube {
             kubeconfig: Arc::new(kc),
             node_alloc: Default::default(),
             pod_warnings: Default::default(),
+            tls_expiry: Default::default(),
         })
     }
 
@@ -331,6 +334,7 @@ impl Kube {
             kubeconfig: Arc::new(Kubeconfig::default()),
             node_alloc: Default::default(),
             pod_warnings: Default::default(),
+            tls_expiry: Default::default(),
         })
     }
 
@@ -1373,13 +1377,13 @@ pub fn encode(s: &str) -> String {
         .collect()
 }
 
-/// Label selector string (`a=b,c=d`) from a workload's spec.
-fn controller_of(meta: &ObjectMeta) -> Option<&OwnerReference> {
+/// The owner reference that is the controller.
+pub(crate) fn controller_of(meta: &ObjectMeta) -> Option<&OwnerReference> {
     meta.owner_references.as_ref()?.iter().find(|o| o.controller == Some(true))
 }
 
 /// The `deployment.kubernetes.io/revision` annotation, 0 when absent.
-fn revision_of(meta: &ObjectMeta) -> i64 {
+pub(crate) fn revision_of(meta: &ObjectMeta) -> i64 {
     meta.annotations
         .as_ref()
         .and_then(|a| a.get("deployment.kubernetes.io/revision"))

@@ -21,13 +21,16 @@ mod prom;
 mod pulses;
 mod rbac;
 mod relations;
+mod revdiff;
 mod theme;
 mod ui;
 mod update;
 mod vulns;
 mod watch;
 mod web;
+mod why;
 mod workloads;
+mod x509;
 mod xray;
 mod yamlsafe;
 

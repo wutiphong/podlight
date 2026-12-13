@@ -155,6 +155,19 @@ impl App {
                             if restartable(kind) {
                                 a.push(k('r', "r", &format!("Restart {sel} (rollout)")));
                             }
+                            if let Some(rk) = revdiff::Kind::of(kind) {
+                                let what = match rk {
+                                    revdiff::Kind::ReplicaSet if t.marked.len() == 2 => {
+                                        "Diff the two marked ReplicaSets' pod templates"
+                                    }
+                                    revdiff::Kind::ReplicaSet => "Diff with the Deployment's current revision",
+                                    _ => "Diff with previous revision",
+                                };
+                                a.push(k('=', "=", what));
+                            }
+                            if why::Kind::of(kind).is_some() {
+                                a.push(k('!', "!", "Why is it not running"));
+                            }
                             match kind {
                                 "Deployment" => a.push(k('u', "u", "Roll back to the previous revision")),
                                 "ReplicaSet" => a.push(k('u', "u", "Roll the Deployment back to this ReplicaSet")),
@@ -257,6 +270,12 @@ impl App {
                             if kind == "Deployment" {
                                 a.push(k('u', "u", "Roll back to the previous revision"));
                             }
+                            if matches!(kind.as_str(), "Deployment" | "StatefulSet" | "DaemonSet") {
+                                a.push(k('=', "=", "Diff with previous revision"));
+                            }
+                            if why::Kind::of(&kind).is_some() {
+                                a.push(k('!', "!", "Why is it not running"));
+                            }
                             if kind == "CronJob" {
                                 a.push(k('t', "t", "Run the CronJob now"));
                                 a.push(k('s', "s", "Suspend or resume the schedule"));
@@ -289,6 +308,7 @@ impl App {
                         a.push(k('F', "F", "Port-forward"));
                         a.push(k('d', "d", "Describe the pod"));
                         a.push(k('y', "y", "YAML of the pod"));
+                        a.push(k('!', "!", "Why is the pod not running"));
                     }
                     Source::Contexts => {
                         if t.selected().is_some() {
@@ -387,11 +407,23 @@ impl App {
                         a.push((KeyCode::Enter, none, "enter", format!("Values of revision {sel}")));
                         a.push(k('m', "m", "Rendered manifest"));
                         a.push(k('r', "r", &format!("Roll back to revision {sel} (helm)")));
+                        let what = if t.marked.len() == 2 {
+                            "Diff the two marked revisions (values or manifest)".to_string()
+                        } else {
+                            format!("Diff revision {sel} with previous revision (values or manifest)")
+                        };
+                        a.push(k('=', "=", &what));
+                        a.push(k(' ', "space", "Mark or unmark the revision"));
                     }
                     Source::Doctor { .. } => {
                         if t.selected().is_some() {
                             a.push((KeyCode::Enter, none, "enter", format!("Describe {sel}")));
                             a.push(k('y', "y", &format!("YAML of {sel}")));
+                            let kind =
+                                t.selected().and_then(|r| r.cells.get(1)).map(String::as_str).unwrap_or_default();
+                            if why::Kind::of(kind).is_some() {
+                                a.push(k('!', "!", &format!("Why is {sel} not running")));
+                            }
                         }
                         a.push(k('v', "v", "Change the lowest level shown"));
                         a.push(k('W', "W", "Score by kind or by object"));
@@ -444,6 +476,14 @@ impl App {
                             format!("Logs from the last {d}"),
                         ));
                     }
+                }
+                if let Some(revdiff::Rollback::Deployment { revision, .. } | revdiff::Rollback::Helm { revision, .. }) =
+                    &t.rollback
+                {
+                    a.push(k('u', "u", &format!("Roll back to revision {revision} (the left-hand side)")));
+                }
+                if t.kind == TextKind::Why {
+                    a.push((KeyCode::Char('r'), ctrl, "ctrl-r", "Check again".into()));
                 }
                 a.push((KeyCode::Char('s'), ctrl, "ctrl-s", "Save to a file".into()));
             }
@@ -836,6 +876,40 @@ impl App {
                 self.explain();
                 return false;
             }
+            "diff" if self.find_resource(cmd).is_none() => {
+                let args: Vec<&str> = input.split_whitespace().skip(1).collect();
+                let (kind, name, ns, from, to, part) = match parse_diff(&args) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.flash(Level::Error, e);
+                        return false;
+                    }
+                };
+                let ns = ns.unwrap_or_else(|| self.one_namespace());
+                match (kind, part) {
+                    (revdiff::Kind::Helm, None) => {
+                        let span = match (from, to) {
+                            (Some(a), Some(b)) => format!(" {a}→{b}"),
+                            (Some(a), None) => format!(" {a}→current"),
+                            _ => String::new(),
+                        };
+                        self.on_msg(Msg::Prompt {
+                            prompt: format!("Diff {name}{span}: values or manifest (v/m, enter: values)"),
+                            initial: String::new(),
+                            action: Action::HelmDiff { ns, name, from, to },
+                        });
+                    }
+                    (kind, part) => self.open_diff(revdiff::Request {
+                        kind,
+                        ns,
+                        name,
+                        from,
+                        to,
+                        part: part.unwrap_or(revdiff::Part::Template),
+                        other: None,
+                    }),
+                }
+            }
             "pulses" | "pulse" | "pu" => {
                 let namespace = match arg {
                     None => None,
@@ -889,6 +963,40 @@ impl App {
         }
         true
     }
+}
+
+/// `:diff KIND/NAME [FROM [TO]] [values|manifest] [-n NS]`: kind, name,
+/// namespace, the two revisions and, for Helm, the part.
+#[allow(clippy::type_complexity)]
+fn parse_diff(
+    args: &[&str],
+) -> Result<(revdiff::Kind, String, Option<String>, Option<i64>, Option<i64>, Option<revdiff::Part>), String> {
+    const USAGE: &str = "Usage: :diff KIND/NAME [FROM [TO]], e.g. :diff deploy/web 3 5 or :diff helm/web 2 manifest";
+    let (mut target, mut ns, mut revs, mut part) = (None, None, Vec::new(), None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if *a == "-n" {
+            ns = Some(it.next().ok_or(USAGE)?.to_string());
+        } else if let Ok(n) = a.parse::<i64>() {
+            revs.push(n);
+        } else if let Some(p) = revdiff::Part::parse(a).filter(|p| *p != revdiff::Part::Template) {
+            part = Some(p);
+        } else if target.is_none() {
+            target = Some(*a);
+        } else {
+            return Err(USAGE.into());
+        }
+    }
+    let (kind, name) = target.and_then(|t| t.split_once('/')).ok_or(USAGE)?;
+    let kind = revdiff::Kind::parse(kind)
+        .ok_or_else(|| format!("{kind}: :diff compares deploy, sts, ds, rs or helm revisions"))?;
+    if name.is_empty() || revs.len() > 2 || revs.iter().any(|r| *r < 1) {
+        return Err(USAGE.into());
+    }
+    if part.is_some() && kind != revdiff::Kind::Helm {
+        return Err("values and manifest are for Helm releases (helm/NAME)".into());
+    }
+    Ok((kind, name.to_string(), ns, revs.first().copied(), revs.get(1).copied(), part))
 }
 
 /// `a, b ,c` → `a,b,c`: spaces around commas go, so a namespace set is one word.
@@ -952,6 +1060,7 @@ pub(super) const BUILTIN_COMMANDS: &[&str] = &[
     "repos",
     "mouse",
     "xray",
+    "diff",
 ];
 
 #[cfg(test)]
@@ -961,6 +1070,26 @@ mod tests {
         assert_eq!(super::join_commas("pods default, kube-system , default"), "pods default,kube-system,default");
         assert_eq!(super::join_commas("pods a,b"), "pods a,b");
         assert_eq!(super::join_commas("pods"), "pods");
+    }
+
+    #[test]
+    fn diff_arguments() {
+        use crate::revdiff::{Kind, Part};
+        assert_eq!(
+            super::parse_diff(&["deploy/web", "3", "5"]),
+            Ok((Kind::Deployment, "web".into(), None, Some(3), Some(5), None))
+        );
+        assert_eq!(
+            super::parse_diff(&["sts/db", "-n", "data"]),
+            Ok((Kind::StatefulSet, "db".into(), Some("data".into()), None, None, None))
+        );
+        assert_eq!(
+            super::parse_diff(&["helm/web", "2", "manifest"]),
+            Ok((Kind::Helm, "web".into(), None, Some(2), None, Some(Part::Manifest)))
+        );
+        for bad in [&["web"][..], &["pods/web"], &["deploy/web", "1", "2", "3"], &["deploy/web", "values"], &[]] {
+            assert!(super::parse_diff(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

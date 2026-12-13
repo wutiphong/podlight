@@ -471,6 +471,24 @@ impl App {
                 t.follow = !t.follow;
             }
             KeyCode::Char('s') if ctrl => self.save_text(),
+            KeyCode::Char('r') if ctrl && t.kind == TextKind::Why => {
+                let id = t.id;
+                self.check_why(id);
+            }
+            KeyCode::Char('u') if t.kind == TextKind::Diff => match t.rollback.clone() {
+                Some(revdiff::Rollback::Deployment { ns, deploy, rs, revision }) => self.confirm(
+                    format!("Roll back Deployment {deploy} to revision {revision} (ReplicaSet {rs})?"),
+                    Action::RolloutUndo { ns, deploy: None, rs: Some(rs) },
+                ),
+                Some(revdiff::Rollback::Helm { ns, name, revision }) => self.confirm(
+                    format!("Roll back release {name} in {ns} to revision {revision}?"),
+                    Action::HelmRollback { ns, name, revision },
+                ),
+                Some(revdiff::Rollback::None(kind)) => {
+                    self.flash(Level::Info, format!("podlight has no rollback for a {kind}"))
+                }
+                None => self.flash(Level::Info, "The diff is still loading"),
+            },
             KeyCode::Char('t') if t.kind == TextKind::Logs => {
                 // The filter sees timestamps when they are shown, so the lines shown may change.
                 let anchor = t.anchor();
@@ -576,7 +594,10 @@ impl App {
                 }
             }
             KeyCode::Char('u') if matches!(t.source, Source::Repos) => self.helm_repo_update(),
-            KeyCode::Char('w') => t.wide = !t.wide,
+            KeyCode::Char('w') => {
+                t.wide = !t.wide;
+                self.refresh_expires(i);
+            }
             KeyCode::Char('O') if matches!(t.source, Source::List(_)) => self.open_column_picker(),
             KeyCode::Char('N') => toggle_sort(t, SortKey::Name),
             KeyCode::Char('A') => toggle_sort(t, SortKey::Age),
@@ -661,7 +682,7 @@ impl App {
                     self.pop();
                 }
             }
-            KeyCode::Char(' ') if matches!(t.source, Source::List(_)) => {
+            KeyCode::Char(' ') if matches!(t.source, Source::List(_) | Source::HelmHistory { .. }) => {
                 if let Some(r) = t.selected() {
                     let key = (r.namespace.clone(), r.name.clone());
                     if !t.marked.remove(&key) {
@@ -792,6 +813,10 @@ impl App {
                 match key.code {
                     KeyCode::Enter | KeyCode::Char('d') => self.open_describe(res, ns, row.name),
                     KeyCode::Char('y') => self.open_yaml(res, ns, row.name),
+                    KeyCode::Char('!') => match (why::Kind::of(&res.kind), ns) {
+                        (Some(kind), Some(ns)) => self.open_why(kind, ns, row.name),
+                        _ => self.flash(Level::Info, "! explains pods and workloads"),
+                    },
                     _ => {}
                 }
             }
@@ -954,7 +979,29 @@ impl App {
             Source::HelmHistory { ns, name } => {
                 let (ns, name) = (ns.clone(), name.clone());
                 let Ok(revision) = row.name.parse::<i64>() else { return };
+                let mut marked: Vec<i64> = t.marked.iter().filter_map(|(_, r)| r.parse().ok()).collect();
+                marked.sort_unstable();
+                let earlier = t.data.rows.iter().any(|r| r.name.parse::<i64>().is_ok_and(|n| n < revision));
                 match key.code {
+                    KeyCode::Char('=') => {
+                        let (from, to) = match marked[..] {
+                            [] if !earlier => {
+                                return self.flash(Level::Warn, format!("Nothing before revision {revision}"));
+                            }
+                            [] => (None, Some(revision)),
+                            [a, b] => (Some(a), Some(b)),
+                            _ => return self.flash(Level::Warn, "Mark two revisions to compare them (space)"),
+                        };
+                        let span = match (from, to) {
+                            (Some(a), Some(b)) => format!("{a}→{b}"),
+                            _ => format!("{revision} against the one before"),
+                        };
+                        self.on_msg(Msg::Prompt {
+                            prompt: format!("Diff {name} {span}: values or manifest (v/m, enter: values)"),
+                            initial: String::new(),
+                            action: Action::HelmDiff { ns, name, from, to },
+                        });
+                    }
                     KeyCode::Enter | KeyCode::Char('v') => self.open_helm_text(ns, name, revision, false),
                     KeyCode::Char('m') => self.open_helm_text(ns, name, revision, true),
                     KeyCode::Char('r') => self.confirm(
@@ -1036,6 +1083,7 @@ impl App {
             KeyCode::Char('F') => self.begin_forward("Pod".into(), ns, pod, Some(container)),
             KeyCode::Char('y') => self.open_yaml(pods, Some(ns), pod),
             KeyCode::Char('d') => self.open_describe(pods, Some(ns), pod),
+            KeyCode::Char('!') => self.open_why(why::Kind::Pod, ns, pod),
             _ => {}
         }
     }
@@ -1070,6 +1118,20 @@ impl App {
                 );
             }
             KeyCode::Char(c @ ('c' | 'u')) if res.kind == "Node" => self.cordon(self.targets(), c == 'c'),
+            KeyCode::Char('=') => match revdiff::Kind::of(&res.kind) {
+                Some(kind) => self.diff_row(kind, ns.unwrap_or_default(), name),
+                None => self.flash(
+                    Level::Info,
+                    "= compares revisions of Deployments, StatefulSets, DaemonSets, ReplicaSets and Helm releases",
+                ),
+            },
+            KeyCode::Char('!') => match why::Kind::of(&res.kind) {
+                Some(kind) => self.open_why(kind, ns.unwrap_or_default(), name),
+                None => self.flash(
+                    Level::Info,
+                    "! explains pods, Deployments, StatefulSets, DaemonSets, ReplicaSets and Jobs that are not running",
+                ),
+            },
             KeyCode::Char('u') if res.kind == "Deployment" => self.confirm(
                 format!("Roll back Deployment {name} to its previous revision?"),
                 Action::RolloutUndo { ns: ns.unwrap_or_default(), deploy: Some(name), rs: None },

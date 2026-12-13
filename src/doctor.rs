@@ -8,9 +8,9 @@
 //! same); weighted by objects, it is the mean over all objects instead, so a
 //! kind with many objects counts for more.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use k8s_openapi::{
     NamespaceResourceScope,
     api::{
@@ -21,12 +21,16 @@ use k8s_openapi::{
     },
     apimachinery::pkg::util::intstr::IntOrString,
 };
-use kube::{Api, Client, api::ListParams};
+use kube::{
+    Api, Client,
+    api::{ApiResource, DynamicObject, GroupVersionKind, ListParams},
+};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
     k8s::{Column, Kube, Row, TableData},
     metrics::{self, PodScope, pct},
+    x509,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -365,6 +369,21 @@ async fn list_user_secrets(client: &Client, ns: Option<&str>) -> Result<Vec<Secr
     api.list(&ListParams::default().fields(&fields)).await.map(|l| l.items).map_err(short_error)
 }
 
+/// cert-manager's Certificates: none when the cluster does not serve the kind.
+async fn list_certificates(client: &Client, ns: Option<&str>) -> Result<Vec<DynamicObject>, String> {
+    let gvk = GroupVersionKind::gvk("cert-manager.io", "v1", "Certificate");
+    let ar = ApiResource::from_gvk_with_plural(&gvk, "certificates");
+    let api: Api<DynamicObject> = match ns {
+        Some(ns) => Api::namespaced_with(client.clone(), ns, &ar),
+        None => Api::all_with(client.clone(), &ar),
+    };
+    match api.list(&ListParams::default()).await {
+        Ok(l) => Ok(l.items),
+        Err(kube::Error::Api(s)) if s.code == 404 => Ok(Vec::new()),
+        Err(e) => Err(short_error(e)),
+    }
+}
+
 pub(crate) fn short_error(e: kube::Error) -> String {
     match e {
         kube::Error::Api(s) => s.message.to_string(),
@@ -379,7 +398,7 @@ fn meta_name(m: &kube::api::ObjectMeta) -> (Option<String>, String) {
 /// Scan `namespace` (or all namespaces) plus cluster-scoped nodes.
 pub async fn run(kube: &Kube, namespace: Option<&str>) -> Report {
     let c = &kube.client;
-    let (pods, deploys, stss, dss, jobs, cjs, svcs, cms, secrets, pvcs, ings, nodes, usage) = tokio::join!(
+    let (pods, deploys, stss, dss, jobs, cjs, svcs, cms, secrets, pvcs, ings, nodes, usage, certs) = tokio::join!(
         list_ns::<Pod>(c, namespace),
         list_ns::<Deployment>(c, namespace),
         list_ns::<StatefulSet>(c, namespace),
@@ -393,6 +412,7 @@ pub async fn run(kube: &Kube, namespace: Option<&str>) -> Report {
         list_ns::<Ingress>(c, namespace),
         async { Api::<Node>::all(c.clone()).list(&ListParams::default()).await.map(|l| l.items).map_err(short_error) },
         metrics::fetch(kube, &PodScope::None),
+        list_certificates(c, namespace),
     );
 
     // Scanning everything: keep system namespaces to real failures. Scanning
@@ -500,12 +520,16 @@ pub async fn run(kube: &Kube, namespace: Option<&str>) -> Report {
         }
     }
     let ings = scan.list("Ingress", ings);
-    let mut tls_secrets: HashSet<(Option<String>, String)> = HashSet::new();
+    // TLS Secrets → the Ingresses that use them.
+    let mut tls_secrets: BTreeMap<(Option<String>, String), Vec<String>> = BTreeMap::new();
     for ing in ings.iter().flatten() {
-        let ns = ing.metadata.namespace.clone();
+        let (ns, name) = meta_name(&ing.metadata);
         for t in ing.spec.as_ref().and_then(|s| s.tls.as_ref()).into_iter().flatten() {
             if let Some(n) = &t.secret_name {
-                tls_secrets.insert((ns.clone(), n.clone()));
+                let users = tls_secrets.entry((ns.clone(), n.clone())).or_default();
+                if !users.contains(&name) {
+                    users.push(name.clone());
+                }
             }
         }
     }
@@ -518,10 +542,11 @@ pub async fn run(kube: &Kube, namespace: Option<&str>) -> Report {
             if let Some(r) = &refs
                 && !system
                 && !r.secrets.contains(&key)
-                && !tls_secrets.contains(&key)
+                && !tls_secrets.contains_key(&key)
             {
                 i.push((Severity::Info, "unused", "not referenced by any pod or ingress".into()));
             }
+            i.extend(check_tls(s, now, tls_secrets.get(&key).map(Vec::as_slice).unwrap_or_default()));
             scan.record("Secret", ns, name, i);
         }
     }
@@ -551,6 +576,13 @@ pub async fn run(kube: &Kube, namespace: Option<&str>) -> Report {
         for n in &list {
             let name = n.metadata.name.clone().unwrap_or_default();
             scan.record("Node", None, name.clone(), check_node(n, &name, usage.as_ref()));
+        }
+    }
+    // cert-manager's Certificates, when the cluster serves the kind.
+    if let Some(list) = scan.list("Certificate", certs) {
+        for cert in &list {
+            let (ns, name) = meta_name(&cert.metadata);
+            scan.record("Certificate", ns, name, check_certificate(&cert.data));
         }
     }
 
@@ -796,6 +828,170 @@ fn check_ingress(ing: &Ingress, ns: Option<String>, svcs: Option<&[Service]>, se
     i
 }
 
+const TLS_TYPE: &str = "kubernetes.io/tls";
+/// Set by cert-manager on the Secrets it issues.
+const CERT_MANAGER_CERTIFICATE: &str = "cert-manager.io/certificate-name";
+const DAY: i64 = 86_400;
+
+/// A TLS Secret's certificate: expired, expiring, not valid yet, or unreadable.
+/// `users` are the Ingresses that use the Secret.
+fn check_tls(s: &Secret, now: Timestamp, users: &[String]) -> Issues {
+    let mut i = Issues::new();
+    if s.type_.as_deref() != Some(TLS_TYPE) {
+        return i;
+    }
+    let managed = s.metadata.annotations.as_ref().and_then(|a| a.get(CERT_MANAGER_CERTIFICATE)).map(String::as_str);
+    match s.data.as_ref().and_then(|d| d.get("tls.crt")).and_then(|b| x509::first_pem(&b.0)) {
+        Some(c) => i.extend(cert_issue(&c, now, managed, users)),
+        None => i.push((Severity::Info, "cert-unreadable", "tls.crt is not a readable certificate".into())),
+    }
+    i
+}
+
+/// How soon a certificate expires matters: expired is an error, within 14
+/// days a warning, within 30 days worth knowing.
+fn expiry_severity(left: SignedDuration) -> Option<Severity> {
+    match left.as_secs() {
+        s if s <= 0 => Some(Severity::Error),
+        s if s <= 14 * DAY => Some(Severity::Warn),
+        s if s <= 30 * DAY => Some(Severity::Info),
+        _ => None,
+    }
+}
+
+fn days(d: SignedDuration) -> String {
+    match d.as_secs().abs() / DAY {
+        0 => "less than a day".into(),
+        1 => "1 day".into(),
+        n => format!("{n} days"),
+    }
+}
+
+fn cert_issue(
+    c: &x509::Cert,
+    now: Timestamp,
+    managed: Option<&str>,
+    users: &[String],
+) -> Option<(Severity, &'static str, String)> {
+    let left = c.not_after.duration_since(now);
+    let date = |t: Timestamp| t.strftime("%Y-%m-%d").to_string();
+    let mut parts = Vec::new();
+    let (severity, check, head) = match expiry_severity(left) {
+        Some(Severity::Error) => (Severity::Error, "cert-expired", format!("certificate expired {} ago", days(left))),
+        _ if c.not_before > now => {
+            (Severity::Warn, "cert-not-yet-valid", format!("certificate is valid from {}", date(c.not_before)))
+        }
+        // cert-manager renews ahead of expiry: 30 days out is expected, not news.
+        Some(Severity::Info) if managed.is_some() => return None,
+        Some(sev) => {
+            parts.push(date(c.not_after));
+            (sev, "cert-expiring", format!("certificate expires in {}", days(left)))
+        }
+        None => return None,
+    };
+    parts.extend(c.label());
+    if !users.is_empty() {
+        parts.push(format!("used by Ingress {}", users.join(", ")));
+    }
+    if let Some(m) = managed {
+        parts.push(format!("managed by cert-manager Certificate {m}"));
+    }
+    let message = if parts.is_empty() { head } else { format!("{head} ({})", parts.join(", ")) };
+    Some((severity, check, message))
+}
+
+/// A cert-manager Certificate whose `Ready` condition is `False`.
+fn check_certificate(obj: &serde_json::Value) -> Issues {
+    let mut i = Issues::new();
+    let conditions = obj["status"]["conditions"].as_array().into_iter().flatten();
+    for c in conditions.filter(|c| c["type"] == "Ready" && c["status"] == "False") {
+        let (reason, msg) = (c["reason"].as_str().unwrap_or_default(), c["message"].as_str().unwrap_or_default());
+        let why = match (reason, msg) {
+            ("", "") => String::new(),
+            (r, "") => format!(": {r}"),
+            ("", m) => format!(": {m}"),
+            (r, m) => format!(": {m} ({r})"),
+        };
+        i.push((Severity::Warn, "cert-not-ready", format!("certificate is not ready{why}")));
+    }
+    i
+}
+
+/// When each TLS Secret's certificate expires, by (namespace, name); `None`
+/// when `tls.crt` cannot be read. For the Secret list's EXPIRES column.
+pub type Expiry = HashMap<(Option<String>, String), Option<Timestamp>>;
+
+/// [`Expiry`] by namespace scope (None = all), shared by the clones of one
+/// [`Kube`]: the web UI refreshes a list every few seconds.
+pub type ExpiryCache = std::sync::Arc<std::sync::Mutex<HashMap<Option<String>, (std::time::Instant, Expiry)>>>;
+
+/// How long [`tls_expiry`] reuses what it read.
+const EXPIRY_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The TLS Secrets of `ns` (a set `a,b` is read one namespace at a time) and
+/// when their certificates expire.
+pub async fn tls_expiry(kube: &Kube, ns: Option<&str>) -> Result<Expiry, String> {
+    let set = crate::k8s::namespaces(ns);
+    if set.len() < 2 {
+        return tls_expiry_one(kube, ns).await;
+    }
+    let mut all = futures::future::join_all(set.iter().map(|n| tls_expiry_one(kube, Some(n)))).await;
+    if all.iter().all(|e| e.is_err()) {
+        return all.pop().unwrap_or_else(|| Ok(Expiry::new()));
+    }
+    Ok(all.into_iter().flatten().flatten().collect())
+}
+
+async fn tls_expiry_one(kube: &Kube, ns: Option<&str>) -> Result<Expiry, String> {
+    let key = ns.map(str::to_string);
+    if let Some((at, e)) = kube.tls_expiry.lock().unwrap().get(&key)
+        && at.elapsed() < EXPIRY_TTL
+    {
+        return Ok(e.clone());
+    }
+    let api: Api<Secret> = match ns {
+        Some(ns) => Api::namespaced(kube.client.clone(), ns),
+        None => Api::all(kube.client.clone()),
+    };
+    let list = api.list(&ListParams::default().fields(&format!("type={TLS_TYPE}"))).await.map_err(short_error)?;
+    let e: Expiry = list
+        .items
+        .iter()
+        .map(|s| {
+            let at = s.data.as_ref().and_then(|d| d.get("tls.crt")).and_then(|b| x509::first_pem(&b.0));
+            (meta_name(&s.metadata), at.map(|c| c.not_after))
+        })
+        .collect();
+    kube.tls_expiry.lock().unwrap().insert(key, (std::time::Instant::now(), e.clone()));
+    Ok(e)
+}
+
+/// `in 9d`, `3d ago` (hours under a day), `?` when unreadable.
+fn expires_cell(at: Option<Timestamp>, now: Timestamp) -> String {
+    let Some(at) = at else { return "?".into() };
+    let s = at.duration_since(now).as_secs();
+    let n = if s.abs() >= DAY { format!("{}d", s.abs() / DAY) } else { format!("{}h", s.abs() / 3600) };
+    if s > 0 { format!("in {n}") } else { format!("{n} ago") }
+}
+
+/// Add the wide EXPIRES column (before AGE) to a Secret table.
+pub fn add_expires_column(data: &mut TableData, expiry: &Expiry, now: Timestamp) {
+    let at = data.columns.iter().position(|c| c.name == "AGE").unwrap_or(data.columns.len());
+    data.columns.insert(at, Column { name: "EXPIRES".into(), priority: 1 });
+    for r in &mut data.rows {
+        let cell =
+            expiry.get(&(r.namespace.clone(), r.name.clone())).map(|e| expires_cell(*e, now)).unwrap_or_default();
+        if r.cells.len() >= at {
+            r.cells.insert(at, cell);
+        }
+    }
+}
+
+/// A list of core Secrets: the one that gets EXPIRES.
+pub fn is_secrets(res: &crate::k8s::Resource) -> bool {
+    res.kind == "Secret" && res.group.is_empty()
+}
+
 fn check_node(n: &Node, name: &str, usage: Option<&metrics::Snapshot>) -> Issues {
     let mut i = Issues::new();
     for c in n.status.as_ref().and_then(|s| s.conditions.as_ref()).into_iter().flatten() {
@@ -978,6 +1174,133 @@ pub fn render_text(r: &Report, color: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tls_secret(pem: &str, annotations: &[(&str, &str)]) -> Secret {
+        let mut s = Secret { type_: Some(TLS_TYPE.into()), ..Default::default() };
+        s.data = Some([("tls.crt".to_string(), k8s_openapi::ByteString(pem.as_bytes().to_vec()))].into());
+        s.metadata.annotations = Some(annotations.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+        s
+    }
+
+    fn cert(not_after: Timestamp) -> x509::Cert {
+        x509::Cert {
+            not_before: "2020-01-01T00:00:00Z".parse().unwrap(),
+            not_after,
+            cn: Some("shop.example.com".into()),
+            dns: None,
+        }
+    }
+
+    #[test]
+    fn expiry_severities() {
+        let d = |n: i64| SignedDuration::from_secs(n * DAY);
+        assert_eq!(expiry_severity(d(-1)), Some(Severity::Error));
+        assert_eq!(expiry_severity(d(0)), Some(Severity::Error));
+        assert_eq!(expiry_severity(d(13)), Some(Severity::Warn));
+        assert_eq!(expiry_severity(d(14)), Some(Severity::Warn));
+        assert_eq!(expiry_severity(d(29)), Some(Severity::Info));
+        assert_eq!(expiry_severity(d(30)), Some(Severity::Info));
+        assert_eq!(expiry_severity(d(31)), None);
+        assert_eq!(expiry_severity(d(14) + SignedDuration::from_secs(1)), Some(Severity::Info));
+    }
+
+    #[test]
+    fn tls_checks() {
+        let now: Timestamp = "2026-12-13T12:00:00Z".parse().unwrap();
+        let at = |days: i64| now + SignedDuration::from_secs(days * DAY);
+        let shop = ["shop".to_string()];
+        let (sev, check, msg) = cert_issue(&cert(at(-3)), now, None, &shop).unwrap();
+        assert_eq!((sev, check), (Severity::Error, "cert-expired"));
+        assert_eq!(msg, "certificate expired 3 days ago (CN=shop.example.com, used by Ingress shop)");
+        let (sev, check, msg) = cert_issue(&cert(at(9)), now, None, &[]).unwrap();
+        assert_eq!((sev, check), (Severity::Warn, "cert-expiring"));
+        assert_eq!(msg, "certificate expires in 9 days (2026-12-22, CN=shop.example.com)");
+        assert_eq!(cert_issue(&cert(at(20)), now, None, &[]).unwrap().0, Severity::Info);
+        assert_eq!(cert_issue(&cert(at(365)), now, None, &[]), None);
+        // cert-manager renews ahead: 20 days out is expected, 10 days out is not.
+        assert_eq!(cert_issue(&cert(at(20)), now, Some("shop-tls"), &[]), None);
+        let (sev, _, msg) = cert_issue(&cert(at(10)), now, Some("shop-tls"), &shop).unwrap();
+        assert_eq!(sev, Severity::Warn);
+        assert!(msg.ends_with("used by Ingress shop, managed by cert-manager Certificate shop-tls)"), "{msg}");
+        let mut future = cert(at(400));
+        future.not_before = at(19);
+        let (sev, check, msg) = cert_issue(&future, now, None, &[]).unwrap();
+        assert_eq!((sev, check), (Severity::Warn, "cert-not-yet-valid"));
+        assert_eq!(msg, "certificate is valid from 2027-01-01 (CN=shop.example.com)");
+
+        // Whole Secrets: the openssl fixture (expired 2026-03-01), with the annotation.
+        let s = tls_secret(x509::tests::RSA_CN, &[(CERT_MANAGER_CERTIFICATE, "shop")]);
+        let i = check_tls(&s, now, &[]);
+        assert_eq!(i.len(), 1);
+        assert_eq!(i[0].1, "cert-expired");
+        assert!(i[0].2.contains("managed by cert-manager Certificate shop"));
+        assert!(check_tls(&tls_secret(x509::tests::EC_NO_CN, &[]), now, &[]).is_empty());
+        let key = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg\n-----END PRIVATE KEY-----\n";
+        for pem in ["", "garbage", key] {
+            let i = check_tls(&tls_secret(pem, &[]), now, &[]);
+            assert_eq!(
+                i,
+                vec![(Severity::Info, "cert-unreadable", "tls.crt is not a readable certificate".to_string())]
+            );
+        }
+        let mut no_crt = tls_secret("", &[]);
+        no_crt.data = None;
+        assert_eq!(check_tls(&no_crt, now, &[])[0].1, "cert-unreadable");
+        // Only kubernetes.io/tls Secrets are read.
+        let mut opaque = tls_secret("garbage", &[]);
+        opaque.type_ = Some("Opaque".into());
+        assert!(check_tls(&opaque, now, &[]).is_empty());
+    }
+
+    #[test]
+    fn certificate_not_ready() {
+        let c = serde_json::json!({"status": {"conditions": [
+            {"type": "Ready", "status": "False", "reason": "DoesNotExist", "message": "Issuing certificate as Secret does not exist"}
+        ]}});
+        assert_eq!(
+            check_certificate(&c),
+            vec![(
+                Severity::Warn,
+                "cert-not-ready",
+                "certificate is not ready: Issuing certificate as Secret does not exist (DoesNotExist)".to_string()
+            )]
+        );
+        let ok = serde_json::json!({"status": {"conditions": [{"type": "Ready", "status": "True"}]}});
+        assert!(check_certificate(&ok).is_empty());
+        assert!(check_certificate(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn expires_column() {
+        let now: Timestamp = "2026-12-13T12:00:00Z".parse().unwrap();
+        let row = |n: &str| Row {
+            name: n.into(),
+            namespace: Some("shop".into()),
+            cells: vec![n.into(), "kubernetes.io/tls".into(), "2".into(), "5d".into()],
+            ..Default::default()
+        };
+        let mut t = TableData {
+            columns: ["NAME", "TYPE", "DATA", "AGE"]
+                .iter()
+                .map(|n| Column { name: n.to_string(), priority: 0 })
+                .collect(),
+            rows: vec![row("a"), row("b"), row("c"), row("d"), row("opaque")],
+        };
+        let k = |n: &str| (Some("shop".to_string()), n.to_string());
+        let e: Expiry = [
+            (k("a"), Some(now + SignedDuration::from_secs(9 * DAY + 60))),
+            (k("b"), Some(now - SignedDuration::from_secs(3 * DAY + 60))),
+            (k("c"), Some(now + SignedDuration::from_secs(5 * 3600 + 60))),
+            (k("d"), None),
+        ]
+        .into();
+        add_expires_column(&mut t, &e, now);
+        assert_eq!(t.columns[3].name, "EXPIRES");
+        assert_eq!(t.columns[3].priority, 1);
+        let cells: Vec<&str> = t.rows.iter().map(|r| r.cells[3].as_str()).collect();
+        assert_eq!(cells, ["in 9d", "3d ago", "in 5h", "?", ""]);
+        assert_eq!(t.rows[0].cells[4], "5d");
+    }
 
     #[test]
     fn grades() {

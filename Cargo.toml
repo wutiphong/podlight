@@ -35,6 +35,7 @@ tower-service = "0.3.3"
 jaq-core = "3.1.2"
 jaq-std = "3.0.4"
 jaq-json = "2.0.3"
+similar = "3.3.0"
 
 [profile.release]
 strip = true

@@ -17,8 +17,9 @@ use crate::{
     events::{self, EventQuery},
     helm, history,
     k8s::{self, Kube, ListQuery, LogSpec, LogTarget, Resource, TableData},
-    manifests, metrics, prom, pulses, rbac, relations, vulns,
+    manifests, metrics, prom, pulses, rbac, relations, revdiff, vulns,
     web::{act, files, local, settings},
+    why,
 };
 
 /// Longest answer sent back; the rest is cut with a note.
@@ -205,8 +206,18 @@ fn all() -> Vec<Tool> {
             false,
         ),
         t(
+            "why",
+            "Call this first when a pod or workload is unhealthy (Pending, CrashLoopBackOff, not Ready, stuck terminating, failed, a rollout that does not finish): why it is not running, as findings ordered by what blocks it first, each with its evidence (the scheduler's message and each node's free CPU and memory, missing ConfigMaps, Secrets or keys, image pull errors and pull secrets, the last exit code and its meaning, OOMKilled with the limit, the previous container's last 20 log lines, failing probes, finalizers, FailedCreate events such as a full ResourceQuota) and the tool to call next. A workload's own state comes first, then each pod that is not ready (at most 5). Secret values are never read out; only whether a Secret and key exist.",
+            json!({
+                "kind": enum_p("What to explain", &["pod", "deployment", "statefulset", "daemonset", "replicaset", "job"]),
+                "namespace": str_p(NS_ONE), "name": str_p("Pod or workload name"),
+            }),
+            &["kind", "name"],
+            false,
+        ),
+        t(
             "doctor",
-            "Scan for problems (crash loops, pending pods, missing probes and limits, bad images, unready workloads...) with a score and grade.",
+            "Scan for problems (crash loops, pending pods, missing probes and limits, bad images, unready workloads, TLS certificates expired or expiring within 30 days, cert-manager Certificates not ready...) with a score and grade.",
             json!({ "namespace": str_p(NS_ANY), "format": enum_p("text (default) or json", &["text", "json"]) }),
             &[],
             false,
@@ -282,6 +293,19 @@ fn all() -> Vec<Tool> {
                 "revision": int_p("Revision (default: the latest)"),
             }),
             &["name", "part"],
+            false,
+        ),
+        t(
+            "diff_revisions",
+            "What changed between two revisions, as a unified diff: a Deployment's, StatefulSet's or DaemonSet's pod template (from its ReplicaSets or ControllerRevisions, without the per-revision hash label and revision annotation), or a Helm release's values or rendered manifest (compared document by document). Revision numbers are those of kubectl rollout history and helm_history.",
+            json!({
+                "kind": enum_p("What has the revisions", &["deployment", "statefulset", "daemonset", "helm"]),
+                "namespace": str_p(NS_ONE), "name": str_p("Workload or release name"),
+                "from": int_p("Older revision (default: the one before `to`)"),
+                "to": int_p("Newer revision (default: the current one)"),
+                "part": enum_p("Helm only: values (default) or manifest", &["values", "manifest"]),
+            }),
+            &["kind", "name"],
             false,
         ),
         t(
@@ -1210,6 +1234,40 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                     .ok_or_else(|| format!("no release {name} in {ns}"))?,
             };
             Ok(if a.req("part")? == "manifest" { rel.manifest } else { rel.values_yaml() })
+        }
+        "why" => {
+            let kind = a.req("kind")?;
+            let kind = why::Kind::parse(&kind).ok_or_else(|| {
+                format!("kind must be pod, deployment, statefulset, daemonset, replicaset or job, not {kind:?}")
+            })?;
+            let r = why::run(k, kind, &ns_one(srv, a).await?, &a.req("name")?).await.map_err(e)?;
+            let s = why::Surface::Mcp;
+            Ok(format!("{}\n\n{}\n\nJSON:\n{}", r.title(), r.render(s), r.to_json(s)))
+        }
+        "diff_revisions" => {
+            use revdiff::{Kind, Part};
+            let kind = a.req("kind")?;
+            let kind = match Kind::parse(&kind) {
+                Some(k @ (Kind::Deployment | Kind::StatefulSet | Kind::DaemonSet | Kind::Helm)) => k,
+                _ => return Err(format!("kind must be deployment, statefulset, daemonset or helm, not {kind:?}")),
+            };
+            let part = match (kind, a.opt("part").map(|p| Part::parse(&p))) {
+                (Kind::Helm, None | Some(Some(Part::Values))) => Part::Values,
+                (Kind::Helm, Some(Some(Part::Manifest))) => Part::Manifest,
+                (Kind::Helm, Some(_)) => return Err("part must be values or manifest".into()),
+                (_, Some(_)) => return Err("part is for Helm releases only".into()),
+                (_, None) => Part::Template,
+            };
+            let req = revdiff::Request {
+                kind,
+                ns: ns_one(srv, a).await?,
+                name: a.req("name")?,
+                from: a.int("from"),
+                to: a.int("to"),
+                part,
+                other: None,
+            };
+            Ok(revdiff::diff(k, &req).await.map_err(e)?.text)
         }
         "scan_images" => {
             let scanner =

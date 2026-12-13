@@ -121,7 +121,27 @@ pub fn list(c: &Cmds, l: &ListQuery, columns: &[String]) -> Vec<Item> {
             ns_flag(true, l.namespace.as_deref())
         )));
     }
+    if has("EXPIRES") {
+        out.push(note(""));
+        out.push(note("EXPIRES reads the first certificate in each TLS Secret's tls.crt:"));
+        out.push(c.kubectl(&format!(
+            "get secrets{} --field-selector type=kubernetes.io/tls -o yaml",
+            ns_flag(true, l.namespace.as_deref())
+        )));
+        out.push(tls_enddate(c, l.namespace.as_deref()));
+    }
     out
+}
+
+/// One TLS Secret's certificate end date, with openssl (SECRET and, for
+/// all namespaces, NAMESPACE to fill in).
+fn tls_enddate(c: &Cmds, ns: Option<&str>) -> Item {
+    Item::Cmd(format!(
+        "kubectl --context {} get secret SECRET -n {} -o jsonpath={} | base64 -d | openssl x509 -noout -enddate",
+        q(c.context),
+        q(ns.unwrap_or("NAMESPACE")),
+        q(r"{.data.tls\.crt}")
+    ))
 }
 
 /// How a live list keeps up: a watch from the list's `resourceVersion`
@@ -445,6 +465,52 @@ pub fn helm_text(c: &Cmds, ns: &str, name: &str, revision: i64, manifest: bool) 
     ]
 }
 
+/// A diff between two revisions of a Deployment, StatefulSet or DaemonSet
+/// (`owner`, as kubectl names it); `None` for revisions not known yet.
+pub fn revision_diff(
+    c: &Cmds,
+    owner: &str,
+    ns: &str,
+    name: &str,
+    selector: Option<&str>,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> Vec<Item> {
+    let plural = if owner == "deployment" { "replicasets" } else { "controllerrevisions" };
+    let sel = selector.map(|s| format!(" -l {}", q(s))).unwrap_or_default();
+    let query = selector.map(|s| format!("?labelSelector={}", crate::k8s::url_escape(s))).unwrap_or_default();
+    let rev = |r: Option<i64>, word: &str| r.map(|r| r.to_string()).unwrap_or_else(|| word.into());
+    vec![
+        note(format!(
+            "podlight lists the {plural} with the {owner}'s selector, keeps those it owns (by uid), and diffs the pod templates of two revisions, without the hash label and the revision annotation:"
+        )),
+        c.kubectl(&format!("get {plural}{sel} -n {} -o yaml", q(ns))),
+        c.raw(&format!("/apis/apps/v1/namespaces/{ns}/{plural}{query}")),
+        note("The nearest kubectl, one command per side:"),
+        c.kubectl(&format!("rollout history {owner}/{} -n {} --revision={}", q(name), q(ns), rev(from, "PREVIOUS"))),
+        c.kubectl(&format!("rollout history {owner}/{} -n {} --revision={}", q(name), q(ns), rev(to, "CURRENT"))),
+    ]
+}
+
+/// A diff between two revisions of a Helm release: values or manifest.
+pub fn helm_diff(c: &Cmds, ns: &str, name: &str, from: Option<i64>, to: Option<i64>, manifest: bool) -> Vec<Item> {
+    let sub = if manifest { "manifest" } else { "values" };
+    let rev = |r: Option<i64>, word: &str| r.map(|r| r.to_string()).unwrap_or_else(|| word.into());
+    let (from, to) = (rev(from, "PREVIOUS"), rev(to, "CURRENT"));
+    vec![
+        note(format!(
+            "podlight lists the release's storage Secrets (labels only), decodes the two revisions and diffs their {sub}{}:",
+            if manifest { " document by document (by kind, namespace and name)" } else { "" }
+        )),
+        c.kubectl(&format!("get secrets -n {} -l owner=helm,name={} --show-labels", q(ns), q(name))),
+        note("The nearest helm, one command per side:"),
+        c.helm(&format!("get {sub} {} -n {} --revision {from}", q(name), q(ns))),
+        c.helm(&format!("get {sub} {} -n {} --revision {to}", q(name), q(ns))),
+        note("The helm-diff plugin (not part of helm) shows it in one command:"),
+        c.helm(&format!("diff revision {} {from} {to} -n {}", q(name), q(ns))),
+    ]
+}
+
 /// An object's relations: its owner, the pods that use it, its xray tree.
 pub fn relations(c: &Cmds, res: &Resource, ns: Option<&str>, name: &str, used_by: bool, xray: bool) -> Vec<Item> {
     let nsf = ns_flag(res.namespaced, ns);
@@ -493,6 +559,10 @@ pub fn scans(c: &Cmds, ns: Option<&str>, what: &str) -> Vec<Item> {
             out.push(c.kubectl("get nodes -o yaml"));
             out.push(c.kubectl(&format!("top pods{nsf}")));
             out.push(c.kubectl("top nodes"));
+            out.push(note("cert-manager Certificates, when the cluster serves them:"));
+            out.push(c.kubectl(&format!("get certificates.cert-manager.io{nsf} -o yaml")));
+            out.push(note("A TLS Secret's certificate end date:"));
+            out.push(tls_enddate(c, ns));
         }
     }
     out
@@ -522,6 +592,25 @@ mod tests {
 
     fn cmd_lines(items: &[Item]) -> Vec<&str> {
         items.iter().filter_map(|i| if let Item::Cmd(c) = i { Some(c.as_str()) } else { None }).collect()
+    }
+
+    #[test]
+    fn explains_tls_expiry() {
+        let secrets = Resource::new("secrets", "Secret", "", "v1", true, &[]);
+        let q1 =
+            ListQuery { resource: secrets, namespace: Some("shop".into()), label_selector: None, field_selector: None };
+        let items = list(&cmds(), &q1, &["NAME".to_string(), "EXPIRES".into()]);
+        let cmds_ = cmd_lines(&items);
+        assert!(cmds_.contains(
+            &"kubectl --context kind-dev get secrets -n shop --field-selector type=kubernetes.io/tls -o yaml"
+        ));
+        assert!(cmds_.contains(
+            &r"kubectl --context kind-dev get secret SECRET -n shop -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -enddate"
+        ));
+        let doctor = scans(&cmds(), None, "Doctor");
+        let cmds_ = cmd_lines(&doctor);
+        assert!(cmds_.contains(&"kubectl --context kind-dev get certificates.cert-manager.io -A -o yaml"));
+        assert!(cmds_.iter().any(|c| c.contains("SECRET -n NAMESPACE") && c.ends_with("-enddate")));
     }
 
     #[test]

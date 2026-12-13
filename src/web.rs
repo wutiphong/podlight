@@ -24,9 +24,11 @@ mod listwatch;
 mod live;
 pub(crate) mod local;
 mod relate;
+mod revisions;
 mod scan;
 pub(crate) mod settings;
 mod term;
+mod why;
 
 use std::{collections::HashMap, convert::Infallible, io::Read as _, sync::Arc};
 
@@ -286,6 +288,8 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/helm/chart-values", get(helm::chart_values))
         .route("/api/helm/release-chart", get(helm::release_chart))
         .route("/api/relations", get(relate::relations))
+        .route("/api/diff", get(revisions::diff))
+        .route("/api/why", get(why::why))
         .route("/api/metrics", get(live::chart))
         .route("/api/prom", get(live::prom_charts))
         .route("/api/rbac", get(access::table))
@@ -701,6 +705,13 @@ async fn list_json(
     failed: Vec<String>,
 ) -> (Value, Vec<String>) {
     srv.live.add_columns(kube, &q.resource.kind, q.namespace.as_deref(), &mut table).await;
+    // TLS Secrets: when their certificates expire, as a wide column (cached
+    // for 30s, so the page's refreshes do not list them each time).
+    if doctor::is_secrets(&q.resource)
+        && let Ok(e) = doctor::tls_expiry(kube, q.namespace.as_deref()).await
+    {
+        doctor::add_expires_column(&mut table, &e, jiff::Timestamp::now());
+    }
     // Every column, before the config picks some, for the page's Columns… dialog.
     let all: Vec<Value> = table
         .columns
@@ -967,6 +978,14 @@ async fn explain_view(
             (spec.title(), items)
         }
         "events" => ("events".into(), explain::events(&cmds, &t.event_query())),
+        "diff" => {
+            let req = revisions::DiffQuery::from_raw(&raw).request()?;
+            (format!("diff {}/{}", req.kind.short(), req.name), crate::revdiff::explain(&cmds, &req))
+        }
+        "why" => {
+            let (kind, ns, name) = why::WhyQuery::from_raw(&raw).target()?;
+            (format!("why {}/{name}", kind.kubectl()), crate::why::explain(&cmds, kind, &ns, &name))
+        }
         "doctor" => ("doctor".into(), explain::scans(&cmds, ns.as_deref(), "Doctor")),
         "overview" => ("overview".into(), explain::scans(&cmds, ns.as_deref(), "Overview")),
         "pulses" => ("pulses".into(), explain::scans(&cmds, ns.as_deref(), "Pulses")),

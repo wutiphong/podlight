@@ -112,6 +112,9 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Update check | At most every six hours (and again after an upgrade), ask GitHub for a newer release; a footer badge and the header show it, and a flash says how to upgrade (brew or the release page); TUI and web UI, off with `update_check: false` ([spec](docs/specs/54-update-check.md)) | `update_check:` | `69628af`, badge `24526f8` |
 | Autocomplete | The `:` prompt lists the candidates for the word being typed (commands, aliases, resources, then namespaces, contexts, kinds, themes, verbs); `tab`/`shift-tab` walk them ([spec](docs/specs/55-autocomplete.md)) | `:` `tab` | `f3f477d` |
 | Lists in pages | Lists are read in pages of 500 (`limit`/`continue`, as kubectl): the first rows show at once with `loading … of ~N`, the watch starts once the list is whole; web UI and MCP page too ([spec](docs/specs/56-list-paging.md)) | automatic | `13065f5` |
+| Certificates | Doctor reads `kubernetes.io/tls` Secrets and reports certificates expired (error), expiring within 14 days (warn) or 30 days (info, not for cert-manager Secrets), not valid yet or unreadable, and cert-manager Certificates that are not Ready; the Secret list's wide columns add EXPIRES; TUI, web UI and MCP ([spec](docs/specs/59-cert-expiry.md)) | `:doctor` `w` | `66de69e` |
+| Revision diff | What changed between two revisions: a Deployment's, StatefulSet's or DaemonSet's pod template (`=`, a ReplicaSet against the current one, two marked against each other), a Helm release's values or manifest (`=` in its history), any two by number (`:diff`); `u` in the diff rolls back to the older side; web Revisions tab and Helm Diff, MCP `diff_revisions` ([spec](docs/specs/57-revision-diff.md)) | `=` `:diff` | `7b745fa` |
+| Why not running | Why a pod or workload is not running: the scheduler's message and each node's taints, selector, affinity, cordon and free CPU/memory against the requests, unbound PVCs, missing ConfigMaps, Secrets or keys, image pulls and pull secrets, crashes (exit code named, OOMKilled with the limit, the last 20 log lines), failing probes, stuck deletions, evictions; on a workload, FailedCreate (quota), a stuck rollout, a failed Job, then its unready pods; each finding with the key to press next; web Why tab, MCP `why` ([spec](docs/specs/58-why.md)) | `!` | `4f1a29b` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -122,7 +125,19 @@ Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15�
 
 ### Next features (2026-12-09)
 
-Items 39–56 are done (in the table above).
+Items 39–59 are done (in the table above).
+
+### Next features (2026-12-13)
+
+Each gets a spec in `docs/specs/` before its code. 57–59 go first, as one batch.
+
+| # | Feature | Priority | Status |
+|---|---|---|---|
+| 60 | Deprecated APIs before a cluster upgrade: objects and Helm releases that use an API version removed in a coming Kubernetes version (needs its table kept up to date with each Kubernetes release) | P2 | todo |
+| 61 | Right-sizing: suggest each container's requests from its metrics-server or Prometheus history, and apply them through the CPU/memory form | P2 | todo |
+| 62 | NetworkPolicy map: the policies that select a pod, who may reach it and where it may go, and whether pod A may reach pod B on a port (worked out from the policies, not tried) | P2 | todo |
+| 63 | Notifications: while podlight runs, a desktop notification or the terminal bell when a new warning or a crash loop shows up in the namespace on screen; off in the config | P3 | todo |
+| 64 | Kustomize in local manifests: `:dir` builds a `kustomization.yaml`, diffs it against the cluster and applies it | P3 | todo |
 
 ### Web UI: the rest of the terminal UI
 
