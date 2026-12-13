@@ -133,11 +133,11 @@ Each gets a spec in `docs/specs/` before its code. 57–59 go first, as one batc
 
 | # | Feature | Priority | Status |
 |---|---|---|---|
-| 60 | Deprecated APIs before a cluster upgrade: objects and Helm releases that use an API version removed in a coming Kubernetes version (needs its table kept up to date with each Kubernetes release) | P2 | todo |
-| 61 | Right-sizing: suggest each container's requests from its metrics-server or Prometheus history, and apply them through the CPU/memory form | P2 | todo |
-| 62 | NetworkPolicy map: the policies that select a pod, who may reach it and where it may go, and whether pod A may reach pod B on a port (worked out from the policies, not tried) | P2 | todo |
-| 63 | Notifications: while podlight runs, a desktop notification or the terminal bell when a new warning or a crash loop shows up in the namespace on screen; off in the config | P3 | todo |
-| 64 | Kustomize in local manifests: `:dir` builds a `kustomization.yaml`, diffs it against the cluster and applies it | P3 | todo |
+| 60 | Deprecated APIs before a cluster upgrade: objects and Helm releases that use an API version removed in a coming Kubernetes version (needs its table kept up to date with each Kubernetes release) ([spec](docs/specs/60-deprecated-apis.md)) | P2 | todo |
+| 61 | Right-sizing: suggest each container's requests from its metrics-server or Prometheus history, and apply them through the CPU/memory form ([spec](docs/specs/61-rightsize.md)) | P2 | todo |
+| 62 | NetworkPolicy map: the policies that select a pod, who may reach it and where it may go, and whether pod A may reach pod B on a port (worked out from the policies, not tried) ([spec](docs/specs/62-netpol.md)) | P2 | todo |
+| 63 | Notifications: while podlight runs, a desktop notification or the terminal bell when a new warning or a crash loop shows up in the namespace on screen; off in the config ([spec](docs/specs/63-notifications.md)) | P3 | todo |
+| 64 | Kustomize in local manifests: `:dir` builds a `kustomization.yaml`, diffs it against the cluster and applies it ([spec](docs/specs/64-kustomize.md)) | P3 | todo |
 
 ### Web UI: the rest of the terminal UI
 
