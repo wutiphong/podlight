@@ -1,6 +1,6 @@
 # 57. Diff between revisions
 
-Status: approved · Roadmap: #57 · Branch: `feat/troubleshoot`
+Status: done · Roadmap: #57 · Branch: `feat/troubleshoot`
 
 ## Goal
 
