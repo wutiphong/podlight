@@ -471,6 +471,10 @@ impl App {
                 t.follow = !t.follow;
             }
             KeyCode::Char('s') if ctrl => self.save_text(),
+            KeyCode::Char('r') if ctrl && t.kind == TextKind::Why => {
+                let id = t.id;
+                self.check_why(id);
+            }
             KeyCode::Char('u') if t.kind == TextKind::Diff => match t.rollback.clone() {
                 Some(revdiff::Rollback::Deployment { ns, deploy, rs, revision }) => self.confirm(
                     format!("Roll back Deployment {deploy} to revision {revision} (ReplicaSet {rs})?"),
@@ -809,6 +813,10 @@ impl App {
                 match key.code {
                     KeyCode::Enter | KeyCode::Char('d') => self.open_describe(res, ns, row.name),
                     KeyCode::Char('y') => self.open_yaml(res, ns, row.name),
+                    KeyCode::Char('!') => match (why::Kind::of(&res.kind), ns) {
+                        (Some(kind), Some(ns)) => self.open_why(kind, ns, row.name),
+                        _ => self.flash(Level::Info, "! explains pods and workloads"),
+                    },
                     _ => {}
                 }
             }
@@ -1075,6 +1083,7 @@ impl App {
             KeyCode::Char('F') => self.begin_forward("Pod".into(), ns, pod, Some(container)),
             KeyCode::Char('y') => self.open_yaml(pods, Some(ns), pod),
             KeyCode::Char('d') => self.open_describe(pods, Some(ns), pod),
+            KeyCode::Char('!') => self.open_why(why::Kind::Pod, ns, pod),
             _ => {}
         }
     }
@@ -1114,6 +1123,13 @@ impl App {
                 None => self.flash(
                     Level::Info,
                     "= compares revisions of Deployments, StatefulSets, DaemonSets, ReplicaSets and Helm releases",
+                ),
+            },
+            KeyCode::Char('!') => match why::Kind::of(&res.kind) {
+                Some(kind) => self.open_why(kind, ns.unwrap_or_default(), name),
+                None => self.flash(
+                    Level::Info,
+                    "! explains pods, Deployments, StatefulSets, DaemonSets, ReplicaSets and Jobs that are not running",
                 ),
             },
             KeyCode::Char('u') if res.kind == "Deployment" => self.confirm(

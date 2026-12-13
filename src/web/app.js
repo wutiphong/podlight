@@ -37,6 +37,8 @@ const SCALABLE = ['Deployment', 'StatefulSet', 'ReplicaSet', 'ReplicationControl
 const DATA_KINDS = ['ConfigMap', 'Secret']; // the Data tab
 const EDITABLE = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'CronJob']; // images and resources
 const REVISION_KINDS = ['Deployment', 'StatefulSet', 'DaemonSet']; // the Revisions tab
+const WHY_KINDS = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Job']; // the Why tab
+const whyKind = (res) => WHY_KINDS.includes(res.kind) && ['', 'apps', 'batch'].includes(res.group);
 const WITH_LOGS = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Job', 'Service', 'ReplicationController'];
 const BAD = /CrashLoopBackOff|Error|Failed|ImagePull|ErrImage|OOMKilled|Evicted|NotReady|Unknown|Terminating|ContainerCannotRun|Pending|Lost/;
 const MAX_LOG_LINES = 20000;
@@ -1026,7 +1028,7 @@ function openDetail(d) {
   const tabOk = { terminal: res.kind === 'Pod' && !state.info.readonly, files: res.kind === 'Pod' && !state.info.readonly,
     data: DATA_KINDS.includes(res.kind) && res.group === '', edit: res.verbs.includes('update') && !state.info.readonly,
     metrics: res.kind === 'Pod' || res.kind === 'Node', prom: PROM_KINDS.includes(res.kind),
-    rbac: !!RBAC_TABS[res.kind], vulns: EDITABLE.includes(res.kind), revisions: REVISION_KINDS.includes(res.kind) };
+    rbac: !!RBAC_TABS[res.kind], vulns: EDITABLE.includes(res.kind), revisions: REVISION_KINDS.includes(res.kind), why: whyKind(res) };
   if (state.drawer.tab in tabOk && !tabOk[state.drawer.tab]) state.drawer.tab = 'yaml';
   $('drawer').hidden = false;
   $('dkind').textContent = `${res.kind}${d.ns ? ` · ${d.ns}` : ''}`;
@@ -1389,6 +1391,7 @@ function renderTabs(res) {
   if (res.kind === 'Pod' || res.kind === 'Node') tabs.push(['metrics', 'Metrics']);
   if (PROM_KINDS.includes(res.kind)) tabs.push(['prom', 'History']);
   if (REVISION_KINDS.includes(res.kind)) tabs.push(['revisions', 'Revisions']);
+  if (whyKind(res)) tabs.push(['why', 'Why']);
   if (res.verbs.includes('update') && !state.info.readonly) tabs.push(['edit', 'Edit']);
   $('dtabs').replaceChildren(...tabs.map(([t, label]) => el('button', {
     class: state.drawer.tab === t ? 'on' : '',
@@ -1437,6 +1440,8 @@ async function showTab() {
       await filesPane(body, d);
     } else if (d.tab === 'revisions') {
       await revisionsPane(body, d);
+    } else if (d.tab === 'why') {
+      await whyPane(body, d);
     } else if (d.tab === 'relations') {
       const out = await api('/api/relations', params);
       if (state.drawer !== d) return;
@@ -1445,6 +1450,30 @@ async function showTab() {
   } catch (e) {
     if (state.drawer === d) body.replaceChildren(el('div', { class: 'err', text: e.message }));
   }
+}
+
+// Why the pod or workload is not running: each finding's title in its
+// severity's color, the evidence, and the next step with the page's buttons.
+async function whyPane(body, d) {
+  const out = await api('/api/why', { kind: d.kind, ns: d.ns, name: d.name });
+  if (state.drawer !== d) return;
+  const marks = { error: '✗', warn: '▲', info: '•', ok: '✓' };
+  let object = `${d.kind.toLowerCase()}/${d.name}`;
+  const items = [];
+  for (const f of out.findings) {
+    if (f.object !== object) {
+      object = f.object;
+      items.push(el('div', { class: 'whyobj', text: `▸ ${object}` }));
+    }
+    items.push(el('div', { class: 'whyf' },
+      el('div', { class: `whyt ${f.severity}`, text: `${marks[f.severity] || ''} ${f.title}` }),
+      f.evidence.length ? el('pre', { class: 'whye', text: f.evidence.join('\n') }) : null,
+      f.next ? el('div', { class: 'whyn', text: `→ ${f.next}` }) : null));
+  }
+  body.replaceChildren(el('div', { class: 'tools' }, el('b', { text: out.title }), el('span', { class: 'spacer' }),
+    el('button', { class: 'ghost small', text: 'Check again', onclick: () => showTab() }),
+    el('button', { class: 'ghost small', text: 'Copy', onclick: () => copy(out.text) })),
+  el('div', { class: 'why' }, ...items));
 }
 
 // A unified diff: added lines in the ok color, removed in the bad one,
@@ -3240,6 +3269,8 @@ async function explain() {
     params = d.tab === 'history'
       ? { what: 'helm', view: 'history', ns: d.ns, name: d.name }
       : { what: 'helm', view: 'text', ns: d.ns, name: d.name, revision: d.revision, part: d.tab };
+  } else if (d && d.tab === 'why') {
+    params = { what: 'why', kind: d.kind, ns: d.ns, name: d.name };
   } else if (d && d.tab === 'revisions') {
     params = { what: 'diff', kind: d.kind.toLowerCase(), ns: d.ns, name: d.name, ...(d.diffOpts || {}) };
   } else if (d && d.tab === 'terminal') {

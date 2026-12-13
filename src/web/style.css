@@ -234,6 +234,16 @@ pre.text.diff { background: var(--panel); color: var(--text); }
 pre.text.diff .add { color: var(--ok); }
 pre.text.diff .del { color: var(--bad); }
 pre.text.diff .hunk { color: var(--muted); }
+.why { overflow: auto; padding: 4px 16px 16px; }
+.whyobj { color: var(--accent); font-weight: 600; margin: 14px 0 2px; }
+.whyf { margin: 10px 0; }
+.whyt { font-weight: 600; }
+.whyt.error { color: var(--bad); }
+.whyt.warn { color: var(--warn); }
+.whyt.ok { color: var(--ok); }
+.whyt.info { color: var(--muted); }
+pre.whye { margin: 4px 0 4px 18px; font: 12px var(--mono); white-space: pre-wrap; word-break: break-word; }
+.whyn { margin-left: 18px; color: var(--accent); }
 .tablewrap.revs { flex: none; max-height: 35%; overflow: auto; }
 pre.text mark { background: #facc15; color: #000; }
 .loading { padding: 20px; color: var(--muted); }

@@ -348,9 +348,13 @@ impl App {
                 a.push(k('T', "T", format!("Attach to {name}")));
                 a.push(k('D', "D", format!("Debug {name} with an ephemeral container")));
                 a.push(k('d', "d", "Describe the pod".into()));
+                a.push(k('!', "!", "Why is the pod not running".into()));
             }
             _ => {
                 a.push(k('d', "d", format!("Describe {kind} {name}")));
+                if crate::why::Kind::of(kind).is_some() {
+                    a.push(k('!', "!", format!("Why is {kind} {name} not running")));
+                }
                 a.push(k('y', "y", format!("YAML of {kind} {name}")));
                 a.push(k('e', "e", format!("Edit {kind} {name}")));
                 if kind == "Pod" {

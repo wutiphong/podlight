@@ -387,6 +387,32 @@ impl App {
         });
     }
 
+    /// `!`: why a pod or workload is not running, in a text view.
+    pub(super) fn open_why(&mut self, kind: why::Kind, ns: String, name: String) {
+        let id = self.open_text(format!("Why({}/{name})", kind.kubectl()), TextKind::Why);
+        let how = why::explain(&self.cmds(), kind, &ns, &name);
+        self.set_how(id, how);
+        if let Some(t) = self.find_text(id) {
+            t.why = Some((kind, ns, name));
+            // Event messages are long: wrapped, they read whole.
+            t.wrap = true;
+        }
+        self.check_why(id);
+    }
+
+    /// Run (or, on ctrl-r, run again) the checks of the why view `id`.
+    pub(super) fn check_why(&mut self, id: u64) {
+        let Some(t) = self.find_text(id) else { return };
+        let Some((kind, ns, name)) = t.why.clone() else { return };
+        t.loading = true;
+        t.ended = None;
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let result = why::run(&k, kind, &ns, &name).await.map(Box::new).map_err(|e| e.to_string());
+            Msg::Why { id, result }
+        });
+    }
+
     pub(super) fn port_forward_rows(&self) -> TableData {
         let columns = ["NAMESPACE", "TARGET", "POD", "LOCAL", "REMOTE", "AGE"]
             .iter()
@@ -481,6 +507,7 @@ impl App {
             TextKind::Yaml => "yaml",
             TextKind::Describe => "txt",
             TextKind::Diff => "diff",
+            TextKind::Why => "txt",
         };
         // As shown: a filtered log saves only the lines it shows.
         // Lines, not rows: a pretty JSON line is one line.

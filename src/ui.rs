@@ -424,6 +424,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 if crate::revdiff::Kind::of(kind).is_some() {
                     h.push(("=", "diff"));
                 }
+                if crate::why::Kind::of(kind).is_some() {
+                    h.push(("!", "why"));
+                }
                 match kind {
                     "Node" => h.extend([("s", "node shell"), ("c", "cordon"), ("u", "uncordon"), ("n", "drain")]),
                     "CronJob" => h.extend([("t", "trigger"), ("s", "suspend/resume")]),
@@ -523,6 +526,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             Source::Doctor { .. } => h.extend([
                 ("enter/d", "describe"),
                 ("y", "yaml"),
+                ("!", "why"),
                 ("v", "level"),
                 ("W", "weighting"),
                 ("ctrl-r", "rescan"),
@@ -535,6 +539,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             h.extend([("w", "wrap"), ("ctrl-s", "save"), ("esc", "back")]);
             if t.kind == TextKind::Diff {
                 h.push(("u", "rollback"));
+            }
+            if t.kind == TextKind::Why {
+                h.push(("ctrl-r", "check again"));
             }
             if t.kind == TextKind::Logs {
                 h.extend([("f", "follow"), ("t", "timestamps"), ("0-5", "tail/1m/5m/15m/30m/1h")]);
@@ -760,6 +767,30 @@ fn diff_span(line: String) -> Span<'static> {
     Span::styled(line, style)
 }
 
+/// A line of a why view: a finding's title in its severity's color, a
+/// workload's pod header in the accent, the next step in the key color.
+fn why_span(line: String) -> Span<'static> {
+    use crate::why::{Severity, mark};
+    let p = pal();
+    let starts = |s: Severity| line.starts_with(&format!("{} ", mark(s)));
+    let style = if starts(Severity::Error) {
+        Style::new().fg(p.error).bold()
+    } else if starts(Severity::Warn) {
+        Style::new().fg(p.warn).bold()
+    } else if starts(Severity::Ok) {
+        Style::new().fg(p.ok).bold()
+    } else if starts(Severity::Info) {
+        Style::new().fg(p.info).bold()
+    } else if line.starts_with("▸ ") {
+        Style::new().fg(accent()).bold()
+    } else if line.starts_with("  → ") {
+        Style::new().fg(key_color())
+    } else {
+        Style::new()
+    };
+    Span::styled(line, style)
+}
+
 fn colorize(line: &str) -> Vec<Span<'static>> {
     let trimmed = line.trim_start();
     let body = trimmed.strip_prefix("- ").unwrap_or(trimmed);
@@ -915,6 +946,7 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
                 let spans = match t.kind {
                     TextKind::Logs => vec![Span::raw(l)],
                     TextKind::Diff => vec![diff_span(l)],
+                    TextKind::Why => vec![why_span(l)],
                     _ => colorize(&l),
                 };
                 Line::from(highlight(spans, mark))
@@ -1170,6 +1202,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("r", "rollout restart (deploy, sts, ds)"),
                 ("u", "roll back a deploy (or its owner, to a replicaset)"),
                 ("=", "diff revisions: deploy, sts, ds (last two), rs (against current; two marked: each other)"),
+                ("!", "why is it not running: pod, deploy, sts, ds, rs, job, a pod's container (ctrl-r checks again)"),
                 ("I / R", "set container image / CPU and memory form (requests and limits per container)"),
                 ("V", "scan the images for vulnerabilities (trivy or grype)"),
                 ("H", "Prometheus history charts (also namespaces and nodes)"),
@@ -1189,7 +1222,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
             "IN A VIEW",
             &[
                 (":pf", "enter opens in the browser, b benchmarks, ctrl-d stops"),
-                (":doctor", "v lowest level shown, W score by kind or by object"),
+                (":doctor", "v lowest level shown, W score by kind or by object, ! why (pods, workloads)"),
                 (":cost", "b group by namespace or workload, C / M sort by cost / idle"),
                 (":events", "enter jumps to the object, W warnings only on/off"),
                 (":helm", "enter history; v values, m manifest, r roll back to a revision"),
@@ -1998,7 +2031,7 @@ fn draw_details(f: &mut Frame, d: Option<&mut DetailsPane>, m: &Metrics, report:
         .collect();
     if !findings.is_empty() {
         lines.push(Line::raw(""));
-        lines.push(head("Doctor"));
+        lines.push(head(if crate::why::Kind::of(kind).is_some() { "Doctor · ! for why" } else { "Doctor" }));
         for x in findings {
             lines.push(Line::from(vec![
                 Span::styled(

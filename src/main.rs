@@ -28,6 +28,7 @@ mod update;
 mod vulns;
 mod watch;
 mod web;
+mod why;
 mod workloads;
 mod x509;
 mod xray;

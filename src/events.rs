@@ -52,6 +52,11 @@ pub async fn for_object(kube: &Kube, ns: Option<&str>, kind: &str, name: &str) -
     fetch(kube, ns, &fields).await
 }
 
+/// Events in a namespace with one reason (`FailedCreate`).
+pub async fn with_reason(kube: &Kube, ns: &str, reason: &str) -> Result<Vec<Value>> {
+    fetch(kube, Some(ns), &[format!("reason={reason}")]).await
+}
+
 pub async fn list(kube: &Kube, q: &EventQuery) -> Result<TableData> {
     let mut fields = Vec::new();
     if q.warnings_only {

@@ -20,7 +20,8 @@ Each check that finds something gives a **finding**: a one-line title, the evide
      - a `nodeSelector` or required node affinity it does not match;
      - cordoned (unschedulable) nodes.
    - It ends with one line per node, e.g. `kind-worker: needs 2 CPU, 0.4 free`. The number of nodes listed is capped at 20, the rest summed.
-   - A PersistentVolumeClaim of the pod that is not Bound: its phase, its storage class, and whether that class exists.
+   - Pod (anti-)affinity, topology spread and host ports are not worked out per node: a node that passes the checks above says `fits, as far as podlight checks`, and the scheduler's message tells the rest.
+   - A PersistentVolumeClaim of the pod that is not Bound: its phase, its storage class, and whether that class exists. A claim whose class binds `WaitForFirstConsumer` is left out while the pod is not scheduled: it binds once the pod has a node.
 2. **Scheduled, containers not created.**
    - `CreateContainerConfigError` naming a ConfigMap or Secret, or a key in one, that does not exist (checked against the API, so `not found` versus `key missing` is said).
    - A volume that will not mount (`FailedMount` and `FailedAttachVolume` events).
@@ -29,9 +30,10 @@ Each check that finds something gives a **finding**: a one-line title, the evide
    - the last termination's reason, exit code and when it happened;
    - `OOMKilled` with the memory limit, and the last memory reading when metrics-server has one;
    - exit codes with a common meaning are named (1 application error, 126/127 command not found or not executable, 137 killed, 139 segfault, 143 terminated);
-   - the last 20 lines of the previous container's log.
+   - the last 20 lines of the log of the run that ended: while the container waits to restart the kubelet still serves that run as the current log (`--previous` would be the run before), so the current log is read then, and `--previous` once it runs again.
+   - An init container still running while the pod is Pending is said too (`Waiting for init container X`).
 5. **Not Ready.** Readiness or liveness probe failures from `Unhealthy` events, with the probe (path, port, command) and how often it failed.
-6. **Stuck terminating.** `deletionTimestamp` older than the grace period plus a minute: the finalizers still on it, and whether its node is NotReady.
+6. **Stuck terminating.** `deletionTimestamp` (which the API server sets to the deletion time plus the grace period) more than a minute past: the finalizers still on it, and whether its node is NotReady. While a pod is being deleted only this is checked, since its containers stopping is expected; within the minute it says `Terminating, within its grace period`.
 7. **Finished badly.** `Failed`/`Evicted` with `status.reason` and `status.message` (for example, the node was low on ephemeral storage).
 
 When nothing is found: `Nothing wrong found: Running, 2/2 ready, 0 restarts`.
@@ -46,10 +48,10 @@ On a Deployment, StatefulSet, DaemonSet, ReplicaSet or Job:
 
 ### Terminal UI
 
-- `!` on a pod row, a workload row (the kinds above), or in a pod's containers view opens a text view titled `Why(pod/web-7d9c)`.
+- `!` on a pod row, a workload row (the kinds above), in a pod's containers view, or on a doctor finding about one of those kinds opens a text view titled `Why(pod/web-7d9c)`. Lines are wrapped, since event messages are long.
 - Each finding is a block: the title in the warning or error color, then its evidence indented, then `→ next step`. Next steps name podlight's keys, for example:
   - `R` to raise the memory limit;
-  - `l` then `p` for the previous log;
+  - `l` for the log, `p` for the previous container's;
   - `:events`;
   - `u` to roll back a Deployment whose new pods crash.
 - The view loads once. `ctrl-r` checks again.
@@ -61,19 +63,19 @@ Pods and the workload kinds above get a **Why** tab with the same findings: the 
 
 ### MCP
 
-A new read tool, `why`, with arguments kind, namespace and name. It returns the findings as JSON (title, severity, evidence lines, next step) and as text. Its description tells agents to call it first when a pod or workload is unhealthy.
+A new read tool, `why`, with arguments kind, namespace and name. It returns the findings as text, then as JSON (object, check, title, severity, evidence lines, next step naming MCP tools). Its description tells agents to call it first when a pod or workload is unhealthy.
 
 ## Surfaces
 
-- [ ] Terminal UI: `!` and `ctrl-r` in the view.
-- [ ] `ctrl-p` palette: "Why is it not running" on those rows.
-- [ ] `draw_help`: `!`.
-- [ ] `ctrl-k` explain: the requests made (the pod, its events, the nodes and their pods, the PVCs, ConfigMaps and Secrets named, the previous log), and the kubectl commands that show the same, e.g. `kubectl describe pod`, `kubectl get events --field-selector involvedObject.name=...`, `kubectl logs --previous --tail 20` and `kubectl describe nodes`.
-- [ ] Read-only mode: it only reads. It reads whether a named Secret and key exist, but never shows their values.
-- [ ] Web UI: the Why tab and its endpoint `GET /api/why`.
-- [ ] MCP: `why` (read).
-- [ ] README: Features and Keys.
-- [ ] Config file: none.
+- [x] Terminal UI: `!` and `ctrl-r` in the view.
+- [x] `ctrl-p` palette: "Why is it not running" on those rows.
+- [x] `draw_help`: `!`.
+- [x] `ctrl-k` explain: the requests made (the pod, its events, the nodes and their pods, the PVCs, ConfigMaps and Secrets named, the previous log), and the kubectl commands that show the same, e.g. `kubectl describe pod`, `kubectl get events --field-selector involvedObject.name=...`, `kubectl logs --previous --tail 20` and `kubectl describe nodes`.
+- [x] Read-only mode: it only reads. It reads whether a named Secret and key exist, but never shows their values.
+- [x] Web UI: the Why tab and its endpoint `GET /api/why`.
+- [x] MCP: `why` (read).
+- [x] README: Features and Keys.
+- [x] Config file: none.
 
 ## Acceptance criteria
 

@@ -51,7 +51,7 @@ use crate::{
     k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
     manifests,
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot},
-    prom, pulses, rbac, relations, revdiff, vulns,
+    prom, pulses, rbac, relations, revdiff, vulns, why,
 };
 
 const MAX_LOG_LINES: usize = 10_000;
@@ -103,6 +103,11 @@ pub enum Msg {
     Diff {
         id: u64,
         result: Result<Box<revdiff::Diff>, String>,
+    },
+    /// Why a pod or workload is not running, for the text view `id`.
+    Why {
+        id: u64,
+        result: Result<Box<why::Report>, String>,
     },
     /// An xray tree, and what could not be listed.
     Xray {
@@ -893,6 +898,8 @@ pub enum TextKind {
     Logs,
     /// A diff between revisions: `+`, `-` and `@@` lines colored.
     Diff,
+    /// Why a pod or workload is not running: findings colored by severity.
+    Why,
 }
 
 pub struct TextView {
@@ -921,6 +928,8 @@ pub struct TextView {
     pub jq: Option<crate::logjson::Jq>,
     /// Diffs: what `u` rolls back to (the left-hand revision).
     pub rollback: Option<revdiff::Rollback>,
+    /// Why views: what is checked again on ctrl-r.
+    pub why: Option<(why::Kind, String, String)>,
     /// Bumped when `lines` change, so the shaped JSON view is built again.
     pub version: u64,
     shaped: std::cell::RefCell<Option<(ShapeKey, std::rc::Rc<JsonRows>)>>,
@@ -985,6 +994,7 @@ impl TextView {
             pretty: false,
             jq: None,
             rollback: None,
+            why: None,
             version: 0,
             shaped: Default::default(),
             line_shapes: Default::default(),
@@ -1227,6 +1237,7 @@ impl View {
                 TextKind::Describe => "describe".into(),
                 TextKind::Logs => "logs".into(),
                 TextKind::Diff => "diff".into(),
+                TextKind::Why => "why".into(),
             },
             View::Metrics(_) => "metrics".into(),
             View::Overview(_) => "overview".into(),

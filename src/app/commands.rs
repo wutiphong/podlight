@@ -165,6 +165,9 @@ impl App {
                                 };
                                 a.push(k('=', "=", what));
                             }
+                            if why::Kind::of(kind).is_some() {
+                                a.push(k('!', "!", "Why is it not running"));
+                            }
                             match kind {
                                 "Deployment" => a.push(k('u', "u", "Roll back to the previous revision")),
                                 "ReplicaSet" => a.push(k('u', "u", "Roll the Deployment back to this ReplicaSet")),
@@ -270,6 +273,9 @@ impl App {
                             if matches!(kind.as_str(), "Deployment" | "StatefulSet" | "DaemonSet") {
                                 a.push(k('=', "=", "Diff with previous revision"));
                             }
+                            if why::Kind::of(&kind).is_some() {
+                                a.push(k('!', "!", "Why is it not running"));
+                            }
                             if kind == "CronJob" {
                                 a.push(k('t', "t", "Run the CronJob now"));
                                 a.push(k('s', "s", "Suspend or resume the schedule"));
@@ -302,6 +308,7 @@ impl App {
                         a.push(k('F', "F", "Port-forward"));
                         a.push(k('d', "d", "Describe the pod"));
                         a.push(k('y', "y", "YAML of the pod"));
+                        a.push(k('!', "!", "Why is the pod not running"));
                     }
                     Source::Contexts => {
                         if t.selected().is_some() {
@@ -412,6 +419,11 @@ impl App {
                         if t.selected().is_some() {
                             a.push((KeyCode::Enter, none, "enter", format!("Describe {sel}")));
                             a.push(k('y', "y", &format!("YAML of {sel}")));
+                            let kind =
+                                t.selected().and_then(|r| r.cells.get(1)).map(String::as_str).unwrap_or_default();
+                            if why::Kind::of(kind).is_some() {
+                                a.push(k('!', "!", &format!("Why is {sel} not running")));
+                            }
                         }
                         a.push(k('v', "v", "Change the lowest level shown"));
                         a.push(k('W', "W", "Score by kind or by object"));
@@ -469,6 +481,9 @@ impl App {
                     &t.rollback
                 {
                     a.push(k('u', "u", &format!("Roll back to revision {revision} (the left-hand side)")));
+                }
+                if t.kind == TextKind::Why {
+                    a.push((KeyCode::Char('r'), ctrl, "ctrl-r", "Check again".into()));
                 }
                 a.push((KeyCode::Char('s'), ctrl, "ctrl-s", "Save to a file".into()));
             }

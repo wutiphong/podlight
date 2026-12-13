@@ -175,6 +175,14 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - recent events
   - the latest doctor errors and warnings for that object
   The pane refreshes every 5 seconds.
+- Why is it not running (`!` on a pod, a Deployment, StatefulSet, DaemonSet, ReplicaSet or Job, a pod's container, or a doctor finding about one): one view that puts together what is otherwise read from describe, events, the nodes and the logs. Each finding has a title (in the error or warning color), its evidence and the key to press next, in the order things block a pod:
+  - not scheduled: the scheduler's last message as it is, then one line per node (at most 20, the rest counted) with what stops it there: an untolerated taint, an unmatched `nodeSelector` or required node affinity, cordoned, or its free CPU and memory (allocatable minus the requests of the unfinished pods on it, from one list of every node's pods) against the pod's requests, e.g. `kind-worker: needs 2 CPU, 0.4 free`; a PersistentVolumeClaim that is not bound, its storage class and whether that class exists;
+  - containers not created: a ConfigMap or Secret that does not exist, or a key missing in one (checked against the API; only whether the Secret and key exist is read out, never their values), and volumes that will not mount;
+  - images that cannot be pulled, with the kubelet's message and, when it says not found or unauthorized, the pod's `imagePullSecrets` and whether each exists;
+  - crashes: the last exit's reason, code (named when it has a common meaning: 1 application error, 127 command not found, 137 killed, 139 segfault, 143 terminated...) and when, `OOMKilled` with the memory limit and the last metrics-server reading, and the last 20 lines of the log of the run that ended;
+  - probes that fail (`Unhealthy` events), with the probe and how often it failed; a pod stuck terminating, with its finalizers and whether its node is ready; a pod that failed or was evicted, with the reason;
+  - on a workload: pods that could not be created (`FailedCreate` on it or its ReplicaSets: a full ResourceQuota, a LimitRange, a webhook, a missing ServiceAccount), a stuck rollout (`ProgressDeadlineExceeded`), replicas ready against wanted, a Job's `BackoffLimitExceeded`, then the checks above for each pod that is not ready (at most 5).
+  - When nothing is found: `Nothing wrong found: Running, 2/2 ready, 0 restarts`. Without permission to list nodes the scheduler's message stands alone, and says so. `ctrl-r` checks again. The web UI has a **Why** tab on the same kinds (next steps name its buttons), and MCP a `why` tool.
 - Events:
   - `:events [ns|all]` lists events newest first, with warnings in yellow. `:warnings` shows warnings only, and `W` toggles that.
   - `enter` on an event jumps to its object, and `E` on any row lists that object's events.
@@ -338,6 +346,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - Every object's **Relations** tab shows its owner (click to walk up the chain), the pods that use a ConfigMap, Secret, PersistentVolumeClaim or ServiceAccount, and the xray tree of a workload, service or pod.
   - **Helm releases**, read from helm's storage Secrets (no helm binary needed): each release's revision history, and any revision's values and rendered manifest. Roll back (to the previous revision, or to any revision in the history) and uninstall run `helm`, are confirmed first, and are refused in `--readonly`. **Install chart…** searches the added repositories and installs with the values edited on the page; a release's **Edit values / upgrade** upgrades it (to the same or another chart version) with edited values; the **Helm repositories** page adds, updates and removes repositories. Each shows the helm command in its confirm, and all but updating the indexes are refused in `--readonly`.
   - A Deployment's, StatefulSet's or DaemonSet's **Revisions** tab lists its revisions (age, change cause, images) and diffs one with the one before, or two checked ones; a Helm release's **Diff** tab (and a **Diff** button per revision in its history) diffs a revision's values or manifest with the one before, as `=` does.
+  - A pod's, Deployment's, StatefulSet's, DaemonSet's, ReplicaSet's or Job's **Why** tab says why it is not running, with the same findings as `!` (the next steps name the page's buttons), and **Check again**.
   - Events, doctor (grade, score, findings that open their object), cost (per workload or namespace) and history.
   - `ctrl-k` shows the kubectl command behind the view, as in the terminal.
   - The rest of the terminal UI's features are planned (see [ROADMAP.md](ROADMAP.md)).
@@ -355,9 +364,9 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - It serves `http://127.0.0.1:7787/mcp` (Streamable HTTP; `--mcp-port N`, or `--port N` for `podlight mcp`). Connect Claude Code once with the command `i` shows (`c` copies it):
   `claude mcp add --transport http podlight http://127.0.0.1:7787/mcp --header "Authorization: Bearer TOKEN"`
 - Clients that start the server themselves use stdio: `podlight mcp --stdio [--context NAME] [--readonly]`.
-- Tools (62, grouped):
+- Tools (63, grouped):
   - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), every workload in one table, get as YAML or JSON, describe, events, logs (merged across a workload's pods, with a line filter and a jq filter over JSON lines), containers, decoded Secrets, relations (owner, used-by, xray).
-  - **Health and usage**: doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost (one metrics-server reading, or `sample_seconds` (10 to 30) to average readings taken every 5 s; the call takes that long), top, pulses, Prometheus history.
+  - **Health and usage**: why a pod or workload is not running (findings with evidence and the tool to call next; agents are told to call it first), doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost (one metrics-server reading, or `sample_seconds` (10 to 30) to average readings taken every 5 s; the call takes that long), top, pulses, Prometheus history.
   - **RBAC, Helm, images**: rules, subjects, policies and who-can; Helm releases, history, values and manifests, diffs between two revisions of a workload or Helm release, charts in the added repositories and the repositories themselves; image vulnerability scans.
   - **Local manifests**: browse a directory, read a file, starter templates, diff against the cluster.
   - **Other**: podlight's history, port-forwards (start, list, stop) and the HTTP benchmark, plugins from the config file, color themes (list, and set: writes only the config file's `theme:` line, so read-only mode allows it).
@@ -410,7 +419,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `:charts [term]` | charts in the added Helm repositories (Enter installs, `v` default values) |
 | `:repos` | Helm chart repositories (`a` add, `u` update, `ctrl-d` remove) |
 | `:top` | cluster CPU/MEM charts |
-| `:doctor [ns\|all]` | health scan. `v` cycles the levels shown; Enter or `d` describes the object, `y` shows its YAML; `ctrl-r` rescans |
+| `:doctor [ns\|all]` | health scan. `v` cycles the levels shown; Enter or `d` describes the object, `y` shows its YAML, `!` says why a pod or workload is not running; `ctrl-r` rescans |
 | `:cost [ns\|all]` | monthly cost estimate. `b` switches between per-namespace and per-workload; Enter opens a namespace or describes a workload; `C`/`M` sort by cost or idle cost |
 | `/` | filter the table (a regex, any case) or search text (`/!x` inverse, `/-f x` fuzzy, `/-l sel` label selector) |
 | `ctrl-z` | toggle faults only |
@@ -462,6 +471,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | Deployment, StatefulSet, DaemonSet | `=` | diff the current revision with the one before |
 | ReplicaSet | `=` | diff with the Deployment's current revision (two marked: with each other) |
 | ReplicaSet | `u` | roll the owning Deployment back to this ReplicaSet |
+| Pod, container, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job | `!` | why it is not running (`ctrl-r` in the view checks again) |
 | Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, CronJob | `I` / `R` | set image / resize CPU and memory |
 | Node | `c` `u` `n` | cordon, uncordon, drain (`r` is restart everywhere else, so drain has its own key) |
 | Node | `s` | root shell (temporary privileged pod) |
