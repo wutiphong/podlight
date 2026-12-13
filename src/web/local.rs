@@ -238,9 +238,178 @@ pub async fn kubectl_run(kube: &Kube, verb: &str, file: Option<&Path>, text: Opt
 }
 
 /// `kubectl kustomize DIR`, `diff -k DIR` or `apply -k DIR`; recorded in history.
+/// Refused when the kustomization would read a file [`within`] refuses
+/// ([`kustomize_reads`]), and a build's Secret values are hidden
+/// ([`redact_secrets`]): the page and agents read only what `read_manifest`
+/// would give them.
 pub async fn kustomize_run(kube: &Kube, verb: manifests::Kustomize, dir: &Path) -> Result<String, ApiError> {
+    let (root, start) = (root()?.to_path_buf(), dir.to_path_buf());
+    tokio::task::spawn_blocking(move || kustomize_reads(&root, &start))
+        .await
+        .map_err(|e| bad(e.to_string()))?
+        .map_err(bad)?;
     let cmd = verb.command(kube.kubectl_base(), dir);
-    run_kubectl(kube, &cmd, verb == manifests::Kustomize::Diff, None).await
+    let out = run_kubectl(kube, &cmd, verb == manifests::Kustomize::Diff, None).await?;
+    if verb != manifests::Kustomize::Build {
+        return Ok(out);
+    }
+    tokio::task::spawn_blocking(move || redact_secrets(&out)).await.map_err(|e| bad(e.to_string()))?.map_err(bad)
+}
+
+/// Fields of a kustomization that load whole files into its output or its
+/// configuration (generator sources are read separately).
+const FILE_FIELDS: [&str; 4] = ["patchesStrategicMerge", "crds", "configurations", "openapi"];
+/// Fields that name other kustomizations (or manifest files).
+const RESOURCE_FIELDS: [&str; 3] = ["resources", "bases", "components"];
+/// Fields that take plugin configurations, which can read files in ways
+/// podlight does not follow: refused outright.
+const PLUGIN_FIELDS: [&str; 3] = ["generators", "transformers", "validators"];
+const HIDDEN: &str = "podlight's web UI and MCP do not read hidden files";
+const OUTSIDE: &str = "podlight's web UI and MCP read only files under the directory they started in";
+
+/// Whether the kustomization in `dir` (and the local ones it includes) reads
+/// only files [`within`] allows: none in a hidden directory or named with a
+/// leading `.` (`.env`, `.secrets/creds.json`), none outside `root`. The
+/// error says which file and through which field. Remote resources are left
+/// to kubectl: they cannot name local files.
+pub fn kustomize_reads(root: &Path, dir: &Path) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    reads_in(root, dir, &mut seen)
+}
+
+fn reads_in(root: &Path, dir: &Path, seen: &mut std::collections::HashSet<PathBuf>) -> Result<(), String> {
+    use serde_yaml::Value;
+    if !seen.insert(dir.to_path_buf()) {
+        return Ok(());
+    }
+    if seen.len() > 200 {
+        return Err("the kustomization includes over 200 others; podlight's web UI and MCP do not build it".into());
+    }
+    let shown =
+        |d: &Path| d.strip_prefix(root).ok().filter(|r| !r.as_os_str().is_empty()).unwrap_or(d).display().to_string();
+    let name = shown(dir);
+    let Some(file) = manifests::KUSTOMIZATION_FILES.iter().map(|f| dir.join(f)).find(|f| f.is_file()) else {
+        return Ok(());
+    };
+    let text = crate::yamlsafe::read_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let k: Value = crate::yamlsafe::from_str_in(&crate::yamlsafe::FILES, &text)
+        .map_err(|e| format!("kustomization {name}: {e}"))?;
+    let strs = |v: Option<&Value>| -> Vec<String> {
+        match v {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Sequence(s)) => s.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+            _ => vec![],
+        }
+    };
+    // `path` (or a list of them) relative to `dir`, read through `field`.
+    let check = |path: &str, field: &str| -> Result<Option<PathBuf>, String> {
+        let p = Path::new(path.trim());
+        let refuse = |what: &str, why: &str| Err(format!("kustomization {name} reads {what} through {field}; {why}"));
+        if p.components().any(|c| matches!(c, std::path::Component::Normal(n) if n.to_string_lossy().starts_with('.')))
+        {
+            return refuse(&format!("hidden file {}", p.display()), HIDDEN);
+        }
+        let Ok(real) = std::fs::canonicalize(dir.join(p)) else { return Ok(None) };
+        let Ok(rest) = real.strip_prefix(root) else {
+            return refuse(&format!("{}, outside {}", p.display(), root.display()), OUTSIDE);
+        };
+        if rest.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
+            return refuse(&format!("hidden file {} (as {})", p.display(), real.display()), HIDDEN);
+        }
+        Ok(Some(real))
+    };
+    for field in PLUGIN_FIELDS {
+        if k.get(field).is_some_and(|v| !v.is_null()) {
+            return Err(format!(
+                "kustomization {name} uses {field}, which podlight's web UI and MCP do not build; use kubectl or the terminal UI"
+            ));
+        }
+    }
+    for field in ["secretGenerator", "configMapGenerator"] {
+        for g in k.get(field).and_then(Value::as_sequence).into_iter().flatten() {
+            // `files` entries are `path` or `key=path`.
+            for f in strs(g.get("files")) {
+                check(f.split_once('=').map_or(f.as_str(), |(_, p)| p), field)?;
+            }
+            for f in strs(g.get("envs")).into_iter().chain(strs(g.get("env"))) {
+                check(&f, field)?;
+            }
+        }
+    }
+    for field in FILE_FIELDS {
+        let v = k.get(field);
+        // `openapi: {path: ...}`; an inline patch (with a line break) is no path.
+        let paths = if field == "openapi" { strs(v.and_then(|v| v.get("path"))) } else { strs(v) };
+        for p in paths.iter().filter(|p| !p.contains('\n')) {
+            check(p, field)?;
+        }
+    }
+    for field in ["patches", "patchesJson6902", "replacements"] {
+        for p in k.get(field).and_then(Value::as_sequence).into_iter().flatten() {
+            for path in strs(p.get("path")) {
+                check(&path, field)?;
+            }
+        }
+    }
+    for field in RESOURCE_FIELDS {
+        for r in strs(k.get(field)) {
+            if r.trim_start().starts_with("file:") {
+                return Err(format!("kustomization {name} names {r} through {field}; {OUTSIDE}"));
+            }
+            // Not found here: a remote base, or kubectl's error to give.
+            if std::fs::symlink_metadata(dir.join(r.trim())).is_err() {
+                continue;
+            }
+            if let Some(real) = check(&r, field)?
+                && real.is_dir()
+            {
+                reads_in(root, &real, seen)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The built YAML with the values under `data` and `stringData` of every
+/// Secret replaced by `<redacted>` (the keys kept); other documents as built.
+pub fn redact_secrets(yaml: &str) -> Result<String, String> {
+    use serde_yaml::Value;
+    let mut docs = Vec::new();
+    let mut doc = String::new();
+    // kubectl's output puts `---` alone on the line between documents.
+    for line in yaml.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            docs.push(std::mem::take(&mut doc));
+        } else {
+            doc.push_str(line);
+        }
+    }
+    docs.push(doc);
+    let mut out = Vec::with_capacity(docs.len());
+    for d in docs {
+        // A cheap look first: most documents are not Secrets.
+        if !d.contains("Secret") {
+            out.push(d);
+            continue;
+        }
+        let mut v: Value = crate::yamlsafe::from_str_in(&crate::yamlsafe::FILES, &d)
+            .map_err(|e| format!("the built YAML could not be read to hide its Secret values: {e}"))?;
+        if v.get("kind").and_then(Value::as_str) == Some("Secret")
+            && let Some(m) = v.as_mapping_mut()
+        {
+            for field in ["data", "stringData"] {
+                if let Some(Value::Mapping(data)) = m.get_mut(field) {
+                    for (_, val) in data.iter_mut() {
+                        *val = Value::String("<redacted>".into());
+                    }
+                }
+            }
+            out.push(serde_yaml::to_string(&v).map_err(|e| e.to_string())?);
+        } else {
+            out.push(d);
+        }
+    }
+    Ok(out.join("---\n"))
 }
 
 /// Run `cmd` with `stdin` on its input; a diff's exit 1 (differences) is no error.
@@ -321,5 +490,66 @@ mod tests {
         assert!(matches!(t("a.yaml"), Ok(Target::File(_))));
         assert!(t("overlay/kustomization.yaml").is_ok(), "the file itself is a manifest");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn kustomizations_reading_hidden_or_outside_files_are_refused() {
+        let base = std::env::temp_dir().join(format!("podlight-local-kr-{}", std::process::id()));
+        let root = base.join("root");
+        for d in ["ok", "dotenv", "keyed", "outside", "via-base", "base", "remote", "link", "plugin", ".secrets"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let k = |d: &str, text: &str| std::fs::write(root.join(d).join("kustomization.yaml"), text).unwrap();
+        std::fs::write(root.join(".secrets/creds.json"), "{}").unwrap();
+        std::fs::write(root.join("ok/app.env"), "A=1").unwrap();
+        std::fs::write(root.join("ok/cm.yaml"), "kind: ConfigMap\n").unwrap();
+        std::fs::write(base.join("outside.env"), "A=1").unwrap();
+        k(
+            "ok",
+            "resources: [cm.yaml, github.com/example/repo//base?ref=v1]\n\
+             secretGenerator:\n- name: s\n  literals: [a=b]\n  envs: [app.env]\n\
+             patches:\n- patch: |\n    - op: add\n      path: /x\n      value: 1\n",
+        );
+        k("dotenv", "secretGenerator:\n- name: s\n  envs: [.env]\n");
+        k("keyed", "configMapGenerator:\n- name: c\n  files: [creds.json=../.secrets/creds.json]\n");
+        k("outside", "configMapGenerator:\n- name: c\n  env: ../../outside.env\n");
+        k("base", "secretGenerator:\n- name: s\n  envs: [.env]\n");
+        k("via-base", "resources: [../base]\n");
+        k("remote", "resources: [https://example.com/x.yaml, github.com/example/repo/.github?ref=v1]\n");
+        k("plugin", "generators: [gen.yaml]\n");
+        k("link", "configMapGenerator:\n- name: c\n  files: [creds.json]\n");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join(".secrets/creds.json"), root.join("link/creds.json")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let reads = |d: &str| kustomize_reads(&root, &root.join(d));
+        assert_eq!(reads("ok"), Ok(()));
+        assert_eq!(reads("remote"), Ok(()), "remote resources are kubectl's");
+        assert_eq!(
+            reads("dotenv").unwrap_err(),
+            "kustomization dotenv reads hidden file .env through secretGenerator; \
+             podlight's web UI and MCP do not read hidden files"
+        );
+        assert!(
+            reads("keyed").unwrap_err().contains("reads hidden file ../.secrets/creds.json through configMapGenerator")
+        );
+        assert!(reads("outside").unwrap_err().contains("reads ../../outside.env, outside "), "{:?}", reads("outside"));
+        assert!(reads("via-base").unwrap_err().starts_with("kustomization base reads hidden file .env"));
+        assert!(reads("plugin").unwrap_err().contains("uses generators"));
+        #[cfg(unix)]
+        assert!(reads("link").unwrap_err().contains("reads hidden file creds.json (as "), "{:?}", reads("link"));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn built_secrets_are_redacted() {
+        let built = "apiVersion: v1\ndata:\n  a: YQ==\nkind: ConfigMap\nmetadata:\n  name: cm\n---\n\
+                     apiVersion: v1\ndata:\n  password: c2VjcmV0\n  user: YWRtaW4=\nkind: Secret\n\
+                     metadata:\n  name: s-7h2k\nstringData:\n  token: plain\ntype: Opaque\n";
+        let out = redact_secrets(built).unwrap();
+        assert!(out.starts_with("apiVersion: v1\ndata:\n  a: YQ==\nkind: ConfigMap\n"), "{out}");
+        assert!(!out.contains("c2VjcmV0") && !out.contains("YWRtaW4=") && !out.contains("plain"), "{out}");
+        assert!(out.contains("password: <redacted>") && out.contains("token: <redacted>"), "{out}");
+        assert!(out.contains("name: s-7h2k") && out.matches("---\n").count() == 1, "{out}");
+        assert_eq!(redact_secrets("kind: ConfigMap\n").unwrap(), "kind: ConfigMap\n");
     }
 }

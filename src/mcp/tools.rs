@@ -368,7 +368,7 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "read_manifest",
-            "A local manifest file (.yaml, .yml or .json only) under the directory podlight started in, or a kustomization directory there, built with kubectl kustomize.",
+            "A local manifest file (.yaml, .yml or .json only) under the directory podlight started in, or a kustomization directory there, built with kubectl kustomize (Secret values in the build read <redacted>; a kustomization that reads hidden files or files outside that directory is refused).",
             json!({ "path": str_p("File or kustomization directory, relative to where podlight started or absolute under it") }),
             &["path"],
             false,
