@@ -406,7 +406,10 @@ pub fn needs(p: &Pod, now: Timestamp) -> Needs {
     }
     if !matches!(phase(p), "Succeeded") {
         for (c, _) in statuses(p) {
-            if c.restart_count > 0 || last_terminated(c).is_some() {
+            // A container that failed and was not restarted (`restartPolicy: Never`)
+            // still has the run that ended as its current log.
+            let failed_now = terminated(c).is_some_and(|t| t.exit_code != 0);
+            if c.restart_count > 0 || last_terminated(c).is_some() || failed_now {
                 let again = c.state.as_ref().is_some_and(|s| s.running.is_some());
                 n.previous.push((c.name.clone(), again));
             }
@@ -2298,6 +2301,14 @@ mod tests {
         );
         assert_eq!(img[0].evidence.last().unwrap(), "imagePullSecret regcred: does not exist");
         assert!(img[0].next.as_ref().unwrap().tui.contains("`I`"));
+    }
+
+    #[test]
+    fn a_failed_run_never_restarted_reads_its_log() {
+        let p = pod(json!({ "spec": { "restartPolicy": "Never" },
+            "status": { "phase": "Failed", "containerStatuses": [{ "name": "app", "image": "nginx:1.27", "imageID": "", "ready": false, "restartCount": 0,
+                "state": { "terminated": { "reason": "Error", "exitCode": 1, "finishedAt": "2026-12-13T11:58:00Z" } } }] } }));
+        assert_eq!(needs(&p, now()).previous, [("app".to_string(), false)]);
     }
 
     #[test]
