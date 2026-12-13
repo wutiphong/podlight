@@ -112,6 +112,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Update check | At most every six hours (and again after an upgrade), ask GitHub for a newer release; a footer badge and the header show it, and a flash says how to upgrade (brew or the release page); TUI and web UI, off with `update_check: false` ([spec](docs/specs/54-update-check.md)) | `update_check:` | `69628af`, badge `24526f8` |
 | Autocomplete | The `:` prompt lists the candidates for the word being typed (commands, aliases, resources, then namespaces, contexts, kinds, themes, verbs); `tab`/`shift-tab` walk them ([spec](docs/specs/55-autocomplete.md)) | `:` `tab` | `f3f477d` |
 | Lists in pages | Lists are read in pages of 500 (`limit`/`continue`, as kubectl): the first rows show at once with `loading … of ~N`, the watch starts once the list is whole; web UI and MCP page too ([spec](docs/specs/56-list-paging.md)) | automatic | `13065f5` |
+| Certificates | Doctor reads `kubernetes.io/tls` Secrets and reports certificates expired (error), expiring within 14 days (warn) or 30 days (info, not for cert-manager Secrets), not valid yet or unreadable, and cert-manager Certificates that are not Ready; the Secret list's wide columns add EXPIRES; TUI, web UI and MCP ([spec](docs/specs/59-cert-expiry.md)) | `:doctor` `w` | `66de69e` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -122,7 +123,7 @@ Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15�
 
 ### Next features (2026-12-09)
 
-Items 39–56 are done (in the table above).
+Items 39–56 and 59 are done (in the table above).
 
 ### Next features (2026-12-13)
 
@@ -132,7 +133,6 @@ Each gets a spec in `docs/specs/` before its code. 57–59 go first, as one batc
 |---|---|---|---|
 | 57 | Diff between revisions: what a Deployment, StatefulSet or DaemonSet revision changed in the pod template, and a Helm release's values and manifest between two revisions ([spec](docs/specs/57-revision-diff.md)) | P1 | todo |
 | 58 | Why a pod is not running: one view that explains Pending (which nodes lack what, taints, unbound PVCs), crash loops (exit code, OOM, the last log lines), image pulls, missing ConfigMaps or Secrets, failing probes and stuck deletions; on a workload, also its rollout and failed pod creation ([spec](docs/specs/58-why.md)) | P1 | todo |
-| 59 | Certificates about to expire: doctor reads `kubernetes.io/tls` Secrets and reports certificates expired or expiring within 30 days, and cert-manager Certificates that are not Ready ([spec](docs/specs/59-cert-expiry.md)) | P1 | todo |
 | 60 | Deprecated APIs before a cluster upgrade: objects and Helm releases that use an API version removed in a coming Kubernetes version (needs its table kept up to date with each Kubernetes release) | P2 | todo |
 | 61 | Right-sizing: suggest each container's requests from its metrics-server or Prometheus history, and apply them through the CPU/memory form | P2 | todo |
 | 62 | NetworkPolicy map: the policies that select a pod, who may reach it and where it may go, and whether pod A may reach pod B on a port (worked out from the policies, not tried) | P2 | todo |
