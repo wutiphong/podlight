@@ -1,6 +1,6 @@
 # 62. NetworkPolicy map
 
-Status: draft · Roadmap: #62 · Branch: `feat/insights`
+Status: approved · Roadmap: #62 · Branch: `feat/insights`
 
 ## Goal
 
