@@ -183,6 +183,19 @@ impl App {
                     }
                 }
             }
+            Msg::NetPol { id, result } => {
+                if let Some(t) = self.find_text(id) {
+                    t.loading = false;
+                    match result {
+                        Ok((title, text)) => {
+                            t.title = title;
+                            t.lines = text.lines().map(str::to_string).collect();
+                            t.version += 1;
+                        }
+                        Err(e) => t.ended = Some(e),
+                    }
+                }
+            }
             Msg::LogLines { id, lines } => {
                 if let Some(t) = self.find_text(id) {
                     t.loading = false;
@@ -328,6 +341,7 @@ impl App {
             }
             Msg::Connected(Err(e)) => self.flash(Level::Error, e),
             Msg::Flash(level, text) => self.flash(level, text),
+            Msg::Notify { generation, problem } => self.on_notify(generation, problem),
             Msg::Watch { id, seq, targets, shape } => self.start_watches(id, seq, targets, shape),
             Msg::WatchRows { id, seq, kind, changes } => self.on_watch_rows(id, seq, kind, changes),
             Msg::WatchEnd { id, seq, end } => self.on_watch_end(id, seq, end),
@@ -422,6 +436,13 @@ impl App {
                     self.external = Some(cmd);
                 }
             }
+            Msg::Confirm { message, action } => {
+                if let Some(why) = action.other_context(&self.kube.context) {
+                    self.flash(Level::Error, why);
+                } else if matches!(self.mode, Mode::Normal) && !self.editing() {
+                    self.confirm(message, *action);
+                }
+            }
             Msg::ConfirmExternal { message, cmd } => {
                 if matches!(self.mode, Mode::Normal) && !self.editing() {
                     self.confirm(message, Action::External { cmd });
@@ -492,6 +513,46 @@ impl App {
                     t.error = None;
                     t.cost = Some(*report);
                     t.select_by_key(key);
+                }
+            }
+            Msg::Rightsize { id, loaded } => {
+                let (kube, prices) = (self.kube.clone(), self.prices.clone());
+                if let Some(t) = self.find_table(id) {
+                    t.inflight = false;
+                    t.loaded = true;
+                    t.error = None;
+                    let live = t.rightsize.get_or_insert_default();
+                    live.loaded = Some(*loaded);
+                    live.seen = usize::MAX;
+                    let ns = live.loaded.as_ref().and_then(|l| l.namespace.clone());
+                    if live.loaded.as_ref().is_some_and(|l| l.uses_metrics_server()) {
+                        live.sampler.want(&kube, ns.as_deref());
+                    }
+                    let sampler = live.sampler.clone();
+                    let report = live.loaded.as_ref().map(|l| l.report(&sampler, &prices));
+                    live.seen = sampler.count();
+                    if let Some(r) = report {
+                        t.show_rightsize(r);
+                    }
+                }
+            }
+            Msg::Deprecations { id, result } => {
+                if let Some(t) = self.find_table(id) {
+                    let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+                    t.inflight = false;
+                    t.loaded = true;
+                    match result {
+                        Ok(report) => {
+                            *t.data = report.to_table();
+                            t.error = None;
+                            t.deprecations = Some(*report);
+                            t.select_by_key(key);
+                        }
+                        Err(e) => {
+                            t.error = Some(e);
+                            t.deprecations = None;
+                        }
+                    }
                 }
             }
             Msg::Doctor { id, mut report } => {

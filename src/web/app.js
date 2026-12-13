@@ -17,6 +17,8 @@ const TOOLS = [
   ['events', 'Events'],
   ['doctor', 'Doctor'],
   ['cost', 'Cost'],
+  ['deprecations', 'Deprecated APIs'],
+  ['rightsize', 'Right-size'],
   ['history', 'History'],
   ['forwards', 'Port-forwards'],
   ['helm', 'Helm releases'],
@@ -135,7 +137,7 @@ function oneNs() {
 
 const MAX_NAMESPACES = 20;
 // Pages that take one namespace or all, not several (as in the terminal UI).
-const ONE_NS_TOOLS = ['events', 'doctor', 'cost', 'overview', 'pulses', 'xray', 'helm', 'whocan'];
+const ONE_NS_TOOLS = ['events', 'doctor', 'cost', 'overview', 'pulses', 'xray', 'helm', 'whocan', 'deprecations', 'rightsize'];
 
 // Several namespaces as typed (`a, b ,a`) made plain (`a,b`); throws on a bad one.
 function nsSet(text) {
@@ -585,6 +587,21 @@ async function load(quiet) {
       const out = await api('/api/cost', { ns: nsParam(), by_namespace: state.extra.byNs, fresh: freshNow });
       table = out.table;
       summary.push(...costSummary(out));
+    } else if (v.tool === 'deprecations') {
+      const out = await api('/api/deprecations', { ns: nsParam(), target: state.extra.target || '' });
+      table = out.table;
+      // Each row keeps its finding, to open the release or the object.
+      table.rows.forEach((r, i) => { r.finding = out.report.findings[i]; });
+      summary.push(el('div', { class: 'note', text: out.title }));
+      for (const line of out.summary) summary.push(el('div', { class: 'note', text: line }));
+    } else if (v.tool === 'rightsize') {
+      const out = await api('/api/rightsize', { ns: nsParam(), window: state.extra.window || '' });
+      table = out.table;
+      // Each row keeps its line, for Apply….
+      table.rows.forEach((r, i) => { r.line = out.report.rows[i]; });
+      state.extra.rsSource = out.report.basis.source;
+      summary.push(el('div', { class: 'note', text: out.title }));
+      for (const line of out.summary) summary.push(el('div', { class: 'note', text: line }));
     } else if (v.tool === 'overview') {
       const out = await api('/api/overview', { ns: nsParam(), weight: state.extra.weight, fresh: freshNow });
       table = out.problems;
@@ -624,7 +641,11 @@ async function load(quiet) {
       const out = await api('/api/local/dir', { path: state.extra.dir });
       state.extra.dir = out.path;
       table = out.table;
-      summary.push(el('div', { class: 'note', text: `${out.path} — manifests on this machine; click a file to view, diff or apply it.` }));
+      summary.push(el('div', { class: 'note', text: `${out.path} — manifests on this machine; click a file or a kustomize directory to view, diff or apply it.` }));
+      if (out.kustomize) {
+        summary.push(el('div', { class: 'note' }, 'This directory is a kustomization. ',
+          el('button', { class: 'small', text: 'Build, diff or apply it…', onclick: () => openLocal({ path: out.path, kustomize: true }) })));
+      }
     } else if (v.tool === 'metrics') {
       const out = await api('/api/metrics', { kind: 'cluster', quiet });
       table = null;
@@ -745,6 +766,20 @@ function renderExtra() {
     el('button', { class: (current ?? '') === val ? 'on' : '', text: label, onclick: () => { set(val); renderExtra(); load(false); } })));
   if (v.type === 'res') {
     x.append(el('button', { class: 'small ghost', text: 'Columns…', title: 'Pick and order this list\'s columns (saved to the config file)', onclick: columnsDialog }));
+    if (resource(v.res)?.kind === 'NetworkPolicy') {
+      // Reach: may pod A reach pod B, worked out from the policies.
+      const r = state.extra.reach || {};
+      const from = el('input', { type: 'text', placeholder: 'pod A (ns/name or name)', value: r.from || '', class: 'short' });
+      const to = el('input', { type: 'text', placeholder: 'pod B', value: r.to || '', class: 'short' });
+      const port = el('input', { type: 'text', placeholder: 'port, e.g. 80, 53/udp', value: r.port || '', class: 'short' });
+      const go = () => {
+        state.extra.reach = { from: from.value.trim(), to: to.value.trim(), port: port.value.trim() };
+        reachCheck(state.extra.reach.from, state.extra.reach.to, state.extra.reach.port);
+      };
+      for (const i of [from, to, port]) i.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+      x.append(el('span', { class: 'muted', text: 'Reach:' }), from, to, port,
+        el('button', { class: 'small', text: 'Can A reach B?', title: 'Worked out from the NetworkPolicies, not tried', onclick: go }));
+    }
     return;
   }
   if (v.tool === 'whocan') {
@@ -753,6 +788,20 @@ function renderExtra() {
     const go = () => { state.extra.verb = verb.value.trim(); state.extra.resource = resource.value.trim(); load(false); };
     for (const i of [verb, resource]) i.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
     x.append(verb, resource, el('button', { class: 'small', text: 'Check', onclick: go }));
+    return;
+  }
+  if (v.tool === 'deprecations') {
+    const target = el('input', { type: 'text', placeholder: 'target, e.g. 1.34 (default: the next)', value: state.extra.target || '', class: 'short' });
+    const go = () => { state.extra.target = target.value.trim(); load(false); };
+    target.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+    x.append(target, el('button', { class: 'small', text: 'Check', onclick: go }));
+    return;
+  }
+  if (v.tool === 'rightsize') {
+    const win = el('input', { type: 'text', placeholder: 'window, e.g. 1d (default 7d; Prometheus)', value: state.extra.window || '', class: 'short' });
+    const go = () => { state.extra.window = win.value.trim(); load(false); };
+    win.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+    x.append(win, el('button', { class: 'small', text: 'Read', onclick: go }));
     return;
   }
   if (v.tool === 'local') {
@@ -985,11 +1034,18 @@ function openRow(r) {
   } else if (v.tool === 'whocan') {
     openSubject(cell('KIND'), r.name, r.namespace);
   } else if (v.tool === 'local') {
-    if (cell('OBJECTS') === 'dir') { state.extra.dir = r.name; load(false); } else openLocal({ path: r.name });
+    const type = cell('OBJECTS');
+    if (type === 'dir') { state.extra.dir = r.name; load(false); } else openLocal({ path: r.name, kustomize: type === 'kustomize' });
   } else if (v.tool === 'helm') {
     openHelm({ ns: r.namespace, name: r.name, revision: Number(cell('REVISION')) });
   } else if (v.tool === 'helmrepos') {
     repoDialog(r.name, cell('URL'));
+  } else if (v.tool === 'rightsize') {
+    if (r.line) rightsizeDialog(r.line);
+  } else if (v.tool === 'deprecations') {
+    const f = r.finding;
+    if (f && f.source === 'helm' && f.release) openHelm({ ns: f.release[0], name: f.release[1], revision: f.revision });
+    else if (f && f.source === 'applied' && resource(f.resource)) openDetail({ res: f.resource, ns: f.namespace || '', name: f.name });
   } else if (v.tool === 'doctor' || v.tool === 'overview') {
     const res = resourceOfKind(cell('KIND'));
     if (res) openDetail({ res: res.name, ns: r.namespace || '', name: r.name });
@@ -1028,7 +1084,8 @@ function openDetail(d) {
   const tabOk = { terminal: res.kind === 'Pod' && !state.info.readonly, files: res.kind === 'Pod' && !state.info.readonly,
     data: DATA_KINDS.includes(res.kind) && res.group === '', edit: res.verbs.includes('update') && !state.info.readonly,
     metrics: res.kind === 'Pod' || res.kind === 'Node', prom: PROM_KINDS.includes(res.kind),
-    rbac: !!RBAC_TABS[res.kind], vulns: EDITABLE.includes(res.kind), revisions: REVISION_KINDS.includes(res.kind), why: whyKind(res) };
+    rbac: !!RBAC_TABS[res.kind], vulns: EDITABLE.includes(res.kind), revisions: REVISION_KINDS.includes(res.kind), why: whyKind(res),
+    network: res.kind === 'Pod' && res.group === '' };
   if (state.drawer.tab in tabOk && !tabOk[state.drawer.tab]) state.drawer.tab = 'yaml';
   $('drawer').hidden = false;
   $('dkind').textContent = `${res.kind}${d.ns ? ` · ${d.ns}` : ''}`;
@@ -1178,7 +1235,7 @@ async function scaleDialog(what) {
 
 // Set image: the current images in the same form the terminal UI's prompt
 // uses. Resources: a form, a row per container (resourcesDialog).
-async function containersDialog(d, verb, what) {
+async function containersDialog(d, verb, what, prefill) {
   let out;
   try {
     out = await api('/api/containers', { verb, res: d.res, ns: d.ns, name: d.name });
@@ -1186,7 +1243,7 @@ async function containersDialog(d, verb, what) {
     toast(e.message, 'error');
     return;
   }
-  if (verb === 'resources' && out.rows) return resourcesDialog(d, what, out);
+  if (verb === 'resources' && out.rows) return resourcesDialog(d, what, out, prefill);
   const input = el('textarea', { class: 'mono', rows: '4', spellcheck: 'false' });
   input.value = out.text.split(', ').join('\n');
   const how = await verbCommands(d, verb);
@@ -1208,8 +1265,13 @@ async function containersDialog(d, verb, what) {
 // CPU and memory: a card per container with a row each for CPU and memory, a
 // stepper per request and limit, common values to click, "= request" for the
 // limit, the value it opened with next to a changed one, and problems in place.
-function resourcesDialog(d, what, out) {
+// `prefill`: { name, values } puts a container's suggested values in place,
+// each beside the value it opened with (from the Right-size page).
+function resourcesDialog(d, what, out, prefill) {
   const rows = out.rows.map((r) => ({ ...r }));
+  const target = prefill && rows.find((r) => r.name === prefill.name);
+  if (prefill && !target) toast(`No container ${prefill.name} in ${what}`, 'error');
+  if (target) for (const [f, val] of Object.entries(prefill.values)) if (val) target[f] = val;
   const fields = [];
   let focused = null;
   const v = (x) => x.trim();
@@ -1352,6 +1414,39 @@ function resourcesDialog(d, what, out) {
   ]);
 }
 
+// A Right-size row: its usage and suggestion, and Apply… opening the
+// CPU/memory form with the suggestion filled in.
+function rightsizeDialog(l) {
+  const res = resourceOfKind(l.kind);
+  const what = `${l.kind} ${l.namespace}/${l.workload}`;
+  const d = { res: res ? res.name : '', ns: l.namespace, name: l.workload };
+  const cpu = (m) => (m == null ? '-' : `${Math.round(m)}m`);
+  const mem = (b) => (b == null ? '-' : `${Math.round(b / 1048576)}Mi`);
+  const s = l.suggestion; const c = l.current;
+  const row = (label, now, used, next) => el('tr', {}, el('td', { text: label }), el('td', { text: now }), el('td', { text: used }), el('td', { text: next }));
+  // `ok` only for a resource that was measured.
+  const ok = (used) => (used != null && (l.state === 'change' || l.state === 'ok') ? 'ok' : '-');
+  const u = l.used || {};
+  const table = el('table', { class: 'rs-table' },
+    el('tr', {}, el('th', { text: '' }), el('th', { text: 'Now' }), el('th', { text: 'Used' }), el('th', { text: 'Suggested' })),
+    row('CPU request', cpu(c.cpu_request), `${cpu(u.cpu)} p95`, s.cpu_request != null ? cpu(s.cpu_request) : ok(u.cpu)),
+    row('Memory request', mem(c.mem_request), `${mem(u.mem)} max`, s.mem_request != null ? mem(s.mem_request) : ok(u.mem)),
+    row('Memory limit', mem(c.mem_limit), '', s.mem_limit != null ? mem(s.mem_limit) : (c.mem_limit != null ? 'kept' : '-')));
+  const why = { waiting: 'No suggestion before 2 minutes of metrics-server samples.', 'no-data': 'No usage was measured for it.',
+    ok: 'Its requests are within 20% of the suggestion.' }[l.state];
+  const notes = [why, ...l.notes, `Window: ${l.window}. Saving is per month for ${l.pods} pod${l.pods === 1 ? '' : 's'}.`].filter(Boolean);
+  const values = { cpu_req: s.cpu_request != null ? cpu(s.cpu_request) : '',
+    mem_req: s.mem_request != null ? mem(s.mem_request) : '', mem_lim: s.mem_limit != null ? mem(s.mem_limit) : '' };
+  const buttons = [{ label: 'Close' }, { label: 'Open workload', run: () => { if (res) openDetail(d); } }];
+  if (!state.info.readonly && res) {
+    buttons.push({ label: 'Apply…', primary: true, run: async () => {
+      await containersDialog(d, 'resources', what, { name: l.container, values });
+      return false;
+    } });
+  }
+  modal(`Right-size: ${what}, ${l.container}`, el('div', {}, table, ...notes.map((n) => el('p', { class: 'muted', text: n }))), buttons);
+}
+
 async function kubeconfigDialog(d, what) {
   const input = el('input', { type: 'number', min: '1', max: '8760', value: '24' });
   const how = await verbCommands(d, 'kubeconfig');
@@ -1392,6 +1487,7 @@ function renderTabs(res) {
   if (PROM_KINDS.includes(res.kind)) tabs.push(['prom', 'History']);
   if (REVISION_KINDS.includes(res.kind)) tabs.push(['revisions', 'Revisions']);
   if (whyKind(res)) tabs.push(['why', 'Why']);
+  if (res.kind === 'Pod' && res.group === '') tabs.push(['network', 'Network']);
   if (res.verbs.includes('update') && !state.info.readonly) tabs.push(['edit', 'Edit']);
   $('dtabs').replaceChildren(...tabs.map(([t, label]) => el('button', {
     class: state.drawer.tab === t ? 'on' : '',
@@ -1442,6 +1538,8 @@ async function showTab() {
       await revisionsPane(body, d);
     } else if (d.tab === 'why') {
       await whyPane(body, d);
+    } else if (d.tab === 'network') {
+      await networkPane(body, d);
     } else if (d.tab === 'relations') {
       const out = await api('/api/relations', params);
       if (state.drawer !== d) return;
@@ -1474,6 +1572,43 @@ async function whyPane(body, d) {
     el('button', { class: 'ghost small', text: 'Check again', onclick: () => showTab() }),
     el('button', { class: 'ghost small', text: 'Copy', onclick: () => copy(out.text) })),
   el('div', { class: 'why' }, ...items));
+}
+
+// A NetworkPolicy answer (the terminal UI's text): what allows in the ok
+// color, what denies in the bad one, warnings in the warn one, heads bold.
+function netpolPre(text) {
+  const pre = el('pre', { class: 'text netpol wrap' });
+  for (const line of text.split('\n')) {
+    const body = line.trimStart();
+    const cls = body.startsWith('✓ ') ? 'ok' : body.startsWith('✗ ') ? 'bad' : body.startsWith('▲ ') ? 'warn'
+      : line && !line.startsWith(' ') ? 'head' : '';
+    pre.append(el('span', { class: cls, text: `${line}\n` }));
+  }
+  return pre;
+}
+
+// A pod's Network tab: the NetworkPolicies that select it, both ways.
+async function networkPane(body, d) {
+  const out = await api('/api/netpol', { ns: d.ns, name: d.name });
+  if (state.drawer !== d) return;
+  body.replaceChildren(el('div', { class: 'tools' }, el('b', { text: out.title }), el('span', { class: 'spacer' }),
+    el('button', { class: 'ghost small', text: 'Check again', onclick: () => showTab() }),
+    el('button', { class: 'ghost small', text: 'Copy', onclick: () => copy(out.text) })),
+  netpolPre(out.text));
+}
+
+// The Reach form of the NetworkPolicies list: may pod A reach pod B on a port.
+async function reachCheck(from, to, port) {
+  const params = { ns: oneNs() || '', from, to, port };
+  try {
+    const out = await api('/api/reach', params);
+    modal(out.title, el('div', {}, netpolPre(out.text)), [
+      { label: 'kubectl…', run: () => { showExplain({ what: 'reach', ...params }); return false; } },
+      { label: 'Close', primary: true },
+    ]);
+  } catch (e) {
+    toast(e.message, 'error');
+  }
 }
 
 // A unified diff: added lines in the ok color, removed in the bad one,
@@ -1972,24 +2107,30 @@ function imageVulns(i) {
 
 // ---------- local manifests ----------
 
-// A manifest file ({path}) or a template being written ({text, kind}).
+// A manifest file ({path}), a kustomization directory ({path, kustomize}) or a
+// template being written ({text, kind}).
 function openLocal(m) {
   stopLogs();
   stopTerm();
-  state.drawer = { local: true, path: m.path, text: m.text, tab: m.path ? 'yaml' : 'edit' };
+  const tab = m.kustomize ? 'build' : m.path ? 'yaml' : 'edit';
+  state.drawer = { local: true, path: m.path, text: m.text, kustomize: !!m.kustomize, tab };
   $('drawer').hidden = false;
-  $('dkind').textContent = m.path ? 'Local manifest' : `New ${m.kind}`;
+  $('dkind').textContent = m.kustomize ? 'Kustomization' : m.path ? 'Local manifest' : `New ${m.kind}`;
   $('dname').textContent = m.path ? m.path.split('/').pop() : 'from template';
   renderLocal();
 }
 
 function renderLocal() {
   const d = state.drawer;
-  const tabs = d.path ? [['yaml', 'YAML'], ['diff', 'Diff']] : [['edit', 'Edit'], ['diff', 'Diff']];
+  const tabs = d.kustomize ? [['build', 'Build'], ['diff', 'Diff']]
+    : d.path ? [['yaml', 'YAML'], ['diff', 'Diff']] : [['edit', 'Edit'], ['diff', 'Diff']];
   $('dtabs').replaceChildren(...tabs.map(([t, label]) => el('button', {
     class: d.tab === t ? 'on' : '', text: label, onclick: () => { d.tab = t; renderLocal(); } })));
   const a = $('dactions');
   a.replaceChildren();
+  if (d.kustomize && d.path !== state.extra.dir) {
+    a.append(el('button', { class: 'small', text: 'Open directory', onclick: () => { closeDetail(); state.extra.dir = d.path; load(false); } }));
+  }
   if (!state.info.readonly) a.append(el('button', { class: 'danger small', text: 'Apply', onclick: () => localApply(d) }));
   showLocalTab(d);
 }
@@ -2000,8 +2141,15 @@ function localBody(d) {
 
 async function showLocalTab(d) {
   const body = $('dbody');
-  body.replaceChildren(el('div', { class: 'loading', text: d.tab === 'diff' ? 'kubectl diff…' : 'Loading…' }));
+  const loading = { diff: 'kubectl diff…', build: 'kubectl kustomize…' }[d.tab] || 'Loading…';
+  body.replaceChildren(el('div', { class: 'loading', text: loading }));
   try {
+    if (d.tab === 'build') {
+      const out = await post('/api/local/run', { verb: 'build', path: d.path });
+      if (state.drawer !== d) return;
+      textPane(body, out.output);
+      return;
+    }
     if (d.tab === 'yaml') {
       const out = await api('/api/local/file', { path: d.path });
       if (state.drawer !== d) return;
@@ -2028,7 +2176,7 @@ async function localApply(d) {
     const out = await api('/api/explain', { what: 'local', verb: 'apply', path: d.path });
     how = out.items.filter((i) => i.cmd).map((i) => el('code', { class: 'cmdline', text: i.cmd }));
   } catch { /* only a hint */ }
-  const what = d.path || 'this manifest';
+  const what = d.kustomize ? `kustomization ${d.path}` : d.path || 'this manifest';
   modal('Apply', el('div', {}, el('p', { text: `Apply ${what} to ${state.info.context}?` }), ...how), [
     { label: 'Cancel' },
     {
@@ -2213,7 +2361,7 @@ function runCommand(input) {
   const tools = {
     overview: 'overview', home: 'overview', o: 'overview', pulses: 'pulses', pulse: 'pulses', xray: 'xray',
     events: 'events', event: 'events', ev: 'events', warnings: 'events', warn: 'events',
-    doctor: 'doctor', dr: 'doctor', cost: 'cost', costs: 'cost', history: 'history', hist: 'history', audit: 'history',
+    doctor: 'doctor', dr: 'doctor', cost: 'cost', costs: 'cost', deprecations: 'deprecations', deprecated: 'deprecations', rightsize: 'rightsize', 'rs-suggest': 'rightsize', history: 'history', hist: 'history', audit: 'history',
     pf: 'forwards', forwards: 'forwards', 'port-forwards': 'forwards', helm: 'helm', releases: 'helm', hr: 'helm',
     repos: 'helmrepos', repo: 'helmrepos',
     top: 'metrics', 'who-can': 'whocan', whocan: 'whocan', can: 'whocan', dir: 'local', config: 'config',
@@ -2247,6 +2395,16 @@ function runCommand(input) {
       setNs(rest[1]);
     } else if (tool === 'local') {
       if (arg) state.extra.dir = arg;
+    } else if (tool === 'rightsize') {
+      // `rightsize [ns|all] [-w WINDOW]`, as in the terminal.
+      const words = [arg, ...rest].filter(Boolean);
+      const w = words.indexOf('-w');
+      if (w >= 0) { state.extra.window = words[w + 1] || ''; words.splice(w, 2); }
+      setNs(words[0]);
+    } else if (tool === 'deprecations' && /^v?\d+\.\d+/.test(arg || '')) {
+      // `deprecations 1.34 [ns]`, as in the terminal.
+      state.extra.target = arg;
+      setNs(rest[0]);
     } else setNs(arg);
     navigate({ type: 'tool', tool });
     return true;
@@ -3260,7 +3418,7 @@ async function explain() {
   const d = state.drawer;
   let params;
   if (d && d.local) {
-    params = { what: 'local', verb: d.tab === 'diff' ? 'diff' : 'apply', path: d.path };
+    params = { what: 'local', verb: d.tab === 'diff' ? 'diff' : d.tab === 'build' ? 'build' : 'apply', path: d.path };
   } else if (d && d.tab === 'rbac') {
     params = { what: 'rbac', ...rbacParams(d) };
   } else if (d && d.helm && d.tab === 'diff') {
@@ -3271,6 +3429,8 @@ async function explain() {
       : { what: 'helm', view: 'text', ns: d.ns, name: d.name, revision: d.revision, part: d.tab };
   } else if (d && d.tab === 'why') {
     params = { what: 'why', kind: d.kind, ns: d.ns, name: d.name };
+  } else if (d && d.tab === 'network') {
+    params = { what: 'netpol', ns: d.ns, name: d.name };
   } else if (d && d.tab === 'revisions') {
     params = { what: 'diff', kind: d.kind.toLowerCase(), ns: d.ns, name: d.name, ...(d.diffOpts || {}) };
   } else if (d && d.tab === 'terminal') {
@@ -3290,11 +3450,16 @@ async function explain() {
     if (r && r.namespace) params.ns = r.namespace;
   } else {
     params = { what: v.tool, ns: nsParam(), warnings: state.extra.warnings };
+    if (v.tool === 'rightsize') Object.assign(params, { window: state.extra.window || '', source: state.extra.rsSource || '' });
     if (v.tool === 'whocan') params = { what: 'rbac', view: 'who-can', verb: state.extra.verb, resource: state.extra.resource, ns: nsParam() };
     if (v.tool === 'local') params = { what: 'local', verb: 'apply', path: state.extra.dir };
     if (v.tool === 'config') params = { what: 'config' };
     if (v.tool === 'helmrepos') params = { what: 'helm', view: 'repos' };
   }
+  await showExplain(params);
+}
+
+async function showExplain(params) {
   try {
     const out = await api('/api/explain', params);
     const body = el('div', {}, ...out.items.map((i) => (i.cmd
@@ -3339,7 +3504,10 @@ function help() {
       el('dt', { text: 'Data' }), el('dd', { text: 'a ConfigMap\'s or Secret\'s keys and values (a Secret\'s base64-decoded): edit, add or delete keys, then Save… sends only the changed keys; a change made meanwhile is refused (read-only in read-only mode)' }),
       el('dt', { text: 'Terminal' }), el('dd', { text: 'a pod\'s Terminal tab: shell, attach, or an ephemeral debug container (not in read-only mode)' }),
       el('dt', { text: 'Port-forwards' }), el('dd', { text: 'Port-forward on a pod or service; the Port-forwards page opens, benchmarks and stops them' }),
+      el('dt', { text: 'Network' }), el('dd', { text: 'a pod\'s Network tab: the NetworkPolicies that select it, ingress and egress, with their rules; the NetworkPolicies list has a Reach form (pod A, pod B, port) that says whether A may reach B, worked out from the policies' }),
       el('dt', { text: 'Relations' }), el('dd', { text: 'an object\'s Relations tab: its owner, the pods that use a config, secret, claim or service account, and the xray tree of a workload' }),
+      el('dt', { text: 'Right-size' }), el('dd', { text: 'CPU and memory requests suggested from measured usage (Prometheus over a window, else metrics-server sampled every 15 s while the page is open); click a row, then Apply… opens the CPU/memory form with the suggestion (not in read-only mode)' }),
+      el('dt', { text: 'Deprecated APIs' }), el('dd', { text: 'before an upgrade: what the next Kubernetes (or the version given) removes that Helm releases, last-applied configuration or API clients still use; click a row for the release or the object' }),
       el('dt', { text: 'Helm releases' }), el('dd', { text: 'releases read from helm\'s storage Secrets: history, values, manifest; rollback, uninstall, Edit values / upgrade and Install chart… run helm (not in read-only mode)' }),
       el('dt', { text: 'Helm repositories' }), el('dd', { text: 'the chart repositories helm knows: add, remove (not in read-only mode) and update their indexes' }),
       el('dt', { text: 'Theme' }), el('dd', { text: 'the Config page\'s theme picker, and its samples of every theme (click one), shows a theme at once and saves it as theme: in the config file (the terminal UI\'s :theme uses the same file); allowed in read-only mode' }),
@@ -3476,6 +3644,9 @@ function bindUI() {
     const cheap = v && (v.type === 'res' || ['events', 'history', 'pulses', 'xray', 'forwards', 'metrics'].includes(v.tool));
     // A watched list needs no poll.
     if ($('auto').checked && cheap && !document.hidden && !state.live) load(true);
+    // Right-size from metrics-server: the server samples while the page asks.
+    if (v && v.tool === 'rightsize' && state.extra.rsSource === 'metrics-server' && !document.hidden
+      && Date.now() - (state.extra.rsAt || 0) >= 15000) { state.extra.rsAt = Date.now(); load(true); }
   }, REFRESH_MS);
 }
 

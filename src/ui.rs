@@ -97,6 +97,24 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 draw_cost_summary(f, t.cost.as_ref().unwrap(), by_ns, top);
                 draw_table(f, t, rest);
             }
+            View::Table(t) if t.deprecations.is_some() && matches!(t.source, Source::Deprecations { .. }) => {
+                let lines = t.deprecations.as_ref().map(|r| r.summary()).unwrap_or_default();
+                let h = (lines.len() as u16 + 2).min(main.height / 2);
+                let [top, rest] = Layout::vertical([Constraint::Length(h), Constraint::Fill(1)]).areas(main);
+                draw_deprecations_summary(f, &lines, top);
+                draw_table(f, t, rest);
+            }
+            View::Table(t)
+                if matches!(t.source, Source::Rightsize { .. })
+                    && t.rightsize.as_ref().is_some_and(|l| l.report.is_some()) =>
+            {
+                let lines =
+                    t.rightsize.as_ref().and_then(|l| l.report.as_ref()).map(|r| r.summary()).unwrap_or_default();
+                let h = (lines.len() as u16 + 2).min(main.height / 2);
+                let [top, rest] = Layout::vertical([Constraint::Length(h), Constraint::Fill(1)]).areas(main);
+                draw_rightsize_summary(f, &lines, top);
+                draw_table(f, t, rest);
+            }
             View::Table(t) => match &t.report {
                 Some(r) if matches!(t.source, Source::Doctor { .. }) => {
                     let h = doctor_summary_height(r).min(main.height / 2);
@@ -401,8 +419,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     match app.views.last() {
         Some(View::Table(t)) => match &t.source {
             Source::List(q) => {
-                h.extend([("enter", "view"), ("d", "describe"), ("y", "yaml"), ("e", "edit")]);
                 let kind = q.resource.kind.as_str();
+                let enter = if kind == "NetworkPolicy" { "pods it selects" } else { "view" };
+                h.extend([("enter", enter), ("d", "describe"), ("y", "yaml"), ("e", "edit")]);
                 if kind == "Pod" {
                     h.extend([("l", "logs"), ("p", "logs-prev"), ("a", "all-containers"), ("s", "shell")]);
                     h.extend([("T", "attach"), ("D", "debug")]);
@@ -507,10 +526,20 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 h.extend([("s", "scale/suspend"), ("t", "run cronjob"), ("X", "xray"), ("ctrl-d", "delete")]);
                 h.extend([("esc", "back")]);
             }
+            Source::Deprecations { .. } => {
+                h.extend([("enter", "release/yaml"), ("d", "describe"), ("ctrl-r", "check again"), ("esc", "back")])
+            }
+            Source::Rightsize { .. } => {
+                h.extend([("enter/R", "resize"), ("d", "describe"), ("y", "yaml"), ("ctrl-r", "read again")]);
+                h.extend([("esc", "back")]);
+            }
             Source::UsedBy { .. } => {
                 h.extend([("enter", "containers"), ("l", "logs"), ("d", "describe"), ("esc", "back")])
             }
             Source::Rbac(_) => h.extend([("enter", "follow"), ("esc", "back")]),
+            Source::Dir(_) if t.selected().is_some_and(|r| r.cells.get(1).is_some_and(|c| c == "kustomize")) => {
+                h.extend([("enter", "open"), ("y", "build"), ("d", "diff -k"), ("a", "apply -k"), ("esc", "back")])
+            }
             Source::Dir(_) => {
                 h.extend([("enter", "open"), ("a", "apply"), ("d", "diff"), ("e", "edit"), ("esc", "back")])
             }
@@ -542,6 +571,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             }
             if t.kind == TextKind::Why {
                 h.push(("ctrl-r", "check again"));
+            }
+            if t.kind == TextKind::NetPol {
+                h.push(("ctrl-r", "work out again"));
             }
             if t.kind == TextKind::Logs {
                 h.extend([("f", "follow"), ("t", "timestamps"), ("0-5", "tail/1m/5m/15m/30m/1h")]);
@@ -791,6 +823,28 @@ fn why_span(line: String) -> Span<'static> {
     Span::styled(line, style)
 }
 
+/// A line of a NetworkPolicy view: what allows in the ok color, what
+/// denies in the error one, warnings in the warn one, a direction's or
+/// the answer's head line bold.
+fn netpol_span(line: String) -> Span<'static> {
+    let p = pal();
+    let body = line.trim_start();
+    let style = if body.starts_with("✓ ") {
+        Style::new().fg(p.ok).bold()
+    } else if body.starts_with("✗ ") {
+        Style::new().fg(p.error).bold()
+    } else if body.starts_with("▲ ") {
+        Style::new().fg(p.warn)
+    } else if body.starts_with("• ") {
+        Style::new()
+    } else if !line.is_empty() && !line.starts_with(' ') {
+        Style::new().fg(accent()).bold()
+    } else {
+        Style::new().fg(key_color())
+    };
+    Span::styled(line, style)
+}
+
 fn colorize(line: &str) -> Vec<Span<'static>> {
     let trimmed = line.trim_start();
     let body = trimmed.strip_prefix("- ").unwrap_or(trimmed);
@@ -947,6 +1001,7 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
                     TextKind::Logs => vec![Span::raw(l)],
                     TextKind::Diff => vec![diff_span(l)],
                     TextKind::Why => vec![why_span(l)],
+                    TextKind::NetPol => vec![netpol_span(l)],
                     _ => colorize(&l),
                 };
                 Line::from(highlight(spans, mark))
@@ -981,6 +1036,12 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let mut spans = Vec::new();
     if app.readonly {
         spans.push(Span::styled(" READ-ONLY ", Style::new().bg(pal().error).fg(pal().on_dark).bold()));
+        spans.push(Span::raw(" "));
+    }
+    if app.notify.mode != crate::notify::Mode::Off {
+        // The themes without color or emoji get a letter.
+        let plain = ["mono", "green-screen", "amber-screen"].contains(&crate::theme::current_name());
+        spans.push(Span::styled(if plain { "N" } else { "🔔" }, Style::new().fg(pal().warn).bold()));
         spans.push(Span::raw(" "));
     }
     if let Some(m) = &app.mcp {
@@ -1131,6 +1192,14 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":top", "cluster CPU/MEM charts (metrics-server)"),
                 (":doctor [ns|all]", "scan for problems and grade the cluster"),
                 (":cost [ns|all]", "monthly cost estimate, usage averaged over time"),
+                (
+                    ":rightsize [ns|all] [-w 7d]",
+                    "suggest CPU/memory requests from measured usage (Prometheus or metrics-server)",
+                ),
+                (
+                    ":deprecations [1.34] [ns|all]",
+                    "APIs the next (or given) Kubernetes removes: helm releases, last-applied, requests",
+                ),
                 (":helm [ns|all]", "helm releases: history, values, manifest, rollback, uninstall"),
                 (":charts [term]", "charts in the added helm repositories; enter installs one"),
                 (":repos", "helm chart repositories: a add, u update, ctrl-d remove"),
@@ -1145,6 +1214,14 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":dir [path]", "local manifests: view, diff, apply, edit"),
                 (":new KIND", "starter manifest in $EDITOR, then offer to apply it"),
                 (":diff KIND/NAME [A [B]]", "diff revisions (deploy, sts, ds, rs, helm): A against B, or the current"),
+                (
+                    ":policies [POD] [-n NS]",
+                    "NetworkPolicies of a pod (or the one selected): isolation, rules; else the list",
+                ),
+                (
+                    ":reach A B PORT[/PROTO]",
+                    "may pod A reach pod B (ns/name or name), worked out from the NetworkPolicies",
+                ),
                 ("ctrl-p", "action menu: what you can do here, and every command (type to search)"),
                 ("ctrl-k, :kubectl", "how this view gets its data: the API call and kubectl command"),
                 (":history [kind]", "what podlight read, wrote and ran (kind: read, write, command)"),
@@ -1162,6 +1239,10 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("?", "toggle help (j/k scrolls it)"),
                 (":mouse [on|off]", "mouse (config mouse: true): wheel scrolls, click selects, click a header sorts"),
                 (
+                    ":notify [off|bell|terminal|desktop]",
+                    "tell new warnings and crash loops in this namespace; :notify save keeps it (config notify:)",
+                ),
+                (
                     "",
                     "double click opens, right click: action menu; shift-drag selects text (iTerm2 option, Terminal fn)",
                 ),
@@ -1171,7 +1252,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
             "TABLE",
             &[
                 ("j/k ↑/↓ g/G", "move"),
-                ("enter", "drill down (ns→pods, deploy→pods, pod→containers, …)"),
+                ("enter", "drill down (ns→pods, deploy→pods, pod→containers, netpol→the pods it selects, …)"),
                 ("d / y / e", "describe / yaml / edit ($EDITOR via kubectl)"),
                 ("ctrl-d", "delete (with confirmation)"),
                 ("space", "mark rows; ctrl-d / r / c / u act on all marked (esc clears)"),
@@ -1224,12 +1305,15 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":pf", "enter opens in the browser, b benchmarks, ctrl-d stops"),
                 (":doctor", "v lowest level shown, W score by kind or by object, ! why (pods, workloads)"),
                 (":cost", "b group by namespace or workload, C / M sort by cost / idle"),
+                (":rightsize", "enter or R opens the CPU/memory form with the suggestion, d describes, y YAML"),
+                (":deprecations", "enter opens the helm release or the object's YAML, d describes it"),
                 (":events", "enter jumps to the object, W warnings only on/off"),
                 (":helm", "enter history; v values, m manifest, r roll back to a revision"),
                 (":helm", "history: = diff with the one before (values or manifest), two marked: each other"),
                 (":helm", "e edit values and upgrade, U upgrade to another version, i install a chart"),
                 (":charts", "enter install (release, namespace, version, then values in $EDITOR), v values"),
                 (":dir", "enter opens, d diff, a apply, e edit then apply"),
+                (":dir", "kustomize rows: y build, d diff -k, a apply -k (ctrl-p: the directory shown)"),
                 (":pulses", "arrows pick a card, enter opens that kind's faults"),
                 (":history", "t all / reads / writes / commands, enter the full request"),
             ],
@@ -1574,6 +1658,50 @@ fn draw_doctor_summary(f: &mut Frame, r: &Report, min: Severity, area: Rect) {
         lines.push(Line::styled(msg, Style::new().fg(pal().dim)));
     }
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Above the right-size table: where the usage comes from, and the total.
+fn draw_rightsize_summary(f: &mut Frame, lines: &[String], area: Rect) {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(accent()))
+        .title(Line::from(Span::styled(" Usage ", Style::new().fg(accent()).bold())).alignment(Alignment::Center));
+    let text: Vec<Line> = lines
+        .iter()
+        .map(|l| {
+            let color = if l.starts_with("metrics-server:") || l.contains(": not listed") {
+                pal().error
+            } else if l.starts_with("suggestions") {
+                pal().warn
+            } else {
+                pal().muted
+            };
+            Line::from(Span::styled(format!(" {l}"), Style::new().fg(color)))
+        })
+        .collect();
+    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(block), area);
+}
+
+/// Above the deprecated APIs: the table's reach, an empty result, and which checks ran.
+fn draw_deprecations_summary(f: &mut Frame, lines: &[String], area: Rect) {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(accent()))
+        .title(Line::from(Span::styled(" Checks ", Style::new().fg(accent()).bold())).alignment(Alignment::Center));
+    let text: Vec<Line> = lines
+        .iter()
+        .map(|l| {
+            let color = if l.contains(": not checked") || l.starts_with("removals after") {
+                pal().warn
+            } else if l.starts_with("nothing found") {
+                pal().healthy
+            } else {
+                pal().muted
+            };
+            Line::from(Span::styled(format!(" {l}"), Style::new().fg(color)))
+        })
+        .collect();
+    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(block), area);
 }
 
 fn draw_cost_summary(f: &mut Frame, r: &CostReport, by_ns: bool, area: Rect) {

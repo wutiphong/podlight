@@ -74,6 +74,10 @@ enum Slot {
     Themes,
     Verbs,
     Resources,
+    /// `:policies`' first word: a pod, `all` or `-n`.
+    NetpolFirst,
+    /// A pod of the pod list on screen (`:reach`).
+    Pods,
     None,
 }
 
@@ -84,6 +88,9 @@ pub struct Sources<'a> {
     pub resources: &'a [Resource],
     pub namespaces: Cow<'a, [String]>,
     pub contexts: Cow<'a, [String]>,
+    /// The pods of the pod list in the view stack (`ns/name` outside the
+    /// current namespace), for `:policies` and `:reach`.
+    pub pods: Cow<'a, [String]>,
 }
 
 impl Sources<'_> {
@@ -147,6 +154,9 @@ impl Sources<'_> {
                         add(s, &format!("resource: {}", r.plural));
                     }
                 }
+                for c in super::commands::LATE_COMMANDS {
+                    add(c, "command");
+                }
             }
             Slot::Namespace { .. } => namespaces(&mut add),
             Slot::XrayFirst => {
@@ -167,6 +177,12 @@ impl Sources<'_> {
             Slot::Themes => crate::theme::THEMES.iter().for_each(|t| add(t.name, "theme")),
             Slot::Verbs => VERBS.iter().for_each(|v| add(v, "verb")),
             Slot::Resources => self.resources.iter().for_each(|r| add(&r.plural, "resource")),
+            Slot::NetpolFirst => {
+                self.pods.iter().for_each(|p| add(p, "pod"));
+                add("all", "every namespace's policies");
+                add("-n", "a namespace");
+            }
+            Slot::Pods => self.pods.iter().for_each(|p| add(p, "pod")),
             Slot::None => {}
         }
         (start, rank(all, word))
@@ -183,6 +199,7 @@ impl Sources<'_> {
             let lower = name.to_lowercase();
             self.resources.iter().any(|r| r.matches(name))
                 || (!super::commands::BUILTIN_COMMANDS.contains(&name)
+                    && !super::commands::LATE_COMMANDS.contains(&name)
                     && self.resources.iter().any(|r| r.plural.starts_with(&lower)))
         };
         match (cmd, pos) {
@@ -190,6 +207,13 @@ impl Sources<'_> {
             ("ctx" | "context" | "contexts", 1) => Slot::Contexts,
             ("mouse", 1) if !resource("mouse") => Slot::Fixed(&[("on", "take the mouse"), ("off", "leave the mouse")]),
             ("web" | "webui", 1) => Slot::Fixed(&[("stop", "stop the web UI")]),
+            ("notify", 1) => Slot::Fixed(&[
+                ("off", "no notifications"),
+                ("bell", "the terminal bell"),
+                ("terminal", "the terminal's notification (OSC 9)"),
+                ("desktop", "the desktop's notifier"),
+                ("save", "keep it in the config file"),
+            ]),
             ("mcp", 1) => Slot::Fixed(&[
                 ("ro", "start it read-only"),
                 ("tools", "turn tools on or off"),
@@ -203,6 +227,26 @@ impl Sources<'_> {
                 ("command", ": commands"),
                 ("all", "everything"),
             ]),
+            // A version (not completed) or the namespace, then the namespace.
+            ("deprecations" | "deprecated", 1) => Slot::Namespace { several: false },
+            ("deprecations" | "deprecated", 2) if crate::deprecations::Minor::parse(&before[1]).is_some() => {
+                Slot::Namespace { several: false }
+            }
+            // `[ns|all] [-w WINDOW]`, in either order.
+            ("rightsize" | "rs-suggest", _) if before.last().is_some_and(|w| w == "-w") => {
+                Slot::Fixed(&[("1d", "one day of Prometheus history"), ("7d", "the default"), ("30d", "the most")])
+            }
+            ("rightsize" | "rs-suggest", 1) => Slot::Namespace { several: false },
+            ("rightsize" | "rs-suggest", 2) if before[1] != "-w" => {
+                Slot::Fixed(&[("-w", "the window of Prometheus history (default 7d)")])
+            }
+            ("rightsize" | "rs-suggest", 3) if before[1] == "-w" => Slot::Namespace { several: false },
+            ("rightsize" | "rs-suggest", _) => Slot::None,
+            ("policies", _) if before.last().is_some_and(|w| w == "-n") => Slot::Namespace { several: false },
+            ("policies", 1) => Slot::NetpolFirst,
+            ("policies", 2) if before[1] != "-n" && before[1] != "all" => Slot::Fixed(&[("-n", "the pod's namespace")]),
+            ("policies", _) => Slot::None,
+            ("reach", 1 | 2) if !resource("reach") => Slot::Pods,
             ("who-can" | "whocan" | "can", 1) => Slot::Verbs,
             ("who-can" | "whocan" | "can", 2) => Slot::Resources,
             ("who-can" | "whocan" | "can", 3) => Slot::Namespace { several: false },
@@ -271,11 +315,17 @@ impl App {
         } else {
             Cow::Borrowed(&[][..])
         };
+        let pods = if input.contains(' ') && matches!(cmd, "policies" | "reach") {
+            Cow::Owned(self.pod_names())
+        } else {
+            Cow::Borrowed(&[][..])
+        };
         Sources {
             aliases: &self.config.aliases,
             resources: &self.resources,
             namespaces: self.namespace_names(),
             contexts,
+            pods,
         }
     }
 
@@ -291,6 +341,28 @@ impl App {
             Some(c) => (c.start, c.list.clone()),
             None => self.completions(input),
         }
+    }
+
+    /// The pods of the topmost pod list, by name in the current namespace and
+    /// as `ns/name` in others.
+    fn pod_names(&self) -> Vec<String> {
+        let ns = self.one_namespace();
+        let list = self.views.iter().rev().find_map(|v| match v {
+            View::Table(t) => match &t.source {
+                Source::List(q) if q.resource.kind == "Pod" && q.resource.group.is_empty() => Some((t, q)),
+                _ => None,
+            },
+            _ => None,
+        });
+        let Some((t, q)) = list else { return Vec::new() };
+        t.data
+            .rows
+            .iter()
+            .map(|r| match r.namespace.as_ref().or(q.namespace.as_ref()) {
+                Some(n) if *n != ns => format!("{n}/{}", r.name),
+                _ => r.name.clone(),
+            })
+            .collect()
     }
 
     /// The cluster's namespaces when read, else those visited and the favorites.
@@ -395,14 +467,40 @@ mod tests {
             resources: &resources,
             namespaces: Cow::Owned(["default", "demo", "kube-system", "shop", "shop-db"].map(String::from).to_vec()),
             contexts: Cow::Owned(vec!["kind-a".into(), "arn:aws:eks:us-1:cluster/prod".into()]),
+            pods: Cow::Owned(vec!["web-1".into(), "api-0".into(), "ops/probe".into()]),
         };
         f(&s)
+    }
+
+    #[test]
+    fn netpol_and_reach() {
+        with(|s| {
+            assert_eq!(texts(s, "reac"), ["reach"]);
+            assert_eq!(texts(s, "reach "), ["web-1", "api-0", "ops/probe"]);
+            assert_eq!(texts(s, "reach web-1 a"), ["api-0"]);
+            assert!(texts(s, "reach web-1 api-0 ").is_empty());
+            assert_eq!(texts(s, "policies "), ["web-1", "api-0", "ops/probe", "all", "-n"]);
+            assert_eq!(texts(s, "policies web-1 "), ["-n"]);
+            assert_eq!(texts(s, "policies web-1 -n sh"), ["shop", "shop-db"]);
+            assert_eq!(texts(s, "policies -n sh"), ["shop", "shop-db"]);
+            assert!(texts(s, "policies all ").is_empty());
+        });
     }
 
     #[test]
     fn first_word() {
         with(|s| {
             assert_eq!(texts(s, "dep")[0], "deployments");
+            assert!(texts(s, "dep").contains(&"deprecations".to_string()));
+            assert_eq!(texts(s, "depr"), ["deprecations"]);
+            assert_eq!(texts(s, "deprecations "), texts(s, "doctor "));
+            assert_eq!(texts(s, "deprecations 1.34 ")[0], "all");
+            assert!(texts(s, "deprecations shop ").is_empty());
+            assert_eq!(texts(s, "rig"), ["rightsize"]);
+            assert_eq!(texts(s, "rightsize "), texts(s, "doctor "));
+            assert_eq!(texts(s, "rightsize shop "), ["-w"]);
+            assert_eq!(texts(s, "rightsize -w "), ["1d", "7d", "30d"]);
+            assert_eq!(texts(s, "rightsize -w 1d ")[0], "all");
             // Those starting with the text come before those containing it.
             let ns = texts(s, "ns");
             let pos = |w: &str| ns.iter().position(|t| t == w).unwrap();

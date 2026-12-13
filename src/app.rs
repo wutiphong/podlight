@@ -18,6 +18,7 @@ mod live;
 mod load;
 mod mouse;
 mod msg;
+mod notify;
 mod servers;
 mod tree;
 pub use complete::MAX_SHOWN as MAX_COMPLETIONS;
@@ -71,6 +72,14 @@ pub enum Msg {
         id: u64,
         report: Box<CostReport>,
     },
+    Deprecations {
+        id: u64,
+        result: Result<Box<crate::deprecations::Report>, String>,
+    },
+    Rightsize {
+        id: u64,
+        loaded: Box<crate::rightsize::Loaded>,
+    },
     Overview {
         id: u64,
         doctor: Box<Report>,
@@ -109,6 +118,12 @@ pub enum Msg {
         id: u64,
         result: Result<Box<why::Report>, String>,
     },
+    /// A NetworkPolicy answer (a pod's policies, or a reach check) for the
+    /// text view `id`, as (title, text).
+    NetPol {
+        id: u64,
+        result: Result<(String, String), String>,
+    },
     /// An xray tree, and what could not be listed.
     Xray {
         id: u64,
@@ -138,6 +153,11 @@ pub enum Msg {
     },
     Connected(Result<Kube, String>),
     Flash(Level, String),
+    /// A Warning event from the notifications' watch started as `generation`.
+    Notify {
+        generation: u64,
+        problem: crate::notify::Problem,
+    },
     /// A new pulses sample for the view `id`.
     Pulse {
         id: u64,
@@ -220,6 +240,11 @@ pub enum Msg {
     HelmDone(Level, String, Option<(String, String)>),
     /// Open a view found in the background.
     PushTable(Source),
+    /// Ask before running an action prepared in the background.
+    Confirm {
+        message: String,
+        action: Box<Action>,
+    },
     /// Ask before running an interactive command (resolved in the background).
     ConfirmExternal {
         message: String,
@@ -346,6 +371,18 @@ pub enum Source {
         kind: String,
         name: String,
     },
+    /// What an upgrade to `target` (`None`: the next minor) removes that
+    /// something still uses (`namespace` `None` = all namespaces).
+    Deprecations {
+        target: Option<String>,
+        namespace: Option<String>,
+    },
+    /// Requests suggested from measured usage (`namespace` `None` = all),
+    /// over `window` when Prometheus answers.
+    Rightsize {
+        namespace: Option<String>,
+        window: jiff::SignedDuration,
+    },
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -437,6 +474,10 @@ pub struct TableView {
     pub min_level: Severity,
     /// Cost views: the latest estimate.
     pub cost: Option<CostReport>,
+    /// Deprecated APIs views: the latest report.
+    pub deprecations: Option<crate::deprecations::Report>,
+    /// Right-size views: what was loaded, the metrics-server sampler, the report.
+    pub rightsize: Option<Box<crate::rightsize::Live>>,
     /// Rows marked with space for bulk actions, as (namespace, name).
     pub marked: BTreeSet<(Option<String>, String)>,
     /// ctrl-z: show only rows that look unhealthy.
@@ -560,6 +601,8 @@ impl TableView {
             report: None,
             min_level: Severity::Info,
             cost: None,
+            deprecations: None,
+            rightsize: None,
             marked: BTreeSet::new(),
             faults: false,
             saved_selector: None,
@@ -717,7 +760,23 @@ impl TableView {
             Source::Repos => "Repositories".into(),
             Source::HelmVersions { ns, name, chart, .. } => format!("Versions({chart}) for {ns}/{name}"),
             Source::UsedBy { ns, kind, name } => format!("UsedBy({kind} {ns}/{name})"),
+            Source::Deprecations { target, namespace } => {
+                let ns = namespace.as_deref().unwrap_or("all");
+                match &self.deprecations {
+                    Some(r) => format!("{} ({ns})", r.title()),
+                    None => format!("Deprecated APIs → {} ({ns})", target.as_deref().unwrap_or("next")),
+                }
+            }
+            Source::Rightsize { namespace, window } => match self.rightsize.as_ref().and_then(|r| r.report.as_ref()) {
+                Some(r) => r.title(),
+                None => format!(
+                    "Right-size ({}) · {}",
+                    namespace.as_deref().unwrap_or("all"),
+                    crate::rightsize::fmt_span(*window)
+                ),
+            },
             Source::Rbac(q) => q.title(),
+            Source::Dir(p) if manifests::is_kustomization(p) => format!("Dir({}) (kustomize)", p.display()),
             Source::Dir(p) => format!("Dir({})", p.display()),
             Source::Events(q) => {
                 let mut t = format!("Events({})", q.namespace.as_deref().unwrap_or("all"));
@@ -756,6 +815,8 @@ impl TableView {
             Source::Repos => "repos".into(),
             Source::HelmVersions { .. } => "versions".into(),
             Source::UsedBy { .. } => "used-by".into(),
+            Source::Deprecations { .. } => "deprecations".into(),
+            Source::Rightsize { .. } => "rightsize".into(),
             Source::Events(_) => "events".into(),
             Source::Rbac(_) => "rbac".into(),
             Source::Dir(_) => "dir".into(),
@@ -875,6 +936,16 @@ impl TableView {
         }
     }
 
+    /// Show a right-size report, keeping the selected row.
+    pub(crate) fn show_rightsize(&mut self, report: crate::rightsize::Report) {
+        let key = self.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+        *self.data = report.to_table();
+        if let Some(live) = self.rightsize.as_mut() {
+            live.report = Some(report);
+        }
+        self.select_by_key(key);
+    }
+
     fn select_by_key(&mut self, key: Option<(Option<String>, String)>) {
         let vis = self.visible();
         let pos = key.and_then(|k| vis.iter().position(|&i| self.row_key(&self.data.rows[i]) == k));
@@ -901,6 +972,17 @@ pub enum TextKind {
     Diff,
     /// Why a pod or workload is not running: findings colored by severity.
     Why,
+    /// NetworkPolicies of a pod, or whether one pod may reach another.
+    NetPol,
+}
+
+/// What a NetworkPolicy view works out again on ctrl-r.
+#[derive(Clone, Debug)]
+pub enum NetTarget {
+    /// The policies of a pod, as (namespace, name).
+    Pod(String, String),
+    /// Whether pod `from` may reach pod `to` on `port` (`80`, `53/udp`, `http`).
+    Reach { from: (String, String), to: (String, String), port: String },
 }
 
 pub struct TextView {
@@ -931,6 +1013,8 @@ pub struct TextView {
     pub rollback: Option<revdiff::Rollback>,
     /// Why views: what is checked again on ctrl-r.
     pub why: Option<(why::Kind, String, String)>,
+    /// NetworkPolicy views: what is worked out again on ctrl-r.
+    pub netpol: Option<NetTarget>,
     /// Bumped when `lines` change, so the shaped JSON view is built again.
     pub version: u64,
     shaped: std::cell::RefCell<Option<(ShapeKey, std::rc::Rc<JsonRows>)>>,
@@ -996,6 +1080,7 @@ impl TextView {
             jq: None,
             rollback: None,
             why: None,
+            netpol: None,
             version: 0,
             shaped: Default::default(),
             line_shapes: Default::default(),
@@ -1239,6 +1324,7 @@ impl View {
                 TextKind::Logs => "logs".into(),
                 TextKind::Diff => "diff".into(),
                 TextKind::Why => "why".into(),
+                TextKind::NetPol => "netpol".into(),
             },
             View::Metrics(_) => "metrics".into(),
             View::Overview(_) => "overview".into(),
@@ -1295,6 +1381,12 @@ pub enum Action {
     /// `kubectl apply -f` a local file.
     Apply {
         path: std::path::PathBuf,
+    },
+    /// `kubectl apply -k` a local kustomization, confirmed for `context`
+    /// (built in the background, so the context may have changed since).
+    ApplyKustomize {
+        dir: std::path::PathBuf,
+        context: String,
     },
     /// Drop the finalizers of an object stuck in deletion.
     ForceFinalize {
@@ -1396,6 +1488,17 @@ impl Action {
     /// Changes only local files (the kubeconfig), so read-only mode allows it.
     fn local(&self) -> bool {
         matches!(self, Action::Context(_))
+    }
+
+    /// Why it may not run on `current`: it was confirmed for another context.
+    fn other_context(&self, current: &str) -> Option<String> {
+        match self {
+            Action::ApplyKustomize { dir, context } if context != current => Some(format!(
+                "Not applied: kustomization {} was built for context {context}, now on {current}",
+                dir.display()
+            )),
+            _ => None,
+        }
     }
 }
 
@@ -1638,6 +1741,10 @@ pub enum PaletteRun {
     Key(KeyCode, KeyModifiers),
     /// Run a `:` command.
     Command(String),
+    /// Open the `:` prompt with this text, for the rest to be typed.
+    Prompt(String),
+    /// Build, diff or apply the kustomization `:dir` shows.
+    Kustomize(manifests::Kustomize, std::path::PathBuf),
 }
 
 /// Rank `label` against a palette query: substring matches first (earlier is
@@ -1890,6 +1997,8 @@ pub struct App {
     /// if this moved while it ran: its answer belongs to the old cluster.
     conn_gen: Arc<AtomicU64>,
     next_id: u64,
+    /// `notify:` / `:notify`: new warnings told through the bell, the terminal or the desktop.
+    pub notify: notify::Notify,
 }
 
 /// How often pulses resample.
@@ -1962,6 +2071,7 @@ impl App {
             update_switch: crate::update::Switch::read_at_start(None, 0),
             tx,
             next_id: 0,
+            notify: Default::default(),
         };
         app.connect_tasks();
         app.open_overview(None);
@@ -2263,6 +2373,7 @@ impl App {
             self.check_update();
         }
         self.show_update_news();
+        self.flush_notify();
         let i = self.views.len() - 1;
         if let Some(View::Overview(o)) = self.views.get(i)
             && o.loaded_at.is_some_and(|t| t.elapsed() > OVERVIEW_REFRESH)
@@ -2275,6 +2386,14 @@ impl App {
             self.load(i);
         }
         self.tick_live();
+        let (kube, prices) = (&self.kube, &self.prices);
+        for v in &mut self.views {
+            if let View::Table(t) = v
+                && let Some(report) = t.rightsize.as_mut().and_then(|l| l.tick(kube, prices)).cloned()
+            {
+                t.show_rightsize(report);
+            }
+        }
         if let Some(View::Table(t)) = self.views.get(i)
             && !t.inflight
             && t.poll_due()
@@ -2284,6 +2403,8 @@ impl App {
                     | Source::Themes
                     | Source::Doctor { .. }
                     | Source::Cost { .. }
+                    | Source::Deprecations { .. }
+                    | Source::Rightsize { .. }
                     | Source::Helm { .. }
                     | Source::HelmHistory { .. }
                     | Source::Charts { .. }
@@ -2674,6 +2795,17 @@ mod tests {
         t.load_started = Some(Instant::now() - Duration::from_secs(6));
         assert!(t.poll_due());
         assert!(TableView::new(2, Source::Contexts).poll_due(), "only lists back off");
+    }
+
+    #[test]
+    fn kustomize_apply_refused_on_another_context() {
+        let a = Action::ApplyKustomize { dir: "overlays/prod".into(), context: "kind-a".into() };
+        assert_eq!(a.other_context("kind-a"), None);
+        assert_eq!(
+            a.other_context("prod").as_deref(),
+            Some("Not applied: kustomization overlays/prod was built for context kind-a, now on prod")
+        );
+        assert_eq!(Action::Apply { path: "x.yaml".into() }.other_context("prod"), None);
     }
 
     #[test]

@@ -24,11 +24,49 @@ impl App {
                 }
             }
         }
+        // The directory `:dir` shows, when it is itself a kustomization.
+        if let Some(View::Table(t)) = self.views.last()
+            && let Source::Dir(dir) = &t.source
+            && manifests::is_kustomization(dir)
+        {
+            let d =
+                dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| dir.display().to_string());
+            for (verb, label, keys) in [
+                (manifests::Kustomize::Build, format!("Build this kustomization ({d}/)"), "kubectl kustomize"),
+                (
+                    manifests::Kustomize::Diff,
+                    format!("Diff this kustomization ({d}/) against the cluster"),
+                    "kubectl diff -k",
+                ),
+                (manifests::Kustomize::Apply, format!("Apply this kustomization ({d}/)"), "kubectl apply -k"),
+            ] {
+                items.push(PaletteItem { label, keys: keys.into(), run: PaletteRun::Kustomize(verb, dir.clone()) });
+            }
+        }
         let cmd = |label: &str, cmd: &str| PaletteItem {
             label: label.into(),
             keys: format!(":{cmd}"),
             run: PaletteRun::Command(cmd.into()),
         };
+        // NetworkPolicies: of the pod selected, or of the namespace.
+        match self.selected_pod() {
+            Some((ns, pod)) => items.extend([
+                cmd("Network policies of this pod", "policies"),
+                PaletteItem {
+                    label: "Can this pod reach…".into(),
+                    keys: ":reach".into(),
+                    run: PaletteRun::Prompt(format!("reach {ns}/{pod} ")),
+                },
+            ]),
+            None => items.extend([
+                cmd("Network policies of this namespace", "policies"),
+                PaletteItem {
+                    label: "Can pod A reach pod B… (worked out from the NetworkPolicies)".into(),
+                    keys: ":reach".into(),
+                    run: PaletteRun::Prompt("reach ".into()),
+                },
+            ]),
+        }
         items.extend([
             cmd("How this view gets its data (kubectl equivalent)", "kubectl"),
             cmd("History: everything read, written and typed", "history"),
@@ -37,7 +75,11 @@ impl App {
             cmd("Doctor: scan this namespace for problems", "doctor"),
             cmd("Doctor: scan all namespaces", "doctor all"),
             cmd("Cost: monthly estimate for this namespace", "cost"),
+            cmd("Right-size requests: suggest CPU/memory from measured usage", "rightsize"),
+            cmd("Right-size requests in all namespaces", "rightsize all"),
             cmd("Cost: monthly estimate by namespace", "cost all"),
+            cmd("Deprecated APIs: what the next Kubernetes removes that is still used here", "deprecations"),
+            cmd("Deprecated APIs in all namespaces", "deprecations all"),
             cmd("Workloads: deployments, statefulsets, daemonsets, jobs, cronjobs", "workloads"),
             cmd("Workloads in all namespaces", "workloads all"),
             cmd("Xray: every workload of this namespace as a tree, by health", "xray"),
@@ -53,6 +95,11 @@ impl App {
                 if self.mouse { "Mouse: turn it off" } else { "Mouse: turn it on (wheel, click, right click)" },
                 "mouse",
             ),
+            if self.notify.mode == crate::notify::Mode::Off {
+                cmd("Notifications: on (new warnings and crash loops, as a desktop notification)", "notify desktop")
+            } else {
+                cmd("Notifications: off", "notify off")
+            },
             cmd("Port-forwards: list and stop", "pf"),
             cmd("Web UI: open it in the browser", "web"),
             cmd("Web UI: stop its server", "web stop"),
@@ -88,6 +135,21 @@ impl App {
         match run {
             PaletteRun::Key(code, mods) => self.on_normal_key(KeyEvent::new(code, mods)),
             PaletteRun::Command(c) => self.exec_command(&c),
+            PaletteRun::Prompt(text) => {
+                self.cmd_hist = None;
+                self.cmd_cycle = None;
+                self.refresh_ns_names();
+                self.ctx_names = Default::default();
+                self.mode = Mode::Command(text);
+            }
+            PaletteRun::Kustomize(verb, dir) => match verb {
+                manifests::Kustomize::Build => self.kustomize_build(dir),
+                manifests::Kustomize::Diff => {
+                    let cmd = verb.command(self.kube.kubectl_base(), &dir);
+                    self.diff_local(format!("Diff {} (kustomize)", dir.display()), cmd);
+                }
+                manifests::Kustomize::Apply => self.kustomize_apply(dir),
+            },
         }
     }
 
@@ -118,6 +180,9 @@ impl App {
                                 "Namespace" | "Node" => "Show pods of",
                                 "Pod" => "Show containers of",
                                 k if k8s::has_pod_selector(k) => "Show pods of",
+                                "NetworkPolicy" if q.resource.group == "networking.k8s.io" => {
+                                    "Show the pods selected by"
+                                }
                                 _ => "Show YAML of",
                             };
                             a.push((KeyCode::Enter, none, "enter", format!("{enter} {kind} {sel}")));
@@ -376,6 +441,20 @@ impl App {
                     Source::HelmVersions { name, .. } if t.selected().is_some() => {
                         a.push((KeyCode::Enter, none, "enter", format!("Upgrade {name} to version {sel} (helm)")));
                     }
+                    Source::Dir(_)
+                        if t.selected().is_some_and(|r| r.cells.get(1).is_some_and(|c| c == "kustomize")) =>
+                    {
+                        let name = std::path::Path::new(&sel).file_name().map(|n| n.to_string_lossy().to_string());
+                        let name = name.unwrap_or_else(|| sel.clone());
+                        a.push((KeyCode::Enter, none, "enter", "Open the directory".into()));
+                        a.push(k('y', "y", &format!("Build kustomization {name}/ (kubectl kustomize)")));
+                        a.push(k(
+                            'd',
+                            "d",
+                            &format!("Diff kustomization {name}/ against the cluster (kubectl diff -k)"),
+                        ));
+                        a.push(k('a', "a", &format!("Apply kustomization {name}/ (kubectl apply -k)")));
+                    }
                     Source::Dir(_) if t.selected().is_some() => {
                         a.push((KeyCode::Enter, none, "enter", "Open the directory or show the file".into()));
                         a.push(k('a', "a", "Apply the file to the cluster"));
@@ -484,6 +563,14 @@ impl App {
                 }
                 if t.kind == TextKind::Why {
                     a.push((KeyCode::Char('r'), ctrl, "ctrl-r", "Check again".into()));
+                }
+                if t.kind == TextKind::NetPol {
+                    a.push((
+                        KeyCode::Char('r'),
+                        ctrl,
+                        "ctrl-r",
+                        "Work it out again (policies and pods read anew)".into(),
+                    ));
                 }
                 a.push((KeyCode::Char('s'), ctrl, "ctrl-s", "Save to a file".into()));
             }
@@ -642,6 +729,7 @@ impl App {
 
     /// Called when an interactive command has exited.
     pub fn external_done(&mut self, ok: bool) {
+        self.resume_notify();
         if self.helm_edit.is_some() {
             return self.helm_edited(ok);
         }
@@ -760,6 +848,10 @@ impl App {
                 Some(name) => self.use_theme(name),
                 None => self.push_table(Source::Themes),
             },
+            "notify" => {
+                self.notify_command(arg);
+                return false;
+            }
             "ctx" | "context" | "contexts" => match arg {
                 Some("add") if input.split_whitespace().nth(2).is_some() => {
                     let path = input.split_whitespace().skip(2).collect::<Vec<_>>().join(" ");
@@ -814,6 +906,43 @@ impl App {
                 self.views.truncate(1);
                 self.push_table(Source::Doctor { namespace });
                 self.flash(Level::Info, "Scanning...");
+            }
+            "deprecations" | "deprecated" => {
+                // An optional version first (1.34), then the namespace.
+                let (target, ns) = match arg {
+                    Some(a) if crate::deprecations::Minor::parse(a).is_some() => (Some(a.to_string()), parts.next()),
+                    _ => (None, arg),
+                };
+                let Some(namespace) = self.ns_arg(ns, false) else { return false };
+                self.views.truncate(1);
+                self.push_table(Source::Deprecations { target, namespace });
+                self.flash(Level::Info, "Checking Helm releases, last-applied configuration and API requests...");
+            }
+            "rightsize" | "rs-suggest" => {
+                // `[ns|all] [-w WINDOW]`, in either order.
+                let mut words = arg.into_iter().chain(parts.by_ref());
+                let (mut ns, mut window) = (None, crate::rightsize::DEFAULT_WINDOW);
+                while let Some(w) = words.next() {
+                    if w == "-w" {
+                        let Some(v) = words.next() else {
+                            self.flash(Level::Error, "Usage: :rightsize [ns|all] [-w WINDOW], e.g. -w 1d");
+                            return false;
+                        };
+                        match crate::rightsize::parse_window(v) {
+                            Ok(d) => window = d,
+                            Err(e) => {
+                                self.flash(Level::Error, format!("Window: {e}"));
+                                return false;
+                            }
+                        }
+                    } else {
+                        ns = Some(w);
+                    }
+                }
+                let Some(namespace) = self.ns_arg(ns, false) else { return false };
+                self.views.truncate(1);
+                self.push_table(Source::Rightsize { namespace, window });
+                self.flash(Level::Info, "Reading workloads and usage...");
             }
             "cost" | "costs" => {
                 let Some(namespace) = self.ns_arg(arg, false) else { return false };
@@ -939,6 +1068,29 @@ impl App {
                 self.views.push(View::Help);
                 return false;
             }
+            // Before resources of the same name (a policy engine's `policies`):
+            // those stay reachable by their short or full name.
+            "policies" => return self.netpol_command(&input),
+            "reach" if self.find_resource(cmd).is_none() => {
+                const USAGE: &str =
+                    "Usage: :reach A B PORT[/PROTO], pods as ns/name or name, e.g. :reach web-1 shop/api-0 8080";
+                let args: Vec<&str> = input.split_whitespace().skip(1).collect();
+                let [a, b, port] = args[..] else {
+                    self.flash(Level::Error, USAGE);
+                    return false;
+                };
+                if let Err(e) = crate::netpol::parse_port(port) {
+                    self.flash(Level::Error, e);
+                    return false;
+                }
+                let ns = self.one_namespace();
+                let (from, to) = (crate::netpol::parse_target(a, &ns), crate::netpol::parse_target(b, &ns));
+                if from.1.is_empty() || to.1.is_empty() {
+                    self.flash(Level::Error, USAGE);
+                    return false;
+                }
+                self.open_netpol(NetTarget::Reach { from, to, port: port.to_string() });
+            }
             "xray" if !self.resources.iter().any(|r| r.matches(cmd)) => {
                 let args: Vec<&str> = input.split_whitespace().skip(1).collect();
                 return self.open_xray(&args);
@@ -961,6 +1113,72 @@ impl App {
                 }
             },
         }
+        true
+    }
+}
+
+impl App {
+    /// The pod the view on top points at: a selected pod row, or the pod
+    /// whose containers are listed.
+    pub(super) fn selected_pod(&self) -> Option<(String, String)> {
+        let Some(View::Table(t)) = self.views.last() else { return None };
+        match &t.source {
+            Source::List(q) if q.resource.kind == "Pod" && q.resource.group.is_empty() => {
+                let row = t.selected()?;
+                let ns = row.namespace.clone().or_else(|| q.namespace.clone().filter(|n| !n.contains(',')));
+                Some((ns.unwrap_or_else(|| self.one_namespace()), row.name.clone()))
+            }
+            Source::Containers { ns, pod } => Some((ns.clone(), pod.clone())),
+            _ => None,
+        }
+    }
+
+    /// `:policies [POD] [-n NS] [all]`: the NetworkPolicies of a pod (named, or
+    /// the one selected), else the list of policies.
+    fn netpol_command(&mut self, input: &str) -> bool {
+        const USAGE: &str = "Usage: :policies [POD] [-n NS], or :policies all for every namespace's NetworkPolicies";
+        let (mut ns, mut pod, mut all) = (None, None, false);
+        let mut args = input.split_whitespace().skip(1);
+        while let Some(a) = args.next() {
+            match a {
+                "-n" => match args.next() {
+                    Some(n) => ns = Some(n.to_string()),
+                    None => {
+                        self.flash(Level::Error, USAGE);
+                        return false;
+                    }
+                },
+                "all" | "-A" => all = true,
+                p if pod.is_none() => pod = Some(p.to_string()),
+                _ => {
+                    self.flash(Level::Error, USAGE);
+                    return false;
+                }
+            }
+        }
+        let target = match pod {
+            Some(p) => {
+                let default_ns = ns.clone().unwrap_or_else(|| self.one_namespace());
+                Some(crate::netpol::parse_target(&p, &default_ns))
+            }
+            None if ns.is_none() && !all => self.selected_pod(),
+            None => None,
+        };
+        if let Some((ns, name)) = target.filter(|t| !t.1.is_empty()) {
+            self.open_netpol(NetTarget::Pod(ns, name));
+            return true;
+        }
+        let Some(res) = self.find_resource("networkpolicies") else {
+            self.flash(Level::Error, "This cluster serves no NetworkPolicies");
+            return false;
+        };
+        if all || ns.is_some() {
+            let Some(namespace) = self.ns_arg(if all { Some("all") } else { ns.as_deref() }, true) else {
+                return false;
+            };
+            self.namespace = namespace;
+        }
+        self.set_root_list(res);
         true
     }
 }
@@ -1022,7 +1240,7 @@ fn start_refused(input: &str) -> bool {
     let arg = words.next().is_some();
     match cmd {
         "q" | "q!" | "quit" | "exit" | "help" | "h" | "?" | "mouse" | "web" | "webui" | "mcp" | "kubectl" | "how"
-        | "new" => true,
+        | "new" | "notify" => true,
         "ctx" | "context" | "contexts" | "theme" | "themes" | "pf" | "portforward" | "portforwards" => arg,
         _ => false,
     }
@@ -1061,7 +1279,13 @@ pub(super) const BUILTIN_COMMANDS: &[&str] = &[
     "mouse",
     "xray",
     "diff",
+    "notify",
+    "reach",
 ];
+
+/// Commands offered after the resources, so a shared prefix still completes
+/// the resource first (`:dep` → deployments).
+pub(super) const LATE_COMMANDS: &[&str] = &["deprecations", "rightsize", "policies"];
 
 #[cfg(test)]
 mod tests {

@@ -475,6 +475,10 @@ impl App {
                 let id = t.id;
                 self.check_why(id);
             }
+            KeyCode::Char('r') if ctrl && t.kind == TextKind::NetPol => {
+                let id = t.id;
+                self.check_netpol(id);
+            }
             KeyCode::Char('u') if t.kind == TextKind::Diff => match t.rollback.clone() {
                 Some(revdiff::Rollback::Deployment { ns, deploy, rs, revision }) => self.confirm(
                     format!("Roll back Deployment {deploy} to revision {revision} (ReplicaSet {rs})?"),
@@ -865,9 +869,17 @@ impl App {
             }
             Source::Dir(_) => {
                 let path = std::path::PathBuf::from(&row.name);
-                let is_dir = row.cells.get(1).is_some_and(|c| c == "dir");
+                let kind = row.cells.get(1).map(String::as_str);
+                let kustomize = kind == Some("kustomize");
+                let is_dir = kustomize || kind == Some("dir");
                 match key.code {
                     KeyCode::Enter if is_dir => self.push_table(Source::Dir(path)),
+                    KeyCode::Char('y') if kustomize => self.kustomize_build(path),
+                    KeyCode::Char('d') if kustomize => {
+                        let cmd = manifests::Kustomize::Diff.command(self.kube.kubectl_base(), &path);
+                        self.diff_local(format!("Diff {} (kustomize)", path.display()), cmd);
+                    }
+                    KeyCode::Char('a') if kustomize => self.kustomize_apply(path),
                     KeyCode::Enter | KeyCode::Char('y') if !is_dir => {
                         let id = self.open_text(path.display().to_string(), TextKind::Yaml);
                         let result = std::fs::read_to_string(&path).map_err(|e| e.to_string());
@@ -876,20 +888,9 @@ impl App {
                     KeyCode::Char('a') if !is_dir => self
                         .confirm(format!("Apply {} to {}?", path.display(), self.kube.context), Action::Apply { path }),
                     KeyCode::Char('d') if !is_dir => {
-                        let id = self.open_text(format!("Diff {}", path.display()), TextKind::Describe);
                         let mut cmd = self.kube.kubectl_base();
                         cmd.extend(["diff".into(), "-f".into(), path.display().to_string()]);
-                        history::add_command(&self.kube.context, &cmd, "ok");
-                        self.spawn(async move {
-                            let result = match k8s::output_capped(&cmd).await {
-                                // kubectl diff exits 1 when there are differences.
-                                Ok(o) if o.status.code() == Some(0) => Ok("No differences with the cluster.".into()),
-                                Ok(o) if o.status.code() == Some(1) => Ok(String::from_utf8_lossy(&o.stdout).into()),
-                                Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-                                Err(e) => Err(format!("kubectl: {e}")),
-                            };
-                            Msg::Text { id, result }
-                        });
+                        self.diff_local(format!("Diff {}", path.display()), cmd);
                     }
                     KeyCode::Char('e') if !is_dir => self.edit_then_apply(path),
                     _ => {}
@@ -954,6 +955,51 @@ impl App {
                             t.loaded = false;
                             let i = self.views.len() - 1;
                             self.load(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Source::Rightsize { .. } => {
+                let live = t.rightsize.as_ref().and_then(|l| l.report.as_ref());
+                let Some(l) = live.and_then(|r| r.line(&row)).cloned() else { return };
+                let Some(res) = self.find_resource(&l.kind) else { return };
+                let ns = Some(l.namespace.clone());
+                match key.code {
+                    KeyCode::Enter | KeyCode::Char('R') => {
+                        if !l.suggestion.changes() {
+                            let why = match l.state {
+                                crate::rightsize::State::Waiting => "no suggestion before 2 minutes of samples",
+                                crate::rightsize::State::NoData => "no usage measured for it",
+                                _ => "its requests are within 20% of the suggestion",
+                            };
+                            self.flash(Level::Info, format!("Nothing suggested for {}: {why}", l.container));
+                        }
+                        let values = l.form_values();
+                        self.begin_edit_resources(res, ns, l.workload, false, Some((l.container, values)));
+                    }
+                    KeyCode::Char('d') => self.open_describe(res, ns, l.workload),
+                    KeyCode::Char('y') => self.open_yaml(res, ns, l.workload),
+                    _ => {}
+                }
+            }
+            Source::Deprecations { .. } => {
+                let Some(f) = t.deprecations.as_ref().and_then(|r| r.finding(&row)).cloned() else { return };
+                match (f.source, key.code) {
+                    (crate::deprecations::Source::Helm, KeyCode::Enter) => {
+                        if let Some((ns, name)) = f.release {
+                            self.push_table(Source::HelmHistory { ns, name });
+                        }
+                    }
+                    (crate::deprecations::Source::Applied, KeyCode::Enter | KeyCode::Char('d')) => {
+                        let Some(res) = f.resource.as_deref().and_then(|r| self.find_resource(r)) else {
+                            return self.flash(Level::Warn, format!("{} is not served by this cluster", f.kind));
+                        };
+                        let ns = f.namespace.clone().filter(|_| res.namespaced);
+                        if key.code == KeyCode::Enter {
+                            self.open_yaml(res, ns, f.name);
+                        } else {
+                            self.open_describe(res, ns, f.name);
                         }
                     }
                     _ => {}

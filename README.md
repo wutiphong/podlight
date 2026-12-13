@@ -137,7 +137,7 @@ cargo run --release -- [--context NAME] [-n NAMESPACE | -A] [-c COMMAND] [--read
 
 `--readonly` (or `PODLIGHT_READONLY=1`) is for browsing a cluster you must not touch. It refuses deletes and kills, edits, scaling, restarts, rollbacks, node cordon, drain and shell, CronJob trigger and suspend, editing ConfigMap and Secret data, Helm install, upgrade, rollback and uninstall, adding and removing Helm repositories, and shell, attach and debug (updating the repository indexes stays allowed: it changes only helm's cache). The MCP server hides and refuses its write tools (delete, kill, scale, restart, rollback, set image or resources, ConfigMap and Secret data, node and CronJob actions, force finalize, replace, apply, Helm install, upgrade, rollback and uninstall, adding a Helm repository, exec, pod file copies, ServiceAccount kubeconfigs, plugins). Port-forwarding and reading (logs, YAML, decoded secrets) still work, as do changes to local files only (the theme and columns, and managing kubeconfig contexts in `:ctx`; the web UI refuses the context changes in read-only mode), and HTTP benchmarks through a port-forward send only GET or HEAD. The footer shows a red READ-ONLY badge.
 
-It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most actions talk to the API server directly. `kubectl` on `PATH` is needed only for edit, shell, attach, debug, copy, and apply/diff of local manifests.
+It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most actions talk to the API server directly. `kubectl` on `PATH` is needed only for edit, shell, attach, debug, copy, and apply/diff (and kustomize builds) of local manifests.
 
 ## Features
 
@@ -154,7 +154,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Enter describes the object behind a problem. `D` and `$` open the full doctor and cost reports.
 - It rescans every 60 seconds, and `ctrl-r` rescans now.
 - Other views open on top of the overview, so `esc` returns to it. `:overview [ns]` reopens it, scoped to a namespace if you give one.
-- Start somewhere else with `-c` and a `:` command, for example `podlight -c pods` or `podlight -c "xray shop"`, or every time with `start:` in the config file. The overview stays underneath, so `esc` goes back to it. Commands that do something rather than open a view (`quit`, `ctx NAME`, `theme NAME`, `mouse`, `web`, `mcp`, `kubectl`, `new`, `pf` with arguments) are refused at startup, as is `help`. The view opens once the API server's resources are known (a moment after startup), unless you have pressed a key first. `-c overview` opens only the overview.
+- Start somewhere else with `-c` and a `:` command, for example `podlight -c pods` or `podlight -c "xray shop"`, or every time with `start:` in the config file. The overview stays underneath, so `esc` goes back to it. Commands that do something rather than open a view (`quit`, `ctx NAME`, `theme NAME`, `mouse`, `notify`, `web`, `mcp`, `kubectl`, `new`, `pf` with arguments) are refused at startup, as is `help`. The view opens once the API server's resources are known (a moment after startup), unless you have pressed a key first. `-c overview` opens only the overview.
 
 **Browsing**
 - `ctrl-p` opens the action menu: everything you can do with the selected row, then every command and resource. Type to search; each entry shows its shortcut so you can learn it.
@@ -301,6 +301,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - `d` diffs a file against the cluster (`kubectl diff`).
   - `a` applies it after a confirm (`kubectl apply -f`).
   - `e` edits it in `$VISUAL`/`$EDITOR`, then offers to apply it.
+  - A directory holding `kustomization.yaml`, `kustomization.yml` or `Kustomization` is marked `kustomize`, and kubectl's built-in kustomize works on it: `y` shows the built YAML (`kubectl kustomize`), `d` diffs it against the cluster (`kubectl diff -k`), and `a` builds it, then asks before `kubectl apply -k` with the number of objects it makes. When the directory shown is itself a kustomization, its title says so and `ctrl-p` offers the same for it. No flag that lets a build do more (plugins, Helm charts, files outside the kustomization) is passed.
 - `:new KIND` writes a starter manifest (deployment, service, configmap, secret, job, cronjob, ingress, pvc, namespace, serviceaccount) in the current namespace. It opens the manifest in your editor and offers to apply it when you save and quit.
 - Apply is refused in `--readonly`.
 
@@ -314,6 +315,12 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - The top shows cluster CPU and memory.
   - Below are cards for pods, deployments, statefulsets, daemonsets, jobs, PVCs, nodes and recent warning events. Each card shows how many objects are healthy, with a sparkline of the faults.
 - The arrows select a card, and `enter` opens that kind with only its faults shown.
+
+**Notifications**
+- With `notify:` in the config file, or `:notify` for the session, podlight tells you about new problems in the namespace on screen while you work elsewhere: Warning events with the reasons `BackOff` (crash loops, image pull back-off), `Failed`, `FailedScheduling`, `FailedMount`, `Unhealthy`, `Evicted`, `OOMKilling`, `FailedCreate` and `NodeNotReady`, from the moment notifications start. The watch follows the namespace (or set, or all) of the view on top.
+- How: `bell` rings the terminal bell; `terminal` sends the terminal's notification escape (OSC 9: iTerm2, WezTerm, Ghostty, Windows Terminal and kitty show it, over SSH too); `desktop` uses `osascript` on macOS or `notify-send` on Linux, and uses `terminal` instead over SSH or when the notifier is missing (a flash says why). Off by default.
+- One notification per object and reason every 10 minutes, and at most one every 15 seconds: more in that time are joined (`3 new problems in shop: web-1 BackOff, ...`). The text is cut to 200 characters, with control characters removed.
+- While on, the footer shows `🔔` (`N` in the mono, green-screen and amber-screen themes) and a flash shows each notification. `:notify off` stops them at once, and `:notify save` writes the `notify:` line of the config file, leaving the rest as it is. Events while a shell or an editor has the terminal are not told afterwards. It only reads, so read-only mode allows it.
 
 **History**
 - `:history [read|write|command]` lists what podlight did, newest first, across sessions. In the view, `t` switches between all, reads, writes and commands, `/` filters (e.g. `/delete`), and `enter` shows the full request or command line.
@@ -341,13 +348,16 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - The **History** tab charts CPU, memory and network from Prometheus for a pod, workload, namespace or node over 30m to 7d, as `H` does in the terminal (found through the service proxy, or `PODLIGHT_PROMETHEUS_URL`); `ctrl-k` shows the PromQL.
   - **RBAC**: a Role's or ClusterRole's **Rules** tab, a binding's **Subjects** (click the role for its rules, a subject for its policies), and a ServiceAccount's **Policies**, everything it is granted binding by binding. **Who can** lists the subjects allowed a verb on a resource in the namespace, as `:who-can`.
   - A workload's **Vulns** tab scans its images with trivy or grype on this machine (`PODLIGHT_SCANNER` picks one), worst first, as `V`.
-  - **Manifests** browses the `.yaml`/`.yml`/`.json` files of a directory on this machine (only manifest files, under the directory podlight started in or `$PODLIGHT_MANIFEST_ROOT`, and not in hidden directories such as `.docker`: credential files are JSON or YAML too), shows their objects, and diffs or applies them with kubectl, as `:dir`. **New from template…** opens a starter manifest to edit in the page, diff and apply, as `:new`; nothing is written to disk.
+  - **Manifests** browses the `.yaml`/`.yml`/`.json` files of a directory on this machine (only manifest files, under the directory podlight started in or `$PODLIGHT_MANIFEST_ROOT`, and not in hidden directories such as `.docker`: credential files are JSON or YAML too), shows their objects, and diffs or applies them with kubectl, as `:dir`. A `kustomize` directory (or the directory shown, when it is one) opens with **Build** and **Diff** tabs and an **Apply** button (`kubectl kustomize`, `diff -k`, `apply -k`). The page and MCP refuse a kustomization that reads a hidden file (a generator's `envs: [.env]`) or a file outside that directory, or that uses `generators`/`transformers`/`validators`, and show `<redacted>` for the values of the Secrets a build makes. **New from template…** opens a starter manifest to edit in the page, diff and apply, as `:new`; nothing is written to disk.
   - The **config file** applies to the page too: type an alias in **Find a resource** and press Enter (`sys` → `pods kube-system`), hotkeys and plugin keys work on the page (before the built-in keys, as in the terminal), custom columns shape the lists (**Columns…** on a list picks and orders them, with Save, Reset and Cancel, and saves them as `columns:` like `O`, also in read-only mode), and the theme (with the skin's colours over it) colours the page; the **Config** page has a theme picker, with a sample of every theme (a pods table with the selected, warning and failing rows, keys, badges and a button, drawn by the page's own styles) to click, that shows a theme at once and saves it as `theme:` (or type `theme NAME` in **Find a resource**), also in read-only mode, since it changes no cluster (the `terminal` theme keeps the page's own light and dark). **Plugins…** in an object's panel runs a plugin on this machine without a terminal and shows its output (a minute at most; plugins that need a terminal belong in the terminal UI). The **Config** page lists what the file sets and edits it, checked before saving. The file is read again whenever the page loads it.
   - Every object's **Relations** tab shows its owner (click to walk up the chain), the pods that use a ConfigMap, Secret, PersistentVolumeClaim or ServiceAccount, and the xray tree of a workload, service or pod.
   - **Helm releases**, read from helm's storage Secrets (no helm binary needed): each release's revision history, and any revision's values and rendered manifest. Roll back (to the previous revision, or to any revision in the history) and uninstall run `helm`, are confirmed first, and are refused in `--readonly`. **Install chart…** searches the added repositories and installs with the values edited on the page; a release's **Edit values / upgrade** upgrades it (to the same or another chart version) with edited values; the **Helm repositories** page adds, updates and removes repositories. Each shows the helm command in its confirm, and all but updating the indexes are refused in `--readonly`.
   - A Deployment's, StatefulSet's or DaemonSet's **Revisions** tab lists its revisions (age, change cause, images) and diffs one with the one before, or two checked ones; a Helm release's **Diff** tab (and a **Diff** button per revision in its history) diffs a revision's values or manifest with the one before, as `=` does.
   - A pod's, Deployment's, StatefulSet's, DaemonSet's, ReplicaSet's or Job's **Why** tab says why it is not running, with the same findings as `!` (the next steps name the page's buttons), and **Check again**.
+  - A pod's **Network** tab shows the NetworkPolicies that select it, as `:policies` does; the NetworkPolicies list has a **Reach** form (pod A, pod B, port) that answers as `:reach`, with its kubectl commands.
   - Events, doctor (grade, score, findings that open their object), cost (per workload or namespace) and history.
+  - **Right-size**: requests suggested from measured usage, with a window field; a row shows its values, and **Apply…** opens the CPU/memory form with the suggestion filled in.
+  - **Deprecated APIs**: what the next Kubernetes (or the version typed in its field) removes that Helm releases, last-applied configuration or API clients still use; a row opens the release or the object.
   - `ctrl-k` shows the kubectl command behind the view, as in the terminal.
   - The rest of the terminal UI's features are planned (see [ROADMAP.md](ROADMAP.md)).
 - Security:
@@ -364,13 +374,13 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - It serves `http://127.0.0.1:7787/mcp` (Streamable HTTP; `--mcp-port N`, or `--port N` for `podlight mcp`). Connect Claude Code once with the command `i` shows (`c` copies it):
   `claude mcp add --transport http podlight http://127.0.0.1:7787/mcp --header "Authorization: Bearer TOKEN"`
 - Clients that start the server themselves use stdio: `podlight mcp --stdio [--context NAME] [--readonly]`.
-- Tools (63, grouped):
+- Tools (67, grouped):
   - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), every workload in one table, get as YAML or JSON, describe, events, logs (merged across a workload's pods, with a line filter and a jq filter over JSON lines), containers, decoded Secrets, relations (owner, used-by, xray).
-  - **Health and usage**: why a pod or workload is not running (findings with evidence and the tool to call next; agents are told to call it first), doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost (one metrics-server reading, or `sample_seconds` (10 to 30) to average readings taken every 5 s; the call takes that long), top, pulses, Prometheus history.
+  - **Health and usage**: why a pod or workload is not running (findings with evidence and the tool to call next; agents are told to call it first), doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost (one metrics-server reading, or `sample_seconds` (10 to 30) to average readings taken every 5 s; the call takes that long), top, pulses, Prometheus history, deprecated APIs before an upgrade (with the table's version and the checks that could not run), the NetworkPolicies of a pod or namespace, whether pod A may reach pod B on a port (worked out from the policies, with what is missing), and requests suggested from measured usage (`rightsize`; apply them with `set_resources`).
   - **RBAC, Helm, images**: rules, subjects, policies and who-can; Helm releases, history, values and manifests, diffs between two revisions of a workload or Helm release, charts in the added repositories and the repositories themselves; image vulnerability scans.
-  - **Local manifests**: browse a directory, read a file, starter templates, diff against the cluster.
+  - **Local manifests**: browse a directory, read a file or build a kustomization, starter templates, diff a file or kustomization against the cluster.
   - **Other**: podlight's history, port-forwards (start, list, stop) and the HTTP benchmark, plugins from the config file, color themes (list, and set: writes only the config file's `theme:` line, so read-only mode allows it).
-  - **Changes**: delete, kill a pod (grace period 0), scale, restart, rollback, set image, set resources, edit a ConfigMap's or Secret's data as plain keys and values (refused if it changed meanwhile), node cordon/uncordon/drain, CronJob trigger/suspend/resume, force finalize, replace an object's YAML (refused if it changed meanwhile), apply a manifest, Helm install, upgrade, rollback and uninstall, add a Helm repository, exec a command, read and write a file in a pod, ServiceAccount kubeconfig, run a plugin. Write tools are marked destructive, so clients ask before calling them.
+  - **Changes**: delete, kill a pod (grace period 0), scale, restart, rollback, set image, set resources, edit a ConfigMap's or Secret's data as plain keys and values (refused if it changed meanwhile), node cordon/uncordon/drain, CronJob trigger/suspend/resume, force finalize, replace an object's YAML (refused if it changed meanwhile), apply a manifest or kustomization, Helm install, upgrade, rollback and uninstall, add a Helm repository, exec a command, read and write a file in a pod, ServiceAccount kubeconfig, run a plugin. Write tools are marked destructive, so clients ask before calling them.
 - The **MCP tools view** (`:mcp tools`, or `t` in the MCP view) lists every tool with whether it is on and whether it reads or writes. `enter` (or `space`) turns the selected tool on or off, `W` turns every write tool off (or back on), `a` turns every tool on, and `r` turns MCP read-only on or off. Each change is saved to the `mcp:` section of the [config file](#config) (the rest of the file is kept as written) and applies to a running server at once.
 - The web UI's **Config** page has the same switches: a checkbox per tool, read-only, **Write tools off/on** and **All on** (refused in `--readonly`).
 - Every running MCP server, in the terminal UI, headless or on stdio, reads the config file again within 2 seconds of a change, from any of these or from an editor. A turned-off tool is refused at once, and clients are sent `notifications/tools/list_changed` (over the HTTP event stream a client opens with `GET /mcp`, or on stdout for stdio), so agents such as Claude Code pick up the new tool list without reconnecting. If the file gets an error, the server keeps its last good settings and says so in the MCP view.
@@ -382,6 +392,33 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - `--readonly`, `:mcp ro` or `mcp.readonly: true` in the [config file](#config) hides the write tools and refuses them if called.
   - The config file's `mcp.tools` and `mcp.disable` choose which tools agents get; turned-off tools are hidden and refused. `podlight mcp --list` names them all, and `i` in the MCP view shows how many are on.
 - It has its own connection: `use_context` switches the MCP server, not the terminal UI.
+
+**Deprecated APIs** (before a cluster upgrade)
+- `:deprecations [VERSION] [ns|all]` (or `:deprecated`) lists what the target version removes that is still used here. The target is the release after the server's (from `/version`) unless you give one (`:deprecations 1.34`); every removal at or before it counts, so an upgrade that skips minors is covered, and so is an API already removed that something still uses.
+- The API server converts stored objects to every version it serves, so a list does not tell how they were written. Three checks do:
+  - **helm**: the deployed revision of each release (one Secret per release, labeled `status=deployed`), each manifest document's `apiVersion` and kind. `helm upgrade` fails on these.
+  - **applied**: the `kubectl.kubernetes.io/last-applied-configuration` annotation of each kind in the table that the cluster still serves, read from metadata-only lists. Cluster-scoped kinds are read with `all` only; Events are not read.
+  - **requests**: the API server's `apiserver_requested_deprecated_apis` metric from `GET /metrics`, with the request count from `apiserver_request_total`. Both count since the API server started, so a client fixed since then still shows until it restarts. It covers CRD versions marked deprecated too (REMOVED IN `not planned`). Without permission to read `/metrics`, the view says so and the other checks still run.
+- Columns: SOURCE, OBJECT, API, REMOVED IN, REPLACE WITH and NOTE (what changes on the way, e.g. HPA `autoscaling/v2beta2` → `v2`), sorted by removal. The title gives the target and the newest Kubernetes the built-in table was checked against (`table checked through 1.37`); a box above says which checks ran, `nothing found that 1.38 removes`, and that removals after the table's version are not known.
+- Enter on a helm row opens the release's history, on an applied row the object's YAML; `d` describes it. The table is the official [deprecation guide](https://kubernetes.io/docs/reference/using-api/deprecation-guide/), built in, so it works offline.
+- The web UI has a **Deprecated APIs** page with a target version field, and MCP a `deprecated_apis` tool.
+
+**NetworkPolicies** (who may reach a pod)
+- `:policies` on a selected pod (or its containers), or `:policies POD [-n NS]` (`ns/name` works too), opens `NetPol(pod/NAME)`: for **Ingress** and **Egress**, whether the pod is isolated (a policy of its namespace selects it with that policy type) and each selecting policy with its rules written out, e.g. `from pods app=frontend in namespaces team=shop, on TCP 8080`. A policy that isolates without rules says `denies all ingress`. When isolated, only what some rule of some selecting policy allows gets through.
+- `:reach A B PORT[/PROTO]` says whether pod A may reach pod B (`ns/name`, or `name` in the current namespace; the port is a number or B's container port name; TCP by default): `allowed` only when A's egress and B's ingress both allow it, with the policies that decide each side and, on a denial, what each allows and what is missing (`policy api-allow allows only from pods app=frontend in shop, on TCP 80; A has app=batch`). A Service's name gets a hint naming its pods.
+- `:policies` with no pod selected (or `:policies all`, `:policies -n NS`) lists the policies, as `:netpol` (the resource's short name) does; `enter` on one lists the pods it selects (its podSelector as a label selector).
+- Selectors (matchLabels and matchExpressions), namespaceSelector with or without podSelector, ipBlock with `except` (IPv4 and IPv6, against pod IPs), named ports, `endPort` and protocols are worked out by podlight. Namespace labels are read only when a policy has a namespaceSelector. Host-network pods (policies do not apply to them) and pods without an IP yet are said.
+- It is what the policies say, not a test: nothing is sent, and the cluster's network plugin must enforce them (some do not, and that cannot be told from the API), as the top of each view says. `ctrl-r` works it out again; `ctrl-p` has **Network policies of this pod** and **Can this pod reach…** (which fills in `:reach` with the pod).
+- The web UI has a **Network** tab on pods and a **Reach** form on the NetworkPolicies list, and MCP the `network_policies` and `can_reach` tools.
+
+**Right-sizing** (requests from measured usage)
+- `:rightsize [ns|all] [-w WINDOW]` (or `:rs-suggest`) suggests the CPU and memory requests of each container of the Deployments, StatefulSets and DaemonSets in scope, from what it used:
+  - From **Prometheus** when there is one (found as `H` finds it, or `PODLIGHT_PROMETHEUS_URL`), over 7 days (`-w 1d`, at most `30d`): CPU is the 95th percentile of the 5-minute rate, memory the maximum working set, and the pods of a workload (those replaced within the window too) are joined by the highest.
+  - Otherwise (or when Prometheus fails, or has no container series for the scope) from **metrics-server**, sampled every 15 seconds while the view is open: suggestions show `~` and the WINDOW column the time sampled (`~ 4m`); nothing is suggested before 2 minutes, and the title says it gets better with Prometheus.
+- The suggested request is the usage × 1.15, rounded up (CPU to 5m below 100m, else 10m, at least 10m; memory to 1Mi below 128Mi, else 8Mi, at least 16Mi). A request within 20% of it shows `ok`; a container without one always gets a suggestion; a resource with no usage measured gets none (`-`). A memory limit below the request or below the maximum × 1.3 is raised to the maximum × 1.3 (a higher limit is kept); CPU limits are not changed, and a CPU request is capped at the CPU limit (the row then notes the container is throttled at it).
+- Columns: WORKLOAD, CONTAINER, PODS, CPU REQ/P95/SUGGEST, MEM REQ/MAX/SUGGEST, MEM LIM (`→` the raised limit), SAVING (per month for all its pods, priced as `:cost` prices them, with a minus sign for a raise), WINDOW (`3d of 7d` for a younger workload) and NOTE (`HPA scales on CPU`: a lower request makes it scale out sooner). Rows that would change come first, by saving. Jobs and CronJobs are left out, and so are init containers.
+- `enter` or `R` opens the CPU/memory form for that workload with the suggestion in that container's fields, each beside the old value; applying goes through the form (read-only mode refuses it there). `ctrl-r` reads again; `ctrl-k` shows the PromQL (or the metrics-server request) and the `kubectl set resources` line of the selected row.
+- The web UI has a **Right-size** page (its **Apply…** opens the same form), and MCP a `rightsize` tool.
 
 **Reports** (also available as CLI subcommands)
 - **Doctor** scans for problems and risky configuration and grades the cluster from A to F: `:doctor [ns|all]`, or `podlight doctor`. See [Doctor](#doctor).
@@ -412,6 +449,8 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `:pf` | list active port-forwards (`enter` opens in the browser, `b` benchmarks, `ctrl-d` stops one) |
 | `:events` / `:warnings` | events, newest first / warnings only |
 | `:who-can VERB RESOURCE` | subjects allowed to do it |
+| `:policies [POD] [-n NS]` | the NetworkPolicies of a pod (or the one selected): isolation and rules both ways; with no pod, the policy list (Enter: the pods a policy selects) |
+| `:reach A B PORT[/PROTO]` | whether pod A may reach pod B on the port, worked out from the NetworkPolicies, with what is missing |
 | `:workloads [ns\|all]` | deployments, statefulsets, daemonsets, jobs and cronjobs in one table, each row with its kind's keys |
 | `:xray [kind] [ns\|all]` | workloads as a live tree colored by health (`→`/`←` open/close, `*` open all below, `ctrl-z` problems only; each node takes its kind's keys) |
 | `:helm [ns\|all]` | Helm releases (Enter history, `v` values, `m` manifest, `r` rollback, `e` edit values and upgrade, `U` upgrade to another version, `i` install, `ctrl-d` uninstall) |
@@ -420,6 +459,8 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `:repos` | Helm chart repositories (`a` add, `u` update, `ctrl-d` remove) |
 | `:top` | cluster CPU/MEM charts |
 | `:doctor [ns\|all]` | health scan. `v` cycles the levels shown; Enter or `d` describes the object, `y` shows its YAML, `!` says why a pod or workload is not running; `ctrl-r` rescans |
+| `:deprecations [1.34] [ns\|all]` | APIs the next Kubernetes (or the version given) removes that are still used (alias `:deprecated`); Enter opens the Helm release or the object's YAML, `d` describes the object |
+| `:rightsize [ns\|all] [-w 7d]` | requests suggested from measured usage (alias `:rs-suggest`); Enter or `R` opens the CPU/memory form with the suggestion, `d` describes, `y` YAML |
 | `:cost [ns\|all]` | monthly cost estimate. `b` switches between per-namespace and per-workload; Enter opens a namespace or describes a workload; `C`/`M` sort by cost or idle cost |
 | `/` | filter the table (a regex, any case) or search text (`/!x` inverse, `/-f x` fuzzy, `/-l sel` label selector) |
 | `ctrl-z` | toggle faults only |
@@ -431,6 +472,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `esc` | clear the filter, then the marks, or go back |
 | `?` | help |
 | `:mouse [on\|off]` | mouse on or off for this session (no argument toggles) (wheel, click, header click sorts, double click opens, right click: action menu) |
+| `:notify [off\|bell\|terminal\|desktop\|save]` | notifications of new warnings and crash loops for this session (no argument: the current one; `save` keeps it in the config file) |
 | `:q`, `ctrl-c` | quit |
 
 **Tables**
@@ -472,6 +514,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | ReplicaSet | `=` | diff with the Deployment's current revision (two marked: with each other) |
 | ReplicaSet | `u` | roll the owning Deployment back to this ReplicaSet |
 | Pod, container, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job | `!` | why it is not running (`ctrl-r` in the view checks again) |
+| NetworkPolicy | Enter | the pods it selects |
 | Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, CronJob | `I` / `R` | set image / resize CPU and memory |
 | Node | `c` `u` `n` | cordon, uncordon, drain (`r` is restart everywhere else, so drain has its own key) |
 | Node | `s` | root shell (temporary privileged pod) |
@@ -593,6 +636,7 @@ watch: false             # lists poll every 2s instead of watching the API serve
 mouse: true              # the terminal UI takes the mouse (default false; :mouse toggles it)
 start: xray              # the first view, as a : command (pods, "xray shop", helm...); -c wins over it
 update_check: false      # never ask GitHub for a newer podlight (default true; PODLIGHT_NO_UPDATE_CHECK=1 too)
+notify: desktop          # tell new warnings: off (default), bell, terminal (OSC 9) or desktop; :notify changes it
 mcp:                     # the MCP server for AI agents
   readonly: true         # always read-only, as with --readonly (default false)
   port: 7787             # --mcp-port wins
@@ -641,6 +685,8 @@ When to release: every release asks each Homebrew user to upgrade, so features a
 - a broken latest release, for example one `brew install` fails on.
 
 A failing weekly Security run is the usual signal for the first case: fix it, then release.
+
+With each new Kubernetes minor release, check the table of removed APIs in `src/deprecations.rs` against the [deprecation guide](https://kubernetes.io/docs/reference/using-api/deprecation-guide/) and set `CHECKED_THROUGH` to that minor, so `:deprecations` keeps knowing what the next upgrade removes.
 
 A dry run: start the Release workflow by hand on a branch (Actions → Release → Run workflow, or `gh workflow run release.yml --ref BRANCH`). It runs the gates, builds and brew-checks the archives, and publishes nothing.
 

@@ -17,7 +17,7 @@ use crate::{
     events::{self, EventQuery},
     helm, history,
     k8s::{self, Kube, ListQuery, LogSpec, LogTarget, Resource, TableData},
-    manifests, metrics, prom, pulses, rbac, relations, revdiff, vulns,
+    manifests, metrics, netpol, prom, pulses, rbac, relations, revdiff, vulns,
     web::{act, files, local, settings},
     why,
 };
@@ -216,6 +216,29 @@ fn all() -> Vec<Tool> {
             false,
         ),
         t(
+            "network_policies",
+            "The NetworkPolicies that apply to a pod: whether it is isolated for ingress and for egress, each policy that selects it, and each rule written out (from/to which pods, namespaces or IP blocks, on which ports), with a warning for a policy that denies all. Without a pod: every policy of the namespace, the pods it selects now, its rules, and the pods no policy selects. Worked out from the policies; the network plugin must enforce them.",
+            json!({
+                "namespace": str_p(NS_ONE),
+                "pod": str_p("Pod name (or ns/name); omit for every policy of the namespace"),
+            }),
+            &[],
+            false,
+        ),
+        t(
+            "can_reach",
+            "Whether pod A may open a connection to pod B on a port, worked out from the NetworkPolicies (nothing is sent): allowed only when A's egress and B's ingress both allow it. Returns allowed or denied, and per direction the policies that decide it and, on denial, what each allows and what is missing (A's labels, namespace, IP, or the port). Takes pods, not Services; for a Service, name one of its pods.",
+            json!({
+                "from": str_p("Pod A, as ns/name (or name, in the namespace)"),
+                "to": str_p("Pod B, as ns/name (or name, in the namespace)"),
+                "port": str_p("Port on B: a number, or a container port's name"),
+                "protocol": enum_p("TCP (default), UDP or SCTP", &["TCP", "UDP", "SCTP"]),
+                "namespace": str_p(NS_ONE),
+            }),
+            &["from", "to", "port"],
+            false,
+        ),
+        t(
             "doctor",
             "Scan for problems (crash loops, pending pods, missing probes and limits, bad images, unready workloads, TLS certificates expired or expiring within 30 days, cert-manager Certificates not ready...) with a score and grade.",
             json!({ "namespace": str_p(NS_ANY), "format": enum_p("text (default) or json", &["text", "json"]) }),
@@ -228,6 +251,26 @@ fn all() -> Vec<Tool> {
             json!({
                 "namespace": str_p(NS_ANY), "by_namespace": bool_p("Group by namespace"), "format": enum_p("text (default) or json", &["text", "json"]),
                 "sample_seconds": int_p("Average usage over this many seconds: default 0 (one reading), 10 to 30"),
+            }),
+            &[],
+            false,
+        ),
+        t(
+            "rightsize",
+            "Suggest each container's CPU and memory requests from measured usage, for the Deployments, StatefulSets and DaemonSets in scope. From Prometheus when found (CPU p95 of the 5-minute rate and memory maximum over the window, pods of a workload joined by the highest); else from metrics-server, sampled every 15 s from the first call for as long as calls keep coming (nothing is suggested before 2 minutes of samples: call again later). Request = usage x 1.15 rounded up (CPU at least 10m, memory at least 16Mi); within 20% is ok; a memory limit below the request or max x 1.3 is raised. Each row has current values, usage, suggestion, state, monthly saving (negative for a raise) and the window; the answer names the source. Apply a suggestion with set_resources.",
+            json!({
+                "namespace": str_p(NS_ANY),
+                "window": str_p("Prometheus history to use, e.g. 1d or 7d (default 7d, at most 30d)"),
+            }),
+            &[],
+            false,
+        ),
+        t(
+            "deprecated_apis",
+            "Before a Kubernetes upgrade: what the target version (default: the release after the server's) removes that is still used here. Checks the deployed manifest of each Helm release, the kubectl last-applied-configuration of each kind the table names, and the API server's apiserver_requested_deprecated_apis metric (clients still calling them; needs permission to read /metrics). Each row has the API, the release that removes it, the replacement and what changes; the answer also names the newest Kubernetes the built-in table was checked against and the checks that could not run.",
+            json!({
+                "target_version": str_p("Kubernetes version to upgrade to, e.g. 1.34 (default: the release after the server's)"),
+                "namespace": str_p(NS_ANY),
             }),
             &[],
             false,
@@ -318,15 +361,15 @@ fn all() -> Vec<Tool> {
         // ----- local manifests -----
         t(
             "list_manifests",
-            "The .yaml/.yml/.json files of a directory under the one podlight started in, and the objects in each.",
+            "The .yaml/.yml/.json files of a directory under the one podlight started in, and the objects in each. Subdirectories are marked dir, or kustomize when they hold a kustomization (kustomization.yaml, .yml or Kustomization).",
             json!({ "path": str_p("Directory, relative to where podlight started or absolute under it (default: that directory). Hidden directories are not readable.") }),
             &[],
             false,
         ),
         t(
             "read_manifest",
-            "A local manifest file (.yaml, .yml or .json only) under the directory podlight started in.",
-            json!({ "path": str_p("File path, relative to where podlight started or absolute under it") }),
+            "A local manifest file (.yaml, .yml or .json only) under the directory podlight started in, or a kustomization directory there, built with kubectl kustomize (Secret values in the build read <redacted>; a kustomization that reads hidden files or files outside that directory is refused).",
+            json!({ "path": str_p("File or kustomization directory, relative to where podlight started or absolute under it") }),
             &["path"],
             false,
         ),
@@ -341,8 +384,8 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "diff_manifest",
-            "kubectl diff of a manifest (text or a local file) against the cluster.",
-            json!({ "text": str_p("Manifest YAML"), "path": str_p("Or a local manifest file") }),
+            "kubectl diff of a manifest (text, a local file, or a kustomization directory with diff -k) against the cluster.",
+            json!({ "text": str_p("Manifest YAML"), "path": str_p("Or a local manifest file or kustomization directory") }),
             &[],
             false,
         ),
@@ -429,7 +472,7 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "set_resources",
-            "Change container requests/limits; a pod is resized in place. Format: \"app cpu=100m/500m mem=64Mi/128Mi; sidecar cpu=-/-\" (request/limit, - removes).",
+            "Change container requests/limits; a pod is resized in place. Format: \"app cpu=100m/500m mem=64Mi/128Mi; sidecar cpu=-/-\" (request/limit, - removes). Suggested requests from measured usage come from the rightsize tool.",
             object(json!({ "resources": str_p("name cpu=REQ/LIM mem=REQ/LIM; ...") })),
             &["resource", "name", "resources"],
             true,
@@ -484,8 +527,8 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "apply_manifest",
-            "kubectl apply of a manifest (text or a local file).",
-            json!({ "text": str_p("Manifest YAML"), "path": str_p("Or a local manifest file") }),
+            "kubectl apply of a manifest (text, a local file, or a kustomization directory with apply -k).",
+            json!({ "text": str_p("Manifest YAML"), "path": str_p("Or a local manifest file or kustomization directory") }),
             &[],
             true,
         ),
@@ -1235,6 +1278,49 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             };
             Ok(if a.req("part")? == "manifest" { rel.manifest } else { rel.values_yaml() })
         }
+        "network_policies" => {
+            let ns = ns_one(srv, a).await?;
+            match a.opt("pod") {
+                Some(p) => {
+                    let (ns, p) = netpol::parse_target(&p, &ns);
+                    let r = netpol::run_pod(k, &ns, &p).await.map_err(e)?;
+                    let json = serde_json::to_string_pretty(&r).map_err(e)?;
+                    Ok(format!("{}\n\n{}\n\nJSON:\n{json}", r.title(), r.render()))
+                }
+                None => {
+                    let r = netpol::run_namespace(k, &ns).await.map_err(e)?;
+                    let json = serde_json::to_string_pretty(&r).map_err(e)?;
+                    Ok(format!("{}\n\nJSON:\n{json}", r.render()))
+                }
+            }
+        }
+        "can_reach" => {
+            let ns = ns_one(srv, a).await?;
+            let mut port = a.req("port")?;
+            if let Some(proto) = a.opt("protocol").filter(|_| !port.contains('/')) {
+                port = format!("{port}/{proto}");
+            }
+            let (from, to) = (netpol::parse_target(&a.req("from")?, &ns), netpol::parse_target(&a.req("to")?, &ns));
+            let r = netpol::run_reach(k, (&from.0, &from.1), (&to.0, &to.1), &port).await.map_err(e)?;
+            let json = serde_json::to_string_pretty(&r).map_err(e)?;
+            Ok(format!("{}\n\n{}\n\nJSON:\n{json}", r.title(), r.render()))
+        }
+        "rightsize" => {
+            let ns = a.ns_any()?;
+            let window = match a.opt("window") {
+                Some(w) => crate::rightsize::parse_window(&w).map_err(|err| format!("window: {err}"))?,
+                None => crate::rightsize::DEFAULT_WINDOW,
+            };
+            let r = crate::rightsize::run(k, ns.as_deref(), window, &srv.rightsize, &srv.prices).await;
+            let json = serde_json::to_string_pretty(&r).map_err(e)?;
+            Ok(format!("{}\n\nJSON:\n{json}", r.render_text()))
+        }
+        "deprecated_apis" => {
+            let ns = a.ns_any()?;
+            let r = crate::deprecations::run(k, a.opt("target_version").as_deref(), ns.as_deref()).await.map_err(e)?;
+            let json = serde_json::to_string_pretty(&r).map_err(e)?;
+            Ok(format!("{}\n\nJSON:\n{json}", r.render_text()))
+        }
         "why" => {
             let kind = a.req("kind")?;
             let kind = why::Kind::parse(&kind).ok_or_else(|| {
@@ -1292,10 +1378,12 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 .map_err(api_err)?;
             Ok(format!("{}\n{}", dir.display(), table_text(&t, DEFAULT_ROWS)))
         }
-        "read_manifest" => {
-            let p = local::manifest_file(Some(&a.req("path")?)).map_err(api_err)?;
-            crate::yamlsafe::read_file(&p).map_err(|err| format!("{}: {err}", p.display()))
-        }
+        "read_manifest" => match local::target(Some(&a.req("path")?)).map_err(api_err)? {
+            local::Target::File(p) => crate::yamlsafe::read_file(&p).map_err(|err| format!("{}: {err}", p.display())),
+            local::Target::Kustomize(dir) => {
+                local::kustomize_run(k, manifests::Kustomize::Build, &dir).await.map_err(api_err)
+            }
+        },
         "manifest_template" => {
             let kind = a.req("kind")?;
             let ns = ns_one(srv, a).await?;
@@ -1303,8 +1391,13 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "diff_manifest" | "apply_manifest" => {
             let verb = if name == "diff_manifest" { "diff" } else { "apply" };
-            let file = match a.opt("path") {
-                Some(p) => Some(local::manifest_file(Some(&p)).map_err(api_err)?),
+            let file = match a.opt("path").map(|p| local::target(Some(&p))).transpose().map_err(api_err)? {
+                Some(local::Target::Kustomize(dir)) => {
+                    let verb =
+                        if name == "diff_manifest" { manifests::Kustomize::Diff } else { manifests::Kustomize::Apply };
+                    return local::kustomize_run(k, verb, &dir).await.map_err(api_err);
+                }
+                Some(local::Target::File(p)) => Some(p),
                 None => None,
             };
             let text = a.opt("text");
