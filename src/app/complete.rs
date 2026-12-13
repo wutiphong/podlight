@@ -74,7 +74,7 @@ enum Slot {
     Themes,
     Verbs,
     Resources,
-    /// `:netpol`'s first word: a pod, `all` or `-n`.
+    /// `:policies`' first word: a pod, `all` or `-n`.
     NetpolFirst,
     /// A pod of the pod list on screen (`:reach`).
     Pods,
@@ -89,7 +89,7 @@ pub struct Sources<'a> {
     pub namespaces: Cow<'a, [String]>,
     pub contexts: Cow<'a, [String]>,
     /// The pods of the pod list in the view stack (`ns/name` outside the
-    /// current namespace), for `:netpol` and `:reach`.
+    /// current namespace), for `:policies` and `:reach`.
     pub pods: Cow<'a, [String]>,
 }
 
@@ -242,10 +242,10 @@ impl Sources<'_> {
             }
             ("rightsize" | "rs-suggest", 3) if before[1] == "-w" => Slot::Namespace { several: false },
             ("rightsize" | "rs-suggest", _) => Slot::None,
-            ("netpol", _) if before.last().is_some_and(|w| w == "-n") => Slot::Namespace { several: false },
-            ("netpol", 1) => Slot::NetpolFirst,
-            ("netpol", 2) if before[1] != "-n" && before[1] != "all" => Slot::Fixed(&[("-n", "the pod's namespace")]),
-            ("netpol", _) => Slot::None,
+            ("policies", _) if before.last().is_some_and(|w| w == "-n") => Slot::Namespace { several: false },
+            ("policies", 1) => Slot::NetpolFirst,
+            ("policies", 2) if before[1] != "-n" && before[1] != "all" => Slot::Fixed(&[("-n", "the pod's namespace")]),
+            ("policies", _) => Slot::None,
             ("reach", 1 | 2) if !resource("reach") => Slot::Pods,
             ("who-can" | "whocan" | "can", 1) => Slot::Verbs,
             ("who-can" | "whocan" | "can", 2) => Slot::Resources,
@@ -315,7 +315,7 @@ impl App {
         } else {
             Cow::Borrowed(&[][..])
         };
-        let pods = if input.contains(' ') && matches!(cmd, "netpol" | "reach") {
+        let pods = if input.contains(' ') && matches!(cmd, "policies" | "reach") {
             Cow::Owned(self.pod_names())
         } else {
             Cow::Borrowed(&[][..])
@@ -479,11 +479,11 @@ mod tests {
             assert_eq!(texts(s, "reach "), ["web-1", "api-0", "ops/probe"]);
             assert_eq!(texts(s, "reach web-1 a"), ["api-0"]);
             assert!(texts(s, "reach web-1 api-0 ").is_empty());
-            assert_eq!(texts(s, "netpol "), ["web-1", "api-0", "ops/probe", "all", "-n"]);
-            assert_eq!(texts(s, "netpol web-1 "), ["-n"]);
-            assert_eq!(texts(s, "netpol web-1 -n sh"), ["shop", "shop-db"]);
-            assert_eq!(texts(s, "netpol -n sh"), ["shop", "shop-db"]);
-            assert!(texts(s, "netpol all ").is_empty());
+            assert_eq!(texts(s, "policies "), ["web-1", "api-0", "ops/probe", "all", "-n"]);
+            assert_eq!(texts(s, "policies web-1 "), ["-n"]);
+            assert_eq!(texts(s, "policies web-1 -n sh"), ["shop", "shop-db"]);
+            assert_eq!(texts(s, "policies -n sh"), ["shop", "shop-db"]);
+            assert!(texts(s, "policies all ").is_empty());
         });
     }
 

@@ -432,7 +432,7 @@ impl App {
         });
     }
 
-    /// `:netpol` on a pod and `:reach`: what the NetworkPolicies say, in a text view.
+    /// `:policies` on a pod and `:reach`: what the NetworkPolicies say, in a text view.
     pub(super) fn open_netpol(&mut self, target: NetTarget) {
         let (title, how) = match &target {
             NetTarget::Pod(ns, name) => {

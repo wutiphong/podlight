@@ -51,7 +51,7 @@ impl App {
         // NetworkPolicies: of the pod selected, or of the namespace.
         match self.selected_pod() {
             Some((ns, pod)) => items.extend([
-                cmd("Network policies of this pod", "netpol"),
+                cmd("Network policies of this pod", "policies"),
                 PaletteItem {
                     label: "Can this pod reach…".into(),
                     keys: ":reach".into(),
@@ -59,7 +59,7 @@ impl App {
                 },
             ]),
             None => items.extend([
-                cmd("Network policies of this namespace", "netpol"),
+                cmd("Network policies of this namespace", "policies"),
                 PaletteItem {
                     label: "Can pod A reach pod B… (worked out from the NetworkPolicies)".into(),
                     keys: ":reach".into(),
@@ -1068,7 +1068,9 @@ impl App {
                 self.views.push(View::Help);
                 return false;
             }
-            "netpol" => return self.netpol_command(&input),
+            // Before resources of the same name (a policy engine's `policies`):
+            // those stay reachable by their short or full name.
+            "policies" => return self.netpol_command(&input),
             "reach" if self.find_resource(cmd).is_none() => {
                 const USAGE: &str =
                     "Usage: :reach A B PORT[/PROTO], pods as ns/name or name, e.g. :reach web-1 shop/api-0 8080";
@@ -1131,10 +1133,10 @@ impl App {
         }
     }
 
-    /// `:netpol [POD] [-n NS] [all]`: the NetworkPolicies of a pod (named, or
+    /// `:policies [POD] [-n NS] [all]`: the NetworkPolicies of a pod (named, or
     /// the one selected), else the list of policies.
     fn netpol_command(&mut self, input: &str) -> bool {
-        const USAGE: &str = "Usage: :netpol [POD] [-n NS], or :netpol all for every namespace's policies";
+        const USAGE: &str = "Usage: :policies [POD] [-n NS], or :policies all for every namespace's NetworkPolicies";
         let (mut ns, mut pod, mut all) = (None, None, false);
         let mut args = input.split_whitespace().skip(1);
         while let Some(a) = args.next() {
@@ -1283,7 +1285,7 @@ pub(super) const BUILTIN_COMMANDS: &[&str] = &[
 
 /// Commands offered after the resources, so a shared prefix still completes
 /// the resource first (`:dep` → deployments).
-pub(super) const LATE_COMMANDS: &[&str] = &["deprecations", "rightsize"];
+pub(super) const LATE_COMMANDS: &[&str] = &["deprecations", "rightsize", "policies"];
 
 #[cfg(test)]
 mod tests {

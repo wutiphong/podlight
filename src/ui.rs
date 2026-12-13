@@ -1215,7 +1215,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":new KIND", "starter manifest in $EDITOR, then offer to apply it"),
                 (":diff KIND/NAME [A [B]]", "diff revisions (deploy, sts, ds, rs, helm): A against B, or the current"),
                 (
-                    ":netpol [POD] [-n NS]",
+                    ":policies [POD] [-n NS]",
                     "NetworkPolicies of a pod (or the one selected): isolation, rules; else the list",
                 ),
                 (
