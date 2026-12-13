@@ -10,7 +10,7 @@ podlight is often left open in a terminal tab while the user works elsewhere. Wh
 
 ### What notifies
 
-- New Warning events in the namespace scope of the view on top: one namespace, a set, or all, the same scope as `:warnings`. The scope is followed when the user changes namespace.
+- New Warning events in the namespace scope of the view on top: one namespace, a set, or all. A list, `:workloads`, `:xray` or `:events` on top gives its own namespace; other views (the overview, YAML, logs) the current namespace, the same scope as `:warnings`. The scope is followed when the user changes namespace.
 - Read through a watch on events with field selector `type=Warning`. Only events newer than when notifications were turned on count.
 - Only these reasons notify:
   - `BackOff` (crash loop and image pull back-off);
@@ -44,20 +44,20 @@ The notification text is `podlight: web-1 in shop: BackOff — Back-off restarti
 
 - `:notify [off|bell|terminal|desktop]` changes it for this run. With no argument, it shows the current value.
 - `:notify save` writes it to the config, rewriting only the `notify:` line, as `:theme` does with its line.
-- When on, the footer shows `🔔` (and `N` in the `mono` and `green-screen` themes, which avoid emoji). A flash also shows the text while podlight is on screen.
+- When on, the footer shows `🔔` (and `N` in the `mono`, `green-screen` and `amber-screen` themes, which avoid emoji). A flash also shows the text while podlight is on screen.
 - `notify` is a new key in the config file. The config check accepts only the four values.
 
 ## Surfaces
 
-- [ ] Terminal UI: `:notify`, the footer mark and the flash.
-- [ ] `ctrl-p` palette: "Notifications: on/off".
-- [ ] `draw_help`: `:notify`.
-- [ ] `ctrl-k` explain: the watch request (`events?fieldSelector=type=Warning&watch=1`) and `kubectl get events --field-selector type=Warning -w`.
-- [ ] Read-only mode: only reads.
-- [ ] Web UI: out of scope (see below).
-- [ ] MCP: none. An agent asks for events itself.
-- [ ] README: Features and the config file section (`notify:`).
-- [ ] Config file: `notify: off|bell|terminal|desktop`.
+- [x] Terminal UI: `:notify`, the footer mark and the flash.
+- [x] `ctrl-p` palette: "Notifications: on" (`:notify desktop`, which falls back to `terminal` as above) or "Notifications: off".
+- [x] `draw_help`: `:notify`.
+- [x] `ctrl-k` explain: while notifications are on, every view's explanation ends with the watch request (`events?fieldSelector=type=Warning&watch=1`) and `kubectl get events --field-selector type=Warning -w`.
+- [x] Read-only mode: only reads.
+- [x] Web UI: out of scope (see below).
+- [x] MCP: none. An agent asks for events itself.
+- [x] README: Features and the config file section (`notify:`).
+- [x] Config file: `notify: off|bell|terminal|desktop`.
 
 ## Acceptance criteria
 
@@ -76,7 +76,8 @@ The notification text is `podlight: web-1 in shop: BackOff — Back-off restarti
 ## Edge cases
 
 - **The watch ends** (a timeout, a resync): it is started again from the last resourceVersion. A `410 Gone` starts from now, and nothing is replayed.
-- **Changing namespace**: the old watch stops and a new one starts from now.
+- **Changing namespace**: the old watch stops and a new one starts from now. What was told in the last 10 minutes stays told, so coming back to a namespace does not repeat it. Changing the mode keeps the watch.
+- **No access** (403 on events): a flash says so, and that watch stops until the namespace or context changes, or `:notify off` and on again.
 - **podlight suspended** for a shell or an editor: events during that time are not replayed.
 - **The text** comes from the cluster, so control characters are stripped before writing it to the terminal or passing it to `osascript` (as an argument, never through a shell).
 

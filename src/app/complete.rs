@@ -190,6 +190,13 @@ impl Sources<'_> {
             ("ctx" | "context" | "contexts", 1) => Slot::Contexts,
             ("mouse", 1) if !resource("mouse") => Slot::Fixed(&[("on", "take the mouse"), ("off", "leave the mouse")]),
             ("web" | "webui", 1) => Slot::Fixed(&[("stop", "stop the web UI")]),
+            ("notify", 1) => Slot::Fixed(&[
+                ("off", "no notifications"),
+                ("bell", "the terminal bell"),
+                ("terminal", "the terminal's notification (OSC 9)"),
+                ("desktop", "the desktop's notifier"),
+                ("save", "keep it in the config file"),
+            ]),
             ("mcp", 1) => Slot::Fixed(&[
                 ("ro", "start it read-only"),
                 ("tools", "turn tools on or off"),

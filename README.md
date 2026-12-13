@@ -154,7 +154,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Enter describes the object behind a problem. `D` and `$` open the full doctor and cost reports.
 - It rescans every 60 seconds, and `ctrl-r` rescans now.
 - Other views open on top of the overview, so `esc` returns to it. `:overview [ns]` reopens it, scoped to a namespace if you give one.
-- Start somewhere else with `-c` and a `:` command, for example `podlight -c pods` or `podlight -c "xray shop"`, or every time with `start:` in the config file. The overview stays underneath, so `esc` goes back to it. Commands that do something rather than open a view (`quit`, `ctx NAME`, `theme NAME`, `mouse`, `web`, `mcp`, `kubectl`, `new`, `pf` with arguments) are refused at startup, as is `help`. The view opens once the API server's resources are known (a moment after startup), unless you have pressed a key first. `-c overview` opens only the overview.
+- Start somewhere else with `-c` and a `:` command, for example `podlight -c pods` or `podlight -c "xray shop"`, or every time with `start:` in the config file. The overview stays underneath, so `esc` goes back to it. Commands that do something rather than open a view (`quit`, `ctx NAME`, `theme NAME`, `mouse`, `notify`, `web`, `mcp`, `kubectl`, `new`, `pf` with arguments) are refused at startup, as is `help`. The view opens once the API server's resources are known (a moment after startup), unless you have pressed a key first. `-c overview` opens only the overview.
 
 **Browsing**
 - `ctrl-p` opens the action menu: everything you can do with the selected row, then every command and resource. Type to search; each entry shows its shortcut so you can learn it.
@@ -316,6 +316,12 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - Below are cards for pods, deployments, statefulsets, daemonsets, jobs, PVCs, nodes and recent warning events. Each card shows how many objects are healthy, with a sparkline of the faults.
 - The arrows select a card, and `enter` opens that kind with only its faults shown.
 
+**Notifications**
+- With `notify:` in the config file, or `:notify` for the session, podlight tells you about new problems in the namespace on screen while you work elsewhere: Warning events with the reasons `BackOff` (crash loops, image pull back-off), `Failed`, `FailedScheduling`, `FailedMount`, `Unhealthy`, `Evicted`, `OOMKilling`, `FailedCreate` and `NodeNotReady`, from the moment notifications start. The watch follows the namespace (or set, or all) of the view on top.
+- How: `bell` rings the terminal bell; `terminal` sends the terminal's notification escape (OSC 9: iTerm2, WezTerm, Ghostty, Windows Terminal and kitty show it, over SSH too); `desktop` uses `osascript` on macOS or `notify-send` on Linux, and uses `terminal` instead over SSH or when the notifier is missing (a flash says why). Off by default.
+- One notification per object and reason every 10 minutes, and at most one every 15 seconds: more in that time are joined (`3 new problems in shop: web-1 BackOff, ...`). The text is cut to 200 characters, with control characters removed.
+- While on, the footer shows `🔔` (`N` in the mono, green-screen and amber-screen themes) and a flash shows each notification. `:notify off` stops them at once, and `:notify save` writes the `notify:` line of the config file, leaving the rest as it is. Events while a shell or an editor has the terminal are not told afterwards. It only reads, so read-only mode allows it.
+
 **History**
 - `:history [read|write|command]` lists what podlight did, newest first, across sessions. In the view, `t` switches between all, reads, writes and commands, `/` filters (e.g. `/delete`), and `enter` shows the full request or command line.
   - **write**: every API request that is not a GET, recorded where it leaves the client, so nothing that changes the cluster is missed. It also records kubectl and helm commands that change things (exec, edit, apply, cp, rollback).
@@ -432,6 +438,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `esc` | clear the filter, then the marks, or go back |
 | `?` | help |
 | `:mouse [on\|off]` | mouse on or off for this session (no argument toggles) (wheel, click, header click sorts, double click opens, right click: action menu) |
+| `:notify [off\|bell\|terminal\|desktop\|save]` | notifications of new warnings and crash loops for this session (no argument: the current one; `save` keeps it in the config file) |
 | `:q`, `ctrl-c` | quit |
 
 **Tables**
@@ -594,6 +601,7 @@ watch: false             # lists poll every 2s instead of watching the API serve
 mouse: true              # the terminal UI takes the mouse (default false; :mouse toggles it)
 start: xray              # the first view, as a : command (pods, "xray shop", helm...); -c wins over it
 update_check: false      # never ask GitHub for a newer podlight (default true; PODLIGHT_NO_UPDATE_CHECK=1 too)
+notify: desktop          # tell new warnings: off (default), bell, terminal (OSC 9) or desktop; :notify changes it
 mcp:                     # the MCP server for AI agents
   readonly: true         # always read-only, as with --readonly (default false)
   port: 7787             # --mcp-port wins

@@ -18,6 +18,7 @@ mod live;
 mod load;
 mod mouse;
 mod msg;
+mod notify;
 mod servers;
 mod tree;
 pub use complete::MAX_SHOWN as MAX_COMPLETIONS;
@@ -138,6 +139,11 @@ pub enum Msg {
     },
     Connected(Result<Kube, String>),
     Flash(Level, String),
+    /// A Warning event from the notifications' watch started as `generation`.
+    Notify {
+        generation: u64,
+        problem: crate::notify::Problem,
+    },
     /// A new pulses sample for the view `id`.
     Pulse {
         id: u64,
@@ -1902,6 +1908,8 @@ pub struct App {
     /// if this moved while it ran: its answer belongs to the old cluster.
     conn_gen: Arc<AtomicU64>,
     next_id: u64,
+    /// `notify:` / `:notify`: new warnings told through the bell, the terminal or the desktop.
+    pub notify: notify::Notify,
 }
 
 /// How often pulses resample.
@@ -1974,6 +1982,7 @@ impl App {
             update_switch: crate::update::Switch::read_at_start(None, 0),
             tx,
             next_id: 0,
+            notify: Default::default(),
         };
         app.connect_tasks();
         app.open_overview(None);
@@ -2275,6 +2284,7 @@ impl App {
             self.check_update();
         }
         self.show_update_news();
+        self.flush_notify();
         let i = self.views.len() - 1;
         if let Some(View::Overview(o)) = self.views.get(i)
             && o.loaded_at.is_some_and(|t| t.elapsed() > OVERVIEW_REFRESH)

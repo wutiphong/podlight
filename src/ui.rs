@@ -986,6 +986,12 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::styled(" READ-ONLY ", Style::new().bg(pal().error).fg(pal().on_dark).bold()));
         spans.push(Span::raw(" "));
     }
+    if app.notify.mode != crate::notify::Mode::Off {
+        // The themes without color or emoji get a letter.
+        let plain = ["mono", "green-screen", "amber-screen"].contains(&crate::theme::current_name());
+        spans.push(Span::styled(if plain { "N" } else { "🔔" }, Style::new().fg(pal().warn).bold()));
+        spans.push(Span::raw(" "));
+    }
     if let Some(m) = &app.mcp {
         let ro = if m.readonly() { " ro" } else { "" };
         let text = format!(" MCP{ro} {} ", crate::mcp::log::count());
@@ -1164,6 +1170,10 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("esc", "clear filter, go back"),
                 ("?", "toggle help (j/k scrolls it)"),
                 (":mouse [on|off]", "mouse (config mouse: true): wheel scrolls, click selects, click a header sorts"),
+                (
+                    ":notify [off|bell|terminal|desktop]",
+                    "tell new warnings and crash loops in this namespace; :notify save keeps it (config notify:)",
+                ),
                 (
                     "",
                     "double click opens, right click: action menu; shift-drag selects text (iTerm2 option, Terminal fn)",

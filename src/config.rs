@@ -38,6 +38,8 @@ pub struct Config {
     pub start: Option<String>,
     /// `false`: never ask GitHub for newer releases (default true).
     pub update_check: Option<bool>,
+    /// Notifications of new warnings: off (default), bell, terminal or desktop.
+    pub notify: crate::notify::Mode,
 }
 
 /// The MCP server (`:mcp`, `--mcp`, `podlight mcp`).
@@ -499,26 +501,49 @@ pub fn save_columns(path: &std::path::Path, key: &str, cols: Option<&[String]>) 
 /// when there is none); everything else is kept as written: the other lines,
 /// CRLF line endings, the key's quotes and a comment after the value.
 pub fn replace_theme_line(text: &str, name: &str) -> String {
+    replace_top_line(text, "theme", name)
+}
+
+/// `text` with its top-level `KEY:` line set to `value`, as [`replace_theme_line`].
+pub fn replace_top_line(text: &str, key: &str, value: &str) -> String {
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let keys = [format!("{key}:"), format!("\"{key}\":"), format!("'{key}':")];
     let mut found = false;
     let mut out: Vec<String> = text
         .lines()
         .map(|l| {
-            let key = ["theme:", "\"theme\":", "'theme':"].into_iter().find(|k| l.starts_with(k));
-            match key {
+            let k = keys.iter().find(|k| l.starts_with(k.as_str()));
+            match k {
                 Some(k) if !found => {
                     found = true;
                     let comment = l[k.len()..].find(" #").map(|at| &l[k.len() + at..]).unwrap_or("");
-                    format!("{k} {name}{comment}")
+                    format!("{k} {value}{comment}")
                 }
                 _ => l.to_string(),
             }
         })
         .collect();
     if !found {
-        out.push(format!("theme: {name}"));
+        out.push(format!("{key}: {value}"));
     }
     out.join(eol) + eol
+}
+
+/// Write `notify: MODE` into the config file at `path`, after checking the
+/// whole file still reads. Returns the config as now written.
+pub fn save_notify(path: &std::path::Path, mode: crate::notify::Mode) -> Result<Config> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let new = replace_top_line(&text, "notify", mode.name());
+    let cfg = Config::parse(&new).with_context(|| format!("not saved: {} would not read", path.display()))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    std::fs::write(path, new).with_context(|| format!("writing {}", path.display()))?;
+    Ok(cfg)
 }
 
 /// Write `theme: NAME` into the config file at `path`, after checking the
@@ -647,6 +672,24 @@ mod tests {
         let warn = cfg.theme_problem().unwrap();
         assert!(warn.contains("neon") && warn.contains("dracula"), "{warn}");
         assert!(Config::parse("theme: nord").unwrap().theme_problem().is_none());
+    }
+
+    #[test]
+    fn notify_takes_four_values() {
+        use crate::notify::Mode;
+        assert_eq!(Config::parse("").unwrap().notify, Mode::Off);
+        for m in Mode::ALL {
+            assert_eq!(Config::parse(&format!("notify: {}\n", m.name())).unwrap().notify, m);
+        }
+        for bad in ["notify: loud", "notify: true", "notify: Desktop", "notify: [bell]"] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        let text = "# mine\ntheme: nord\nnotify: off # quiet\naliases:\n  dp: deployments\n";
+        assert_eq!(
+            replace_top_line(text, "notify", "desktop"),
+            "# mine\ntheme: nord\nnotify: desktop # quiet\naliases:\n  dp: deployments\n"
+        );
+        assert_eq!(replace_top_line("theme: nord\n", "notify", "bell"), "theme: nord\nnotify: bell\n");
     }
 
     #[test]

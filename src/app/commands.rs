@@ -72,6 +72,11 @@ impl App {
                 if self.mouse { "Mouse: turn it off" } else { "Mouse: turn it on (wheel, click, right click)" },
                 "mouse",
             ),
+            if self.notify.mode == crate::notify::Mode::Off {
+                cmd("Notifications: on (new warnings and crash loops, as a desktop notification)", "notify desktop")
+            } else {
+                cmd("Notifications: off", "notify off")
+            },
             cmd("Port-forwards: list and stop", "pf"),
             cmd("Web UI: open it in the browser", "web"),
             cmd("Web UI: stop its server", "web stop"),
@@ -683,6 +688,7 @@ impl App {
 
     /// Called when an interactive command has exited.
     pub fn external_done(&mut self, ok: bool) {
+        self.resume_notify();
         if self.helm_edit.is_some() {
             return self.helm_edited(ok);
         }
@@ -801,6 +807,10 @@ impl App {
                 Some(name) => self.use_theme(name),
                 None => self.push_table(Source::Themes),
             },
+            "notify" => {
+                self.notify_command(arg);
+                return false;
+            }
             "ctx" | "context" | "contexts" => match arg {
                 Some("add") if input.split_whitespace().nth(2).is_some() => {
                     let path = input.split_whitespace().skip(2).collect::<Vec<_>>().join(" ");
@@ -1063,7 +1073,7 @@ fn start_refused(input: &str) -> bool {
     let arg = words.next().is_some();
     match cmd {
         "q" | "q!" | "quit" | "exit" | "help" | "h" | "?" | "mouse" | "web" | "webui" | "mcp" | "kubectl" | "how"
-        | "new" => true,
+        | "new" | "notify" => true,
         "ctx" | "context" | "contexts" | "theme" | "themes" | "pf" | "portforward" | "portforwards" => arg,
         _ => false,
     }
@@ -1102,6 +1112,7 @@ pub(super) const BUILTIN_COMMANDS: &[&str] = &[
     "mouse",
     "xray",
     "diff",
+    "notify",
 ];
 
 #[cfg(test)]

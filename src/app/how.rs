@@ -16,7 +16,8 @@ impl App {
 
     /// ctrl-k: how the view on screen got its data, as kubectl commands.
     pub(super) fn explain(&mut self) {
-        let Some((title, items)) = self.explain_items() else { return };
+        let Some((title, mut items)) = self.explain_items() else { return };
+        items.extend(self.notify_explain());
         let id = self.open_text(format!("How: {title}"), TextKind::Describe);
         self.on_msg(Msg::Text { id, result: Ok(explain::render(&title, &items)) });
     }

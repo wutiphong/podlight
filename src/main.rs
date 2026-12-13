@@ -17,6 +17,7 @@ mod logjson;
 mod manifests;
 mod mcp;
 mod metrics;
+mod notify;
 mod prom;
 mod pulses;
 mod rbac;
@@ -401,6 +402,7 @@ async fn main() -> Result<()> {
         Err(e) => app.flash(Level::Error, format!("Config ignored: {e:#}")),
     }
     app.mouse = app.config.mouse.unwrap_or(false);
+    app.set_notify(app.config.notify);
     app.doctor_weight = args.weight.unwrap_or(app.config.doctor.weight);
     app.prices = args.prices;
     app.readonly = args.readonly;
@@ -498,6 +500,7 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, rx: &mut mpsc::Unbou
                 return Ok(());
             }
             app.sync_metrics_scope();
+            app.sync_notify();
             app.sync_details();
         }
         drop(events);

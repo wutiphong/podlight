@@ -328,6 +328,7 @@ impl App {
             }
             Msg::Connected(Err(e)) => self.flash(Level::Error, e),
             Msg::Flash(level, text) => self.flash(level, text),
+            Msg::Notify { generation, problem } => self.on_notify(generation, problem),
             Msg::Watch { id, seq, targets, shape } => self.start_watches(id, seq, targets, shape),
             Msg::WatchRows { id, seq, kind, changes } => self.on_watch_rows(id, seq, kind, changes),
             Msg::WatchEnd { id, seq, end } => self.on_watch_end(id, seq, end),
