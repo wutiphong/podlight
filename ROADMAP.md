@@ -124,6 +124,21 @@ Every comparison item is done: P1 items 1–8, P2 items 9–14 and P3 items 15�
 
 Items 39–56 are done (in the table above).
 
+### Next features (2026-12-13)
+
+Each gets a spec in `docs/specs/` before its code. 57–59 go first, as one batch.
+
+| # | Feature | Priority | Status |
+|---|---|---|---|
+| 57 | Diff between revisions: what a Deployment, StatefulSet or DaemonSet revision changed in the pod template, and a Helm release's values and manifest between two revisions ([spec](docs/specs/57-revision-diff.md)) | P1 | todo |
+| 58 | Why a pod is not running: one view that explains Pending (which nodes lack what, taints, unbound PVCs), crash loops (exit code, OOM, the last log lines), image pulls, missing ConfigMaps or Secrets, failing probes and stuck deletions; on a workload, also its rollout and failed pod creation ([spec](docs/specs/58-why.md)) | P1 | todo |
+| 59 | Certificates about to expire: doctor reads `kubernetes.io/tls` Secrets and reports certificates expired or expiring within 30 days, and cert-manager Certificates that are not Ready ([spec](docs/specs/59-cert-expiry.md)) | P1 | todo |
+| 60 | Deprecated APIs before a cluster upgrade: objects and Helm releases that use an API version removed in a coming Kubernetes version (needs its table kept up to date with each Kubernetes release) | P2 | todo |
+| 61 | Right-sizing: suggest each container's requests from its metrics-server or Prometheus history, and apply them through the CPU/memory form | P2 | todo |
+| 62 | NetworkPolicy map: the policies that select a pod, who may reach it and where it may go, and whether pod A may reach pod B on a port (worked out from the policies, not tried) | P2 | todo |
+| 63 | Notifications: while podlight runs, a desktop notification or the terminal bell when a new warning or a crash loop shows up in the namespace on screen; off in the config | P3 | todo |
+| 64 | Kustomize in local manifests: `:dir` builds a `kustomization.yaml`, diffs it against the cluster and applies it | P3 | todo |
+
 ### Web UI: the rest of the terminal UI
 
 Done: phases 1–7 (items 30–38) are in the table above, and the page now covers the terminal UI's features.
