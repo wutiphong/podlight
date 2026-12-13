@@ -212,14 +212,20 @@ pub struct Workload {
 
 impl Workload {
     /// Whether a pod's name is one this workload's controller gives (for
-    /// pods gone since, which Prometheus still remembers).
+    /// pods gone since, which Prometheus still remembers): a Deployment's
+    /// `NAME-HASH-xxxxx` (a pod-template-hash of 1 to 10 characters, then 5),
+    /// a StatefulSet's `NAME-N`, a DaemonSet's `NAME-xxxxx`, where the hash
+    /// and the suffix use only the characters Kubernetes generates them from.
     fn named(&self, pod: &str) -> bool {
         let Some(rest) = pod.strip_prefix(&self.name).and_then(|r| r.strip_prefix('-')) else { return false };
-        let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+        const ALPHABET: &str = "bcdfghjklmnpqrstvwxz2456789";
+        let generated = |s: &str, len: std::ops::RangeInclusive<usize>| {
+            len.contains(&s.len()) && s.chars().all(|c| ALPHABET.contains(c))
+        };
         match self.kind.as_str() {
-            "Deployment" => rest.split_once('-').is_some_and(|(a, b)| word(a) && word(b) && b.len() == 5),
+            "Deployment" => rest.split_once('-').is_some_and(|(h, s)| generated(h, 1..=10) && generated(s, 5..=5)),
             "StatefulSet" => !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()),
-            "DaemonSet" => word(rest) && rest.len() == 5,
+            "DaemonSet" => generated(rest, 5..=5),
             _ => false,
         }
     }
@@ -356,7 +362,8 @@ impl Line {
 
 /// Every row from the workloads and the usage of their pods' containers.
 /// Usage of a pod is matched to a workload by the pods it has now, else by
-/// the names its controller gives (pods replaced within the window).
+/// the names its controller gives (pods replaced within the window); when
+/// several workloads' names fit, the longest name wins.
 pub fn build(workloads: &[Workload], usage: &HashMap<Key, Used>, basis: &Basis, prices: &Prices) -> Vec<Line> {
     build_at(workloads, usage, basis, prices, Timestamp::now())
 }
@@ -376,10 +383,10 @@ fn build_at(
     }
     let mut by: HashMap<(usize, &str), Vec<Used>> = HashMap::new();
     for ((ns, pod, container), u) in usage {
-        let owner = live
-            .get(&(ns.as_str(), pod.as_str()))
-            .copied()
-            .or_else(|| workloads.iter().position(|w| w.namespace == *ns && !w.pods.contains(pod) && w.named(pod)));
+        let owner = live.get(&(ns.as_str(), pod.as_str())).copied().or_else(|| {
+            let fits = workloads.iter().enumerate().filter(|(_, w)| w.namespace == *ns && w.named(pod));
+            fits.max_by_key(|(_, w)| w.name.len()).map(|(i, _)| i)
+        });
         if let Some(i) = owner {
             by.entry((i, container.as_str())).or_default().push(*u);
         }
@@ -1406,12 +1413,35 @@ mod tests {
     #[test]
     fn names_of_controllers_pods() {
         let mut w = web(&[]);
-        assert!(w.named("web-5d9f8c7b6-abcde"));
-        assert!(!w.named("web-api-5d9f8c7b6-abcde") && !w.named("web-abcde") && !w.named("webx-1-abcde"));
+        assert!(w.named("web-5d9f8c7b6-x7k2p") && w.named("web-7-x7k2p"));
+        assert!(!w.named("web-api-5d9f8c7b6-x7k2p") && !w.named("web-x7k2p") && !w.named("webx-1-x7k2p"));
+        // A Job's pod: `migrate` is no pod-template-hash (a, i, e are never generated).
+        assert!(!w.named("web-migrate-k2x9p"));
+        // A suffix with a vowel, or a hash over 10 characters.
+        assert!(!w.named("web-5d9f8c7b6-abcde") && !w.named("web-5d9f8c7b6bb-x7k2p"));
         w.kind = "StatefulSet".into();
         assert!(w.named("web-0") && w.named("web-12") && !w.named("web-a"));
         w.kind = "DaemonSet".into();
-        assert!(w.named("web-x7k2p") && !w.named("web-5d9f8c7b6-abcde"));
+        assert!(w.named("web-x7k2p") && !w.named("web-5d9f8c7b6-x7k2p") && !w.named("web-agent"));
+
+        // Several fit: the longest name wins.
+        let prices = Prices::default();
+        let mut agent = web(&[]);
+        (agent.kind, agent.name) = ("DaemonSet".into(), "web-agent".into());
+        let mut bd = web(&[]);
+        (bd.kind, bd.name) = ("DaemonSet".into(), "web-bd".into());
+        let usage: HashMap<Key, Used> = [
+            (key("web-agent-x7k2p"), Used::both(300.0, 300.0 * MIB)),
+            (key("web-migrate-k2x9p"), Used::both(900.0, 900.0 * MIB)),
+            // Fits Deployment `web` (hash `bd`) and DaemonSet `web-bd`: the longer.
+            (key("web-bd-x7k2p"), Used::both(70.0, 70.0 * MIB)),
+        ]
+        .into();
+        let rows = build(&[web(&[]), agent, bd], &usage, &Basis::prometheus("x".into(), DEFAULT_WINDOW), &prices);
+        let used = |name: &str| rows.iter().find(|l| l.workload == name).unwrap().used;
+        assert_eq!(used("web"), None);
+        assert_eq!(used("web-agent"), Some(Used::both(300.0, 300.0 * MIB)));
+        assert_eq!(used("web-bd"), Some(Used::both(70.0, 70.0 * MIB)));
     }
 
     #[test]
