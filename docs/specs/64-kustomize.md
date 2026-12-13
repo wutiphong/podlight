@@ -1,6 +1,6 @@
 # 64. Kustomize in local manifests
 
-Status: approved · Roadmap: #64 · Branch: `feat/insights`
+Status: done · Roadmap: #64 · Branch: `feat/insights`
 
 ## Goal
 
