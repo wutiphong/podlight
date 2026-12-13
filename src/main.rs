@@ -5,6 +5,7 @@ mod config;
 mod containers;
 mod cost;
 mod data;
+mod deprecations;
 mod describe;
 mod doctor;
 mod events;

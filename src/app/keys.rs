@@ -956,6 +956,28 @@ impl App {
                     _ => {}
                 }
             }
+            Source::Deprecations { .. } => {
+                let Some(f) = t.deprecations.as_ref().and_then(|r| r.finding(&row)).cloned() else { return };
+                match (f.source, key.code) {
+                    (crate::deprecations::Source::Helm, KeyCode::Enter) => {
+                        if let Some((ns, name)) = f.release {
+                            self.push_table(Source::HelmHistory { ns, name });
+                        }
+                    }
+                    (crate::deprecations::Source::Applied, KeyCode::Enter | KeyCode::Char('d')) => {
+                        let Some(res) = f.resource.as_deref().and_then(|r| self.find_resource(r)) else {
+                            return self.flash(Level::Warn, format!("{} is not served by this cluster", f.kind));
+                        };
+                        let ns = f.namespace.clone().filter(|_| res.namespaced);
+                        if key.code == KeyCode::Enter {
+                            self.open_yaml(res, ns, f.name);
+                        } else {
+                            self.open_describe(res, ns, f.name);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Source::UsedBy { ns, .. } => {
                 let (ns, pod) = (ns.clone(), row.name.clone());
                 let pods = self.pods();

@@ -233,6 +233,16 @@ fn all() -> Vec<Tool> {
             false,
         ),
         t(
+            "deprecated_apis",
+            "Before a Kubernetes upgrade: what the target version (default: the release after the server's) removes that is still used here. Checks the deployed manifest of each Helm release, the kubectl last-applied-configuration of each kind the table names, and the API server's apiserver_requested_deprecated_apis metric (clients still calling them; needs permission to read /metrics). Each row has the API, the release that removes it, the replacement and what changes; the answer also names the newest Kubernetes the built-in table was checked against and the checks that could not run.",
+            json!({
+                "target_version": str_p("Kubernetes version to upgrade to, e.g. 1.34 (default: the release after the server's)"),
+                "namespace": str_p(NS_ANY),
+            }),
+            &[],
+            false,
+        ),
+        t(
             "top",
             "Live CPU and memory of nodes or pods from metrics-server (kubectl top), busiest first.",
             json!({
@@ -1234,6 +1244,12 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                     .ok_or_else(|| format!("no release {name} in {ns}"))?,
             };
             Ok(if a.req("part")? == "manifest" { rel.manifest } else { rel.values_yaml() })
+        }
+        "deprecated_apis" => {
+            let ns = a.ns_any()?;
+            let r = crate::deprecations::run(k, a.opt("target_version").as_deref(), ns.as_deref()).await.map_err(e)?;
+            let json = serde_json::to_string_pretty(&r).map_err(e)?;
+            Ok(format!("{}\n\nJSON:\n{json}", r.render_text()))
         }
         "why" => {
             let kind = a.req("kind")?;

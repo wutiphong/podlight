@@ -260,6 +260,7 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/logs", get(logs))
         .route("/api/doctor", get(doctor_report))
         .route("/api/cost", get(cost_report))
+        .route("/api/deprecations", get(deprecations_report))
         .route("/api/history", get(history_list))
         .route("/api/explain", get(explain_view))
         .route("/api/action", post(act::action))
@@ -929,6 +930,22 @@ async fn cost_report(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     Ok(Json(json!({ "summary": summary, "table": table, "skipped": report.skipped })))
 }
 
+/// Deprecated APIs: what the target version removes that is still used.
+async fn deprecations_report(
+    State(srv): S,
+    Query(t): Query<Target>,
+    Query(raw): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let kube = srv.conn.read().await.kube.clone();
+    let ns = ns_param(&t.ns);
+    let target = raw.get("target").map(|v| v.trim()).filter(|v| !v.is_empty());
+    let cmds = explain::Cmds { context: &kube.context };
+    note_read(&kube.context, "deprecations", &crate::deprecations::explain(&cmds, ns.as_deref()));
+    let r = crate::deprecations::run(&kube, target, ns.as_deref()).await?;
+    let table = table_json(&r.to_table());
+    Ok(Json(json!({ "title": r.title(), "summary": r.summary(), "report": r, "table": table })))
+}
+
 async fn history_list(Query(t): Query<Target>) -> Json<Value> {
     let kind = t.kind.as_deref().and_then(history::Kind::parse);
     Json(json!({ "table": table_json(&history::table(kind)), "file": history::file() }))
@@ -987,6 +1004,7 @@ async fn explain_view(
             (format!("why {}/{name}", kind.kubectl()), crate::why::explain(&cmds, kind, &ns, &name))
         }
         "doctor" => ("doctor".into(), explain::scans(&cmds, ns.as_deref(), "Doctor")),
+        "deprecations" => ("deprecated APIs".into(), crate::deprecations::explain(&cmds, ns.as_deref())),
         "overview" => ("overview".into(), explain::scans(&cmds, ns.as_deref(), "Overview")),
         "pulses" => ("pulses".into(), explain::scans(&cmds, ns.as_deref(), "Pulses")),
         "xray" => ("xray".into(), explain::xray(&cmds, ns.as_deref())),

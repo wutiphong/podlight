@@ -355,6 +355,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - A Deployment's, StatefulSet's or DaemonSet's **Revisions** tab lists its revisions (age, change cause, images) and diffs one with the one before, or two checked ones; a Helm release's **Diff** tab (and a **Diff** button per revision in its history) diffs a revision's values or manifest with the one before, as `=` does.
   - A pod's, Deployment's, StatefulSet's, DaemonSet's, ReplicaSet's or Job's **Why** tab says why it is not running, with the same findings as `!` (the next steps name the page's buttons), and **Check again**.
   - Events, doctor (grade, score, findings that open their object), cost (per workload or namespace) and history.
+  - **Deprecated APIs**: what the next Kubernetes (or the version typed in its field) removes that Helm releases, last-applied configuration or API clients still use; a row opens the release or the object.
   - `ctrl-k` shows the kubectl command behind the view, as in the terminal.
   - The rest of the terminal UI's features are planned (see [ROADMAP.md](ROADMAP.md)).
 - Security:
@@ -371,9 +372,9 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - It serves `http://127.0.0.1:7787/mcp` (Streamable HTTP; `--mcp-port N`, or `--port N` for `podlight mcp`). Connect Claude Code once with the command `i` shows (`c` copies it):
   `claude mcp add --transport http podlight http://127.0.0.1:7787/mcp --header "Authorization: Bearer TOKEN"`
 - Clients that start the server themselves use stdio: `podlight mcp --stdio [--context NAME] [--readonly]`.
-- Tools (63, grouped):
+- Tools (64, grouped):
   - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), every workload in one table, get as YAML or JSON, describe, events, logs (merged across a workload's pods, with a line filter and a jq filter over JSON lines), containers, decoded Secrets, relations (owner, used-by, xray).
-  - **Health and usage**: why a pod or workload is not running (findings with evidence and the tool to call next; agents are told to call it first), doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost (one metrics-server reading, or `sample_seconds` (10 to 30) to average readings taken every 5 s; the call takes that long), top, pulses, Prometheus history.
+  - **Health and usage**: why a pod or workload is not running (findings with evidence and the tool to call next; agents are told to call it first), doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost (one metrics-server reading, or `sample_seconds` (10 to 30) to average readings taken every 5 s; the call takes that long), top, pulses, Prometheus history, deprecated APIs before an upgrade (with the table's version and the checks that could not run).
   - **RBAC, Helm, images**: rules, subjects, policies and who-can; Helm releases, history, values and manifests, diffs between two revisions of a workload or Helm release, charts in the added repositories and the repositories themselves; image vulnerability scans.
   - **Local manifests**: browse a directory, read a file or build a kustomization, starter templates, diff a file or kustomization against the cluster.
   - **Other**: podlight's history, port-forwards (start, list, stop) and the HTTP benchmark, plugins from the config file, color themes (list, and set: writes only the config file's `theme:` line, so read-only mode allows it).
@@ -389,6 +390,16 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - `--readonly`, `:mcp ro` or `mcp.readonly: true` in the [config file](#config) hides the write tools and refuses them if called.
   - The config file's `mcp.tools` and `mcp.disable` choose which tools agents get; turned-off tools are hidden and refused. `podlight mcp --list` names them all, and `i` in the MCP view shows how many are on.
 - It has its own connection: `use_context` switches the MCP server, not the terminal UI.
+
+**Deprecated APIs** (before a cluster upgrade)
+- `:deprecations [VERSION] [ns|all]` (or `:deprecated`) lists what the target version removes that is still used here. The target is the release after the server's (from `/version`) unless you give one (`:deprecations 1.34`); every removal at or before it counts, so an upgrade that skips minors is covered, and so is an API already removed that something still uses.
+- The API server converts stored objects to every version it serves, so a list does not tell how they were written. Three checks do:
+  - **helm**: the deployed revision of each release (one Secret per release, labeled `status=deployed`), each manifest document's `apiVersion` and kind. `helm upgrade` fails on these.
+  - **applied**: the `kubectl.kubernetes.io/last-applied-configuration` annotation of each kind in the table that the cluster still serves, read from metadata-only lists. Cluster-scoped kinds are read with `all` only; Events are not read.
+  - **requests**: the API server's `apiserver_requested_deprecated_apis` metric from `GET /metrics`, with the request count from `apiserver_request_total`. Both count since the API server started, so a client fixed since then still shows until it restarts. It covers CRD versions marked deprecated too (REMOVED IN `not planned`). Without permission to read `/metrics`, the view says so and the other checks still run.
+- Columns: SOURCE, OBJECT, API, REMOVED IN, REPLACE WITH and NOTE (what changes on the way, e.g. HPA `autoscaling/v2beta2` → `v2`), sorted by removal. The title gives the target and the newest Kubernetes the built-in table was checked against (`table checked through 1.37`); a box above says which checks ran, `nothing found that 1.38 removes`, and that removals after the table's version are not known.
+- Enter on a helm row opens the release's history, on an applied row the object's YAML; `d` describes it. The table is the official [deprecation guide](https://kubernetes.io/docs/reference/using-api/deprecation-guide/), built in, so it works offline.
+- The web UI has a **Deprecated APIs** page with a target version field, and MCP a `deprecated_apis` tool.
 
 **Reports** (also available as CLI subcommands)
 - **Doctor** scans for problems and risky configuration and grades the cluster from A to F: `:doctor [ns|all]`, or `podlight doctor`. See [Doctor](#doctor).
@@ -427,6 +438,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `:repos` | Helm chart repositories (`a` add, `u` update, `ctrl-d` remove) |
 | `:top` | cluster CPU/MEM charts |
 | `:doctor [ns\|all]` | health scan. `v` cycles the levels shown; Enter or `d` describes the object, `y` shows its YAML, `!` says why a pod or workload is not running; `ctrl-r` rescans |
+| `:deprecations [1.34] [ns\|all]` | APIs the next Kubernetes (or the version given) removes that are still used (alias `:deprecated`); Enter opens the Helm release or the object's YAML, `d` describes the object |
 | `:cost [ns\|all]` | monthly cost estimate. `b` switches between per-namespace and per-workload; Enter opens a namespace or describes a workload; `C`/`M` sort by cost or idle cost |
 | `/` | filter the table (a regex, any case) or search text (`/!x` inverse, `/-f x` fuzzy, `/-l sel` label selector) |
 | `ctrl-z` | toggle faults only |
@@ -650,6 +662,8 @@ When to release: every release asks each Homebrew user to upgrade, so features a
 - a broken latest release, for example one `brew install` fails on.
 
 A failing weekly Security run is the usual signal for the first case: fix it, then release.
+
+With each new Kubernetes minor release, check the table of removed APIs in `src/deprecations.rs` against the [deprecation guide](https://kubernetes.io/docs/reference/using-api/deprecation-guide/) and set `CHECKED_THROUGH` to that minor, so `:deprecations` keeps knowing what the next upgrade removes.
 
 A dry run: start the Release workflow by hand on a branch (Actions → Release → Run workflow, or `gh workflow run release.yml --ref BRANCH`). It runs the gates, builds and brew-checks the archives, and publishes nothing.
 

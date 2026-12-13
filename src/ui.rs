@@ -97,6 +97,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 draw_cost_summary(f, t.cost.as_ref().unwrap(), by_ns, top);
                 draw_table(f, t, rest);
             }
+            View::Table(t) if t.deprecations.is_some() && matches!(t.source, Source::Deprecations { .. }) => {
+                let lines = t.deprecations.as_ref().map(|r| r.summary()).unwrap_or_default();
+                let h = (lines.len() as u16 + 2).min(main.height / 2);
+                let [top, rest] = Layout::vertical([Constraint::Length(h), Constraint::Fill(1)]).areas(main);
+                draw_deprecations_summary(f, &lines, top);
+                draw_table(f, t, rest);
+            }
             View::Table(t) => match &t.report {
                 Some(r) if matches!(t.source, Source::Doctor { .. }) => {
                     let h = doctor_summary_height(r).min(main.height / 2);
@@ -506,6 +513,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 h.extend([("enter", "pods/yaml"), ("l", "logs"), ("d", "describe"), ("y", "yaml"), ("r", "restart")]);
                 h.extend([("s", "scale/suspend"), ("t", "run cronjob"), ("X", "xray"), ("ctrl-d", "delete")]);
                 h.extend([("esc", "back")]);
+            }
+            Source::Deprecations { .. } => {
+                h.extend([("enter", "release/yaml"), ("d", "describe"), ("ctrl-r", "check again"), ("esc", "back")])
             }
             Source::UsedBy { .. } => {
                 h.extend([("enter", "containers"), ("l", "logs"), ("d", "describe"), ("esc", "back")])
@@ -1140,6 +1150,10 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":top", "cluster CPU/MEM charts (metrics-server)"),
                 (":doctor [ns|all]", "scan for problems and grade the cluster"),
                 (":cost [ns|all]", "monthly cost estimate, usage averaged over time"),
+                (
+                    ":deprecations [1.34] [ns|all]",
+                    "APIs the next (or given) Kubernetes removes: helm releases, last-applied, requests",
+                ),
                 (":helm [ns|all]", "helm releases: history, values, manifest, rollback, uninstall"),
                 (":charts [term]", "charts in the added helm repositories; enter installs one"),
                 (":repos", "helm chart repositories: a add, u update, ctrl-d remove"),
@@ -1237,6 +1251,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":pf", "enter opens in the browser, b benchmarks, ctrl-d stops"),
                 (":doctor", "v lowest level shown, W score by kind or by object, ! why (pods, workloads)"),
                 (":cost", "b group by namespace or workload, C / M sort by cost / idle"),
+                (":deprecations", "enter opens the helm release or the object's YAML, d describes it"),
                 (":events", "enter jumps to the object, W warnings only on/off"),
                 (":helm", "enter history; v values, m manifest, r roll back to a revision"),
                 (":helm", "history: = diff with the one before (values or manifest), two marked: each other"),
@@ -1588,6 +1603,28 @@ fn draw_doctor_summary(f: &mut Frame, r: &Report, min: Severity, area: Rect) {
         lines.push(Line::styled(msg, Style::new().fg(pal().dim)));
     }
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Above the deprecated APIs: the table's reach, an empty result, and which checks ran.
+fn draw_deprecations_summary(f: &mut Frame, lines: &[String], area: Rect) {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(accent()))
+        .title(Line::from(Span::styled(" Checks ", Style::new().fg(accent()).bold())).alignment(Alignment::Center));
+    let text: Vec<Line> = lines
+        .iter()
+        .map(|l| {
+            let color = if l.contains(": not checked") || l.starts_with("removals after") {
+                pal().warn
+            } else if l.starts_with("nothing found") {
+                pal().healthy
+            } else {
+                pal().muted
+            };
+            Line::from(Span::styled(format!(" {l}"), Style::new().fg(color)))
+        })
+        .collect();
+    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(block), area);
 }
 
 fn draw_cost_summary(f: &mut Frame, r: &CostReport, by_ns: bool, area: Rect) {

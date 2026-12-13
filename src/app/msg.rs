@@ -500,6 +500,25 @@ impl App {
                     t.select_by_key(key);
                 }
             }
+            Msg::Deprecations { id, result } => {
+                if let Some(t) = self.find_table(id) {
+                    let key = t.selected().map(|r| (r.namespace.clone(), r.name.clone()));
+                    t.inflight = false;
+                    t.loaded = true;
+                    match result {
+                        Ok(report) => {
+                            *t.data = report.to_table();
+                            t.error = None;
+                            t.deprecations = Some(*report);
+                            t.select_by_key(key);
+                        }
+                        Err(e) => {
+                            t.error = Some(e);
+                            t.deprecations = None;
+                        }
+                    }
+                }
+            }
             Msg::Doctor { id, mut report } => {
                 report.weigh(self.doctor_weight);
                 self.last_report = Some((*report).clone());

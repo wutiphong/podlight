@@ -147,6 +147,9 @@ impl Sources<'_> {
                         add(s, &format!("resource: {}", r.plural));
                     }
                 }
+                for c in super::commands::LATE_COMMANDS {
+                    add(c, "command");
+                }
             }
             Slot::Namespace { .. } => namespaces(&mut add),
             Slot::XrayFirst => {
@@ -183,6 +186,7 @@ impl Sources<'_> {
             let lower = name.to_lowercase();
             self.resources.iter().any(|r| r.matches(name))
                 || (!super::commands::BUILTIN_COMMANDS.contains(&name)
+                    && !super::commands::LATE_COMMANDS.contains(&name)
                     && self.resources.iter().any(|r| r.plural.starts_with(&lower)))
         };
         match (cmd, pos) {
@@ -210,6 +214,11 @@ impl Sources<'_> {
                 ("command", ": commands"),
                 ("all", "everything"),
             ]),
+            // A version (not completed) or the namespace, then the namespace.
+            ("deprecations" | "deprecated", 1) => Slot::Namespace { several: false },
+            ("deprecations" | "deprecated", 2) if crate::deprecations::Minor::parse(&before[1]).is_some() => {
+                Slot::Namespace { several: false }
+            }
             ("who-can" | "whocan" | "can", 1) => Slot::Verbs,
             ("who-can" | "whocan" | "can", 2) => Slot::Resources,
             ("who-can" | "whocan" | "can", 3) => Slot::Namespace { several: false },
@@ -410,6 +419,11 @@ mod tests {
     fn first_word() {
         with(|s| {
             assert_eq!(texts(s, "dep")[0], "deployments");
+            assert!(texts(s, "dep").contains(&"deprecations".to_string()));
+            assert_eq!(texts(s, "depr"), ["deprecations"]);
+            assert_eq!(texts(s, "deprecations "), texts(s, "doctor "));
+            assert_eq!(texts(s, "deprecations 1.34 ")[0], "all");
+            assert!(texts(s, "deprecations shop ").is_empty());
             // Those starting with the text come before those containing it.
             let ns = texts(s, "ns");
             let pos = |w: &str| ns.iter().position(|t| t == w).unwrap();

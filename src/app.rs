@@ -72,6 +72,10 @@ pub enum Msg {
         id: u64,
         report: Box<CostReport>,
     },
+    Deprecations {
+        id: u64,
+        result: Result<Box<crate::deprecations::Report>, String>,
+    },
     Overview {
         id: u64,
         doctor: Box<Report>,
@@ -357,6 +361,12 @@ pub enum Source {
         kind: String,
         name: String,
     },
+    /// What an upgrade to `target` (`None`: the next minor) removes that
+    /// something still uses (`namespace` `None` = all namespaces).
+    Deprecations {
+        target: Option<String>,
+        namespace: Option<String>,
+    },
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -448,6 +458,8 @@ pub struct TableView {
     pub min_level: Severity,
     /// Cost views: the latest estimate.
     pub cost: Option<CostReport>,
+    /// Deprecated APIs views: the latest report.
+    pub deprecations: Option<crate::deprecations::Report>,
     /// Rows marked with space for bulk actions, as (namespace, name).
     pub marked: BTreeSet<(Option<String>, String)>,
     /// ctrl-z: show only rows that look unhealthy.
@@ -571,6 +583,7 @@ impl TableView {
             report: None,
             min_level: Severity::Info,
             cost: None,
+            deprecations: None,
             marked: BTreeSet::new(),
             faults: false,
             saved_selector: None,
@@ -728,6 +741,13 @@ impl TableView {
             Source::Repos => "Repositories".into(),
             Source::HelmVersions { ns, name, chart, .. } => format!("Versions({chart}) for {ns}/{name}"),
             Source::UsedBy { ns, kind, name } => format!("UsedBy({kind} {ns}/{name})"),
+            Source::Deprecations { target, namespace } => {
+                let ns = namespace.as_deref().unwrap_or("all");
+                match &self.deprecations {
+                    Some(r) => format!("{} ({ns})", r.title()),
+                    None => format!("Deprecated APIs → {} ({ns})", target.as_deref().unwrap_or("next")),
+                }
+            }
             Source::Rbac(q) => q.title(),
             Source::Dir(p) if manifests::is_kustomization(p) => format!("Dir({}) (kustomize)", p.display()),
             Source::Dir(p) => format!("Dir({})", p.display()),
@@ -768,6 +788,7 @@ impl TableView {
             Source::Repos => "repos".into(),
             Source::HelmVersions { .. } => "versions".into(),
             Source::UsedBy { .. } => "used-by".into(),
+            Source::Deprecations { .. } => "deprecations".into(),
             Source::Events(_) => "events".into(),
             Source::Rbac(_) => "rbac".into(),
             Source::Dir(_) => "dir".into(),
@@ -2306,6 +2327,7 @@ impl App {
                     | Source::Themes
                     | Source::Doctor { .. }
                     | Source::Cost { .. }
+                    | Source::Deprecations { .. }
                     | Source::Helm { .. }
                     | Source::HelmHistory { .. }
                     | Source::Charts { .. }

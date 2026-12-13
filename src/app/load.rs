@@ -285,6 +285,17 @@ impl App {
                     Msg::Table { id, seq: 0, result }
                 });
             }
+            Source::Deprecations { target, namespace } => {
+                t.inflight = true;
+                let (target, ns) = (target.clone(), namespace.clone());
+                self.spawn(async move {
+                    let result = crate::deprecations::run(&kube, target.as_deref(), ns.as_deref())
+                        .await
+                        .map(Box::new)
+                        .map_err(|e| format!("{e:#}"));
+                    Msg::Deprecations { id, result }
+                });
+            }
             Source::UsedBy { ns, kind, name } => {
                 t.inflight = true;
                 let (ns, kind, name) = (ns.clone(), kind.clone(), name.clone());

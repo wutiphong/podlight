@@ -17,6 +17,7 @@ const TOOLS = [
   ['events', 'Events'],
   ['doctor', 'Doctor'],
   ['cost', 'Cost'],
+  ['deprecations', 'Deprecated APIs'],
   ['history', 'History'],
   ['forwards', 'Port-forwards'],
   ['helm', 'Helm releases'],
@@ -135,7 +136,7 @@ function oneNs() {
 
 const MAX_NAMESPACES = 20;
 // Pages that take one namespace or all, not several (as in the terminal UI).
-const ONE_NS_TOOLS = ['events', 'doctor', 'cost', 'overview', 'pulses', 'xray', 'helm', 'whocan'];
+const ONE_NS_TOOLS = ['events', 'doctor', 'cost', 'overview', 'pulses', 'xray', 'helm', 'whocan', 'deprecations'];
 
 // Several namespaces as typed (`a, b ,a`) made plain (`a,b`); throws on a bad one.
 function nsSet(text) {
@@ -585,6 +586,13 @@ async function load(quiet) {
       const out = await api('/api/cost', { ns: nsParam(), by_namespace: state.extra.byNs, fresh: freshNow });
       table = out.table;
       summary.push(...costSummary(out));
+    } else if (v.tool === 'deprecations') {
+      const out = await api('/api/deprecations', { ns: nsParam(), target: state.extra.target || '' });
+      table = out.table;
+      // Each row keeps its finding, to open the release or the object.
+      table.rows.forEach((r, i) => { r.finding = out.report.findings[i]; });
+      summary.push(el('div', { class: 'note', text: out.title }));
+      for (const line of out.summary) summary.push(el('div', { class: 'note', text: line }));
     } else if (v.tool === 'overview') {
       const out = await api('/api/overview', { ns: nsParam(), weight: state.extra.weight, fresh: freshNow });
       table = out.problems;
@@ -757,6 +765,13 @@ function renderExtra() {
     const go = () => { state.extra.verb = verb.value.trim(); state.extra.resource = resource.value.trim(); load(false); };
     for (const i of [verb, resource]) i.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
     x.append(verb, resource, el('button', { class: 'small', text: 'Check', onclick: go }));
+    return;
+  }
+  if (v.tool === 'deprecations') {
+    const target = el('input', { type: 'text', placeholder: 'target, e.g. 1.34 (default: the next)', value: state.extra.target || '', class: 'short' });
+    const go = () => { state.extra.target = target.value.trim(); load(false); };
+    target.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+    x.append(target, el('button', { class: 'small', text: 'Check', onclick: go }));
     return;
   }
   if (v.tool === 'local') {
@@ -995,6 +1010,10 @@ function openRow(r) {
     openHelm({ ns: r.namespace, name: r.name, revision: Number(cell('REVISION')) });
   } else if (v.tool === 'helmrepos') {
     repoDialog(r.name, cell('URL'));
+  } else if (v.tool === 'deprecations') {
+    const f = r.finding;
+    if (f && f.source === 'helm' && f.release) openHelm({ ns: f.release[0], name: f.release[1], revision: f.revision });
+    else if (f && f.source === 'applied' && resource(f.resource)) openDetail({ res: f.resource, ns: f.namespace || '', name: f.name });
   } else if (v.tool === 'doctor' || v.tool === 'overview') {
     const res = resourceOfKind(cell('KIND'));
     if (res) openDetail({ res: res.name, ns: r.namespace || '', name: r.name });
@@ -2231,7 +2250,7 @@ function runCommand(input) {
   const tools = {
     overview: 'overview', home: 'overview', o: 'overview', pulses: 'pulses', pulse: 'pulses', xray: 'xray',
     events: 'events', event: 'events', ev: 'events', warnings: 'events', warn: 'events',
-    doctor: 'doctor', dr: 'doctor', cost: 'cost', costs: 'cost', history: 'history', hist: 'history', audit: 'history',
+    doctor: 'doctor', dr: 'doctor', cost: 'cost', costs: 'cost', deprecations: 'deprecations', deprecated: 'deprecations', history: 'history', hist: 'history', audit: 'history',
     pf: 'forwards', forwards: 'forwards', 'port-forwards': 'forwards', helm: 'helm', releases: 'helm', hr: 'helm',
     repos: 'helmrepos', repo: 'helmrepos',
     top: 'metrics', 'who-can': 'whocan', whocan: 'whocan', can: 'whocan', dir: 'local', config: 'config',
@@ -2265,6 +2284,10 @@ function runCommand(input) {
       setNs(rest[1]);
     } else if (tool === 'local') {
       if (arg) state.extra.dir = arg;
+    } else if (tool === 'deprecations' && /^v?\d+\.\d+/.test(arg || '')) {
+      // `deprecations 1.34 [ns]`, as in the terminal.
+      state.extra.target = arg;
+      setNs(rest[0]);
     } else setNs(arg);
     navigate({ type: 'tool', tool });
     return true;
@@ -3358,6 +3381,7 @@ function help() {
       el('dt', { text: 'Terminal' }), el('dd', { text: 'a pod\'s Terminal tab: shell, attach, or an ephemeral debug container (not in read-only mode)' }),
       el('dt', { text: 'Port-forwards' }), el('dd', { text: 'Port-forward on a pod or service; the Port-forwards page opens, benchmarks and stops them' }),
       el('dt', { text: 'Relations' }), el('dd', { text: 'an object\'s Relations tab: its owner, the pods that use a config, secret, claim or service account, and the xray tree of a workload' }),
+      el('dt', { text: 'Deprecated APIs' }), el('dd', { text: 'before an upgrade: what the next Kubernetes (or the version given) removes that Helm releases, last-applied configuration or API clients still use; click a row for the release or the object' }),
       el('dt', { text: 'Helm releases' }), el('dd', { text: 'releases read from helm\'s storage Secrets: history, values, manifest; rollback, uninstall, Edit values / upgrade and Install chart… run helm (not in read-only mode)' }),
       el('dt', { text: 'Helm repositories' }), el('dd', { text: 'the chart repositories helm knows: add, remove (not in read-only mode) and update their indexes' }),
       el('dt', { text: 'Theme' }), el('dd', { text: 'the Config page\'s theme picker, and its samples of every theme (click one), shows a theme at once and saves it as theme: in the config file (the terminal UI\'s :theme uses the same file); allowed in read-only mode' }),

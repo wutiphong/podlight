@@ -87,6 +87,7 @@ impl App {
                     }
                     Source::Doctor { namespace } => explain::scans(&c, namespace.as_deref(), "The doctor report"),
                     Source::Cost { namespace, .. } => explain::scans(&c, namespace.as_deref(), "Cost"),
+                    Source::Deprecations { namespace, .. } => crate::deprecations::explain(&c, namespace.as_deref()),
                     Source::Helm { namespace } => {
                         let mut items = explain::helm_list(&c, namespace.as_deref());
                         if let Some(r) = row {

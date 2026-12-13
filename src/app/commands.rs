@@ -57,6 +57,8 @@ impl App {
             cmd("Doctor: scan all namespaces", "doctor all"),
             cmd("Cost: monthly estimate for this namespace", "cost"),
             cmd("Cost: monthly estimate by namespace", "cost all"),
+            cmd("Deprecated APIs: what the next Kubernetes removes that is still used here", "deprecations"),
+            cmd("Deprecated APIs in all namespaces", "deprecations all"),
             cmd("Workloads: deployments, statefulsets, daemonsets, jobs, cronjobs", "workloads"),
             cmd("Workloads in all namespaces", "workloads all"),
             cmd("Xray: every workload of this namespace as a tree, by health", "xray"),
@@ -866,6 +868,17 @@ impl App {
                 self.push_table(Source::Doctor { namespace });
                 self.flash(Level::Info, "Scanning...");
             }
+            "deprecations" | "deprecated" => {
+                // An optional version first (1.34), then the namespace.
+                let (target, ns) = match arg {
+                    Some(a) if crate::deprecations::Minor::parse(a).is_some() => (Some(a.to_string()), parts.next()),
+                    _ => (None, arg),
+                };
+                let Some(namespace) = self.ns_arg(ns, false) else { return false };
+                self.views.truncate(1);
+                self.push_table(Source::Deprecations { target, namespace });
+                self.flash(Level::Info, "Checking Helm releases, last-applied configuration and API requests...");
+            }
             "cost" | "costs" => {
                 let Some(namespace) = self.ns_arg(arg, false) else { return false };
                 self.views.truncate(1);
@@ -1114,6 +1127,10 @@ pub(super) const BUILTIN_COMMANDS: &[&str] = &[
     "diff",
     "notify",
 ];
+
+/// Commands offered after the resources, so a shared prefix still completes
+/// the resource first (`:dep` → deployments).
+pub(super) const LATE_COMMANDS: &[&str] = &["deprecations"];
 
 #[cfg(test)]
 mod tests {
