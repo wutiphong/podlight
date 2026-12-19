@@ -151,7 +151,9 @@ pub enum Msg {
         initial: String,
         action: Action,
     },
-    Connected(Result<Kube, String>),
+    /// A context switch's connection, with the connection generation it was
+    /// started as: only the latest switch's is used.
+    Connected(u64, Result<Kube, String>),
     Flash(Level, String),
     /// A Warning event from the notifications' watch started as `generation`.
     Notify {
@@ -273,7 +275,7 @@ impl Msg {
     fn acts_on_cluster(&self) -> bool {
         matches!(
             self,
-            Msg::Connected(_)
+            Msg::Connected(..)
                 | Msg::Prompt { .. }
                 | Msg::Resources(_)
                 | Msg::ConfirmExternal { .. }
@@ -2310,9 +2312,9 @@ impl App {
     }
 
     fn switch_context(&mut self, name: String) {
-        self.conn_gen.fetch_add(1, Ordering::SeqCst);
+        let started = self.conn_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.flash(Level::Info, format!("Switching to context {name}..."));
-        self.spawn(async move { Msg::Connected(Kube::connect(Some(name)).await.map_err(|e| e.to_string())) });
+        self.spawn(async move { Msg::Connected(started, Kube::connect(Some(name)).await.map_err(|e| e.to_string())) });
     }
 
     // ------------------------------------------------------------- messages

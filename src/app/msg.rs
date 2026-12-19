@@ -271,7 +271,10 @@ impl App {
                     self.mode = Mode::Input { prompt, buf: initial, action };
                 }
             }
-            Msg::Connected(Ok(kube)) => {
+            // A switch picked after this one is under way (its result may have
+            // been queued before that switch began): the context picked last wins.
+            Msg::Connected(started, _) if started != self.conn_gen.load(Ordering::SeqCst) => {}
+            Msg::Connected(_, Ok(kube)) => {
                 self.conn_gen.fetch_add(1, Ordering::SeqCst);
                 // The start view is for the cluster podlight opened on.
                 self.pending_start = None;
@@ -339,7 +342,7 @@ impl App {
                 let pods = self.pods();
                 self.set_root_list(pods);
             }
-            Msg::Connected(Err(e)) => self.flash(Level::Error, e),
+            Msg::Connected(_, Err(e)) => self.flash(Level::Error, e),
             Msg::Flash(level, text) => self.flash(level, text),
             Msg::Notify { generation, problem } => self.on_notify(generation, problem),
             Msg::Watch { id, seq, targets, shape } => self.start_watches(id, seq, targets, shape),
