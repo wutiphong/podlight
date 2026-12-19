@@ -118,7 +118,9 @@ pub(crate) struct Srv {
     policy: std::sync::RwLock<Policy>,
     pub prices: Prices,
     pub weight: Weighting,
-    pub namespace: Option<String>,
+    /// Namespace tools use when one is needed and none is given (`-n`, or the
+    /// terminal UI's); `None`, as after a context switch: the context's own.
+    pub namespace: RwLock<Option<String>>,
     /// The config file this server was started with (`--config` or the default).
     pub config_path: Option<PathBuf>,
     pub forwards: web::forward::Forwards,
@@ -142,7 +144,7 @@ impl Srv {
             policy: std::sync::RwLock::new(Policy::of(&opts.config)),
             prices: opts.prices.clone(),
             weight: opts.weight,
-            namespace: opts.namespace.clone(),
+            namespace: RwLock::new(opts.namespace.clone()),
             config_path: opts.config_path.clone(),
             forwards: Default::default(),
             rightsize: Default::default(),
@@ -150,6 +152,15 @@ impl Srv {
             tools_changed: tokio::sync::watch::channel(0).0,
             shutdown: tokio::sync::watch::channel(false).0,
         })
+    }
+
+    /// Point the server at another context. The namespace it was started in
+    /// belongs to the old one, so the new context's own takes over (as in the
+    /// terminal UI): a delete without a namespace must not land elsewhere.
+    pub async fn switch(&self, kube: Kube, resources: Vec<Resource>) {
+        let (mut k, mut r, mut ns) =
+            (self.kube.write().await, self.resources.write().await, self.namespace.write().await);
+        (*k, *r, *ns) = (kube, resources, None);
     }
 
     /// Apply a config `mcp` section. When the tools a client sees change,
@@ -633,7 +644,7 @@ mod tests {
             policy: std::sync::RwLock::new(Policy::of(&opts.config)),
             prices: opts.prices,
             weight: opts.weight,
-            namespace: opts.namespace,
+            namespace: RwLock::new(opts.namespace),
             config_path: opts.config_path,
             forwards: Default::default(),
             rightsize: Default::default(),
@@ -656,6 +667,19 @@ mod tests {
         }
         let err = serde_json::from_str::<Value>(&"[".repeat(1_000_000)).unwrap_err().to_string();
         assert!(err.contains("recursion limit"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn switching_context_drops_the_old_namespace() {
+        let s = srv(false).await.expect("an offline client");
+        *s.namespace.write().await = Some("team-a".into());
+        let mut next = Kube::offline().unwrap();
+        next.context = "other".into();
+        next.default_ns = "shop".into();
+        s.switch(next, k8s::builtin_resources()).await;
+        assert_eq!(s.kube.read().await.context, "other");
+        assert_eq!(tools::namespace_of(&s, &json!({})).await.unwrap(), "shop");
+        assert_eq!(tools::namespace_of(&s, &json!({"namespace": "ops"})).await.unwrap(), "ops");
     }
 
     #[tokio::test]
