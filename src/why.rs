@@ -545,20 +545,30 @@ fn quantity(m: Option<&BTreeMap<String, k8s_openapi::apimachinery::pkg::api::res
     m.and_then(|m| m.get(k)).and_then(|q| parse_quantity(&q.0)).unwrap_or(0.0)
 }
 
-/// A pod's requests as the scheduler counts them: the containers' sum, or
-/// the largest init container's when that is more.
+/// A pod's requests as the scheduler counts them: the containers' sum with
+/// the sidecars' (init containers with `restartPolicy: Always`, which keep
+/// running), or the largest init container's with the sidecars started before
+/// it when that is more; then the pod's overhead (its RuntimeClass) on top.
 pub fn pod_requests(spec: &PodSpec) -> (f64, f64) {
     let req = |c: &Container| {
         let r = c.resources.as_ref().and_then(|r| r.requests.as_ref());
         (quantity(r, "cpu"), quantity(r, "memory"))
     };
     let (mut cpu, mut mem) = spec.containers.iter().map(req).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let (mut side_cpu, mut side_mem, mut init_cpu, mut init_mem) = (0.0, 0.0, 0.0f64, 0.0f64);
     for c in spec.init_containers.iter().flatten() {
-        let (c, m) = req(c);
-        cpu = cpu.max(c);
-        mem = mem.max(m);
+        let (c_cpu, c_mem) = req(c);
+        if c.restart_policy.as_deref() == Some("Always") {
+            (side_cpu, side_mem) = (side_cpu + c_cpu, side_mem + c_mem);
+        } else {
+            init_cpu = init_cpu.max(c_cpu + side_cpu);
+            init_mem = init_mem.max(c_mem + side_mem);
+        }
     }
-    (cpu, mem)
+    cpu = (cpu + side_cpu).max(init_cpu);
+    mem = (mem + side_mem).max(init_mem);
+    let overhead = spec.overhead.as_ref();
+    (cpu + quantity(overhead, "cpu"), mem + quantity(overhead, "memory"))
 }
 
 /// The requests of the unfinished pods on each node.
@@ -2147,6 +2157,31 @@ mod tests {
             json!({ "spec": { "initContainers": [{ "name": "init", "resources": { "requests": { "cpu": "2" } } }] } }),
         );
         assert_eq!(pod_requests(pod(v).spec.as_ref().unwrap()), (2.0, 64.0 * 1024.0 * 1024.0));
+
+        // A sidecar (an init container that keeps running) adds to the
+        // containers, and to the init containers started after it; the
+        // RuntimeClass's overhead comes on top.
+        let mut v = requests("500m", "64Mi");
+        merge(
+            &mut v,
+            json!({ "spec": {
+                "initContainers": [
+                    { "name": "proxy", "restartPolicy": "Always", "resources": { "requests": { "cpu": "250m" } } },
+                    { "name": "migrate", "resources": { "requests": { "cpu": "1" } } },
+                ],
+                "overhead": { "cpu": "100m" },
+            } }),
+        );
+        let (cpu, mem) = pod_requests(pod(v).spec.as_ref().unwrap());
+        assert!((cpu - 1.35).abs() < 1e-9 && mem == 64.0 * 1024.0 * 1024.0, "{cpu}");
+        let mut v = requests("500m", "64Mi");
+        merge(
+            &mut v,
+            json!({ "spec": { "initContainers": [
+                { "name": "proxy", "restartPolicy": "Always", "resources": { "requests": { "cpu": "250m" } } },
+            ] } }),
+        );
+        assert_eq!(pod_requests(pod(v).spec.as_ref().unwrap()).0, 0.75);
     }
 
     #[test]
