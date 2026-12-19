@@ -1921,7 +1921,9 @@ mod tests {
                 .expect("endless output must not hang")
                 .unwrap();
             assert!(o.stdout.starts_with(b"y\ny\n") && String::from_utf8_lossy(&o.stdout).ends_with("[output cut]\n"));
-            assert!(!o.status.success());
+            // Under `; true` the shell may end by itself, with success, when
+            // yes gets SIGPIPE before the kill arrives.
+            assert!(script != "yes" || !o.status.success());
         }
     }
 
