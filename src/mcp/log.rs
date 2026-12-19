@@ -5,9 +5,9 @@
 //! none).
 //!
 //! The file is private (0600) and kept short: it moves to `mcp.jsonl.1` past
-//! [`MAX_FILE`]. What goes to disk leaves out the answers that can hold
-//! secret values ([`secret_answer`]) and cuts long arguments (manifests,
-//! file contents); the view in memory keeps the answer's start.
+//! [`MAX_FILE`]. What goes to disk leaves out the answers and the arguments
+//! that can hold secret values ([`secret_answer`], [`secret_arg`]) and cuts
+//! long arguments; the view in memory keeps them, and the answer's start.
 
 use std::{
     collections::VecDeque,
@@ -112,13 +112,39 @@ pub fn file() -> Option<PathBuf> {
 }
 
 /// Whether a call's answer can hold secret values: decoded Secrets, a
-/// ServiceAccount token, a file or command output from a pod, or any read of
-/// Secrets. These answers are not written to the log file.
+/// ServiceAccount token, a file or command output from a pod, a Helm release's
+/// values or manifest (charts put passwords in both), or any read of Secrets.
+/// These answers are not written to the log file.
 pub fn secret_answer(call: &Call) -> bool {
     let tool = call.tool.as_deref().unwrap_or_default();
-    let resource = call.args["resource"].as_str().unwrap_or_default().to_ascii_lowercase();
-    matches!(tool, "decode_secret" | "serviceaccount_kubeconfig" | "read_pod_file" | "exec")
-        || matches!(resource.as_str(), "secret" | "secrets")
+    let arg = |k: &str| call.args[k].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+    matches!(
+        tool,
+        "decode_secret" | "serviceaccount_kubeconfig" | "read_pod_file" | "exec" | "helm_get" | "read_manifest"
+    ) || (tool == "diff_revisions" && arg("kind") == "helm")
+        || matches!(arg("resource").as_str(), "secret" | "secrets")
+}
+
+/// The argument of a tool that can hold secret values: the data of a Secret,
+/// a manifest (it may be a Secret's), Helm values, the content of a file.
+/// Only its size is written to the log file.
+fn secret_arg(call: &Call) -> Option<&'static str> {
+    match call.tool.as_deref().unwrap_or_default() {
+        // Anything but a ConfigMap, so a mistyped kind is not written either.
+        "edit_data" => {
+            let kind = call.args["kind"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+            (!matches!(kind.as_str(), "configmap" | "configmaps" | "cm")).then_some("set")
+        }
+        "apply_manifest" | "diff_manifest" => Some("text"),
+        "replace_object" => Some("yaml"),
+        "helm_install" | "helm_upgrade" => Some("values"),
+        "write_pod_file" => Some("content"),
+        _ => None,
+    }
+}
+
+fn not_kept(bytes: usize) -> String {
+    format!("(not kept on disk: it can hold secret values; {bytes} bytes)")
 }
 
 /// String values longer than `max` are cut, with their length noted.
@@ -140,9 +166,14 @@ fn cut_args(v: &Value, max: usize) -> Value {
 /// The call as written to the log file.
 fn for_disk(call: &Call) -> Call {
     let mut c = call.clone();
+    if let Some(v) = secret_arg(&c).and_then(|k| c.args.get_mut(k)) {
+        // Any type: `set` may be a mapping rather than text.
+        let bytes = v.as_str().map(str::len).unwrap_or_else(|| v.to_string().len());
+        *v = Value::String(not_kept(bytes));
+    }
     c.args = cut_args(&c.args, ARG_DISK);
     if secret_answer(&c) && c.ok {
-        c.output = format!("(not kept on disk: it can hold secret values; {} bytes)", c.output.len());
+        c.output = not_kept(c.output.len());
     }
     c
 }
@@ -316,9 +347,31 @@ mod tests {
         let pods = for_disk(&call("get", serde_json::json!({"resource": "pods"}), "kind: Pod"));
         assert_eq!(pods.output, "kind: Pod");
         let manifest = "x".repeat(10_000);
-        let apply = for_disk(&call("apply_manifest", serde_json::json!({"manifest": manifest}), "applied"));
-        let kept = apply.args["manifest"].as_str().unwrap();
+        let long = for_disk(&call("exec", serde_json::json!({"command": manifest}), ""));
+        let kept = long.args["command"].as_str().unwrap();
         assert!(kept.len() < 400 && kept.contains("10000 bytes in all"));
+
+        // What an agent writes into a Secret, as text or as a mapping.
+        for (tool, args) in [
+            ("edit_data", serde_json::json!({"kind": "secret", "name": "db", "set": "password: hunter2"})),
+            ("edit_data", serde_json::json!({"kind": "Secrets", "name": "db", "set": {"password": "hunter2"}})),
+            ("apply_manifest", serde_json::json!({"text": "kind: Secret\nstringData: {password: hunter2}"})),
+            ("diff_manifest", serde_json::json!({"text": "kind: Secret\nstringData: {password: hunter2}"})),
+            ("replace_object", serde_json::json!({"resource": "secrets", "yaml": "password: hunter2"})),
+            ("helm_install", serde_json::json!({"name": "db", "values": "password: hunter2"})),
+            ("helm_upgrade", serde_json::json!({"name": "db", "values": "password: hunter2"})),
+            ("write_pod_file", serde_json::json!({"path": "/x", "content": "hunter2"})),
+        ] {
+            let line = serde_json::to_string(&for_disk(&call(tool, args, "done"))).unwrap();
+            assert!(!line.contains("hunter2") && line.contains("not kept on disk"), "{line}");
+        }
+        let cm =
+            for_disk(&call("edit_data", serde_json::json!({"kind": "configmap", "name": "web", "set": "a: 1"}), ""));
+        assert_eq!(cm.args["set"], "a: 1");
+        for args in [serde_json::json!({"name": "db", "part": "values"}), serde_json::json!({"kind": "helm"})] {
+            let tool = if args["kind"] == "helm" { "diff_revisions" } else { "helm_get" };
+            assert!(!for_disk(&call(tool, args, "password: hunter2")).output.contains("hunter2"));
+        }
     }
 
     #[test]
