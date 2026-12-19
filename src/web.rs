@@ -699,7 +699,7 @@ pub(crate) async fn connect_to(srv: &Srv, name: &str) -> anyhow::Result<()> {
         resources: Arc::new(resources.unwrap_or_else(|_| k8s::builtin_resources())),
         server_version: version.unwrap_or_else(|_| "n/a".into()),
     };
-    srv.live.reset();
+    srv.live.reset(&c.kube.context);
     *srv.scans.lock().unwrap() = Scans::default();
     Ok(())
 }
@@ -997,7 +997,7 @@ async fn cost_scan(srv: &Srv, kube: &Kube, ns: Option<&str>, fresh: bool) -> (co
     if !fresh && let Some(r) = kept(&srv.scans.lock().unwrap().cost, &key) {
         return (r, false);
     }
-    let r = cost::run(kube, ns, srv.prices.clone(), srv.live.averages(ns)).await;
+    let r = cost::run(kube, ns, srv.prices.clone(), srv.live.averages(&kube.context, ns)).await;
     // Without usage (metrics-server failed this once) it is not kept either.
     keep(srv, |s| &mut s.cost, key, r.skipped.is_empty() && r.has_usage, r.clone());
     (r, true)

@@ -37,6 +37,11 @@ pub struct Live {
 
 #[derive(Default)]
 struct LiveState {
+    /// The context the history is of: set by [`Live::reset`] on a switch, or
+    /// by the first sample. A sample of another context is not kept, and
+    /// nothing kept is given for another: a poll or a page request may have
+    /// started on the old connection before the switch.
+    context: Option<String>,
     metrics: Metrics,
     /// Namespaces (None = all) the page asked pod metrics for, and when.
     wanted: Vec<(Option<String>, Instant)>,
@@ -45,6 +50,11 @@ struct LiveState {
 }
 
 impl LiveState {
+    /// Whether the history is of `context` (it becomes so when it is of none yet).
+    fn of(&mut self, context: &str) -> bool {
+        self.context.get_or_insert_with(|| context.to_string()) == context
+    }
+
     fn scope(&mut self) -> PodScope {
         self.wanted.retain(|(_, at)| at.elapsed() < WANTED_FOR);
         match self.wanted.first() {
@@ -78,30 +88,37 @@ impl Live {
         }
     }
 
-    fn ingest(&self, scope: PodScope, result: Result<Snapshot, String>) {
-        if let Ok(mut s) = self.state.lock() {
+    fn ingest(&self, context: &str, scope: PodScope, result: Result<Snapshot, String>) {
+        if let Ok(mut s) = self.state.lock()
+            && s.of(context)
+        {
             s.metrics.ingest(result);
             s.last = Some((scope, Instant::now()));
         }
     }
 
-    /// Forget everything: the context changed.
-    pub fn reset(&self) {
+    /// Forget everything: the context changed to `context`.
+    pub fn reset(&self, context: &str) {
         if let Ok(mut s) = self.state.lock() {
-            *s = LiveState::default();
+            *s = LiveState { context: Some(context.to_string()), ..Default::default() };
         }
     }
 
     /// Pods of `ns` (None = all), polling now if the poller has not got them yet.
     async fn snapshot(&self, kube: &Kube, ns: Option<&str>) -> Result<Snapshot, String> {
         self.want(ns);
-        let fresh = self.state.lock().ok().filter(|s| s.covers(ns)).map(|s| s.metrics.latest.clone());
+        let fresh = self
+            .state
+            .lock()
+            .ok()
+            .filter(|s| s.context.as_deref() == Some(&kube.context) && s.covers(ns))
+            .map(|s| s.metrics.latest.clone());
         if let Some(snap) = fresh {
             return Ok(snap);
         }
         let scope = ns.map(|n| PodScope::Namespace(n.to_string())).unwrap_or(PodScope::All);
         let result = metrics::fetch(kube, &scope).await.map_err(|e| e.to_string());
-        self.ingest(scope, result.clone());
+        self.ingest(&kube.context, scope, result.clone());
         result
     }
 
@@ -110,7 +127,7 @@ impl Live {
     /// those polled lately, which a pods list open on the page keeps polling.
     /// Asking does not start polling: another namespace would widen the
     /// poller to every pod of the cluster. None for all namespaces.
-    pub fn averages(&self, ns: Option<&str>) -> Option<metrics::Averaged> {
+    pub fn averages(&self, context: &str, ns: Option<&str>) -> Option<metrics::Averaged> {
         // All namespaces: the history holds only the pods some page asked
         // for, so an average would cover a few and claim to cover all.
         ns?;
@@ -118,7 +135,11 @@ impl Live {
         let since =
             jiff::Timestamp::now() - jiff::SignedDuration::try_from(metrics::POLL_INTERVAL * 3).unwrap_or_default();
         let keep = |n: &str| set.is_empty() || set.iter().any(|s| s == n);
-        self.state.lock().ok().map(|s| s.metrics.pod_averages_where(keep, Some(since)))
+        self.state
+            .lock()
+            .ok()
+            .filter(|s| s.context.as_deref() == Some(context))
+            .map(|s| s.metrics.pod_averages_where(keep, Some(since)))
     }
 
     /// Add CPU/MEM columns to a pod or node list, when metrics-server answers.
@@ -126,7 +147,11 @@ impl Live {
         // A set (`a,b`) is polled one namespace at a time by metrics::fetch.
         let ns = if kind == "Pod" { ns } else { None };
         let snap = if kind == "Node" {
-            self.state.lock().ok().filter(|s| s.last.is_some() && s.metrics.ready()).map(|s| s.metrics.latest.clone())
+            self.state
+                .lock()
+                .ok()
+                .filter(|s| s.context.as_deref() == Some(&kube.context) && s.last.is_some() && s.metrics.ready())
+                .map(|s| s.metrics.latest.clone())
         } else {
             None
         };
@@ -154,7 +179,7 @@ pub async fn poll(srv: std::sync::Arc<Srv>, mut stop: watch::Receiver<bool>) {
         if !recent {
             let kube = srv.current().await.kube;
             let result = metrics::fetch(&kube, &scope).await.map_err(|e| e.to_string());
-            srv.live.ingest(scope, result);
+            srv.live.ingest(&kube.context, scope, result);
         }
         tokio::select! {
             _ = tokio::time::sleep(metrics::POLL_INTERVAL) => {}
@@ -220,7 +245,7 @@ pub async fn chart(State(srv): S, Query(q): Query<ChartQuery>) -> ApiResult {
         let _ = srv.live.snapshot(&kube, Some(ns)).await;
     } else if srv.live.state.lock().map(|s| s.last.is_none()).unwrap_or(true) {
         let result = metrics::fetch(&kube, &PodScope::None).await.map_err(|e| e.to_string());
-        srv.live.ingest(PodScope::None, result);
+        srv.live.ingest(&kube.context, PodScope::None, result);
     }
     if !q.quiet.unwrap_or(false) {
         let items = explain_metrics(&Cmds { context: &kube.context }, &key);
@@ -230,7 +255,9 @@ pub async fn chart(State(srv): S, Query(q): Query<ChartQuery>) -> ApiResult {
     let mut refs = Vec::new();
     let (samples, available, error, alloc) = {
         let s = srv.live.state.lock().map_err(|_| bad("metrics state unavailable"))?;
-        let m = &s.metrics;
+        // The history is of another context (the server switched): none for this one.
+        let other = Metrics::default();
+        let m = if s.context.as_deref() == Some(&kube.context) { &s.metrics } else { &other };
         let samples: Vec<Value> = m
             .samples(&key)
             .into_iter()
@@ -329,5 +356,21 @@ mod tests {
         assert_eq!(s.scope(), PodScope::All);
         s.last = Some((PodScope::Namespace("a".into()), Instant::now()));
         assert!(s.covers(Some("a")) && !s.covers(Some("b")) && !s.covers(None));
+    }
+
+    #[test]
+    fn a_sample_of_the_old_context_is_not_kept() {
+        let live = Live::default();
+        live.ingest("a", PodScope::None, Ok(Snapshot::default()));
+        assert!(live.state.lock().unwrap().metrics.ready(), "the first sample names the context");
+        // A switch to b while a poll of a was still waiting for its answer.
+        live.reset("b");
+        live.ingest("a", PodScope::All, Ok(Snapshot::default()));
+        let s = live.state.lock().unwrap();
+        assert!(!s.metrics.ready() && s.last.is_none(), "a's sample is dropped");
+        drop(s);
+        live.ingest("b", PodScope::None, Ok(Snapshot::default()));
+        assert!(live.state.lock().unwrap().metrics.ready());
+        assert!(live.averages("a", Some("shop")).is_none() && live.averages("b", Some("shop")).is_some());
     }
 }
