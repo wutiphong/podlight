@@ -267,11 +267,14 @@ pub enum Msg {
 impl Msg {
     /// Messages that ask the user something, act on the cluster, or open a view
     /// of a named object. Coming from a task started before a context switch,
-    /// they would apply to the wrong cluster, so `App::spawn` drops them.
+    /// they would apply to the wrong cluster, so `App::spawn` drops them. So is
+    /// a connection that a newer switch replaced while it was still logging in:
+    /// the context picked last wins, not the one that answers last.
     fn acts_on_cluster(&self) -> bool {
         matches!(
             self,
-            Msg::Prompt { .. }
+            Msg::Connected(_)
+                | Msg::Prompt { .. }
                 | Msg::Resources(_)
                 | Msg::ConfirmExternal { .. }
                 | Msg::HelmEdit(_)
