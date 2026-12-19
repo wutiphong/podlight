@@ -22,7 +22,7 @@ Each side is written as YAML with keys sorted. The template is left out of the c
 
 The `kubectl.kubernetes.io/restartedAt` annotation stays, because a restart is a real change.
 
-The diff is a line diff (unified, 3 lines of context, `@@` hunk headers), made in-process with the `similar` crate (Apache-2.0). Large Helm manifests are compared resource by resource: each `---` document is keyed by kind, namespace and name, so a moved document is not shown as removed and added.
+The diff is a line diff (unified, 3 lines of context, `@@` hunk headers), made in-process with the `similar` crate (Apache-2.0). Large Helm manifests are compared resource by resource: each `---` document is keyed by kind, namespace and name, so a moved document is not shown as removed and added. A document that cannot be read as YAML, or is past the parser's limits (`yamlsafe`), is keyed by its place and still compared as text.
 
 ### Terminal UI
 
