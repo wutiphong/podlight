@@ -172,8 +172,17 @@ fn for_disk(call: &Call) -> Call {
         *v = Value::String(not_kept(bytes));
     }
     c.args = cut_args(&c.args, ARG_DISK);
-    if secret_answer(&c) && c.ok {
-        c.output = not_kept(c.output.len());
+    if secret_answer(&c) {
+        c.output = if c.ok {
+            not_kept(c.output.len())
+        } else {
+            // An error's first line says what failed; a command that exits
+            // with an error carries its output on the lines after it.
+            match c.output.split_once('\n') {
+                Some((first, rest)) => format!("{first}\n{}", not_kept(rest.len())),
+                None => c.output,
+            }
+        };
     }
     c
 }
@@ -365,6 +374,12 @@ mod tests {
             let line = serde_json::to_string(&for_disk(&call(tool, args, "done"))).unwrap();
             assert!(!line.contains("hunter2") && line.contains("not kept on disk"), "{line}");
         }
+        // A command that fails still printed what it read.
+        let mut failed = call("exec", serde_json::json!({"pod": "db", "command": ["sh", "-c", "env; exit 3"]}), "");
+        (failed.ok, failed.output) = (false, "exit 3: command terminated\nPASSWORD=hunter2\n".into());
+        let failed = for_disk(&failed);
+        assert!(failed.output.starts_with("exit 3: command terminated\n(not kept"), "{}", failed.output);
+        assert!(!failed.output.contains("hunter2"));
         let cm =
             for_disk(&call("edit_data", serde_json::json!({"kind": "configmap", "name": "web", "set": "a: 1"}), ""));
         assert_eq!(cm.args["set"], "a: 1");
