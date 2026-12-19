@@ -92,23 +92,57 @@ function qs(params) {
   return u.toString();
 }
 
-async function api(path, params = {}) {
-  const r = await fetch(`${path}?${qs(params)}`, { credentials: 'same-origin' });
+// A request's URL. It says which context this page shows: every tab shares the
+// server's one connection, and a request is refused when another tab switched it.
+function url(path, params = {}) {
+  return `${path}?${qs({ ...params, ctx: state.info?.context })}`;
+}
+
+// A response's JSON; an error throws its message. `shown` is the context the
+// page was on when it asked.
+async function answer(r, shown) {
   const body = await r.json().catch(() => ({ error: r.statusText }));
-  if (!r.ok) throw new Error(body.error || r.statusText);
-  return body;
+  if (r.ok) return body;
+  if (r.status === 409 && body.context) switchedElsewhere(body.context, shown);
+  throw new Error(body.error || r.statusText);
+}
+
+async function api(path, params = {}) {
+  const shown = state.info?.context;
+  return answer(await fetch(url(path, params), { credentials: 'same-origin' }), shown);
 }
 
 async function post(path, body, method = 'POST') {
-  const r = await fetch(path, {
+  const shown = state.info?.context;
+  const r = await fetch(url(path), {
     method,
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  const out = await r.json().catch(() => ({ error: r.statusText }));
-  if (!r.ok) throw new Error(out.error || r.statusText);
-  return out;
+  return answer(r, shown);
+}
+
+// Another tab moved the server to context `now`: say so until this page
+// follows. What is open here (an edit, say) stays, and nothing it sends runs.
+function switchedElsewhere(now, shown) {
+  // While this page switches itself, or an answer from before it did.
+  if (state.switching || shown !== state.info?.context) return;
+  $('elsewhere').replaceChildren(
+    el('span', { text: `Podlight's web UI is on context ${now} now: another tab switched it. This tab still shows ${shown}, and cannot refresh or change anything.` }),
+    el('button', { class: 'small', text: `Show ${now}`, onclick: () => showContext().catch((e) => toast(e.message, 'error')) }));
+  $('elsewhere').hidden = false;
+}
+
+// Draw the page for the context the server is on.
+async function showContext() {
+  state.info = await api('/api/info');
+  state.ns = state.info.default_namespace || 'all';
+  $('elsewhere').hidden = true;
+  renderHeader();
+  await Promise.all([loadResources(), loadNamespaces()]);
+  toast(`Context: ${state.info.context}`, 'ok');
+  navigate(state.view.type === 'res' && !resource(state.view.res) ? { type: 'res', res: 'pods' } : state.view);
 }
 
 function toast(text, kind = 'info') {
@@ -271,6 +305,7 @@ async function manageContexts() {
     toast(r.message, 'ok');
     try {
       state.info = await api('/api/info');
+      $('elsewhere').hidden = true;
       renderHeader();
     } catch (e) {
       toast(e.message, 'error');
@@ -688,7 +723,7 @@ function startLive(v) {
   stopLive();
   if (!$('auto').checked) return;
   const ns = nsParam();
-  const src = new EventSource(`/api/list/watch?${qs({ res: v.res, ns })}`);
+  const src = new EventSource(url('/api/list/watch', { res: v.res, ns }));
   const live = { src, mode: 'live' };
   state.live = live;
   const mine = () => state.live === live && state.view === v && nsParam() === ns;
@@ -1502,19 +1537,30 @@ function renderTabs(res) {
   })));
 }
 
+// A new, empty body for the drawer's tab. Each load draws in its own, so a slow
+// answer for a tab that was left cannot replace the one open now.
+function newPane(loading = 'Loading…') {
+  const body = el('div', { class: 'pane' }, el('div', { class: 'loading', text: loading }));
+  $('dbody').replaceChildren(body);
+  return body;
+}
+
+// Whether the drawer has moved on from this load: closed, another object, or
+// another tab (or the same one again).
+const left = (body, d) => state.drawer !== d || !body.isConnected;
+
 async function showTab() {
   const d = state.drawer;
-  const body = $('dbody');
-  body.replaceChildren(el('div', { class: 'loading', text: 'Loading…' }));
+  const body = newPane();
   const params = { res: d.res, ns: d.ns, name: d.name };
   try {
     if (d.tab === 'yaml' || d.tab === 'describe') {
       const out = await api('/api/object', { ...params, view: d.tab });
-      if (state.drawer !== d) return;
+      if (left(body, d)) return;
       textPane(body, out.text);
     } else if (d.tab === 'events') {
       const t = await api('/api/events', { ns: d.ns, kind: d.kind, name: d.name });
-      if (state.drawer !== d) return;
+      if (left(body, d)) return;
       eventsPane(body, t);
     } else if (d.tab === 'logs') {
       await logsPane(body, d);
@@ -1542,11 +1588,11 @@ async function showTab() {
       await networkPane(body, d);
     } else if (d.tab === 'relations') {
       const out = await api('/api/relations', params);
-      if (state.drawer !== d) return;
+      if (left(body, d)) return;
       relationsPane(body, out);
     }
   } catch (e) {
-    if (state.drawer === d) body.replaceChildren(el('div', { class: 'err', text: e.message }));
+    if (!left(body, d)) body.replaceChildren(el('div', { class: 'err', text: e.message }));
   }
 }
 
@@ -1554,7 +1600,7 @@ async function showTab() {
 // severity's color, the evidence, and the next step with the page's buttons.
 async function whyPane(body, d) {
   const out = await api('/api/why', { kind: d.kind, ns: d.ns, name: d.name });
-  if (state.drawer !== d) return;
+  if (left(body, d)) return;
   const marks = { error: '✗', warn: '▲', info: '•', ok: '✓' };
   let object = `${d.kind.toLowerCase()}/${d.name}`;
   const items = [];
@@ -1590,7 +1636,7 @@ function netpolPre(text) {
 // A pod's Network tab: the NetworkPolicies that select it, both ways.
 async function networkPane(body, d) {
   const out = await api('/api/netpol', { ns: d.ns, name: d.name });
-  if (state.drawer !== d) return;
+  if (left(body, d)) return;
   body.replaceChildren(el('div', { class: 'tools' }, el('b', { text: out.title }), el('span', { class: 'spacer' }),
     el('button', { class: 'ghost small', text: 'Check again', onclick: () => showTab() }),
     el('button', { class: 'ghost small', text: 'Copy', onclick: () => copy(out.text) })),
@@ -1632,7 +1678,7 @@ function diffTools(diff, pre) {
 // compares it with the one before; two checked rows compare each other.
 async function revisionsPane(body, d, from, to) {
   const out = await api('/api/diff', { kind: d.kind.toLowerCase(), ns: d.ns, name: d.name, from, to });
-  if (state.drawer !== d) return;
+  if (left(body, d)) return;
   d.diffOpts = out.diff ? { from: out.diff.from, to: out.diff.to } : {};
   const checked = new Set();
   const compare = el('button', { class: 'ghost small', text: 'Diff the two checked', disabled: true, onclick: () => {
@@ -1714,7 +1760,7 @@ function eventsPane(body, t) {
 // refuses it when the object changed since it was loaded (resourceVersion).
 async function editPane(body, d) {
   const out = await api('/api/object', { res: d.res, ns: d.ns, name: d.name, view: 'yaml', quiet: true });
-  if (state.drawer !== d) return;
+  if (left(body, d)) return;
   const area = el('textarea', { class: 'editor', spellcheck: 'false' });
   area.value = out.text;
   const original = out.text;
@@ -1730,7 +1776,7 @@ async function editPane(body, d) {
         class: 'danger',
         run: async () => {
           const ok = await act(d, { verb: 'apply', text: area.value });
-          if (ok && state.drawer === d) showTab();
+          if (ok && !left(body, d)) showTab();
         },
       },
     ]);
@@ -1756,7 +1802,7 @@ function dataSummary(c) {
 // read-only, immutable or not patchable; Save… sends only the changes.
 async function dataPane(body, d, res) {
   const out = await api('/api/object', { res: d.res, ns: d.ns, name: d.name, view: 'data' });
-  if (state.drawer !== d) return;
+  if (left(body, d)) return;
   const canEdit = !state.info.readonly && !out.immutable && res.verbs.includes('patch');
   const rows = Object.entries(out.text).map(([key, value]) => ({ key, value, old: key, gone: false }));
   const list = el('div', { class: 'datarows' });
@@ -1819,7 +1865,7 @@ async function dataPane(body, d, res) {
       { label: 'Cancel' },
       { label: 'Save', class: 'danger', run: async () => {
         const ok = await act(d, { verb: 'edit-data', text: JSON.stringify(current()), version: out.resource_version });
-        if (ok && state.drawer === d) showTab();
+        if (ok && !left(body, d)) showTab();
       } },
     ]);
   };
@@ -1849,7 +1895,7 @@ async function filesPane(body, d) {
     const pod = await api('/api/object', { res: d.res, ns: d.ns, name: d.name, view: 'json', quiet: true });
     containers = (pod.spec?.containers || []).map((c) => c.name);
   } catch { /* the server picks the default container */ }
-  if (state.drawer !== d) return;
+  if (left(body, d)) return;
   const o = d.fileOpts || (d.fileOpts = { container: containers[0] || '', path: '/' });
   const sel = el('select', { onchange: (e) => { o.container = e.target.value; } },
     ...containers.map((c) => el('option', { value: c, text: c, selected: c === o.container })));
@@ -1859,8 +1905,9 @@ async function filesPane(body, d) {
   const q = () => ({ ns: d.ns, pod: d.name, container: o.container, path: o.path });
   const download = async () => {
     try {
-      const r = await fetch(`/api/file?${qs(q())}`);
-      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+      const shown = state.info.context;
+      const r = await fetch(url('/api/file', q()));
+      if (!r.ok) await answer(r, shown);
       saveFile(o.path.split('/').pop() || 'download', await r.blob());
       toast(`Downloaded ${o.path}`, 'ok');
     } catch (e) {
@@ -1874,9 +1921,8 @@ async function filesPane(body, d) {
     if (!dest || dest.endsWith('/')) dest = `${dest || '/'}${f.name}`;
     confirmAction(`Upload ${f.name} (${f.size} bytes) to ${dest} in ${d.name}? An existing file there is replaced.`, 'Upload', async () => {
       try {
-        const r = await fetch(`/api/file/upload?${qs({ ...q(), path: dest })}`, { method: 'POST', body: f });
-        const out = await r.json();
-        if (!r.ok) throw new Error(out.error || r.statusText);
+        const shown = state.info.context;
+        const out = await answer(await fetch(url('/api/file/upload', { ...q(), path: dest }), { method: 'POST', body: f }), shown);
         toast(out.message, 'ok');
       } catch (e) {
         toast(e.message, 'error');
@@ -1989,14 +2035,14 @@ async function metricsPane(body, d) {
     try {
       const out = await api('/api/metrics', { kind, ns: d.ns, name: d.name, quiet: !first });
       first = false;
-      if (state.drawer !== d || d.tab !== 'metrics') return;
+      if (left(body, d)) return;
       body.replaceChildren(el('div', { class: 'charts' }, ...usageCharts(out)));
     } catch (e) {
-      if (state.drawer === d) body.replaceChildren(el('div', { class: 'err', text: e.message }));
+      if (!left(body, d)) body.replaceChildren(el('div', { class: 'err', text: e.message }));
     }
   };
   await draw();
-  if (state.drawer === d && d.tab === 'metrics') state.chartTimer = setInterval(draw, REFRESH_MS);
+  if (!left(body, d)) state.chartTimer = setInterval(draw, REFRESH_MS);
 }
 
 // Prometheus history over a range.
@@ -2006,7 +2052,7 @@ async function promPane(body, d) {
     class: r === range ? 'on' : '', text: r, onclick: () => { d.promRange = r; showTab(); } })));
   body.replaceChildren(el('div', { class: 'tools' }, seg, el('span', { class: 'muted', text: 'Querying Prometheus…' })));
   const out = await api('/api/prom', { res_kind: d.kind, ns: d.ns, name: d.name, range });
-  if (state.drawer !== d || d.tab !== 'prom') return;
+  if (left(body, d)) return;
   const fmt = (u) => UNIT_FMT[u] || String;
   const charts = out.charts.map((c) => (c.error
     ? el('div', { class: 'chartbox' }, el('div', { class: 'charthead', text: c.title }), el('div', { class: 'err', text: c.error }))
@@ -2034,7 +2080,7 @@ function simpleTable(t, onRow) {
 // A role's rules, a binding's role and subjects, a ServiceAccount's policies.
 async function rbacPane(body, d) {
   const out = await api('/api/rbac', rbacParams(d));
-  if (state.drawer !== d) return;
+  if (left(body, d)) return;
   const t = out.table;
   const col = (r, name) => r.cells[t.columns.findIndex((c) => c.name === name)];
   const onRow = {
@@ -2077,11 +2123,11 @@ function vulnsPane(body, d) {
     body.replaceChildren(el('div', { class: 'loading', text: 'Scanning (the scanner may pull each image and its database first; this can take minutes)…' }));
     try {
       const out = await api('/api/vulns', { res: d.res, ns: d.ns, name: d.name });
-      if (state.drawer !== d || d.tab !== 'vulns') return;
+      if (left(body, d)) return;
       body.replaceChildren(el('div', { class: 'relations' }, el('p', { class: 'muted', text: `Scanned with ${out.scanner}.` }),
         ...out.images.flatMap((i) => imageVulns(i))));
     } catch (e) {
-      if (state.drawer === d) body.replaceChildren(el('div', { class: 'err', text: e.message }));
+      if (!left(body, d)) body.replaceChildren(el('div', { class: 'err', text: e.message }));
     }
   };
   body.replaceChildren(el('div', { class: 'relations' },
@@ -2140,19 +2186,17 @@ function localBody(d) {
 }
 
 async function showLocalTab(d) {
-  const body = $('dbody');
-  const loading = { diff: 'kubectl diff…', build: 'kubectl kustomize…' }[d.tab] || 'Loading…';
-  body.replaceChildren(el('div', { class: 'loading', text: loading }));
+  const body = newPane({ diff: 'kubectl diff…', build: 'kubectl kustomize…' }[d.tab]);
   try {
     if (d.tab === 'build') {
       const out = await post('/api/local/run', { verb: 'build', path: d.path });
-      if (state.drawer !== d) return;
+      if (left(body, d)) return;
       textPane(body, out.output);
       return;
     }
     if (d.tab === 'yaml') {
       const out = await api('/api/local/file', { path: d.path });
-      if (state.drawer !== d) return;
+      if (left(body, d)) return;
       textPane(body, out.text);
       body.prepend(el('div', { class: 'note', text: `${out.path}: ${out.objects_error ? `objects not read: ${out.objects_error}` : out.objects.join(', ') || 'no objects'}` }));
     } else if (d.tab === 'edit') {
@@ -2162,11 +2206,11 @@ async function showLocalTab(d) {
       body.replaceChildren(el('div', { class: 'tools' }, el('span', { class: 'muted', text: 'Edit, then Diff to compare with the cluster, or Apply. Nothing is saved to disk.' })), area);
     } else {
       const out = await post('/api/local/run', { verb: 'diff', ...localBody(d) });
-      if (state.drawer !== d) return;
+      if (left(body, d)) return;
       textPane(body, out.output);
     }
   } catch (e) {
-    if (state.drawer === d) body.replaceChildren(el('div', { class: 'err', text: e.message }));
+    if (!left(body, d)) body.replaceChildren(el('div', { class: 'err', text: e.message }));
   }
 }
 
@@ -2577,7 +2621,7 @@ function configPage() {
   area.value = c.text || '';
   const save = el('button', { class: 'small', text: 'Save', onclick: async () => {
     try {
-      state.config = await post('/api/config', { text: area.value }, 'PUT');
+      state.config = await post('/api/config', { text: area.value, base: c.text || '' }, 'PUT');
       applyTheme(state.config.theme);
       toast('Saved the config file', 'ok');
       load(false);
@@ -2697,23 +2741,22 @@ function renderHelmTabs() {
 
 async function showHelmTab() {
   const d = state.drawer;
-  const body = $('dbody');
-  body.replaceChildren(el('div', { class: 'loading', text: 'Loading…' }));
+  const body = newPane();
   try {
     if (d.tab === 'history') {
       const t = await api('/api/helm/history', { ns: d.ns, name: d.name });
-      if (state.drawer !== d) return;
+      if (left(body, d)) return;
       helmHistoryPane(body, d, t);
     } else if (d.tab === 'diff') {
       await helmDiffPane(body, d);
     } else {
       const out = await api('/api/helm/text', { ns: d.ns, name: d.name, revision: d.revision, part: d.tab });
-      if (state.drawer !== d) return;
+      if (left(body, d)) return;
       textPane(body, out.text);
       body.prepend(el('div', { class: 'note', text: `Revision ${d.revision}${d.revision === d.latest ? ' (latest)' : ''}. Pick another in History.` }));
     }
   } catch (e) {
-    if (state.drawer === d) body.replaceChildren(el('div', { class: 'err', text: e.message }));
+    if (!left(body, d)) body.replaceChildren(el('div', { class: 'err', text: e.message }));
   }
 }
 
@@ -2722,7 +2765,7 @@ async function showHelmTab() {
 async function helmDiffPane(body, d) {
   d.diffPart = d.diffPart || 'values';
   const out = await api('/api/diff', { kind: 'helm', ns: d.ns, name: d.name, to: d.diffTo, part: d.diffPart });
-  if (state.drawer !== d) return;
+  if (left(body, d)) return;
   const pre = diffPre(out.diff.text);
   const sw = el('select', { onchange: (e) => { d.diffPart = e.target.value; showHelmTab(); } },
     ...['values', 'manifest'].map((p) => el('option', { value: p, text: p, selected: p === d.diffPart })));
@@ -2932,7 +2975,7 @@ async function logsPane(body, d) {
       containers = [...(pod.spec?.initContainers || []), ...(pod.spec?.containers || [])].map((c) => c.name);
     } catch { /* fall back to the default container */ }
   }
-  if (state.drawer !== d) return;
+  if (left(body, d)) return;
   const opts = d.logOpts || (d.logOpts = { container: '', all: false, previous: false, since: '', ts: false, follow: true, wrap: false, grep: '', pretty: false, jq: '' });
   const pre = el('pre', { class: `text ${opts.wrap ? 'wrap' : ''}` });
   const status = el('span', { class: 'muted small' });
@@ -3023,9 +3066,9 @@ async function logsPane(body, d) {
     pre,
   );
 
-  const src = new EventSource(`/api/logs?${qs({
+  const src = new EventSource(url('/api/logs', {
     res: d.res, ns: d.ns, name: d.name, container: opts.container, all: opts.all, previous: opts.previous, since: opts.since,
-  })}`);
+  }));
   logs.source = src;
   let pending = false;
   src.addEventListener('lines', (e) => {
@@ -3341,7 +3384,7 @@ async function termPane(body, d) {
     const pod = await api('/api/object', { res: d.res, ns: d.ns, name: d.name, view: 'json', quiet: true });
     containers = (pod.spec?.containers || []).map((c) => c.name);
   } catch { /* the server picks the default container */ }
-  if (state.drawer !== d) return;
+  if (left(body, d)) return;
   const o = d.termOpts || (d.termOpts = { mode: 'shell', container: '', image: '' });
   const sel = el('select', { onchange: (e) => { o.container = e.target.value; } },
     el('option', { value: '', text: 'default container' }),
@@ -3380,8 +3423,8 @@ async function termPane(body, d) {
     xterm.loadAddon(fit);
     xterm.open(screen);
     fit.fit();
-    const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/term?${qs({ mode: o.mode, ns: d.ns, pod: d.name, container: o.container, image: o.mode === 'debug' ? o.image : '' })}`;
-    const ws = new WebSocket(url);
+    const path = url('/api/term', { mode: o.mode, ns: d.ns, pod: d.name, container: o.container, image: o.mode === 'debug' ? o.image : '' });
+    const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${path}`);
     ws.binaryType = 'arraybuffer';
     const t = { ws, xterm, observer: null };
     state.term = t;
@@ -3575,17 +3618,15 @@ function bindUI() {
   $('ctx').addEventListener('change', async (e) => {
     const name = e.target.value;
     $('empty').textContent = `Switching to ${name}…`;
+    state.switching = true;
     try {
       await post('/api/context', { name });
-      state.info = await api('/api/info');
-      state.ns = state.info.default_namespace || 'all';
-      renderHeader();
-      await Promise.all([loadResources(), loadNamespaces()]);
-      toast(`Context: ${name}`, 'ok');
-      navigate(state.view.type === 'res' && !resource(state.view.res) ? { type: 'res', res: 'pods' } : state.view);
+      await showContext();
     } catch (err) {
       toast(err.message, 'error');
       e.target.value = state.info.context;
+    } finally {
+      state.switching = false;
     }
   });
   window.addEventListener('hashchange', () => {

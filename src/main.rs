@@ -371,7 +371,7 @@ async fn main() -> Result<()> {
         println!("podlight web UI: {}", running.url);
         println!("Listening on 127.0.0.1 only. Press ctrl-c to stop.");
         if !args.no_open {
-            let _ = app::open_url(&running.url);
+            running.open();
         }
         tokio::signal::ctrl_c().await?;
         running.stop();
@@ -422,7 +422,7 @@ async fn main() -> Result<()> {
     match web {
         Some(Ok(running)) => {
             if !args.no_open {
-                let _ = app::open_url(&running.url);
+                running.open();
             }
             app.flash(Level::Info, format!("Web UI: {}", running.url));
             app.web = Some(running);

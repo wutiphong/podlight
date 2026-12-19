@@ -31,7 +31,7 @@ impl App {
                 self.show_update_news();
             }
             Msg::Web(Ok(running)) => {
-                let _ = open_url(&running.url);
+                running.open();
                 self.flash(Level::Info, format!("Web UI: {} (:web stop to stop it)", running.url));
                 self.web = Some(running);
             }

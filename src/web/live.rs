@@ -152,7 +152,7 @@ pub async fn poll(srv: std::sync::Arc<Srv>, mut stop: watch::Receiver<bool>) {
             .unwrap_or_default();
         // A page request may have just polled; one sample per interval is enough.
         if !recent {
-            let kube = srv.conn.read().await.kube.clone();
+            let kube = srv.current().await.kube;
             let result = metrics::fetch(&kube, &scope).await.map_err(|e| e.to_string());
             srv.live.ingest(scope, result);
         }
@@ -210,7 +210,7 @@ pub fn explain_metrics(c: &Cmds, key: &MetricKey) -> Vec<Item> {
 /// History of one object (or the cluster), and the lines to draw with it.
 pub async fn chart(State(srv): S, Query(q): Query<ChartQuery>) -> ApiResult {
     let key = q.key()?;
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let pod_ns = match &key {
         MetricKey::Pod(ns, _) => Some(ns.clone()),
         _ => None,
@@ -281,7 +281,7 @@ pub async fn prom_charts(State(srv): S, Query(q): Query<ChartQuery>) -> ApiResul
     let ns = ns_param(&q.ns).unwrap_or_default();
     let queries = prom::queries(&kind, &ns, &name).ok_or_else(|| bad(format!("no Prometheus charts for {kind}")))?;
     let range = prom::parse_range(q.range.as_deref().unwrap_or("1h")).map_err(|e| bad(e.to_string()))?;
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let ep =
         prom::locate(&kube).await.map_err(|e| super::ApiError(axum::http::StatusCode::BAD_GATEWAY, e.to_string()))?;
     let end = Timestamp::now();

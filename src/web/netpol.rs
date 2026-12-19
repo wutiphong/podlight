@@ -45,7 +45,7 @@ pub fn reach_target(raw: &HashMap<String, String>) -> Result<((String, String), 
 
 /// A pod's policies (or, without a pod, the namespace's), as text and JSON.
 pub async fn netpol(State(srv): S, Query(raw): Query<HashMap<String, String>>) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let (ns, pod) = netpol_target(&raw)?;
     let c = explain::Cmds { context: &kube.context };
     let what = pod.as_deref().map(|p| format!("netpol pod/{p}")).unwrap_or_else(|| format!("netpol {ns}"));
@@ -64,7 +64,7 @@ pub async fn netpol(State(srv): S, Query(raw): Query<HashMap<String, String>>) -
 
 /// Whether one pod may reach another on a port, from the policies.
 pub async fn reach(State(srv): S, Query(raw): Query<HashMap<String, String>>) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let (from, to, port) = reach_target(&raw)?;
     let c = explain::Cmds { context: &kube.context };
     let items = netpol::explain_reach(&c, (&from.0, &from.1), (&to.0, &to.1));

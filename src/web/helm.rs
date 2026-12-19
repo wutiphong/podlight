@@ -75,7 +75,7 @@ pub fn explain(c: &explain::Cmds, view: &str, q: &HelmQuery) -> Result<(String, 
 }
 
 pub async fn list(State(srv): S, Query(q): Query<HelmQuery>) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let ns = ns_param(&q.ns);
     let revs = helm::releases(&kube, ns.as_deref()).await?;
     if !q.quiet.unwrap_or(false) {
@@ -86,7 +86,7 @@ pub async fn list(State(srv): S, Query(q): Query<HelmQuery>) -> ApiResult {
 }
 
 pub async fn history(State(srv): S, Query(q): Query<HelmQuery>) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let (ns, name) = q.release()?;
     let revs = helm::revisions(&kube, Some(&ns), Some(&name)).await?;
     if !q.quiet.unwrap_or(false) {
@@ -97,7 +97,7 @@ pub async fn history(State(srv): S, Query(q): Query<HelmQuery>) -> ApiResult {
 }
 
 pub async fn text(State(srv): S, Query(q): Query<HelmQuery>) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let (ns, name) = q.release()?;
     let rev = q.revision()?;
     let r = helm::revision(&kube, &ns, &name, rev).await?;
@@ -109,7 +109,7 @@ pub async fn text(State(srv): S, Query(q): Query<HelmQuery>) -> ApiResult {
 
 /// Charts in the added repositories.
 pub async fn charts(State(srv): S, Query(q): Query<HelmQuery>) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let term = q.term.clone().unwrap_or_default();
     let charts = helm::search(&kube, term.trim(), false).await?;
     if charts.is_empty() {
@@ -125,13 +125,13 @@ pub async fn charts(State(srv): S, Query(q): Query<HelmQuery>) -> ApiResult {
 
 /// The added chart repositories.
 pub async fn repos(State(srv): S) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     Ok(Json(table_json(&helm::repos_table(helm::repos(&kube).await?))))
 }
 
 /// The versions of a chart, the release's current one marked.
 pub async fn versions(State(srv): S, Query(q): Query<HelmQuery>) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let chart = q.chart.clone().filter(|c| !c.is_empty()).ok_or_else(|| bad("missing chart"))?;
     let v = helm::versions(&kube, &chart).await?;
     Ok(Json(table_json(&helm::versions_table(v, q.current.as_deref().unwrap_or("")))))
@@ -139,7 +139,7 @@ pub async fn versions(State(srv): S, Query(q): Query<HelmQuery>) -> ApiResult {
 
 /// A chart's default values.
 pub async fn chart_values(State(srv): S, Query(q): Query<HelmQuery>) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let chart = q.chart.clone().filter(|c| !c.is_empty()).ok_or_else(|| bad("missing chart"))?;
     let text = helm::show_values(&kube, &chart, q.version.as_deref()).await?;
     Ok(Json(json!({ "text": text })))
@@ -148,7 +148,7 @@ pub async fn chart_values(State(srv): S, Query(q): Query<HelmQuery>) -> ApiResul
 /// What editing a release starts from: its chart, the repositories that have
 /// it, its version, status and user-supplied values.
 pub async fn release_chart(State(srv): S, Query(q): Query<HelmQuery>) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let (ns, name) = q.release()?;
     let rel = helm::releases(&kube, Some(&ns))
         .await?
@@ -194,7 +194,7 @@ pub async fn action(State(srv): S, Json(b): Json<HelmAction>) -> ApiResult {
     if srv.readonly && b.verb != "repo-update" {
         return Err(ApiError(StatusCode::FORBIDDEN, "read-only mode: changes are disabled (--readonly)".into()));
     }
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let message = match b.verb.as_str() {
         "repo-add" => {
             helm::repo_add(&kube, &b.name, b.url.as_deref().unwrap_or("")).await?;

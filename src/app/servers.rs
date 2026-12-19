@@ -17,7 +17,7 @@ impl App {
             (Some(other), _) => self.flash(Level::Error, format!("Usage: :web [stop] (not {other:?})")),
             (None, Some(w)) => {
                 let url = w.url.clone();
-                let _ = open_url(&url);
+                w.open();
                 self.flash(Level::Info, format!("Web UI: {url}"));
             }
             (None, None) => {

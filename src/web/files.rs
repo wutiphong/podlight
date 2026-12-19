@@ -189,7 +189,7 @@ pub async fn download(State(srv): S, Query(f): Query<FileQuery>) -> Response {
     let run = async {
         writable(srv.readonly)?;
         f.check()?;
-        let kube = srv.conn.read().await.kube.clone();
+        let kube = srv.current().await.kube;
         let out = read_file(&kube, &f).await;
         record(&kube, &f, false, out.as_ref().map(|_| "ok".to_string()).unwrap_or_else(|e| e.to_string()).as_str());
         out.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))
@@ -215,7 +215,7 @@ pub async fn upload(State(srv): S, Query(f): Query<FileQuery>, body: Bytes) -> A
     if body.len() > MAX_BYTES {
         return Err(bad(format!("files up to {} MiB", MAX_BYTES >> 20)));
     }
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let out = write_file(&kube, &f, &body).await;
     record(&kube, &f, true, out.as_ref().map(|_| "ok".to_string()).unwrap_or_else(|e| e.to_string()).as_str());
     out.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;

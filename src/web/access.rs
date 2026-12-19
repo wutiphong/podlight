@@ -70,7 +70,7 @@ pub fn explain(c: &Cmds, q: &RbacQuery) -> Result<(String, Vec<explain::Item>), 
 
 pub async fn table(State(srv): S, Query(q): Query<RbacQuery>) -> ApiResult {
     let q = q.query()?;
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let t = rbac::run(&kube, &q).await?;
     note_read(&kube.context, &q.title(), &explain::rbac(&Cmds { context: &kube.context }, &q));
     Ok(Json(json!({ "title": q.title(), "table": table_json(&t) })))

@@ -91,13 +91,21 @@ pub struct Options {
 
 /// A running server.
 pub struct Running {
-    /// The URL to open, with the access token.
+    /// The URL to show, with the access token. To open a browser, use
+    /// [`Self::open`]: this one stays valid as long as the server runs.
     pub url: String,
     task: tokio::task::AbortHandle,
     srv: Arc<Srv>,
 }
 
 impl Running {
+    /// Open the page in the browser, with a code that works once.
+    pub fn open(&self) {
+        if let Ok(code) = self.srv.new_code() {
+            let _ = crate::app::open_url(&format!("http://127.0.0.1:{}/?token={code}", self.srv.port));
+        }
+    }
+
     /// The context the page is on (it switches its own), or None while a
     /// switch holds the connection.
     pub fn context(&self) -> Option<String> {
@@ -115,28 +123,66 @@ impl Running {
 #[derive(Clone)]
 pub(crate) struct Conn {
     kube: Kube,
-    resources: Vec<Resource>,
+    resources: Arc<Vec<Resource>>,
     server_version: String,
 }
 
+tokio::task_local! {
+    /// The connection a request was checked against ([`pin_context`]).
+    static PINNED: Conn;
+}
+
 impl Srv {
-    /// A copy of the connection, so the lock is not held while a handler
+    /// The connection of the request being answered, so a context switch
+    /// halfway through it cannot move it to another cluster; outside a request
+    /// (the metrics poller), the server's. A copy, so the lock is not held while a handler
     /// waits on the cluster: a context switch takes the write lock, and with
     /// a reader holding it through a slow call (a drain, an unreachable
     /// cluster) every other request would queue behind the switch.
     pub(crate) async fn current(&self) -> Conn {
-        self.conn.read().await.clone()
+        match PINNED.try_with(Conn::clone) {
+            Ok(c) => c,
+            Err(_) => self.conn.read().await.clone(),
+        }
+    }
+
+    /// A code to open the page with, in place of the token: it works once and
+    /// for [`CODE_TTL`], as other users of the machine can read the command
+    /// line of the browser it is handed to.
+    fn new_code(&self) -> Result<String> {
+        let code = new_token()?;
+        let mut codes = self.codes.lock().unwrap();
+        codes.retain(|(_, at)| at.elapsed() < CODE_TTL);
+        codes.push((code.clone(), std::time::Instant::now()));
+        Ok(code)
+    }
+
+    /// Whether the query's `token` is an unused code; it is used up by this.
+    fn take_code(&self, query: Option<&str>) -> bool {
+        let Some(given) = query_token(query) else { return false };
+        let mut codes = self.codes.lock().unwrap();
+        codes.retain(|(_, at)| at.elapsed() < CODE_TTL);
+        let Some(i) = codes.iter().position(|(c, _)| same(c, given)) else { return false };
+        codes.remove(i);
+        true
     }
 }
+
+/// How long a code to open the page with works: a browser may have to start.
+const CODE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
 pub(crate) struct Srv {
     conn: RwLock<Conn>,
     token: String,
+    /// Codes from [`Srv::new_code`] not used yet.
+    codes: std::sync::Mutex<Vec<(String, std::time::Instant)>>,
     port: u16,
     readonly: bool,
     prices: Prices,
     weight: Weighting,
-    namespace: Option<String>,
+    /// The namespace the page opens in; `None` = all. After a context switch,
+    /// the new context's own.
+    namespace: std::sync::Mutex<Option<String>>,
     /// Set to true when the server stops; long-lived streams watch it.
     shutdown: watch::Sender<bool>,
     forwards: forward::Forwards,
@@ -207,15 +253,16 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
     let srv = Arc::new(Srv {
         conn: RwLock::new(Conn {
             kube,
-            resources: resources.unwrap_or_else(|_| k8s::builtin_resources()),
+            resources: Arc::new(resources.unwrap_or_else(|_| k8s::builtin_resources())),
             server_version: server_version.unwrap_or_else(|_| "n/a".into()),
         }),
         token: token.clone(),
+        codes: Default::default(),
         port,
         readonly: opts.readonly,
         prices: opts.prices,
         weight: opts.weight,
-        namespace: opts.namespace,
+        namespace: std::sync::Mutex::new(opts.namespace),
         shutdown: watch::channel(false).0,
         forwards: forward::Forwards::default(),
         scans: Default::default(),
@@ -311,6 +358,7 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/local/file", get(local::file))
         .route("/api/local/template", get(local::template))
         .route("/api/local/run", post(local::run))
+        .layer(middleware::from_fn_with_state(srv.clone(), pin_context))
         .layer(middleware::from_fn_with_state(srv.clone(), forget_scans))
         .layer(middleware::from_fn_with_state(srv.clone(), guard))
         .with_state(srv)
@@ -361,6 +409,10 @@ enum Access {
     BadOrigin,
 }
 
+fn query_token(query: Option<&str>) -> Option<&str> {
+    query?.split('&').find_map(|kv| kv.strip_prefix("token="))
+}
+
 fn access(method: &Method, path: &str, query: Option<&str>, headers: &HeaderMap, token: &str, port: u16) -> Access {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
     if !host_ok(host, port) {
@@ -369,11 +421,8 @@ fn access(method: &Method, path: &str, query: Option<&str>, headers: &HeaderMap,
     if STATIC.contains(&path) {
         return Access::Allow;
     }
-    if path == "/" {
-        let given = query.into_iter().flat_map(|q| q.split('&')).find_map(|kv| kv.strip_prefix("token="));
-        if given.is_some_and(|t| same(t, token)) {
-            return Access::SetCookie;
-        }
+    if path == "/" && query_token(query).is_some_and(|t| same(t, token)) {
+        return Access::SetCookie;
     }
     if !cookie_ok(headers, token, port) {
         return Access::NoToken;
@@ -406,6 +455,49 @@ fn access(method: &Method, path: &str, query: Option<&str>, headers: &HeaderMap,
 const CHANGES_CLUSTER: [&str; 5] =
     ["/api/action", "/api/helm/action", "/api/plugin", "/api/local/run", "/api/file/upload"];
 
+/// Whether a request is about the cluster the page shows. The others are about
+/// the page itself, its config file and the kubeconfig, and work whichever
+/// context the server is on (a page finds out about a switch from them).
+fn about_cluster(path: &str) -> bool {
+    path.starts_with("/api/")
+        && path != "/api/info"
+        && path != "/api/context"
+        && path != "/api/config"
+        && !path.starts_with("/api/contexts")
+        && !path.starts_with("/api/config/")
+}
+
+#[derive(Deserialize)]
+struct PageContext {
+    /// The context the page was drawn for.
+    ctx: Option<String>,
+}
+
+/// Every tab of the page shares this server's one connection, so each request
+/// says which context its page shows (`ctx`). When another tab has switched
+/// since, it is refused: a delete confirmed on one cluster must not run on
+/// another. One that changes something or opens a shell must say it.
+fn other_context(method: &Method, uri: &axum::http::Uri, current: &str) -> bool {
+    let ctx = Query::<PageContext>::try_from_uri(uri).ok().and_then(|q| q.0.ctx);
+    match ctx {
+        Some(c) => c != current,
+        None => method != Method::GET || uri.path() == "/api/term",
+    }
+}
+
+async fn pin_context(State(srv): S, req: Request, next: Next) -> Response {
+    if !about_cluster(req.uri().path()) {
+        return next.run(req).await;
+    }
+    let conn = srv.conn.read().await.clone();
+    if other_context(req.method(), req.uri(), &conn.kube.context) {
+        let now = &conn.kube.context;
+        let error = format!("not done: podlight's web UI is on context {now} now, not the one this page shows");
+        return (StatusCode::CONFLICT, Json(json!({ "error": error, "context": now }))).into_response();
+    }
+    PINNED.scope(conn, next.run(req)).await
+}
+
 async fn forget_scans(State(srv): S, req: Request, next: Next) -> Response {
     let changes = req.method() == Method::POST && CHANGES_CLUSTER.contains(&req.uri().path());
     let resp = next.run(req).await;
@@ -416,7 +508,15 @@ async fn forget_scans(State(srv): S, req: Request, next: Next) -> Response {
 }
 
 async fn guard(State(srv): S, req: Request, next: Next) -> Response {
-    let verdict = access(req.method(), req.uri().path(), req.uri().query(), req.headers(), &srv.token, srv.port);
+    let mut verdict = access(req.method(), req.uri().path(), req.uri().query(), req.headers(), &srv.token, srv.port);
+    // A code is used up even when the browser has the cookie already.
+    if matches!(verdict, Access::Allow | Access::NoToken)
+        && req.method() == Method::GET
+        && req.uri().path() == "/"
+        && srv.take_code(req.uri().query())
+    {
+        verdict = Access::SetCookie;
+    }
     let mut resp = match verdict {
         Access::Allow => next.run(req).await,
         Access::SetCookie => {
@@ -560,7 +660,7 @@ fn note_read(context: &str, title: &str, items: &[Item]) {
 async fn info(State(srv): S) -> Json<Value> {
     let c = srv.current().await;
     let contexts: Vec<String> = c.kube.contexts().into_iter().map(|c| c.name).collect();
-    let namespace = srv.namespace.clone().unwrap_or_default();
+    let namespace = srv.namespace.lock().unwrap().clone().unwrap_or_default();
     Json(json!({
         "context": c.kube.context,
         "cluster": c.kube.cluster,
@@ -582,6 +682,8 @@ struct ContextBody {
 
 async fn switch_context(State(srv): S, Json(body): Json<ContextBody>) -> ApiResult {
     connect_to(&srv, &body.name).await?;
+    let ns = srv.conn.read().await.kube.default_ns.clone();
+    *srv.namespace.lock().unwrap() = Some(ns);
     history::add(&body.name, history::Kind::Command, "web: context", &body.name, "switch context", "ok");
     Ok(Json(json!({ "context": body.name })))
 }
@@ -594,7 +696,7 @@ pub(crate) async fn connect_to(srv: &Srv, name: &str) -> anyhow::Result<()> {
     let mut c = srv.conn.write().await;
     *c = Conn {
         kube,
-        resources: resources.unwrap_or_else(|_| k8s::builtin_resources()),
+        resources: Arc::new(resources.unwrap_or_else(|_| k8s::builtin_resources())),
         server_version: version.unwrap_or_else(|_| "n/a".into()),
     };
     srv.live.reset();
@@ -902,7 +1004,7 @@ async fn cost_scan(srv: &Srv, kube: &Kube, ns: Option<&str>, fresh: bool) -> (co
 }
 
 async fn doctor_report(State(srv): S, Query(t): Query<Target>) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let ns = ns_param(&t.ns);
     let (mut report, scanned) = doctor_scan(&srv, &kube, ns.as_deref(), t.fresh.unwrap_or(false)).await;
     let weight = t.weight.as_deref().and_then(Weighting::parse).unwrap_or(srv.weight);
@@ -917,7 +1019,7 @@ async fn doctor_report(State(srv): S, Query(t): Query<Target>) -> ApiResult {
 }
 
 async fn cost_report(State(srv): S, Query(t): Query<Target>) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let ns = ns_param(&t.ns);
     let (report, scanned) = cost_scan(&srv, &kube, ns.as_deref(), t.fresh.unwrap_or(false)).await;
     if scanned {
@@ -943,7 +1045,7 @@ async fn deprecations_report(
     Query(t): Query<Target>,
     Query(raw): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let ns = ns_param(&t.ns);
     let target = raw.get("target").map(|v| v.trim()).filter(|v| !v.is_empty());
     let cmds = explain::Cmds { context: &kube.context };
@@ -968,7 +1070,7 @@ async fn rightsize_report(
     Query(t): Query<Target>,
     Query(raw): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let ns = ns_param(&t.ns);
     let window = rightsize_window(&raw)?;
     let r = crate::rightsize::run(&kube, ns.as_deref(), window, &srv.rightsize, &srv.prices).await;
@@ -1205,7 +1307,7 @@ async fn explain_view(
 
 /// Overview: health, cluster usage, nodes, cost and the problems, in one call.
 async fn overview(State(srv): S, Query(t): Query<Target>) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let ns = ns_param(&t.ns);
     let fresh = t.fresh.unwrap_or(false);
     let ((mut report, doctor_scanned), (cost, cost_scanned), snap) = tokio::join!(
@@ -1279,7 +1381,7 @@ async fn overview(State(srv): S, Query(t): Query<Target>) -> ApiResult {
 
 /// One pulses sample: per kind, how many objects are healthy, and cluster usage.
 async fn pulses_sample(State(srv): S, Query(t): Query<Target>) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let ns = ns_param(&t.ns);
     let (sample, snap) = tokio::join!(pulses::sample(&kube, ns.as_deref()), metrics::fetch(&kube, &PodScope::None));
     if !t.quiet.unwrap_or(false) {
@@ -1303,7 +1405,7 @@ async fn pulses_sample(State(srv): S, Query(t): Query<Target>) -> ApiResult {
 /// The xray tree of a namespace (all for none): every workload, or every
 /// object of `kind` (Deployment, Service...), each node with its health.
 async fn xray_tree(State(srv): S, Query(t): Query<Target>) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let ns = ns_param(&t.ns);
     if ns.as_deref().is_some_and(|n| n.contains(',')) {
         return Err(bad("xray shows one namespace or all, not several"));
@@ -1351,7 +1453,7 @@ async fn terminal(State(srv): S, Query(q): Query<term::TermQuery>, ws: WebSocket
     if let Err(e) = q.check() {
         return bad(e.to_string()).into_response();
     }
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let stop = srv.shutdown.subscribe();
     ws.on_upgrade(move |socket| term::run(kube, q, socket, stop))
 }
@@ -1517,6 +1619,25 @@ mod tests {
             check(Method::GET, "/api/info", None, &[host, cookie, ("sec-fetch-site", "same-origin")]),
             Access::Allow
         );
+    }
+
+    #[test]
+    fn requests_name_their_page_s_context() {
+        let other = |m: Method, uri: &str| other_context(&m, &uri.parse().unwrap(), "dev/a b");
+        assert!(!other(Method::POST, "/api/action?ctx=dev%2Fa%20b"));
+        assert!(other(Method::POST, "/api/action?ctx=prod"), "another tab switched");
+        assert!(other(Method::GET, "/api/list?res=pods&ctx=prod"));
+        assert!(other(Method::POST, "/api/action"), "a change must name it");
+        assert!(other(Method::GET, "/api/term?pod=web"), "and so must a shell");
+        assert!(!other(Method::GET, "/api/list?res=pods"));
+        for path in
+            ["/api/action", "/api/helm/action", "/api/term", "/api/file/upload", "/api/local/run", "/api/plugin"]
+        {
+            assert!(about_cluster(path), "{path}");
+        }
+        for path in ["/", "/app.js", "/api/info", "/api/context", "/api/contexts/rename", "/api/config/theme"] {
+            assert!(!about_cluster(path), "{path}");
+        }
     }
 
     #[test]

@@ -59,7 +59,7 @@ fn diff_json(d: &revdiff::Diff) -> Value {
 /// A diff of two revisions; for a Deployment, StatefulSet or DaemonSet also
 /// its revisions, so the tab lists them even when there is nothing to compare.
 pub async fn diff(State(srv): S, Query(q): Query<DiffQuery>) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let req = q.request()?;
     let c = explain::Cmds { context: &kube.context };
     note_read(&kube.context, &format!("diff {}/{}", req.kind.short(), req.name), &revdiff::explain(&c, &req));

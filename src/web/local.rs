@@ -218,7 +218,7 @@ pub async fn run(State(srv): S, Json(b): Json<RunBody>) -> ApiResult {
         (_, Some(t)) if !t.trim().is_empty() => None,
         _ => return Err(bad("give a manifest file or its text")),
     };
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let text = match target {
         Some(Target::Kustomize(dir)) => {
             let verb = kustomize_verb(&b.verb).ok_or_else(|| bad("verb must be apply, diff or build"))?;
