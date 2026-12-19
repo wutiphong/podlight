@@ -121,7 +121,7 @@ pub fn secret_answer(call: &Call) -> bool {
     matches!(
         tool,
         "decode_secret" | "serviceaccount_kubeconfig" | "read_pod_file" | "exec" | "helm_get" | "read_manifest"
-    ) || (tool == "diff_revisions" && arg("kind") == "helm")
+    ) || (tool == "diff_revisions" && crate::revdiff::Kind::parse(&arg("kind")) == Some(crate::revdiff::Kind::Helm))
         || matches!(arg("resource").as_str(), "secret" | "secrets")
 }
 
@@ -368,8 +368,13 @@ mod tests {
         let cm =
             for_disk(&call("edit_data", serde_json::json!({"kind": "configmap", "name": "web", "set": "a: 1"}), ""));
         assert_eq!(cm.args["set"], "a: 1");
-        for args in [serde_json::json!({"name": "db", "part": "values"}), serde_json::json!({"kind": "helm"})] {
-            let tool = if args["kind"] == "helm" { "diff_revisions" } else { "helm_get" };
+        for args in [
+            serde_json::json!({"name": "db", "part": "values"}),
+            serde_json::json!({"kind": "helm"}),
+            serde_json::json!({"kind": "Release"}),
+            serde_json::json!({"kind": "hr"}),
+        ] {
+            let tool = if args["kind"].is_string() { "diff_revisions" } else { "helm_get" };
             assert!(!for_disk(&call(tool, args, "password: hunter2")).output.contains("hunter2"));
         }
     }
