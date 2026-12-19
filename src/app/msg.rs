@@ -342,7 +342,12 @@ impl App {
                 let pods = self.pods();
                 self.set_root_list(pods);
             }
-            Msg::Connected(_, Err(e)) => self.flash(Level::Error, e),
+            Msg::Connected(_, Err(e)) => {
+                // Still on the old connection: the switch moved the generation
+                // on, which stopped its metrics poller, so start it again.
+                self.poll_metrics();
+                self.flash(Level::Error, e);
+            }
             Msg::Flash(level, text) => self.flash(level, text),
             Msg::Notify { generation, problem } => self.on_notify(generation, problem),
             Msg::Watch { id, seq, targets, shape } => self.start_watches(id, seq, targets, shape),

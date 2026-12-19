@@ -2134,8 +2134,18 @@ impl App {
     }
 
     fn connect_tasks(&mut self) {
-        // Poll metrics-server for as long as this connection is active,
-        // re-polling at once when the on-screen pod scope changes.
+        self.poll_metrics();
+        let k = self.kube.clone();
+        self.spawn(async move { Msg::Discovered(k.discover().await.map_err(|e| e.to_string())) });
+        let k = self.kube.clone();
+        self.spawn(async move { Msg::Version(k.server_version().await.unwrap_or_else(|_| "n/a".into())) });
+    }
+
+    /// Poll metrics-server for as long as this connection is active (the
+    /// connection generation it starts in), re-polling at once when the
+    /// on-screen pod scope changes. Started again after a context switch that
+    /// failed: the switch moved the generation on, which stopped the old poller.
+    fn poll_metrics(&mut self) {
         let (k, tx) = (self.kube.clone(), self.tx.clone());
         let mut scope_rx = self.metrics_scope.subscribe();
         let (conn_gen, gen_now) = (self.conn_gen.clone(), self.conn_gen.load(Ordering::SeqCst));
@@ -2156,10 +2166,6 @@ impl App {
         if let Some(old) = self.metrics_task.replace(poller.abort_handle()) {
             old.abort();
         }
-        let k = self.kube.clone();
-        self.spawn(async move { Msg::Discovered(k.discover().await.map_err(|e| e.to_string())) });
-        let k = self.kube.clone();
-        self.spawn(async move { Msg::Version(k.server_version().await.unwrap_or_else(|_| "n/a".into())) });
     }
 
     /// Copy text to the clipboard and say what was copied.
