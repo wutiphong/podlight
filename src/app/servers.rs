@@ -258,7 +258,11 @@ impl App {
         };
         let text = [
             format!("podlight MCP server on {}", m.url),
-            format!("Context {}, {}", m.context, if m.readonly() { "read-only" } else { "read and write" }),
+            format!(
+                "Context {}, {}",
+                m.context().unwrap_or_else(|| "(switching)".into()),
+                if m.readonly() { "read-only" } else { "read and write" }
+            ),
             format!("Started {}, {} calls answered", history::local_time(m.started), crate::mcp::log::count()),
             {
                 let (shown, off) = m.tools();

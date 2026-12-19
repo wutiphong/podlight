@@ -298,10 +298,10 @@ impl App {
                 // The MCP server and the web UI keep their own connections
                 // (each switches its own), so say which cluster they still show.
                 let mut stays = Vec::new();
-                if let Some(m) = &self.mcp
-                    && m.context != kube.context
+                if let Some(c) = self.mcp.as_ref().and_then(|m| m.context())
+                    && c != kube.context
                 {
-                    stays.push(format!("the MCP server stays on {}", m.context));
+                    stays.push(format!("the MCP server stays on {c}"));
                 }
                 if let Some(c) = self.web.as_ref().and_then(|w| w.context())
                     && c != kube.context

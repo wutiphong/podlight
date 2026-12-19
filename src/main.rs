@@ -344,7 +344,7 @@ async fn main() -> Result<()> {
             return mcp::serve_stdio(kube, opts).await;
         }
         let running = mcp::start(kube, opts).await?;
-        println!("podlight MCP server: {} (context {})", running.url, running.context);
+        println!("podlight MCP server: {} (context {})", running.url, running.context().unwrap_or_default());
         if running.readonly() {
             println!("Read-only: tools that change the cluster are hidden.");
         }

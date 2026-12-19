@@ -258,14 +258,18 @@ pub struct Running {
     /// The endpoint, e.g. `http://127.0.0.1:7787/mcp`.
     pub url: String,
     pub token: String,
-    pub context: String,
     pub started: Timestamp,
     task: tokio::task::AbortHandle,
     srv: Arc<Srv>,
 }
 
 impl Running {
-    /// Stop serving, and stop the port-forwards started through it.
+    /// The context the server is on now (an agent may move it with
+    /// `use_context`), or None in the moment a switch holds the connection.
+    pub fn context(&self) -> Option<String> {
+        self.srv.kube.try_read().ok().map(|k| k.context.clone())
+    }
+
     /// Tools a client sees, and the tools the config turned off.
     pub fn tools(&self) -> (usize, usize) {
         (self.srv.tool_count(), tools::catalog().len() - self.srv.enabled_count())
@@ -287,6 +291,7 @@ impl Running {
         self.srv.set_policy(c);
     }
 
+    /// Stop serving, and stop the port-forwards started through it.
     pub fn stop(&self) {
         self.srv.forwards.stop_all();
         self.srv.shutdown.send_replace(true);
@@ -356,7 +361,6 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
         .with_context(|| format!("listening on 127.0.0.1:{} (is another podlight serving MCP?)", opts.port))?;
     let port = listener.local_addr()?.port();
     let token = token()?;
-    let context = kube.context.clone();
     let srv = Srv::new(kube, &opts).await;
     srv.watch_config(opts.config_path.clone());
     let guard = Guard { token: token.clone(), port };
@@ -370,7 +374,6 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
     Ok(Running {
         url: format!("http://127.0.0.1:{port}/mcp"),
         token,
-        context,
         started: Timestamp::now(),
         task: task.abort_handle(),
         srv,
@@ -676,8 +679,16 @@ mod tests {
         let mut next = Kube::offline().unwrap();
         next.context = "other".into();
         next.default_ns = "shop".into();
+        let running = Running {
+            url: String::new(),
+            token: String::new(),
+            started: Timestamp::now(),
+            task: tokio::spawn(async {}).abort_handle(),
+            srv: s.clone(),
+        };
         s.switch(next, k8s::builtin_resources()).await;
         assert_eq!(s.kube.read().await.context, "other");
+        assert_eq!(running.context().as_deref(), Some("other"), "the terminal UI names the context it moved to");
         assert_eq!(tools::namespace_of(&s, &json!({})).await.unwrap(), "shop");
         assert_eq!(tools::namespace_of(&s, &json!({"namespace": "ops"})).await.unwrap(), "ops");
     }
