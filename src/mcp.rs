@@ -121,6 +121,9 @@ pub(crate) struct Srv {
     /// Namespace tools use when one is needed and none is given (`-n`, or the
     /// terminal UI's); `None`, as after a context switch: the context's own.
     pub namespace: RwLock<Option<String>>,
+    /// `use_context` calls begun, so that the context picked last wins, not
+    /// the one that connects last ([`Srv::switch`]).
+    switches: std::sync::atomic::AtomicU64,
     /// The config file this server was started with (`--config` or the default).
     pub config_path: Option<PathBuf>,
     pub forwards: web::forward::Forwards,
@@ -145,6 +148,7 @@ impl Srv {
             prices: opts.prices.clone(),
             weight: opts.weight,
             namespace: RwLock::new(opts.namespace.clone()),
+            switches: Default::default(),
             config_path: opts.config_path.clone(),
             forwards: Default::default(),
             rightsize: Default::default(),
@@ -154,13 +158,25 @@ impl Srv {
         })
     }
 
-    /// Point the server at another context. The namespace it was started in
+    /// A context switch begins: its ticket for [`Srv::switch`].
+    pub fn begin_switch(&self) -> u64 {
+        self.switches.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+
+    /// Point the server at another context, unless a switch begun after this
+    /// one (`ticket`) is under way or done: a connection that logs in slowly
+    /// (a browser sign-in, an agent's call that timed out) must not take over
+    /// from the context picked after it. The namespace it was started in
     /// belongs to the old one, so the new context's own takes over (as in the
     /// terminal UI): a delete without a namespace must not land elsewhere.
-    pub async fn switch(&self, kube: Kube, resources: Vec<Resource>) {
+    pub async fn switch(&self, kube: Kube, resources: Vec<Resource>, ticket: u64) -> bool {
         let (mut k, mut r, mut ns) =
             (self.kube.write().await, self.resources.write().await, self.namespace.write().await);
+        if self.switches.load(std::sync::atomic::Ordering::SeqCst) != ticket {
+            return false;
+        }
         (*k, *r, *ns) = (kube, resources, None);
+        true
     }
 
     /// Apply a config `mcp` section. When the tools a client sees change,
@@ -648,6 +664,7 @@ mod tests {
             prices: opts.prices,
             weight: opts.weight,
             namespace: RwLock::new(opts.namespace),
+            switches: Default::default(),
             config_path: opts.config_path,
             forwards: Default::default(),
             rightsize: Default::default(),
@@ -686,7 +703,11 @@ mod tests {
             task: tokio::spawn(async {}).abort_handle(),
             srv: s.clone(),
         };
-        s.switch(next, k8s::builtin_resources()).await;
+        let (first, second) = (s.begin_switch(), s.begin_switch());
+        let mut late = Kube::offline().unwrap();
+        late.context = "picked-first".into();
+        assert!(!s.switch(late, k8s::builtin_resources(), first).await, "a later switch is under way");
+        assert!(s.switch(next, k8s::builtin_resources(), second).await);
         assert_eq!(s.kube.read().await.context, "other");
         assert_eq!(running.context().as_deref(), Some("other"), "the terminal UI names the context it moved to");
         assert_eq!(tools::namespace_of(&s, &json!({})).await.unwrap(), "shop");

@@ -900,10 +900,13 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "use_context" => {
             let name = a.req("name")?;
+            let ticket = srv.begin_switch();
             let next = Kube::connect(Some(name.clone())).await.map_err(e)?;
             let resources = next.discover().await.unwrap_or_else(|_| k8s::builtin_resources());
             let ns = next.default_ns.clone();
-            srv.switch(next, resources).await;
+            if !srv.switch(next, resources, ticket).await {
+                return Err(format!("not switched to {name}: a use_context called after this one came first"));
+            }
             history::add(&name, history::Kind::Command, "mcp use_context", &name, &format!("use_context {name}"), "ok");
             Ok(format!("Now using context {name}; tools given no namespace use {ns}"))
         }
