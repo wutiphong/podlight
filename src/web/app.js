@@ -102,7 +102,11 @@ function url(path, params = {}) {
 // page was on when it asked.
 async function answer(r, shown) {
   const body = await r.json().catch(() => ({ error: r.statusText }));
-  if (r.ok) return body;
+  if (r.ok) {
+    // The server answers for this page's context again (the other tab went back).
+    if (shown === state.info?.context && !/^\/api\/(info|contexts?|config)\b/.test(new URL(r.url).pathname)) $('elsewhere').hidden = true;
+    return body;
+  }
   if (r.status === 409 && body.context) switchedElsewhere(body.context, shown);
   throw new Error(body.error || r.statusText);
 }
