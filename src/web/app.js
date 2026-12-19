@@ -308,9 +308,17 @@ async function manageContexts() {
   const done = async (r) => {
     toast(r.message, 'ok');
     try {
-      state.info = await api('/api/info');
-      $('elsewhere').hidden = true;
-      renderHeader();
+      const info = await api('/api/info');
+      if (info.context === state.info.context) {
+        state.info = info;
+        $('elsewhere').hidden = true;
+        renderHeader();
+      } else {
+        // The server is on another context (this page's own renamed, or
+        // another tab switched): draw the page for it, not just its header,
+        // or rows read from the old cluster would be acted on in the new one.
+        await showContext();
+      }
     } catch (e) {
       toast(e.message, 'error');
     }
