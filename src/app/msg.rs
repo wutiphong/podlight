@@ -5,16 +5,18 @@ use super::*;
 impl App {
     pub fn on_msg(&mut self, msg: Msg) {
         match msg {
-            Msg::Discovered(Ok(list)) => {
+            // Of the cluster before a context switch (it answered late): dropped.
+            Msg::Discovered { context, .. } | Msg::Version { context, .. } if context != self.kube.context => {}
+            Msg::Discovered { result: Ok(list), .. } => {
                 self.resources = list;
                 self.run_start();
             }
-            Msg::Discovered(Err(e)) => {
+            Msg::Discovered { result: Err(e), .. } => {
                 self.flash(Level::Error, format!("Discovery failed: {e}"));
                 // Built-in views need no discovery; a resource gets the usual error.
                 self.run_start();
             }
-            Msg::Version(v) => self.server_version = v,
+            Msg::Version { version, .. } => self.server_version = version,
             // Refused or failed: those visited and the favorites stand in, without a word.
             // A reply about the cluster before a context switch is dropped.
             Msg::NsNames { context, result: Ok(names) } if context == self.kube.context => {
@@ -29,6 +31,14 @@ impl App {
                 }
                 self.update = update;
                 self.show_update_news();
+            }
+            // `:web` given again while the first was still starting: a second
+            // server came up on another port. Stop it, or nothing would stop it.
+            Msg::Web(Ok(running)) if self.web.is_some() => {
+                running.stop();
+                if let Some(w) = &self.web {
+                    self.flash(Level::Info, format!("Web UI: {} (:web stop to stop it)", w.url));
+                }
             }
             Msg::Web(Ok(running)) => {
                 running.open();

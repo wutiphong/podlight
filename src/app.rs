@@ -89,8 +89,17 @@ pub enum Msg {
         key: DetailsKey,
         result: Result<Box<k8s::Details>, String>,
     },
-    Discovered(Result<Vec<Resource>, String>),
-    Version(String),
+    /// The connection's resource kinds, and the context they are of: one that
+    /// answers after a context switch is of the old cluster and is dropped.
+    Discovered {
+        context: String,
+        result: Result<Vec<Resource>, String>,
+    },
+    /// The server version, and the context it is of.
+    Version {
+        context: String,
+        version: String,
+    },
     /// The cluster's namespace names, for completion, and the context they are from.
     NsNames {
         context: String,
@@ -2136,9 +2145,15 @@ impl App {
     fn connect_tasks(&mut self) {
         self.poll_metrics();
         let k = self.kube.clone();
-        self.spawn(async move { Msg::Discovered(k.discover().await.map_err(|e| e.to_string())) });
+        self.spawn(async move {
+            let result = k.discover().await.map_err(|e| e.to_string());
+            Msg::Discovered { context: k.context, result }
+        });
         let k = self.kube.clone();
-        self.spawn(async move { Msg::Version(k.server_version().await.unwrap_or_else(|_| "n/a".into())) });
+        self.spawn(async move {
+            let version = k.server_version().await.unwrap_or_else(|_| "n/a".into());
+            Msg::Version { context: k.context, version }
+        });
     }
 
     /// Poll metrics-server for as long as this connection is active (the
