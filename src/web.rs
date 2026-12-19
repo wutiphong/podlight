@@ -196,6 +196,9 @@ pub(crate) struct Srv {
     settings: settings::Settings,
     /// A newer podlight release, if the update check found one.
     update: std::sync::Mutex<Option<crate::update::Update>>,
+    /// Connections to a context begun ([`connect_to`]), so that the context
+    /// picked last wins, not the one that logs in last.
+    switches: std::sync::atomic::AtomicU64,
 }
 
 type S = State<Arc<Srv>>;
@@ -270,6 +273,7 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
         rightsize: Default::default(),
         settings: settings::Settings::new(opts.config_path),
         update: Default::default(),
+        switches: Default::default(),
     });
     tokio::spawn(check_updates(srv.clone()));
     tokio::spawn(live::poll(srv.clone(), srv.shutdown.subscribe()));
@@ -690,10 +694,17 @@ async fn switch_context(State(srv): S, Json(body): Json<ContextBody>) -> ApiResu
 
 /// Point the page's connection at context `name` (a switch, or its own
 /// context renamed in the kubeconfig: a new client records history under it).
+/// A connection begun after this one (another pick, from this tab or
+/// another) wins, even when this one logs in later: it is then refused.
 pub(crate) async fn connect_to(srv: &Srv, name: &str) -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+    let ticket = srv.switches.fetch_add(1, Ordering::SeqCst) + 1;
     let kube = Kube::connect(Some(name.to_string())).await?;
     let (resources, version) = tokio::join!(kube.discover(), kube.server_version());
     let mut c = srv.conn.write().await;
+    if srv.switches.load(Ordering::SeqCst) != ticket {
+        anyhow::bail!("not switched to {name}: a context picked after it came first");
+    }
     *c = Conn {
         kube,
         resources: Arc::new(resources.unwrap_or_else(|_| k8s::builtin_resources())),
