@@ -117,6 +117,14 @@ pub enum Msg {
         id: u64,
         result: Result<String, String>,
     },
+    /// A jq filter for the log view `id`, tried on its lines off the UI
+    /// thread first: one that does not end (`last(range(1e12))`) is refused
+    /// rather than freezing the screen.
+    JqChecked {
+        id: u64,
+        expr: String,
+        result: Result<(), String>,
+    },
     /// A diff between two revisions, for the text view `id`.
     Diff {
         id: u64,

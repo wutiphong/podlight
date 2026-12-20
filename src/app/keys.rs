@@ -176,34 +176,27 @@ impl App {
             KeyCode::Esc => return,
             KeyCode::Enter => {
                 let expr = buf.trim().to_string();
-                let jq = if expr.is_empty() {
-                    None
-                } else {
-                    match crate::logjson::Jq::compile(&expr) {
-                        Ok(jq) => Some(jq),
-                        Err(e) => {
-                            self.flash(Level::Error, format!("jq: {e}"));
-                            self.mode = Mode::Jq { buf, hist };
-                            return;
-                        }
-                    }
-                };
-                if !expr.is_empty() {
-                    self.jq_history.retain(|h| *h != expr);
-                    self.jq_history.push(expr.clone());
-                    if self.jq_history.len() > 50 {
-                        self.jq_history.remove(0);
-                    }
+                let Some(View::Text(t)) = self.views.last() else { return };
+                if expr.is_empty() {
+                    let id = t.id;
+                    return self.apply_jq(id, expr, None);
                 }
-                let Some(View::Text(t)) = self.views.last_mut() else { return };
-                let anchor = t.anchor();
-                let on = jq.is_some();
-                t.jq = jq;
-                // Nothing was on screen (the old filter gave nothing): stay where the view is.
-                if anchor.is_some() {
-                    t.restore(anchor);
+                if let Err(e) = crate::logjson::Jq::compile(&expr) {
+                    self.flash(Level::Error, format!("jq: {e}"));
+                    self.mode = Mode::Jq { buf, hist };
+                    return;
                 }
-                self.flash(Level::Info, if on { format!("jq: {expr}") } else { "jq filter off".into() });
+                // Tried on the lines on its own thread, with a time limit: the
+                // view runs it on the UI thread, where a filter that does not
+                // end would freeze podlight (ctrl-c included).
+                let (id, lines, pretty) = (t.id, t.lines.clone(), t.pretty);
+                let tagged = t.log.as_ref().is_some_and(|l| l.tagged());
+                self.flash(Level::Info, format!("jq: trying {expr}…"));
+                self.spawn(async move {
+                    let result =
+                        crate::logjson::summarize(lines, tagged, pretty, Some(expr.clone()), String::new()).await;
+                    Msg::JqChecked { id, expr, result: result.map(|_| ()) }
+                });
                 return;
             }
             KeyCode::Up | KeyCode::Down if !self.jq_history.is_empty() => {
@@ -224,6 +217,28 @@ impl App {
             _ => {}
         }
         self.mode = Mode::Jq { buf, hist };
+    }
+
+    /// Use `jq` (None: off) in the log view `id`, kept in the prompt's history.
+    pub(super) fn apply_jq(&mut self, id: u64, expr: String, jq: Option<crate::logjson::Jq>) {
+        if !expr.is_empty() {
+            self.jq_history.retain(|h| *h != expr);
+            self.jq_history.push(expr.clone());
+            if self.jq_history.len() > 50 {
+                self.jq_history.remove(0);
+            }
+        }
+        let Some(View::Text(t)) = self.views.iter_mut().find(|v| matches!(v, View::Text(t) if t.id == id)) else {
+            return;
+        };
+        let anchor = t.anchor();
+        let on = jq.is_some();
+        t.jq = jq;
+        // Nothing was on screen (the old filter gave nothing): stay where the view is.
+        if anchor.is_some() {
+            t.restore(anchor);
+        }
+        self.flash(Level::Info, if on { format!("jq: {expr}") } else { "jq filter off".into() });
     }
 
     pub(super) fn on_filter_key(&mut self, key: KeyEvent) {

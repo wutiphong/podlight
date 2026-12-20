@@ -160,6 +160,20 @@ impl App {
                     Err(e) => t.error = Some(e),
                 }
             }
+            Msg::JqChecked { id, expr, result } => {
+                match result.and_then(|()| crate::logjson::Jq::compile(&expr).map_err(|e| format!("jq: {e}"))) {
+                    Ok(jq) => self.apply_jq(id, expr, Some(jq)),
+                    Err(e) => {
+                        self.flash(Level::Error, e);
+                        // Still on that view: the prompt comes back with the filter, to fix it.
+                        if matches!(self.views.last(), Some(View::Text(t)) if t.id == id)
+                            && matches!(self.mode, Mode::Normal)
+                        {
+                            self.mode = Mode::Jq { buf: expr, hist: None };
+                        }
+                    }
+                }
+            }
             Msg::Text { id, result } => {
                 if let Some(t) = self.find_text(id) {
                     t.loading = false;
