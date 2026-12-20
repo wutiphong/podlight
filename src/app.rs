@@ -148,6 +148,11 @@ pub enum Msg {
         id: u64,
         result: Result<Box<why::Report>, String>,
     },
+    /// What a drain of a node would do, for the text view `id`.
+    DrainCheck {
+        id: u64,
+        result: Result<Box<crate::drain::Report>, String>,
+    },
     /// A NetworkPolicy answer (a pod's policies, or a reach check) for the
     /// text view `id`, as (title, text).
     NetPol {
@@ -1007,6 +1012,8 @@ pub enum TextKind {
     Diff,
     /// Why a pod or workload is not running: findings colored by severity.
     Why,
+    /// What a drain of a node would do: findings colored by severity.
+    Drain,
     /// NetworkPolicies of a pod, or whether one pod may reach another.
     NetPol,
 }
@@ -1056,6 +1063,8 @@ pub struct TextView {
     pub rollback: Option<revdiff::Rollback>,
     /// Why views: what is checked again on ctrl-r.
     pub why: Option<(why::Kind, String, String)>,
+    /// Drain views: the node, and what its confirm adds once checked.
+    pub drain: Option<(String, Option<String>)>,
     /// NetworkPolicy views: what is worked out again on ctrl-r.
     pub netpol: Option<NetTarget>,
     /// Bumped when `lines` change, so the shaped JSON view is built again.
@@ -1130,6 +1139,7 @@ impl TextView {
             rollback: None,
             why: None,
             netpol: None,
+            drain: None,
             version: 0,
             shaped: Default::default(),
             line_shapes: Default::default(),
@@ -1509,6 +1519,7 @@ impl View {
                 TextKind::Logs => "logs".into(),
                 TextKind::Diff => "diff".into(),
                 TextKind::Why => "why".into(),
+                TextKind::Drain => "drain".into(),
                 TextKind::NetPol => "netpol".into(),
             },
             View::Metrics(_) => "metrics".into(),
@@ -1822,6 +1833,8 @@ pub struct ResForm {
     /// `Deployment default/web`.
     pub target: String,
     pub kind: String,
+    /// What the pod sets for all its containers together ([`containers::whole_pod`]).
+    pub whole: Option<String>,
     pub rows: Vec<containers::ResRow>,
     /// The values as loaded, to show what changed and to reset.
     pub orig: Vec<containers::ResRow>,

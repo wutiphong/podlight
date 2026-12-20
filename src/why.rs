@@ -17,7 +17,10 @@ use jiff::{SignedDuration, Timestamp};
 use k8s_openapi::{
     api::{
         apps::v1::ReplicaSet,
-        core::v1::{ConfigMap, Container, ContainerStatus, Node, PersistentVolumeClaim, Pod, PodSpec, Probe, Secret},
+        core::v1::{
+            ConfigMap, Container, ContainerStatus, Node, NodeSelector, PersistentVolumeClaim, Pod, PodSpec, Probe,
+            Secret,
+        },
         storage::v1::StorageClass,
     },
     apimachinery::pkg::util::intstr::IntOrString,
@@ -348,7 +351,7 @@ pub struct Needs {
     pub memory: bool,
 }
 
-fn phase(p: &Pod) -> &str {
+pub(crate) fn phase(p: &Pod) -> &str {
     p.status.as_ref().and_then(|s| s.phase.as_deref()).unwrap_or("")
 }
 
@@ -548,7 +551,9 @@ fn quantity(m: Option<&BTreeMap<String, k8s_openapi::apimachinery::pkg::api::res
 /// A pod's requests as the scheduler counts them: the containers' sum with
 /// the sidecars' (init containers with `restartPolicy: Always`, which keep
 /// running), or the largest init container's with the sidecars started before
-/// it when that is more; then the pod's overhead (its RuntimeClass) on top.
+/// it when that is more. A request set for the whole pod (`spec.resources`)
+/// takes the place of that, each resource on its own. Then the pod's overhead
+/// (its RuntimeClass) on top.
 pub fn pod_requests(spec: &PodSpec) -> (f64, f64) {
     let req = |c: &Container| {
         let r = c.resources.as_ref().and_then(|r| r.requests.as_ref());
@@ -567,6 +572,9 @@ pub fn pod_requests(spec: &PodSpec) -> (f64, f64) {
     }
     cpu = (cpu + side_cpu).max(init_cpu);
     mem = (mem + side_mem).max(init_mem);
+    let whole = spec.resources.as_ref().and_then(|r| r.requests.as_ref());
+    let set = |k: &str| whole.is_some_and(|m| m.contains_key(k)).then(|| quantity(whole, k));
+    (cpu, mem) = (set("cpu").unwrap_or(cpu), set("memory").unwrap_or(mem));
     let overhead = spec.overhead.as_ref();
     (cpu + quantity(overhead, "cpu"), mem + quantity(overhead, "memory"))
 }
@@ -632,6 +640,12 @@ fn affinity_ok(spec: &PodSpec, node: &Node) -> bool {
     else {
         return true;
     };
+    selects_node(sel, node)
+}
+
+/// Whether a node selector (a pod's required affinity, a volume's) takes a
+/// node: any one of its terms.
+pub(crate) fn selects_node(sel: &NodeSelector, node: &Node) -> bool {
     let labels = node.metadata.labels.clone().unwrap_or_default();
     let name = node.metadata.name.clone().unwrap_or_default();
     sel.node_selector_terms.iter().any(|term| {
@@ -646,6 +660,11 @@ fn affinity_ok(spec: &PodSpec, node: &Node) -> bool {
             && term.match_fields.as_ref().is_none_or(Vec::is_empty);
         !empty && exprs && fields
     })
+}
+
+/// A node's allocatable `cpu` (cores) or `memory` (bytes).
+pub(crate) fn allocatable(node: &Node, key: &str) -> f64 {
+    quantity(node.status.as_ref().and_then(|s| s.allocatable.as_ref()), key)
 }
 
 /// Why a node cannot take the pod, as (category, text); empty when it can,
@@ -1461,14 +1480,16 @@ fn check_crash(cx: &mut Ctx, p: &Pod, c: &ContainerStatus, init: bool, input: &P
         }
     }
     if oom {
-        let limit = container_spec(p.spec.as_ref(), &c.name)
-            .and_then(|s| s.resources.as_ref())
-            .and_then(|r| r.limits.as_ref())
-            .and_then(|l| l.get("memory"))
-            .map(|q| q.0.clone());
-        ev.push(match limit {
-            Some(l) => format!("memory limit: {l}"),
-            None => "memory limit: none (the node ran out of memory)".into(),
+        let memory = |r: Option<&k8s_openapi::api::core::v1::ResourceRequirements>| {
+            r.and_then(|r| r.limits.as_ref()).and_then(|l| l.get("memory")).map(|q| q.0.clone())
+        };
+        let limit = memory(container_spec(p.spec.as_ref(), &c.name).and_then(|s| s.resources.as_ref()));
+        let whole = memory(p.spec.as_ref().and_then(|s| s.resources.as_ref()));
+        ev.push(match (limit, whole) {
+            (Some(l), None) => format!("memory limit: {l}"),
+            (Some(l), Some(w)) => format!("memory limit: {l}, and {w} for the whole pod"),
+            (None, Some(w)) => format!("memory limit: {w} for the whole pod"),
+            (None, None) => "memory limit: none (the node ran out of memory)".into(),
         });
         if let Some(m) = input.memory.get(&c.name) {
             ev.push(format!("last memory reading: {} (metrics-server)", fmt_mem(*m)));
@@ -1785,7 +1806,7 @@ pub fn check_workload(w: &WorkloadInput, cl: &Cluster, now: Timestamp) -> Vec<Fi
     out
 }
 
-fn pod_ready(p: &Pod) -> bool {
+pub(crate) fn pod_ready(p: &Pod) -> bool {
     p.status
         .as_ref()
         .and_then(|s| s.conditions.as_ref())
@@ -1918,7 +1939,8 @@ async fn gather(kube: &Kube, ns: &str, pods: Vec<Pod>, now: Timestamp) -> (Vec<P
             if !need.memory {
                 return HashMap::new();
             }
-            let path = format!("/apis/metrics.k8s.io/v1beta1/namespaces/{}/pods/{}", encode(ns), encode(&name));
+            let api = crate::metrics::api(kube).await;
+            let path = format!("{api}/namespaces/{}/pods/{}", encode(ns), encode(&name));
             let Ok(text) = kube.get_text(&path, "application/json").await else { return HashMap::new() };
             let v: Value = serde_json::from_str(&text).unwrap_or_default();
             v["containers"]
@@ -2185,7 +2207,17 @@ mod tests {
                 { "name": "proxy", "restartPolicy": "Always", "resources": { "requests": { "cpu": "250m" } } },
             ] } }),
         );
-        assert_eq!(pod_requests(pod(v).spec.as_ref().unwrap()).0, 0.75);
+        assert_eq!(pod_requests(pod(v.clone()).spec.as_ref().unwrap()).0, 0.75);
+
+        // Set for the whole pod: instead of the containers, sidecars and init
+        // containers, each resource on its own, with the overhead on top.
+        merge(
+            &mut v,
+            json!({ "spec": { "overhead": { "cpu": "100m" }, "resources": { "requests": { "cpu": "400m" } } } }),
+        );
+        assert_eq!(pod_requests(pod(v.clone()).spec.as_ref().unwrap()), (0.5, 64.0 * 1024.0 * 1024.0));
+        merge(&mut v, json!({ "spec": { "resources": { "requests": { "memory": "1Gi" } } } }));
+        assert_eq!(pod_requests(pod(v).spec.as_ref().unwrap()), (0.5, 1024f64.powi(3)));
     }
 
     #[test]

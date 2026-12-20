@@ -1168,8 +1168,11 @@ function renderActions(res) {
   }
   const plugins = pluginsFor(res).filter((p) => !(p.dangerous && state.info.readonly));
   if (plugins.length) a.append(el('button', { class: 'ghost small', text: 'Plugins…', onclick: () => pluginsDialog(res, d) }));
-  if (state.info.readonly) return;
   const what = `${res.kind} ${d.ns ? `${d.ns}/` : ''}${d.name}`;
+  if (state.info.readonly) {
+    if (res.kind === 'Node') a.append(el('button', { class: 'ghost small', text: 'Drain check', onclick: () => drainDialog(d, what) }));
+    return;
+  }
   if (RESTARTABLE.includes(res.kind)) {
     a.append(el('button', { class: 'ghost small', text: 'Restart', onclick: () =>
       confirmVerb(d, 'restart', `Rolling restart of ${what}?`, 'Restart') }));
@@ -1254,12 +1257,42 @@ function moreDialog(res, what) {
       confirmVerb(d, verb, `Kill ${what}? It is deleted at once (grace period 0): its containers get no time to stop, and a StatefulSet may start a replacement while the old one still runs.`, label, {}, () => closeDetail());
     } else if (verb === 'finalize') {
       confirmVerb(d, verb, `Remove the finalizers of ${what}? Whatever they wait for (volumes, cloud resources, cleanup) is skipped. Only objects already being deleted.`, label);
-    } else confirmVerb(d, verb, `${label} ${what}?`, label);
+    } else if (verb === 'drain') drainDialog(d, what);
+    else confirmVerb(d, verb, `${label} ${what}?`, label);
   };
   modal(`Actions: ${what}`, el('div', { class: 'more' }, ...moreActions(res).map(([verb, label, help]) =>
     el('div', { class: 'moreitem' },
       el('button', { class: verb === 'drain' || verb === 'finalize' || verb === 'kill' ? 'danger small' : 'ghost small', text: label, onclick: () => run(verb, label) }),
       el('span', { class: 'muted', text: help })))));
+}
+
+// What a drain of the node would do, then (unless read-only) its confirm.
+async function drainDialog(d, what) {
+  const marks = { error: '✗', warn: '▲', info: '•', ok: '✓' };
+  const box = el('div', {}, el('p', { class: 'muted', text: 'Checking what a drain would do…' }));
+  const check = async () => {
+    try {
+      const out = await api('/api/drain', { name: d.name });
+      const r = out.report;
+      const row = (f) => el('tr', {}, el('td', { class: `whyt ${f.severity}`, text: `${marks[f.severity]} ${f.check}` }),
+        el('td', { class: 'mono', text: f.object }), el('td', { text: f.text }));
+      const notes = [`Stays: ${r.daemonset_pods} DaemonSet, ${r.static_pods} static.`,
+        ...r.unchecked.map((u) => `Not checked: ${u}.`),
+        'Room is worked out from requests, taints, node selectors and required node affinity; pod anti-affinity, topology spread and volume zones are not.'];
+      box.replaceChildren(el('p', { class: `whyt ${out.severity}`, text: `${marks[out.severity]} ${out.verdict}` }),
+        r.findings.length ? el('table', { class: 'rs-table' }, ...r.findings.map(row)) : '',
+        ...notes.map((n) => el('p', { class: 'muted', text: n })));
+    } catch (e) {
+      box.replaceChildren(el('p', { class: 'err', text: `Not checked: ${e.message}` }));
+    }
+  };
+  check();
+  const buttons = [{ label: 'Cancel' }, { label: 'Check again', run: () => { check(); return false; } }];
+  if (!state.info.readonly) {
+    const how = await verbCommands(d, 'drain');
+    buttons.push({ label: 'Drain', class: 'danger', run: async () => { await act(d, { verb: 'drain' }); } });
+    modal(`Drain ${what}?`, el('div', {}, box, el('p', { class: 'muted', text: 'Same as:' }), ...how), buttons);
+  } else modal(`Drain check: ${what}`, box, buttons);
 }
 
 async function scaleDialog(what) {
@@ -1452,6 +1485,7 @@ function resourcesDialog(d, what, out, prefill) {
       ? 'The pod is resized in place, without a restart where the runtime allows it.'
       : 'The pods are replaced with the new values, as a rolling update.')
       + ' Leave a field empty to unset it. ↑ and ↓ in a field step through the common values.' }),
+    out.whole ? el('p', { class: 'note', text: `The whole pod sets ${out.whole} (request/limit): its requests replace the sum of these, and its limits cap them all, under which each container's own limit still applies. Change it in YAML (Edit tab).` }) : null,
     ...cards,
     el('div', { class: 'res-foot' }, summary, reset),
     cmd), [
@@ -1482,14 +1516,15 @@ function rightsizeDialog(l) {
   const s = l.suggestion; const c = l.current;
   const row = (label, now, used, next) => el('tr', {}, el('td', { text: label }), el('td', { text: now }), el('td', { text: used }), el('td', { text: next }));
   // `ok` only for a resource that was measured.
-  const ok = (used) => (used != null && (l.state === 'change' || l.state === 'ok') ? 'ok' : '-');
+  const ok = (used, pod) => (pod ? 'set by the pod' : used != null && (l.state === 'change' || l.state === 'ok') ? 'ok' : '-');
   const u = l.used || {};
   const table = el('table', { class: 'rs-table' },
     el('tr', {}, el('th', { text: '' }), el('th', { text: 'Now' }), el('th', { text: 'Used' }), el('th', { text: 'Suggested' })),
-    row('CPU request', cpu(c.cpu_request), `${cpu(u.cpu)} p95`, s.cpu_request != null ? cpu(s.cpu_request) : ok(u.cpu)),
-    row('Memory request', mem(c.mem_request), `${mem(u.mem)} max`, s.mem_request != null ? mem(s.mem_request) : ok(u.mem)),
+    row('CPU request', cpu(c.cpu_request), `${cpu(u.cpu)} p95`, s.cpu_request != null ? cpu(s.cpu_request) : ok(u.cpu, c.pod_cpu)),
+    row('Memory request', mem(c.mem_request), `${mem(u.mem)} max`, s.mem_request != null ? mem(s.mem_request) : ok(u.mem, c.pod_mem)),
     row('Memory limit', mem(c.mem_limit), '', s.mem_limit != null ? mem(s.mem_limit) : (c.mem_limit != null ? 'kept' : '-')));
   const why = { waiting: 'No suggestion before 2 minutes of metrics-server samples.', 'no-data': 'No usage was measured for it.',
+    'whole-pod': 'Its pod sets CPU and memory for all its containers together: change it in YAML.',
     ok: 'Its requests are within 20% of the suggestion.' }[l.state];
   const notes = [why, ...l.notes, `Window: ${l.window}. Saving is per month for ${l.pods} pod${l.pods === 1 ? '' : 's'}.`].filter(Boolean);
   const values = { cpu_req: s.cpu_request != null ? cpu(s.cpu_request) : '',

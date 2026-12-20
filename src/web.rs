@@ -347,6 +347,7 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/relations", get(relate::relations))
         .route("/api/diff", get(revisions::diff))
         .route("/api/why", get(why::why))
+        .route("/api/drain", get(act::drain_check))
         .route("/api/netpol", get(netpol::netpol))
         .route("/api/reach", get(netpol::reach))
         .route("/api/metrics", get(live::chart))
@@ -1093,7 +1094,7 @@ async fn rightsize_report(
     note_read(
         &kube.context,
         "rightsize",
-        &crate::rightsize::explain(&cmds, ns.as_deref(), window, Some(&r.basis), None),
+        &crate::rightsize::explain(&cmds, metrics::api_path(&kube), ns.as_deref(), window, Some(&r.basis), None),
     );
     let table = table_json(&r.to_table());
     Ok(Json(json!({ "title": r.title(), "summary": r.summary(), "report": r, "table": table })))
@@ -1156,6 +1157,10 @@ async fn explain_view(
             let (kind, ns, name) = why::WhyQuery::from_raw(&raw).target()?;
             (format!("why {}/{name}", kind.kubectl()), crate::why::explain(&cmds, kind, &ns, &name))
         }
+        "drain" => {
+            let node = t.name.clone().filter(|n| !n.is_empty()).ok_or_else(|| bad("missing name"))?;
+            (format!("drain {node}"), crate::drain::explain(&cmds, &node))
+        }
         "netpol" => {
             let (ns, pod) = netpol::netpol_target(&raw)?;
             let title = pod.as_deref().map(|p| format!("netpol pod/{p}")).unwrap_or_else(|| format!("netpol {ns}"));
@@ -1172,7 +1177,17 @@ async fn explain_view(
             let window = rightsize_window(&raw)?;
             let basis = (raw.get("source").map(String::as_str) == Some("metrics-server"))
                 .then(|| crate::rightsize::Basis::metrics_server(Default::default(), 0, String::new(), None));
-            ("right-size".into(), crate::rightsize::explain(&cmds, ns.as_deref(), window, basis.as_ref(), None))
+            (
+                "right-size".into(),
+                crate::rightsize::explain(
+                    &cmds,
+                    metrics::api_path(&c.kube),
+                    ns.as_deref(),
+                    window,
+                    basis.as_ref(),
+                    None,
+                ),
+            )
         }
         "overview" => ("overview".into(), explain::scans(&cmds, ns.as_deref(), "Overview")),
         "pulses" => ("pulses".into(), explain::scans(&cmds, ns.as_deref(), "Pulses")),
@@ -1240,7 +1255,7 @@ async fn explain_view(
                 ("node", _, Some(n)) => metrics::MetricKey::Node(n),
                 _ => metrics::MetricKey::Cluster,
             };
-            ("metrics".into(), live::explain_metrics(&cmds, &key))
+            ("metrics".into(), live::explain_metrics(&cmds, metrics::api_path(&c.kube), &key))
         }
         "prom" => {
             let res = t.resource(&c.resources)?;

@@ -195,6 +195,21 @@ pub fn resource_rows(obj: &Value, kind: &str) -> Vec<ResRow> {
         .collect()
 }
 
+/// What the pod sets for all its containers together (`spec.resources`), which
+/// the form does not edit: `CPU 1/2, memory 1Gi/-` (request/limit).
+pub fn whole_pod(obj: &Value, kind: &str) -> Option<String> {
+    let r = &spec_path(kind).iter().fold(obj, |v, k| &v[*k])["resources"];
+    let parts: Vec<String> = [("CPU", "cpu"), ("memory", "memory")]
+        .into_iter()
+        .filter_map(|(label, k)| {
+            let get = |section: &str| r[section][k].as_str();
+            let (req, lim) = (get("requests"), get("limits"));
+            (req.is_some() || lim.is_some()).then(|| format!("{label} {}/{}", req.unwrap_or("-"), lim.unwrap_or("-")))
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
 /// The rows in the text form `parse_resources` reads, so both paths check alike.
 pub fn rows_text(rows: &[ResRow]) -> String {
     let v = |s: &String| if s.trim().is_empty() { "-".to_string() } else { s.trim().to_string() };
@@ -319,6 +334,15 @@ mod tests {
         assert!(parse_images("nginx:1.28", &names).is_err());
         assert!(parse_images("nope=x", &names).is_err());
         assert_eq!(parse_images("nginx:1.28", &["app".to_string()]).unwrap()[0]["name"], "app");
+    }
+
+    #[test]
+    fn what_the_whole_pod_sets() {
+        let mut d = deploy();
+        assert_eq!(whole_pod(&d, "Deployment"), None);
+        d["spec"]["template"]["spec"]["resources"] =
+            json!({ "requests": { "cpu": "1" }, "limits": { "cpu": "2", "memory": "1Gi" } });
+        assert_eq!(whole_pod(&d, "Deployment").unwrap(), "CPU 1/2, memory -/1Gi");
     }
 
     #[test]

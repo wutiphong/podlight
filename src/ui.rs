@@ -253,7 +253,7 @@ fn draw_resources(f: &mut Frame, form: &crate::app::ResForm) {
     const W: usize = 13;
     let name_w = form.rows.iter().map(|r| r.name.chars().count()).max().unwrap_or(0).clamp(9, 24);
     let width = (name_w + 2 + 4 * (W + 1) + 4) as u16;
-    let height = form.rows.len() as u16 + 11;
+    let height = form.rows.len() as u16 + 11 + 2 * form.whole.is_some() as u16;
     let r = centered(f.area(), width.max(84), height);
     clear(f, r);
     let block = Block::new()
@@ -263,13 +263,19 @@ fn draw_resources(f: &mut Frame, form: &crate::app::ResForm) {
         .title(Line::from(format!(" CPU and memory: {} ", form.target)).alignment(Alignment::Center).bold());
 
     let pad = |s: &str, w: usize| format!("{s:<w$}");
-    let mut lines = vec![Line::from(vec![
+    let mut lines: Vec<Line> = Vec::new();
+    if let Some(w) = &form.whole {
+        let style = Style::new().fg(pal().warn);
+        lines.push(Line::styled(format!("The whole pod sets {w} (request/limit)."), style));
+        lines.push(Line::styled("Its requests replace these, its limits cap them all; change it in YAML (e).", style));
+    }
+    lines.push(Line::from(vec![
         Span::styled(pad("CONTAINER", name_w + 2), Style::new().fg(label_color()).bold()),
         Span::styled(pad("CPU REQUEST", W + 1), Style::new().fg(label_color()).bold()),
         Span::styled(pad("CPU LIMIT", W + 1), Style::new().fg(label_color()).bold()),
         Span::styled(pad("MEM REQUEST", W + 1), Style::new().fg(label_color()).bold()),
         Span::styled(pad("MEM LIMIT", W), Style::new().fg(label_color()).bold()),
-    ])];
+    ]));
     for (i, row) in form.rows.iter().enumerate() {
         let orig = form.orig.get(i);
         let mut spans = vec![Span::raw(pad(&row.name.chars().take(name_w).collect::<String>(), name_w + 2))];
@@ -571,6 +577,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             }
             if t.kind == TextKind::Why {
                 h.push(("ctrl-r", "check again"));
+            }
+            if t.kind == TextKind::Drain {
+                h.extend([("enter", "drain"), ("ctrl-r", "check again")]);
             }
             if t.kind == TextKind::NetPol {
                 h.push(("ctrl-r", "work out again"));
@@ -1003,7 +1012,7 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
                 let spans = match t.kind {
                     TextKind::Logs => vec![Span::raw(l)],
                     TextKind::Diff => vec![diff_span(l)],
-                    TextKind::Why => vec![why_span(l)],
+                    TextKind::Why | TextKind::Drain => vec![why_span(l)],
                     TextKind::NetPol => vec![netpol_span(l)],
                     _ => colorize(&l),
                 };
@@ -1293,7 +1302,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("V", "scan the images for vulnerabilities (trivy or grype)"),
                 ("H", "Prometheus history charts (also namespaces and nodes)"),
                 ("t / s", "cronjob: run now / suspend or resume"),
-                ("c / u / n", "node: cordon / uncordon / drain"),
+                ("c / u / n", "node: cordon / uncordon / drain (shows what it would do first; enter there drains)"),
                 ("s", "node: root shell through a temporary privileged pod"),
                 ("x", "secret: show decoded values"),
                 ("v", "configmap/secret: edit the data as keys and values in $EDITOR (only changed keys are sent)"),
@@ -1391,10 +1400,6 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
 fn draw_confirm(f: &mut Frame, message: &str) {
     // A second line, if any, is the command it runs; long lines wrap.
     let width = (message.lines().map(|l| l.chars().count()).max().unwrap_or(0) as u16 + 8).max(30).min(f.area().width);
-    let inner = width.saturating_sub(2).max(1) as usize;
-    let rows: usize = message.lines().map(|l| l.chars().count().max(1).div_ceil(inner)).sum();
-    let r = centered(f.area(), width, rows.max(1) as u16 + 4);
-    clear(f, r);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
@@ -1412,7 +1417,12 @@ fn draw_confirm(f: &mut Frame, message: &str) {
         ])
         .alignment(Alignment::Center),
     ]);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), r);
+    // Counted as it wraps (at words), so the yes/no line always fits.
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let rows = text.line_count(width.saturating_sub(2).max(1)) as u16;
+    let r = centered(f.area(), width, rows + 2);
+    clear(f, r);
+    f.render_widget(text.block(block), r);
 }
 
 fn usage_color(p: f64) -> Color {
@@ -2188,6 +2198,18 @@ fn draw_details(f: &mut Frame, d: Option<&mut DetailsPane>, m: &Metrics, report:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrapped_confirm_keeps_its_answers() {
+        let drain = "Drain node worker-2? It is cordoned, then every pod except DaemonSet and static pods is evicted. \
+                     As checked: 2 pods will be refused, 1 pod is lost for good.";
+        for width in 40..=200 {
+            let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+            t.draw(|f| draw_confirm(f, drain)).unwrap();
+            let text: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            assert!(text.contains("<y> yes    <n> no"), "{width} columns");
+        }
+    }
 
     #[test]
     fn highlight_crosses_spans() {

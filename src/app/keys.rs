@@ -555,6 +555,19 @@ impl App {
                 let id = t.id;
                 self.check_why(id);
             }
+            KeyCode::Char('r') if ctrl && t.kind == TextKind::Drain => {
+                let id = t.id;
+                self.check_drain(id);
+            }
+            KeyCode::Enter if t.kind == TextKind::Drain => match t.drain.clone() {
+                Some((node, Some(counts))) => self.confirm(
+                    format!(
+                        "Drain node {node}? It is cordoned, then every pod except DaemonSet and static pods is evicted.{counts}"
+                    ),
+                    Action::Drain { node },
+                ),
+                _ => self.flash(Level::Info, "Still checking the node"),
+            },
             KeyCode::Char('r') if ctrl && t.kind == TextKind::NetPol => {
                 let id = t.id;
                 self.check_netpol(id);
@@ -1051,6 +1064,9 @@ impl App {
                             let why = match l.state {
                                 crate::rightsize::State::Waiting => "no suggestion before 2 minutes of samples",
                                 crate::rightsize::State::NoData => "no usage measured for it",
+                                crate::rightsize::State::WholePod => {
+                                    "its pod sets them for all containers (y, e: YAML)"
+                                }
                                 _ => "its requests are within 20% of the suggestion",
                             };
                             self.flash(Level::Info, format!("Nothing suggested for {}: {why}", l.container));
@@ -1273,12 +1289,7 @@ impl App {
                 self.flash(Level::Info, "r restarts workloads; drain a node with n")
             }
             KeyCode::Char('n') if res.kind == "Node" => {
-                self.confirm(
-                    format!(
-                        "Drain node {name}? It is cordoned, then every pod except DaemonSet and static pods is evicted."
-                    ),
-                    Action::Drain { node: name },
-                );
+                self.open_drain(name);
             }
             KeyCode::Char('t') if res.kind == "CronJob" => {
                 self.confirm(

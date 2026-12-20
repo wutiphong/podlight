@@ -219,6 +219,25 @@ impl App {
                     }
                 }
             }
+            Msg::DrainCheck { id, result } => {
+                if let Some(t) = self.find_text(id) {
+                    t.loading = false;
+                    let counts = match result {
+                        Ok(r) => {
+                            t.lines = r.render().lines().map(str::to_string).collect();
+                            t.version += 1;
+                            r.counts()
+                        }
+                        Err(e) => {
+                            t.ended = Some(e);
+                            " It could not be checked first.".into()
+                        }
+                    };
+                    if let Some(d) = &mut t.drain {
+                        d.1 = Some(counts);
+                    }
+                }
+            }
             Msg::NetPol { id, result } => {
                 if let Some(t) = self.find_text(id) {
                     t.loading = false;

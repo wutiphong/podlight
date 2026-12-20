@@ -477,10 +477,12 @@ impl App {
                             None => format!("{} {name}", res.kind),
                         };
                         let kind = res.kind.clone();
+                        let res_kind = kind.clone();
                         let action = Action::EditContainers { res, ns, name, names, image };
                         return Msg::Resources(Box::new(ResForm {
                             target,
                             kind,
+                            whole: containers::whole_pod(&obj, &res_kind),
                             orig,
                             rows,
                             row,

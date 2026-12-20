@@ -142,6 +142,10 @@ pub struct Current {
     pub cpu_limit: Option<f64>,
     pub mem_request: Option<f64>,
     pub mem_limit: Option<f64>,
+    /// The pod sets its CPU or memory for all its containers together
+    /// (`spec.resources`): no suggestion per container for it.
+    pub pod_cpu: bool,
+    pub pod_mem: bool,
 }
 
 /// New values for a container; `None` keeps the current one.
@@ -167,16 +171,17 @@ impl Suggestion {
 /// - CPU limit: never changed; a CPU request above it is capped at it
 ///   ([`at_cpu_limit`]).
 ///
-/// A resource not measured gets no suggestion.
+/// A resource not measured, or set for the whole pod, gets no suggestion.
 pub fn suggest(cur: &Current, used: Used) -> Suggestion {
     let cpu_request = used
         .cpu
+        .filter(|_| !cur.pod_cpu)
         .map(|u| {
             let cpu = round_cpu(u * MARGIN);
             cur.cpu_limit.map_or(cpu, |lim| cpu.min(lim))
         })
         .filter(|&cpu| !ok(cur.cpu_request, cpu));
-    let Some(max) = used.mem else { return Suggestion { cpu_request, ..Default::default() } };
+    let Some(max) = used.mem.filter(|_| !cur.pod_mem) else { return Suggestion { cpu_request, ..Default::default() } };
     let mem = round_mem(max * MARGIN);
     let mem_request = (!ok(cur.mem_request, mem)).then_some(mem);
     let request = mem_request.or(cur.mem_request).unwrap_or(mem);
@@ -190,7 +195,7 @@ pub fn suggest(cur: &Current, used: Used) -> Suggestion {
 /// Whether the CPU request the usage asks for is above the CPU limit: the
 /// container is throttled, so its usage says less than its need.
 pub fn at_cpu_limit(cur: &Current, used: Used) -> bool {
-    matches!((cur.cpu_limit, used.cpu), (Some(lim), Some(u)) if round_cpu(u * MARGIN) > lim)
+    !cur.pod_cpu && matches!((cur.cpu_limit, used.cpu), (Some(lim), Some(u)) if round_cpu(u * MARGIN) > lim)
 }
 
 /// The monthly saving of `s` for `pods` pods, priced as `:cost` does;
@@ -302,6 +307,8 @@ pub enum State {
     Waiting,
     /// No usage found for it.
     NoData,
+    /// The pod sets both CPU and memory for all its containers together.
+    WholePod,
 }
 
 /// One row: a workload's container.
@@ -413,6 +420,7 @@ fn build_at(
                 _ => Suggestion::default(),
             };
             let state = match used {
+                _ if c.pod_cpu && c.pod_mem => State::WholePod,
                 None => State::NoData,
                 Some(_) if !ready => State::Waiting,
                 Some(_) if suggestion.changes() => State::Change,
@@ -421,6 +429,15 @@ fn build_at(
             let mut notes = Vec::new();
             if used.is_some_and(|u| at_cpu_limit(c, u)) {
                 notes.push("at its CPU limit: throttled, raise the limit to know its need".to_string());
+            }
+            let whole = match (c.pod_cpu, c.pod_mem) {
+                (true, true) => "CPU and memory",
+                (true, false) => "CPU",
+                (false, true) => "memory",
+                (false, false) => "",
+            };
+            if !whole.is_empty() {
+                notes.push(format!("{whole} set for the whole pod"));
             }
             if w.hpa_cpu {
                 notes.push("HPA scales on CPU".to_string());
@@ -511,6 +528,12 @@ impl Report {
                 signed(&self.prices, saved, " saved", " more")
             ));
         }
+        let whole = self.rows.iter().filter(|l| l.current.pod_cpu || l.current.pod_mem).count();
+        if whole > 0 {
+            out.push(format!(
+                "{whole} left out: their pods set CPU or memory for all containers together (spec.resources)"
+            ));
+        }
         for (kind, e) in &self.skipped {
             out.push(format!("{kind}: not listed ({e})"));
         }
@@ -547,7 +570,8 @@ impl Report {
                 let c = &l.current;
                 let opt = |v: Option<f64>, f: fn(f64) -> String| v.map(f).unwrap_or_else(|| "-".into());
                 // `ok` only for a resource measured.
-                let sug = |v: Option<f64>, measured: Option<f64>, f: fn(f64) -> String| match (l.state, v) {
+                let sug = |v: Option<f64>, pod: bool, measured: Option<f64>, f: fn(f64) -> String| match (l.state, v) {
+                    _ if pod => "pod".into(),
                     (_, Some(v)) => format!("{tilde}{}", f(v)),
                     (State::Change | State::Ok, None) if measured.is_some() => "ok".into(),
                     _ => "-".into(),
@@ -566,10 +590,10 @@ impl Report {
                     l.pods.to_string(),
                     opt(c.cpu_request, fmt_cpu),
                     opt(l.used.and_then(|u| u.cpu), fmt_cpu),
-                    sug(l.suggestion.cpu_request, l.used.and_then(|u| u.cpu), fmt_cpu),
+                    sug(l.suggestion.cpu_request, c.pod_cpu, l.used.and_then(|u| u.cpu), fmt_cpu),
                     opt(c.mem_request, fmt_mem),
                     opt(l.used.and_then(|u| u.mem), fmt_mem),
-                    sug(l.suggestion.mem_request, l.used.and_then(|u| u.mem), fmt_mem),
+                    sug(l.suggestion.mem_request, c.pod_mem, l.used.and_then(|u| u.mem), fmt_mem),
                     lim,
                     if l.saving.abs() < 0.005 { String::new() } else { signed(&self.prices, l.saving, "", "") },
                     l.window.clone(),
@@ -741,8 +765,11 @@ fn containers_of(t: Option<&PodTemplateSpec>) -> Vec<Current> {
     let q = |m: Option<&BTreeMap<String, k8s_openapi::apimachinery::pkg::api::resource::Quantity>>, k: &str| {
         m.and_then(|m| m.get(k)).and_then(|q| parse_quantity(&q.0))
     };
-    t.and_then(|t| t.spec.as_ref())
-        .map(|s| &s.containers)
+    let spec = t.and_then(|t| t.spec.as_ref());
+    let whole = spec.and_then(|s| s.resources.as_ref());
+    let pod =
+        |k: &str| whole.is_some_and(|r| [&r.requests, &r.limits].into_iter().flatten().any(|m| m.contains_key(k)));
+    spec.map(|s| &s.containers)
         .into_iter()
         .flatten()
         .map(|c| {
@@ -754,6 +781,8 @@ fn containers_of(t: Option<&PodTemplateSpec>) -> Vec<Current> {
                 cpu_limit: q(lim, "cpu").map(|v| v * 1000.0),
                 mem_request: q(req, "memory"),
                 mem_limit: q(lim, "memory"),
+                pod_cpu: pod("cpu"),
+                pod_mem: pod("memory"),
             }
         })
         .collect()
@@ -1141,6 +1170,7 @@ async fn sample_loop(weak: Weak<Mutex<Sampling>>, generation: u64, ns: Option<St
 /// a `kubectl set resources` line for the selected row.
 pub fn explain(
     c: &Cmds,
+    api: &str,
     ns: Option<&str>,
     window: SignedDuration,
     basis: Option<&Basis>,
@@ -1162,8 +1192,8 @@ pub fn explain(
                 SAMPLE_EVERY.as_secs()
             )));
             let path = match ns {
-                Some(n) => format!("/apis/metrics.k8s.io/v1beta1/namespaces/{n}/pods"),
-                None => "/apis/metrics.k8s.io/v1beta1/pods".into(),
+                Some(n) => format!("{api}/namespaces/{n}/pods"),
+                None => format!("{api}/pods"),
             };
             out.push(c.raw(&path));
             out.push(c.kubectl(&format!("top pods{nsf} --containers")));
@@ -1217,7 +1247,7 @@ mod tests {
     const MIB: f64 = MI;
 
     fn cur(cpu: Option<f64>, mem: Option<f64>, lim: Option<f64>) -> Current {
-        Current { name: "app".into(), cpu_request: cpu, mem_request: mem, mem_limit: lim, cpu_limit: None }
+        Current { name: "app".into(), cpu_request: cpu, mem_request: mem, mem_limit: lim, ..Default::default() }
     }
 
     #[test]
@@ -1369,6 +1399,38 @@ mod tests {
             rows[0].kubectl_args().unwrap(),
             "set resources deployment/web -n shop -c app --requests=cpu=460m,memory=352Mi"
         );
+    }
+
+    #[test]
+    fn resources_of_the_whole_pod_get_no_suggestion() {
+        let t: PodTemplateSpec = serde_json::from_value(serde_json::json!({ "spec": {
+            "resources": { "requests": { "cpu": "2" }, "limits": { "memory": "1Gi" } },
+            "containers": [{ "name": "app", "resources": { "requests": { "cpu": "500m" } } }],
+        } }))
+        .unwrap();
+        let mut w = web(&["web-5d9f8c7b6-abcde"]);
+        w.containers = containers_of(Some(&t));
+        assert!(w.containers[0].pod_cpu && w.containers[0].pod_mem);
+        let usage: HashMap<Key, Used> = [(key("web-5d9f8c7b6-abcde"), Used::both(20.0, 30.0 * MIB))].into();
+        let basis = Basis::prometheus("x".into(), DEFAULT_WINDOW);
+        let report = |w: &Workload| Report {
+            namespace: Some("shop".into()),
+            basis: basis.clone(),
+            rows: build(std::slice::from_ref(w), &usage, &basis, &Prices::default()),
+            skipped: vec![],
+            prices: Prices::default(),
+        };
+        let r = report(&w);
+        assert_eq!((r.rows[0].state, r.rows[0].suggestion.changes()), (State::WholePod, false));
+        assert_eq!(r.rows[0].notes, ["CPU and memory set for the whole pod"]);
+        assert!(r.summary().iter().any(|l| l.starts_with("1 left out")), "{:?}", r.summary());
+        // Only CPU: memory still gets one.
+        w.containers[0].pod_mem = false;
+        let r = report(&w);
+        assert_eq!((r.rows[0].suggestion.cpu_request, r.rows[0].suggestion.mem_request), (None, Some(35.0 * MIB)));
+        let t = r.to_table();
+        let cell = |n: &str| t.rows[0].cells[t.columns.iter().position(|c| c.name == n).unwrap()].clone();
+        assert_eq!((cell("CPU SUGGEST").as_str(), cell("MEM SUGGEST").as_str()), ("pod", "35Mi"));
     }
 
     #[test]
