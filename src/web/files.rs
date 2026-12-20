@@ -126,6 +126,22 @@ pub async fn read_file(kube: &Kube, f: &FileQuery) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The upload's script: the bytes go to a file beside the target first, and
+/// over the target only once all `$2` of them are there, so an upload cut
+/// short (a dropped connection, a timeout) leaves the old file as it was.
+/// `cat >` keeps the target's owner, mode and inode (a mounted file cannot be
+/// renamed over). Where no file can be made beside it, it is written in place.
+const UPLOAD_SCRIPT: &str = r#"tmp="$1.podlight-upload"
+if (: > "$tmp") 2>/dev/null; then
+  head -c "$2" > "$tmp" && [ "$(wc -c < "$tmp")" -eq "$2" ] && cat "$tmp" > "$1"
+  rc=$?
+  rm -f "$tmp"
+  [ "$rc" -eq 0 ] || exit "$rc"
+else
+  head -c "$2" > "$1" || exit 1
+fi
+wc -c < "$1""#;
+
 /// Upload without relying on closing stdin, which can end the exec session
 /// before the last bytes reach the container: `head -c SIZE` exits once it has
 /// them all, and prints back the size written, which must match.
@@ -133,7 +149,7 @@ pub async fn write_file(kube: &Kube, f: &FileQuery, data: &[u8]) -> Result<()> {
     let api: Api<Pod> = Api::namespaced(kube.stream.clone(), &f.ns);
     let size = data.len().to_string();
     // The path and size are arguments ($1, $2), never part of the script.
-    let cmd = ["sh", "-c", "head -c \"$2\" > \"$1\" && wc -c < \"$1\"", "sh", &f.path, &size];
+    let cmd = ["sh", "-c", UPLOAD_SCRIPT, "sh", &f.path, &size];
     let mut proc = api.exec(&f.pod, cmd, &upload_params(f.container())).await.map_err(exec_error)?;
     let mut stdin = proc.stdin().ok_or_else(|| anyhow!("no input stream"))?;
     let mut stdout = proc.stdout().ok_or_else(|| anyhow!("no output stream"))?;
