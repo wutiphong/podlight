@@ -125,6 +125,7 @@ All features below are tested on a kind cluster and pushed to `main`.
 | GitOps | Argo CD Applications and Flux Kustomizations and HelmReleases in one list with sync, health, revision and error, failing first; why one fails, what it manages; sync, refresh, suspend and resume; before a change by hand, who manages the object and what becomes of the change; web page and tabs, MCP `gitops` and `gitops_action` ([spec](docs/specs/67-gitops.md)) | `:gitops` `!` `s` `z` | `317daa7` |
 | Request path | Where a request stops on its way to a pod: GatewayClass, Gateway, listener, attachment, Service and ready pods for a Gateway or a route, class, address, certificates and Services for an Ingress, with each broken step in words; the doctor reports routes and Gateways their controller refuses, and ingress-nginx, which is no longer maintained ([spec](docs/specs/68-gateway-api.md)) | `!` | `f49c7df` |
 | Autoscaling | Why a HorizontalPodAutoscaler or a KEDA ScaledObject does not scale: what each metric asks for, no metrics, requests not set, a missing target, two on one workload, held at its maximum, paused, scaled to zero; a note when scaling by hand what an autoscaler controls; doctor `hpa-broken` ([spec](docs/specs/70-autoscaling.md)) | `!` `s` | `f49c7df` |
+| Timeline | What changed before it broke, for an object, a namespace or all: events, rollouts, Helm revisions, edits by hand, GitOps syncs, restarts and nodes in order of time, with the diff of a change; TUI, web UI and MCP ([spec](docs/specs/69-timeline.md)) | `:timeline` `W` | `917af1d` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -143,11 +144,7 @@ Items 60–64 are done (in the table above).
 
 ### Next features (2026-12-20)
 
-From another comparison with other Kubernetes tools and with what Kubernetes 1.36 to 1.38 added, in the order they are planned. Items 65 to 68 and 70 are done (in the table above).
-
-| # | Feature | Priority | Status |
-|---|---|---|---|
-| 69 | Timeline: what changed before it broke, from events, rollouts and Helm revisions in order of time ([spec](docs/specs/69-timeline.md)) | P2 | todo |
+From another comparison with other Kubernetes tools and with what Kubernetes 1.36 to 1.38 added, in the order they are planned. Items 65 to 70 are done (in the table above).
 
 ### Web UI: the rest of the terminal UI
 
