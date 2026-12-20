@@ -301,7 +301,9 @@ fn listener_steps(w: &World, gw: &Value, l: &Value, now: Timestamp) -> Vec<Step>
     for r in list(&l["tls"]["certificateRefs"]).filter(|r| or(&r["kind"], "Secret") == "Secret") {
         out.extend(secret_step(w, or(&r["namespace"], gw_ns), s(&r["name"]), now));
     }
-    if out.iter().all(|s| s.severity < Severity::Warn) {
+    if status.is_null() && out.is_empty() {
+        out.push(Step::new(Severity::Info, WHAT, label, "its controller says nothing about it"));
+    } else if out.iter().all(|s| s.severity < Severity::Warn) {
         let host = or(&l["hostname"], "any host");
         let routes = match status["attachedRoutes"].as_i64() {
             Some(1) => ", 1 route".to_string(),
@@ -329,7 +331,8 @@ fn attach_step(route: &Value, parent: &Value, gw: Option<&Value>) -> Step {
     let ns = s(&route["metadata"]["namespace"]);
     let (_, gw_ns, gw_name) = parent_of(parent, ns);
     let section = s(&parent["sectionName"]);
-    let label = format!("{gw_ns}/{gw_name}{}", if section.is_empty() { String::new() } else { format!(" ({section})") });
+    let label =
+        format!("{gw_ns}/{gw_name}{}", if section.is_empty() { String::new() } else { format!(" ({section})") });
     let Some(st) = list(&route["status"]["parents"]).find(|p| same_parent(&p["parentRef"], parent, ns)) else {
         return Step::new(Severity::Error, WHAT, label, NOBODY);
     };
@@ -362,12 +365,17 @@ fn attach_step(route: &Value, parent: &Value, gw: Option<&Value>) -> Step {
         }
         "NoMatchingListenerHostname" => {
             let mut ev = vec![format!("the route's: {}", words(list(&route["spec"]["hostnames"]).map(s), "any"))];
-            ev.extend(listeners.iter().map(|l| format!("listener {}: {}", listener_label(l), or(&l["hostname"], "any host"))));
+            ev.extend(
+                listeners.iter().map(|l| format!("listener {}: {}", listener_label(l), or(&l["hostname"], "any host"))),
+            );
             ("no listener has one of its hostnames".into(), ev)
         }
         "NoMatchingParent" => {
             let have = gw.into_iter().flat_map(|g| list(&g["spec"]["listeners"])).map(listener_label);
-            ("the Gateway has no listener of that name or port".into(), vec![format!("it has: {}", have.collect::<Vec<_>>().join(", "))])
+            (
+                "the Gateway has no listener of that name or port".into(),
+                vec![format!("it has: {}", have.collect::<Vec<_>>().join(", "))],
+            )
         }
         r => (format!("not accepted: {r}"), vec![]),
     };
@@ -379,8 +387,8 @@ fn attach_step(route: &Value, parent: &Value, gw: Option<&Value>) -> Step {
 /// in `from_ns` name this Service.
 pub fn granted(grants: &[Value], kind: &str, from_ns: &str, service: &str) -> bool {
     grants.iter().any(|g| {
-        let from = list(&g["spec"]["from"])
-            .any(|f| f["group"] == GATEWAY && f["kind"] == kind && f["namespace"] == from_ns);
+        let from =
+            list(&g["spec"]["from"]).any(|f| f["group"] == GATEWAY && f["kind"] == kind && f["namespace"] == from_ns);
         let to = list(&g["spec"]["to"]).any(|t| {
             s(&t["group"]).is_empty()
                 && t["kind"] == "Service"
@@ -417,7 +425,12 @@ fn service_step(w: &World, ns: &str, name: &str, port: &Value, label: String) ->
             .with(vec![format!("it has: {}", if have.is_empty() { "none" } else { &have })]);
     }
     if svc["spec"]["type"] == "ExternalName" {
-        return Step::new(Severity::Ok, WHAT, label, format!("outside the cluster: {}", s(&svc["spec"]["externalName"])));
+        return Step::new(
+            Severity::Ok,
+            WHAT,
+            label,
+            format!("outside the cluster: {}", s(&svc["spec"]["externalName"])),
+        );
     }
     let slices = match w.slices.get(&key(ns, name)) {
         Some(Ok(v)) => v,
@@ -428,7 +441,8 @@ fn service_step(w: &World, ns: &str, name: &str, port: &Value, label: String) ->
     // Ready unless said otherwise, as kube-proxy reads it.
     let ready = endpoints.iter().filter(|e| e["conditions"]["ready"] != false).count();
     if ready == 0 {
-        let pods: BTreeSet<&str> = endpoints.iter().map(|e| s(&e["targetRef"]["name"])).filter(|n| !n.is_empty()).collect();
+        let pods: BTreeSet<&str> =
+            endpoints.iter().map(|e| s(&e["targetRef"]["name"])).filter(|n| !n.is_empty()).collect();
         let selector = svc["spec"]["selector"].as_object();
         let mut ev: Vec<String> = pods.iter().take(5).map(|p| format!("not ready: pod {ns}/{p}")).collect();
         if endpoints.is_empty() {
@@ -479,12 +493,19 @@ fn backend_steps(w: &World, kind: Kind, route: &Value) -> Vec<Step> {
                 match w.grants.get(target_ns) {
                     Some(Ok(g)) if !granted(g, kind.name(), ns, name) => {
                         out.push(
-                            Step::new(Severity::Error, "Backend", label, format!("no ReferenceGrant in {target_ns} lets this route name the Service"))
-                                .with(vec![format!("needed: from {} in {ns}, to Service {name}", kind.name())]),
+                            Step::new(
+                                Severity::Error,
+                                "Backend",
+                                label,
+                                format!("no ReferenceGrant in {target_ns} lets this route name the Service"),
+                            )
+                            .with(vec![format!("needed: from {} in {ns}, to Service {name}", kind.name())]),
                         );
                         continue;
                     }
-                    Some(Err(e)) => out.push(Step::new(Severity::Info, "ReferenceGrant", target_ns, format!("not readable ({e})"))),
+                    Some(Err(e)) => {
+                        out.push(Step::new(Severity::Info, "ReferenceGrant", target_ns, format!("not readable ({e})")))
+                    }
                     _ => {}
                 }
             }
@@ -603,7 +624,8 @@ pub fn check_route(kind: Kind, route: &Value, w: &World, now: Timestamp) -> Vec<
     steps.extend(backends);
     if let Some((reason, message)) = refs.filter(|_| bad == 0) {
         unresolved = true;
-        steps.push(Step::new(Severity::Error, "References", "-", format!("not resolved: {reason}")).with(vec![message]));
+        steps
+            .push(Step::new(Severity::Error, "References", "-", format!("not resolved: {reason}")).with(vec![message]));
     }
     let broken = (dead > 0 && dead >= parents) || (bad > 0 && good == 0);
     let partly = dead > 0 || bad > 0 || unresolved;
@@ -665,7 +687,13 @@ pub fn check_gateway(gw: &Value, w: &World, now: Timestamp) -> Vec<Finding> {
             let step = attach_step(r, p, Some(gw));
             refused |= step.severity == Severity::Error;
             let section = or(&p["sectionName"], "any listener");
-            lines.push(format!("{} {} {rns}/{} on {section}: {}", mark(step.severity), kind.name(), s(&r["metadata"]["name"]), step.text));
+            lines.push(format!(
+                "{} {} {rns}/{} on {section}: {}",
+                mark(step.severity),
+                kind.name(),
+                s(&r["metadata"]["name"]),
+                step.text
+            ));
         }
     }
     if !lines.is_empty() {
@@ -681,7 +709,8 @@ pub fn ingress_class(ing: &Value, classes: &[Value]) -> Option<String> {
     let named = ing["spec"]["ingressClassName"].as_str();
     let old = ing["metadata"]["annotations"]["kubernetes.io/ingress.class"].as_str();
     named.or(old).map(str::to_string).or_else(|| {
-        let default = |c: &&Value| c["metadata"]["annotations"]["ingressclass.kubernetes.io/is-default-class"] == "true";
+        let default =
+            |c: &&Value| c["metadata"]["annotations"]["ingressclass.kubernetes.io/is-default-class"] == "true";
         classes.iter().find(default).map(|c| s(&c["metadata"]["name"]).to_string())
     })
 }
@@ -696,7 +725,12 @@ pub fn check_ingress(ing: &Value, w: &World, now: Timestamp) -> Vec<Finding> {
         Some(Ok(classes)) => match ingress_class(ing, classes) {
             None => {
                 dead = true;
-                steps.push(Step::new(Severity::Error, CLASS, "-", "none is named, and the cluster has no default one: no controller takes it"));
+                steps.push(Step::new(
+                    Severity::Error,
+                    CLASS,
+                    "-",
+                    "none is named, and the cluster has no default one: no controller takes it",
+                ));
             }
             Some(c) => match classes.iter().find(|x| x["metadata"]["name"] == c.as_str()) {
                 Some(found) => {
@@ -706,7 +740,12 @@ pub fn check_ingress(ing: &Value, w: &World, now: Timestamp) -> Vec<Finding> {
                 }
                 // The annotation may name a class a controller knows without an object.
                 None if ing["spec"]["ingressClassName"].is_null() => {
-                    steps.push(Step::new(Severity::Info, CLASS, c, "from the annotation; no IngressClass of that name"));
+                    steps.push(Step::new(
+                        Severity::Info,
+                        CLASS,
+                        c,
+                        "from the annotation; no IngressClass of that name",
+                    ));
                 }
                 None => {
                     dead = true;
@@ -717,10 +756,17 @@ pub fn check_ingress(ing: &Value, w: &World, now: Timestamp) -> Vec<Finding> {
         Some(Err(e)) => steps.push(Step::new(Severity::Info, CLASS, "-", format!("not readable ({e})"))),
         None => {}
     }
-    let at = list(&ing["status"]["loadBalancer"]["ingress"]).map(|i| or(&i["ip"], s(&i["hostname"]))).filter(|a| !a.is_empty());
+    let at = list(&ing["status"]["loadBalancer"]["ingress"])
+        .map(|i| or(&i["ip"], s(&i["hostname"])))
+        .filter(|a| !a.is_empty());
     let at: Vec<&str> = at.collect();
     steps.push(if at.is_empty() {
-        Step::new(Severity::Warn, "Ingress", format!("{ns}/{name}"), "has no address: no controller has taken it, or it does not say")
+        Step::new(
+            Severity::Warn,
+            "Ingress",
+            format!("{ns}/{name}"),
+            "has no address: no controller has taken it, or it does not say",
+        )
     } else {
         Step::new(Severity::Ok, "Ingress", format!("{ns}/{name}"), at.join(", "))
     });
@@ -767,7 +813,11 @@ pub fn check_ingress(ing: &Value, w: &World, now: Timestamp) -> Vec<Finding> {
             evidence: vec!["move to a Gateway API controller or another Ingress controller".into()],
             next: None,
         };
-        f.next = next("`:doctor all` counts the Ingresses that use it", "Doctor counts the Ingresses that use it", "doctor counts the Ingresses that use it");
+        f.next = next(
+            "`:doctor all` counts the Ingresses that use it",
+            "Doctor counts the Ingresses that use it",
+            "doctor counts the Ingresses that use it",
+        );
         out.push(f);
     }
     out
@@ -781,12 +831,17 @@ pub fn doctor(kind: Kind, o: &Value, now: Timestamp) -> Vec<(&'static str, Strin
     let mut out = Vec::new();
     if kind == Kind::Gateway {
         for t in ["Accepted", "Programmed"] {
-            let Some(c) = list(&o["status"]["conditions"]).find(|c| c["type"] == t && c["status"] != "True") else { continue };
+            let Some(c) = list(&o["status"]["conditions"]).find(|c| c["type"] == t && c["status"] != "True") else {
+                continue;
+            };
             // New ones take a moment. A condition nobody set yet carries the epoch.
             let at = |v: &Value| s(v).parse::<Timestamp>().ok().filter(|t| t.as_second() > 0);
             let since = at(&c["lastTransitionTime"]).or_else(|| at(&o["metadata"]["creationTimestamp"]));
             if since.is_some_and(|s| now.duration_since(s).as_secs() > 300) {
-                out.push(("gateway-not-ready", format!("{t} is {}: {} {}", s(&c["status"]), s(&c["reason"]), s(&c["message"]))));
+                out.push((
+                    "gateway-not-ready",
+                    format!("{t} is {}: {} {}", s(&c["status"]), s(&c["reason"]), s(&c["message"])),
+                ));
                 break;
             }
         }
@@ -795,7 +850,10 @@ pub fn doctor(kind: Kind, o: &Value, now: Timestamp) -> Vec<(&'static str, Strin
     for p in list(&o["status"]["parents"]) {
         for t in ["Accepted", "ResolvedRefs"] {
             if let Said::False(reason, message) = said(&p["conditions"], t, generation) {
-                out.push(("route-broken", format!("on {}: {t} is False: {reason} ({message})", s(&p["parentRef"]["name"]))));
+                out.push((
+                    "route-broken",
+                    format!("on {}: {t} is False: {reason} ({message})", s(&p["parentRef"]["name"])),
+                ));
                 break;
             }
         }
@@ -990,4 +1048,291 @@ pub fn explain(c: &Cmds, kind: Kind, ns: &str, name: &str) -> Vec<Item> {
         out.push(c.kubectl(&format!("get services,endpointslices {nsf}")));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn cond(t: &str, status: &str, reason: &str) -> Value {
+        json!({ "type": t, "status": status, "reason": reason, "message": "m", "observedGeneration": 1 })
+    }
+
+    fn gateway() -> Value {
+        json!({
+            "metadata": { "name": "public", "namespace": "infra", "generation": 1 },
+            "spec": { "gatewayClassName": "eg", "listeners": [
+                { "name": "http", "port": 80, "protocol": "HTTP", "hostname": "*.example.com" },
+                { "name": "tls", "port": 443, "protocol": "HTTPS", "tls": { "certificateRefs": [{ "name": "cert" }] } },
+            ] },
+            "status": {
+                "addresses": [{ "value": "10.0.0.1" }],
+                "conditions": [cond("Accepted", "True", ""), cond("Programmed", "True", "")],
+                "listeners": [
+                    { "name": "http", "attachedRoutes": 1, "conditions": [cond("Accepted", "True", "")] },
+                    { "name": "tls", "attachedRoutes": 0, "conditions": [cond("Accepted", "True", "")] },
+                ],
+            },
+        })
+    }
+
+    /// shop/web on the http listener, accepted, to the Service web:80.
+    fn route() -> Value {
+        let parent = json!({ "name": "public", "namespace": "infra", "sectionName": "http" });
+        json!({
+            "kind": "HTTPRoute",
+            "metadata": { "name": "web", "namespace": "shop", "generation": 1 },
+            "spec": { "parentRefs": [parent.clone()], "hostnames": ["a.example.com"], "rules": [{ "backendRefs": [{ "name": "web", "port": 80 }] }] },
+            "status": { "parents": [{ "parentRef": parent, "conditions": [cond("Accepted", "True", ""), cond("ResolvedRefs", "True", "")] }] },
+        })
+    }
+
+    fn slice(ready: bool) -> Value {
+        json!({ "endpoints": [{ "conditions": { "ready": ready }, "targetRef": { "name": "web-1" } }] })
+    }
+
+    fn world() -> World {
+        let mut w = World {
+            classes: Some(Ok(vec![
+                json!({ "metadata": { "name": "eg" }, "status": { "conditions": [cond("Accepted", "True", "")] } }),
+            ])),
+            ..Default::default()
+        };
+        w.gateways.insert(key("infra", "public"), Lookup::Found(gateway()));
+        for ns in ["shop", "far"] {
+            let svc = json!({ "spec": { "selector": { "app": "web" }, "ports": [{ "name": "http", "port": 80 }] } });
+            w.services.insert(key(ns, "web"), Lookup::Found(svc));
+            w.slices.insert(key(ns, "web"), Ok(vec![slice(true)]));
+        }
+        w
+    }
+
+    fn at(v: &mut Value, path: &str, to: Value) {
+        *v.pointer_mut(path).unwrap() = to;
+    }
+
+    /// The headline, and the broken steps in order.
+    fn see(f: Vec<Finding>) -> (String, Vec<String>) {
+        (f[0].title.clone(), f[1..].iter().map(|f| f.title.clone()).collect())
+    }
+
+    fn route_of(r: &Value, w: &World) -> (String, Vec<String>) {
+        see(check_route(Kind::HTTPRoute, r, w, Timestamp::now()))
+    }
+
+    #[test]
+    fn a_route_that_works() {
+        let (title, broken) = route_of(&route(), &world());
+        assert!(title.contains("requests reach a ready pod") && broken.is_empty(), "{title} {broken:?}");
+    }
+
+    #[test]
+    fn the_first_broken_step() {
+        let has = |r: &Value, w: &World, head: &str, step: &str| {
+            let (title, broken) = route_of(r, w);
+            assert!(title.contains(head), "{title}");
+            assert!(broken[0].contains(step), "{broken:?}");
+        };
+        let none = "requests do not reach a pod";
+        let mut w = world();
+        w.classes = Some(Ok(vec![]));
+        has(&route(), &w, none, "GatewayClass eg: does not exist");
+        let mut w = world();
+        w.gateways.insert(key("infra", "public"), Lookup::Missing);
+        has(&route(), &w, none, "Gateway infra/public: does not exist");
+        let with = |path: &str, to: Value| {
+            let mut gw = gateway();
+            at(&mut gw, path, to);
+            let mut w = world();
+            w.gateways.insert(key("infra", "public"), Lookup::Found(gw));
+            w
+        };
+        has(&route(), &with("/status/conditions", json!([])), none, NOBODY);
+        has(
+            &route(),
+            &with("/status/conditions/1", cond("Programmed", "False", "AddressNotAssigned")),
+            none,
+            "Programmed is False",
+        );
+        has(
+            &route(),
+            &with("/status/listeners/0/conditions/0", cond("Accepted", "False", "PortUnavailable")),
+            none,
+            "Listener http :80",
+        );
+        let w = with("/metadata/generation", json!(2));
+        assert!(route_of(&route(), &w).1[0].contains("older version"));
+        // Attachment, in words with what the listeners want.
+        for (reason, words) in [
+            ("NotAllowedByListeners", "no listener takes this route"),
+            ("NoMatchingListenerHostname", "no listener has one of its hostnames"),
+            ("NoMatchingParent", "no listener of that name"),
+        ] {
+            let mut r = route();
+            at(&mut r, "/status/parents/0/conditions/0", cond("Accepted", "False", reason));
+            has(&r, &world(), none, words);
+        }
+        let mut r = route();
+        at(&mut r, "/status/parents", json!([]));
+        has(&r, &world(), none, NOBODY);
+        // Backends.
+        let mut w = world();
+        w.services.insert(key("shop", "web"), Lookup::Missing);
+        has(&route(), &w, none, "Service shop/web does not exist");
+        let mut r = route();
+        at(&mut r, "/spec/rules/0/backendRefs/0/port", json!(81));
+        has(&r, &world(), none, "has no port 81");
+        let mut w = world();
+        w.slices.insert(key("shop", "web"), Ok(vec![slice(false)]));
+        has(&route(), &w, none, "has no ready pod");
+        w.slices.insert(key("shop", "web"), Ok(vec![]));
+        assert_eq!(
+            check_route(Kind::HTTPRoute, &route(), &w, Timestamp::now())[1].evidence,
+            ["no pod has the labels app=web"]
+        );
+    }
+
+    #[test]
+    fn some_requests() {
+        let mut r = route();
+        at(
+            &mut r,
+            "/spec/rules",
+            json!([
+                { "backendRefs": [{ "name": "web", "port": 80 }] },
+                { "backendRefs": [{ "name": "cart", "port": 80 }] },
+                { "filters": [{ "type": "RequestRedirect" }] },
+            ]),
+        );
+        let mut w = world();
+        w.services.insert(key("shop", "cart"), Lookup::Missing);
+        let (title, broken) = route_of(&r, &w);
+        assert!(title.contains("some requests do not"), "{title}");
+        assert_eq!(broken, ["Backend rule 2 → cart:80: Service shop/cart does not exist"]);
+        // A backend that gets nothing is no failure; all of them are.
+        at(
+            &mut r,
+            "/spec/rules",
+            json!([{ "backendRefs": [{ "name": "web", "port": 80 }, { "name": "cart", "port": 80, "weight": 0 }] }]),
+        );
+        assert!(route_of(&r, &w).1.is_empty());
+        at(&mut r, "/spec/rules", json!([{ "backendRefs": [{ "name": "web", "port": 80, "weight": 0 }] }]));
+        assert!(route_of(&r, &w).1[0].contains("weight 0"));
+        // The controller knows something the checks do not see.
+        let mut r = route();
+        at(&mut r, "/status/parents/0/conditions/1", cond("ResolvedRefs", "False", "UnsupportedProtocol"));
+        assert!(route_of(&r, &world()).1[0].contains("UnsupportedProtocol"));
+        // One of two parents works; a Service parent is not followed.
+        let mut r = route();
+        let mesh = json!({ "kind": "Service", "name": "web" });
+        let own = r["spec"]["parentRefs"][0].clone();
+        let lost = json!({ "name": "gone", "namespace": "infra" });
+        at(&mut r, "/spec/parentRefs", json!([own, lost, mesh]));
+        let mut w = world();
+        w.gateways.insert(key("infra", "gone"), Lookup::Missing);
+        assert!(route_of(&r, &w).0.contains("some requests do not"));
+    }
+
+    #[test]
+    fn reference_grants() {
+        let grant = |from_ns: &str, kind: &str, to: Value| json!({ "spec": { "from": [{ "group": GATEWAY, "kind": kind, "namespace": from_ns }], "to": [to] } });
+        let any = || json!({ "group": "", "kind": "Service" });
+        let ok = |g: Value| granted(&[g], "HTTPRoute", "shop", "web");
+        assert!(ok(grant("shop", "HTTPRoute", any())));
+        assert!(ok(grant("shop", "HTTPRoute", json!({ "group": "", "kind": "Service", "name": "web" }))));
+        assert!(!ok(grant("shop", "HTTPRoute", json!({ "group": "", "kind": "Service", "name": "other" }))));
+        assert!(!ok(grant("shop", "HTTPRoute", json!({ "group": "", "kind": "Secret" }))));
+        assert!(!ok(grant("else", "HTTPRoute", any())) && !ok(grant("shop", "GRPCRoute", any())));
+        let mut r = route();
+        at(&mut r, "/spec/rules/0/backendRefs/0", json!({ "name": "web", "namespace": "far", "port": 80 }));
+        let mut w = world();
+        w.grants.insert("far".into(), Ok(vec![]));
+        assert!(route_of(&r, &w).1[0].contains("no ReferenceGrant in far"));
+        w.grants.insert("far".into(), Ok(vec![grant("shop", "HTTPRoute", any())]));
+        assert!(route_of(&r, &w).1.is_empty());
+    }
+
+    #[test]
+    fn gateways_and_their_routes() {
+        let mut w = world();
+        w.secrets.insert(key("infra", "cert"), Lookup::Missing);
+        let mut refused = route();
+        at(&mut refused, "/status/parents/0/conditions/0", cond("Accepted", "False", "NoMatchingListenerHostname"));
+        w.routes = vec![(Kind::HTTPRoute, route()), (Kind::HTTPRoute, refused)];
+        let f = check_gateway(&gateway(), &w, Timestamp::now());
+        assert!(f[0].title.contains("some listeners take no requests"), "{}", f[0].title);
+        assert_eq!(f[1].title, "TLS Secret infra/cert: does not exist");
+        let routes = f.last().unwrap();
+        assert_eq!((routes.check, routes.severity, routes.evidence.len()), ("routes", Severity::Warn, 2));
+        let cert = |days: i64| {
+            let t = |d: i64| Timestamp::now() + jiff::SignedDuration::from_hours(24 * d);
+            Lookup::Found(Tls {
+                cert: Some(x509::Cert { not_before: t(-90), not_after: t(days), cn: None, dns: None }),
+            })
+        };
+        w.secrets.insert(key("infra", "cert"), cert(-1));
+        assert!(check_gateway(&gateway(), &w, Timestamp::now())[1].title.contains("expired on"));
+        w.secrets.insert(key("infra", "cert"), cert(30));
+        w.routes.truncate(1);
+        assert!(check_gateway(&gateway(), &w, Timestamp::now())[0].title.ends_with("takes requests"));
+    }
+
+    #[test]
+    fn hostnames() {
+        assert!(hosts_meet("*.example.com", "a.example.com") && hosts_meet("a.example.com", "*.example.com"));
+        assert!(hosts_meet("*.a.example.com", "*.example.com"));
+        assert!(!hosts_meet("*.example.com", "example.com") && !hosts_meet("a.example.com", "b.example.com"));
+    }
+
+    #[test]
+    fn ingresses() {
+        let ing = |class: Value, svc: &str| {
+            json!({
+                "metadata": { "name": "web", "namespace": "shop" },
+                "spec": { "ingressClassName": class, "rules": [{ "host": "a", "http": { "paths": [
+                    { "path": "/", "backend": { "service": { "name": svc, "port": { "name": "http" } } } },
+                ] } }] },
+                "status": { "loadBalancer": { "ingress": [{ "ip": "10.0.0.1" }] } },
+            })
+        };
+        let class = |name: &str, controller: &str, default: &str| {
+            json!({
+                "metadata": { "name": name, "annotations": { "ingressclass.kubernetes.io/is-default-class": default } },
+                "spec": { "controller": controller },
+            })
+        };
+        let mut w = world();
+        w.services.insert(key("shop", "cart"), Lookup::Missing);
+        w.classes = Some(Ok(vec![class("other", "x/y", "false")]));
+        let run = |i: &Value, w: &World| see(check_ingress(i, w, Timestamp::now()));
+        assert!(run(&ing(json!("other"), "web"), &w).1.is_empty());
+        assert!(run(&ing(json!("other"), "cart"), &w).1[0].contains("does not exist"));
+        assert!(run(&ing(json!("gone"), "web"), &w).0.contains("do not reach a pod"));
+        assert!(run(&ing(Value::Null, "web"), &w).1[0].contains("no default one"));
+        w.classes = Some(Ok(vec![class("nginx", NGINX, "true")]));
+        assert_eq!(run(&ing(Value::Null, "web"), &w).1, [NGINX_NOTE]);
+        let mut old = ing(Value::Null, "web");
+        old["metadata"]["annotations"] = json!({ "kubernetes.io/ingress.class": "mine" });
+        assert_eq!(ingress_class(&old, &[]).as_deref(), Some("mine"));
+        assert!(run(&old, &w).1.is_empty(), "a class only its controller knows");
+    }
+
+    #[test]
+    fn the_doctor() {
+        let now = Timestamp::now();
+        assert!(doctor(Kind::HTTPRoute, &route(), now).is_empty() && doctor(Kind::Gateway, &gateway(), now).is_empty());
+        let mut r = route();
+        at(&mut r, "/status/parents/0/conditions/1", cond("ResolvedRefs", "False", "BackendNotFound"));
+        assert_eq!(doctor(Kind::HTTPRoute, &r, now)[0].0, "route-broken");
+        let mut gw = gateway();
+        let mut c = cond("Programmed", "False", "Pending");
+        c["lastTransitionTime"] = json!((now - jiff::SignedDuration::from_secs(400)).to_string());
+        at(&mut gw, "/status/conditions/1", c.clone());
+        assert_eq!(doctor(Kind::Gateway, &gw, now)[0].0, "gateway-not-ready");
+        c["lastTransitionTime"] = json!((now - jiff::SignedDuration::from_secs(30)).to_string());
+        at(&mut gw, "/status/conditions/1", c);
+        assert!(doctor(Kind::Gateway, &gw, now).is_empty(), "new ones take a moment");
+    }
 }

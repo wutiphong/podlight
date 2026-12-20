@@ -138,13 +138,19 @@ pub fn metrics(hpa: &Value) -> Vec<Metric> {
         let spec = &m[field];
         let id = |v: &Value| {
             let name = if v["metric"]["name"].is_string() { &v["metric"]["name"] } else { &v["name"] };
-            (s(name).to_string(), s(&v["container"]).to_string(), v["metric"]["selector"].clone(), s(&v["describedObject"]["name"]).to_string())
+            (
+                s(name).to_string(),
+                s(&v["container"]).to_string(),
+                v["metric"]["selector"].clone(),
+                s(&v["describedObject"]["name"]).to_string(),
+            )
         };
         let name = match (id(spec).0, id(spec).1) {
             (n, c) if !c.is_empty() => format!("{n} of container {c}"),
             (n, _) => n,
         };
-        let current = readings.iter().find(|r| s(&r["type"]) == kind && id(&r[field]) == id(spec)).map(|r| &r[field]["current"]);
+        let current =
+            readings.iter().find(|r| s(&r["type"]) == kind && id(&r[field]) == id(spec)).map(|r| &r[field]["current"]);
         let target = &spec["target"];
         let pair = |k: &str| {
             let t = &target[k];
@@ -158,8 +164,7 @@ pub fn metrics(hpa: &Value) -> Vec<Metric> {
             let t_num = num(t)?;
             Some((t_num, show(t), c.and_then(num), c.filter(|c| !c.is_null()).map(show)))
         };
-        let Some((t, t_text, c, c_text)) =
-            ["averageUtilization", "averageValue", "value"].into_iter().find_map(pair)
+        let Some((t, t_text, c, c_text)) = ["averageUtilization", "averageValue", "value"].into_iter().find_map(pair)
         else {
             continue;
         };
@@ -222,7 +227,10 @@ fn without_request(hpa: &Value, pods: &[Value]) -> Vec<String> {
             for c in list(&p["spec"]["containers"]).chain(sidecars) {
                 let name = s(&c["name"]);
                 let label = format!("container {name} has no {res} request");
-                if (only.is_empty() || only == name) && c["resources"]["requests"][res].is_null() && !out.contains(&label) {
+                if (only.is_empty() || only == name)
+                    && c["resources"]["requests"][res].is_null()
+                    && !out.contains(&label)
+                {
                     out.push(label);
                 }
             }
@@ -253,29 +261,58 @@ pub fn check(hpa: &Value, w: &World) -> Vec<Finding> {
     let (min, max) = range(hpa);
     let (now, wants) = (int(&st["currentReplicas"]), int(&st["desiredReplicas"]));
     let all = metrics(hpa);
-    let (able, active, limited) = (condition(hpa, "AbleToScale"), condition(hpa, "ScalingActive"), condition(hpa, "ScalingLimited"));
+    let (able, active, limited) =
+        (condition(hpa, "AbleToScale"), condition(hpa, "ScalingActive"), condition(hpa, "ScalingLimited"));
     let message = |c: Option<&Value>| c.map(|c| s(&c["message"]).to_string()).unwrap_or_default();
     let reason = |c: Option<&Value>| c.map(|c| s(&c["reason"]).to_string()).unwrap_or_default();
 
     // What cannot work.
     let missing = matches!(w.target, Lookup::Missing);
     if missing {
-        out.push(finding("target", Severity::Error, format!("its target {} does not exist", target_label(hpa)), vec![]));
+        out.push(finding(
+            "target",
+            Severity::Error,
+            format!("its target {} does not exist", target_label(hpa)),
+            vec![],
+        ));
     } else if is(able, "False") {
-        out.push(finding("target", Severity::Error, format!("it cannot scale {}: {}", target_label(hpa), reason(able)), vec![message(able)]));
+        out.push(finding(
+            "target",
+            Severity::Error,
+            format!("it cannot scale {}: {}", target_label(hpa), reason(able)),
+            vec![message(able)],
+        ));
     }
     let zero_by_hand = reason(active) == "ScalingDisabled";
+    let others: Vec<&str> = w
+        .autoscalers
+        .iter()
+        .filter(|o| s(&o["metadata"]["name"]) != name && same_target(o, hpa))
+        .map(|o| s(&o["metadata"]["name"]))
+        .collect();
     if is(active, "False") && !missing {
-        if zero_by_hand {
+        if zero_by_hand && keda_owner(hpa).is_some() {
+            // KEDA goes between 0 and 1 itself, past the autoscaler.
+            out.push(finding(
+                "zero",
+                Severity::Info,
+                "KEDA scaled the target to 0, and starts it on a trigger".into(),
+                vec![],
+            ));
+        } else if zero_by_hand {
             let mut f = finding(
                 "zero",
                 Severity::Warn,
                 format!("{} was scaled to 0 by hand, which turns the autoscaler off", target_label(hpa)),
                 vec!["it works again once the target has a replica".into()],
             );
-            f.next = next("`s` on the workload to scale it to 1 or more", "Scale on the workload, to 1 or more", "scale the workload to 1 or more");
+            f.next = next(
+                "`s` on the workload to scale it to 1 or more",
+                "Scale on the workload, to 1 or more",
+                "scale the workload to 1 or more",
+            );
             out.push(f);
-        } else {
+        } else if reason(active) != "AmbiguousSelector" || others.is_empty() {
             let why = reason(active);
             let mut ev = Vec::new();
             let no_request = w.pods.as_ref().map(|p| without_request(hpa, p)).unwrap_or_default();
@@ -303,14 +340,13 @@ pub fn check(hpa: &Value, w: &World) -> Vec<Finding> {
             out.push(finding("metrics", Severity::Error, title, ev));
         }
     }
-    let others: Vec<&str> = w
-        .autoscalers
-        .iter()
-        .filter(|o| s(&o["metadata"]["name"]) != name && same_target(o, hpa))
-        .map(|o| s(&o["metadata"]["name"]))
-        .collect();
     if !others.is_empty() {
-        out.push(finding("two", Severity::Error, format!("{} has another autoscaler too: they undo each other", target_label(hpa)), vec![format!("also: {}", others.join(", "))]));
+        out.push(finding(
+            "two",
+            Severity::Error,
+            format!("{} has another autoscaler too: they undo each other", target_label(hpa)),
+            vec![format!("also: {}", others.join(", "))],
+        ));
     }
 
     // What holds it.
@@ -319,11 +355,25 @@ pub fn check(hpa: &Value, w: &World) -> Vec<Finding> {
         match reason(limited).as_str() {
             "TooManyReplicas" => {
                 let more = asked.filter(|n| *n > max).map(|n| format!("the metrics ask for {n}")).unwrap_or_default();
-                let mut f = finding("maximum", Severity::Warn, format!("held at its maximum of {max}"), vec![more, message(limited)]);
-                f.next = next("`e` to raise spec.maxReplicas", "Edit tab: raise spec.maxReplicas", "replace_object to raise spec.maxReplicas");
+                let mut f = finding(
+                    "maximum",
+                    Severity::Warn,
+                    format!("held at its maximum of {max}"),
+                    vec![more, message(limited)],
+                );
+                f.next = next(
+                    "`e` to raise spec.maxReplicas",
+                    "Edit tab: raise spec.maxReplicas",
+                    "replace_object to raise spec.maxReplicas",
+                );
                 out.push(f);
             }
-            "TooFewReplicas" => out.push(finding("minimum", Severity::Info, format!("held at its minimum of {min}"), vec![message(limited)])),
+            "TooFewReplicas" => out.push(finding(
+                "minimum",
+                Severity::Info,
+                format!("held at its minimum of {min}"),
+                vec![message(limited)],
+            )),
             // The rate of a behavior policy.
             r => out.push(finding("rate", Severity::Info, format!("its size is limited: {r}"), vec![message(limited)])),
         }
@@ -333,42 +383,72 @@ pub fn check(hpa: &Value, w: &World) -> Vec<Finding> {
         let window = &hpa["spec"]["behavior"][if down { "scaleDown" } else { "scaleUp" }]["stabilizationWindowSeconds"];
         let secs = window.as_i64().unwrap_or(if down { 300 } else { 0 });
         let what = if down { "down" } else { "up" };
-        out.push(finding("window", Severity::Info, format!("it waits {secs}s before scaling {what} (the stabilization window)"), vec![message(able)]));
+        out.push(finding(
+            "window",
+            Severity::Info,
+            format!("it waits {secs}s before scaling {what} (the stabilization window)"),
+            vec![message(able)],
+        ));
     }
     for (dir, wanted) in [("scaleUp", asked.is_some_and(|n| n > now)), ("scaleDown", asked.is_some_and(|n| n < now))] {
         if wanted && hpa["spec"]["behavior"][dir]["selectPolicy"] == "Disabled" {
             let what = if dir == "scaleUp" { "up" } else { "down" };
-            out.push(finding("disabled", Severity::Warn, format!("scaling {what} is turned off (spec.behavior.{dir}.selectPolicy)"), vec![]));
+            out.push(finding(
+                "disabled",
+                Severity::Warn,
+                format!("scaling {what} is turned off (spec.behavior.{dir}.selectPolicy)"),
+                vec![],
+            ));
         }
     }
     let near: Vec<String> = all.iter().filter(|m| m.tolerated).map(|m| m.text.clone()).collect();
     if !near.is_empty() && asked == Some(now) {
-        out.push(finding("tolerance", Severity::Info, "close enough to its target: too small a difference to act on".into(), near));
+        out.push(finding(
+            "tolerance",
+            Severity::Info,
+            "close enough to its target: too small a difference to act on".into(),
+            near,
+        ));
     }
     if let Ok(pods) = &w.pods {
-        let waiting: Vec<&Value> = pods.iter().filter(|p| !ready(p) && s(&p["status"]["phase"]) != "Succeeded").collect();
+        let waiting: Vec<&Value> =
+            pods.iter().filter(|p| !ready(p) && s(&p["status"]["phase"]) != "Succeeded").collect();
         if !waiting.is_empty() {
-            let mut ev: Vec<String> = waiting.iter().take(NAMED).map(|p| format!("pod {}: {}", s(&p["metadata"]["name"]), s(&p["status"]["phase"]))).collect();
+            let mut ev: Vec<String> = waiting
+                .iter()
+                .take(NAMED)
+                .map(|p| format!("pod {}: {}", s(&p["metadata"]["name"]), s(&p["status"]["phase"])))
+                .collect();
             if waiting.len() > NAMED {
                 ev.push(format!("and {} more", waiting.len() - NAMED));
             }
-            let mut f = finding("pods", Severity::Warn, format!("{} of its {} pods not ready", waiting.len(), pods.len()), ev);
+            let mut f =
+                finding("pods", Severity::Warn, format!("{} of its {} pods not ready", waiting.len(), pods.len()), ev);
             f.next = next("`!` on the workload says why", "the Why tab of the workload", "why on the workload");
             out.push(f);
         }
     }
     if is(condition(hpa, "ScaledToZero"), "True") {
-        out.push(finding("zero", Severity::Info, "it scaled the target to 0, and scales up again on its metric".into(), vec![]));
+        out.push(finding(
+            "zero",
+            Severity::Info,
+            "it scaled the target to 0, and scales up again on its metric".into(),
+            vec![],
+        ));
     }
     if let Some(so) = keda_owner(hpa) {
-        let mut f = finding("keda", Severity::Info, format!("made by the KEDA ScaledObject {so}: change that one"), vec![]);
+        let mut f =
+            finding("keda", Severity::Info, format!("made by the KEDA ScaledObject {so}: change that one"), vec![]);
         f.next = next("`!` on the ScaledObject", "the Why tab of the ScaledObject", "why on the scaledobject");
         out.push(f);
     }
     out.sort_by_key(|f| std::cmp::Reverse(f.severity));
 
     let worst = out.iter().map(|f| f.severity).max().unwrap_or(Severity::Ok);
-    let title = format!("{}: {now} replicas, wants {wants} ({min} to {max})", target_label(hpa));
+    // Without a reading it wants nothing; the status then says 0.
+    let wants = if asked.is_some() { format!(", wants {wants}") } else { String::new() };
+    let size = if now == 1 { "1 replica".to_string() } else { format!("{now} replicas") };
+    let title = format!("{}: {size}{wants} ({min} to {max})", target_label(hpa));
     let lines = all
         .iter()
         .map(|m| match m.asks {
@@ -404,38 +484,82 @@ pub fn check_scaled_object(so: &Value, missing: &[String]) -> Vec<Finding> {
             out.push(finding("ready", Severity::Error, format!("KEDA cannot use it: {}", s(&c["reason"])), message(c)));
         }
         Some(_) => {}
-        None => out.push(finding("ready", Severity::Error, "KEDA has not looked at it: is its operator running?".into(), vec![])),
+        None => out.push(finding(
+            "ready",
+            Severity::Error,
+            "KEDA has not looked at it: is its operator running?".into(),
+            vec![],
+        )),
     }
     let ann = &so["metadata"]["annotations"];
     let on = |k: &str| ann[format!("autoscaling.keda.sh/{k}")].as_str().filter(|v| *v != "false");
     if let Some(n) = on("paused-replicas") {
-        out.push(finding("paused", Severity::Warn, format!("paused at {n} replicas"), vec!["annotation autoscaling.keda.sh/paused-replicas".into()]));
+        out.push(finding(
+            "paused",
+            Severity::Warn,
+            format!("paused at {n} replicas"),
+            vec!["annotation autoscaling.keda.sh/paused-replicas".into()],
+        ));
     } else if on("paused").is_some() || is(condition(so, "Paused"), "True") {
-        out.push(finding("paused", Severity::Warn, "paused".into(), vec!["annotation autoscaling.keda.sh/paused".into()]));
+        out.push(finding(
+            "paused",
+            Severity::Warn,
+            "paused".into(),
+            vec!["annotation autoscaling.keda.sh/paused".into()],
+        ));
     }
     for (k, what) in [("paused-scale-in", "down"), ("paused-scale-out", "up")] {
         if on(k).is_some() {
-            out.push(finding("paused", Severity::Warn, format!("scaling {what} is paused"), vec![format!("annotation autoscaling.keda.sh/{k}")]));
+            out.push(finding(
+                "paused",
+                Severity::Warn,
+                format!("scaling {what} is paused"),
+                vec![format!("annotation autoscaling.keda.sh/{k}")],
+            ));
         }
     }
     if let Some(c) = condition(so, "Fallback").filter(|c| c["status"] == "True") {
-        out.push(finding("fallback", Severity::Warn, "a trigger fails, so the fallback size is used".into(), message(c)));
+        out.push(finding(
+            "fallback",
+            Severity::Warn,
+            "a trigger fails, so the fallback size is used".into(),
+            message(c),
+        ));
     }
     for (name, h) in so["status"]["health"].as_object().into_iter().flatten() {
         if h["status"] == "Failing" {
-            out.push(finding("trigger", Severity::Error, format!("trigger {name} cannot be read"), vec![format!("failed {} times in a row", int(&h["numberOfFailures"]))]));
+            out.push(finding(
+                "trigger",
+                Severity::Error,
+                format!("trigger {name} cannot be read"),
+                vec![format!("failed {} times in a row", int(&h["numberOfFailures"]))],
+            ));
         }
     }
     let active = condition(so, "Active");
     if is(active, "False") && out.iter().all(|f| f.severity < Severity::Error) {
-        out.push(finding("active", Severity::Info, format!("no trigger is active: it stays at {min}"), active.map(message).unwrap_or_default()));
+        out.push(finding(
+            "active",
+            Severity::Info,
+            format!("no trigger is active: it stays at {min}"),
+            active.map(message).unwrap_or_default(),
+        ));
     }
     out.sort_by_key(|f| std::cmp::Reverse(f.severity));
     let worst = out.iter().map(|f| f.severity).max().unwrap_or(Severity::Ok);
     let kind = s(&spec["scaleTargetRef"]["kind"]);
-    let target = format!("{} {}", if kind.is_empty() { "Deployment" } else { kind }, s(&spec["scaleTargetRef"]["name"]));
+    let target =
+        format!("{} {}", if kind.is_empty() { "Deployment" } else { kind }, s(&spec["scaleTargetRef"]["name"]));
     let triggers = list(&spec["triggers"]).map(|t| format!("trigger: {}", s(&t["type"]))).collect();
-    out.insert(0, finding("now", if worst == Severity::Info { Severity::Ok } else { worst }, format!("{target}: {min} to {max} replicas, by KEDA"), triggers));
+    out.insert(
+        0,
+        finding(
+            "now",
+            if worst == Severity::Info { Severity::Ok } else { worst },
+            format!("{target}: {min} to {max} replicas, by KEDA"),
+            triggers,
+        ),
+    );
     out
 }
 
@@ -458,13 +582,18 @@ pub fn on_workload(kind: &str, name: &str, autoscalers: &[Value]) -> Option<(Sev
 
 fn targets(hpa: &Value, kind: &str, name: &str) -> bool {
     let t = &hpa["spec"]["scaleTargetRef"];
-    t["kind"] == kind && t["name"] == name && (kind == "ReplicationController" || s(&t["apiVersion"]).starts_with("apps/"))
+    t["kind"] == kind
+        && t["name"] == name
+        && (kind == "ReplicationController" || s(&t["apiVersion"]).starts_with("apps/"))
 }
 
 /// What scaling by hand means for a workload an autoscaler controls.
 pub fn hand_note(kind: &str, name: &str, autoscalers: &[Value]) -> Option<String> {
     let hpa = autoscalers.iter().find(|h| targets(h, kind, name))?;
     let (min, max) = range(hpa);
+    if let Some(so) = keda_owner(hpa) {
+        return Some(format!("KEDA ScaledObject {so} (at most {max}) will change this."));
+    }
     Some(format!(
         "HorizontalPodAutoscaler {} ({min} to {max}) will change this; 0 turns it off.",
         s(&hpa["metadata"]["name"])
@@ -511,7 +640,11 @@ pub async fn scale_note(kube: &Kube, kind: &str, ns: &str, name: &str) -> Option
 async fn target_path(kube: &Kube, hpa: &Value, ns: &str) -> Result<String> {
     let t = &hpa["spec"]["scaleTargetRef"];
     let (api, kind, name) = (s(&t["apiVersion"]), s(&t["kind"]), s(&t["name"]));
-    let base = if api.contains('/') { format!("/apis/{api}") } else { format!("/api/{}", if api.is_empty() { "v1" } else { api }) };
+    let base = if api.contains('/') {
+        format!("/apis/{api}")
+    } else {
+        format!("/api/{}", if api.is_empty() { "v1" } else { api })
+    };
     let found = kube.get_value(&base).await.map_err(|e| anyhow!(short_error(e)))?;
     let plural = list(&found["resources"]).find(|r| r["kind"] == kind && !s(&r["name"]).contains('/'));
     let Some(plural) = plural.map(|r| s(&r["name"]).to_string()) else { bail!("{api} has no kind {kind}") };
@@ -535,8 +668,10 @@ async fn world(kube: &Kube, hpa: &Value, ns: &str) -> World {
             Ok(v) => {
                 let sel = encode(s(&v["status"]["selector"]));
                 let got = kube.get_value(&format!("{}?labelSelector={sel}", ns_path("/api/v1", ns, "pods"))).await;
-                got.map(|v| list(&v["items"]).filter(|p| p["metadata"]["deletionTimestamp"].is_null()).cloned().collect())
-                    .map_err(short_error)
+                got.map(|v| {
+                    list(&v["items"]).filter(|p| p["metadata"]["deletionTimestamp"].is_null()).cloned().collect()
+                })
+                .map_err(short_error)
             }
             Err(e) => Err(short_error(e)),
         };
@@ -583,15 +718,22 @@ async fn missing_auths(kube: &Kube, version: &str, so: &Value, ns: &str) -> Vec<
             let name = encode(s(&r["name"]));
             let base = format!("/apis/{KEDA}/{version}");
             if r["kind"] == "ClusterTriggerAuthentication" {
-                (format!("ClusterTriggerAuthentication {}", s(&r["name"])), format!("{base}/clustertriggerauthentications/{name}"))
+                (
+                    format!("ClusterTriggerAuthentication {}", s(&r["name"])),
+                    format!("{base}/clustertriggerauthentications/{name}"),
+                )
             } else {
-                (format!("TriggerAuthentication {ns}/{}", s(&r["name"])), format!("{}/{name}", ns_path(&base, ns, "triggerauthentications")))
+                (
+                    format!("TriggerAuthentication {ns}/{}", s(&r["name"])),
+                    format!("{}/{name}", ns_path(&base, ns, "triggerauthentications")),
+                )
             }
         })
         .collect();
     let found = join_all(refs.iter().map(|(_, p)| kube.get_value(p))).await;
     let gone = |r: &Result<Value, kube::Error>| matches!(r, Err(kube::Error::Api(st)) if st.code == 404);
-    let mut out: Vec<String> = refs.into_iter().zip(found).filter(|(_, r)| gone(r)).map(|((what, _), _)| what).collect();
+    let mut out: Vec<String> =
+        refs.into_iter().zip(found).filter(|(_, r)| gone(r)).map(|((what, _), _)| what).collect();
     out.dedup();
     out
 }
@@ -634,4 +776,203 @@ pub fn explain(c: &Cmds, kind: Kind, ns: &str, name: &str) -> Vec<Item> {
     out.push(c.kubectl(&format!("get hpa,pods {nsf}")));
     out.push(c.kubectl("get apiservices v1beta1.metrics.k8s.io"));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn cond(t: &str, status: &str, reason: &str) -> Value {
+        json!({ "type": t, "status": status, "reason": reason, "message": "m" })
+    }
+
+    /// An autoscaler of Deployment web (1 to 10) at `now`, with CPU at `cpu`% of 50%.
+    fn hpa(now: i64, cpu: Option<i64>, conditions: Vec<Value>) -> Value {
+        let current = cpu.map(|c| json!([{ "type": "Resource", "resource": { "name": "cpu", "current": { "averageUtilization": c, "averageValue": "1m" } } }]));
+        json!({
+            "metadata": { "name": "web" },
+            "spec": {
+                "scaleTargetRef": { "apiVersion": "apps/v1", "kind": "Deployment", "name": "web" }, "minReplicas": 1, "maxReplicas": 10,
+                "metrics": [{ "type": "Resource", "resource": { "name": "cpu", "target": { "type": "Utilization", "averageUtilization": 50 } } }],
+            },
+            "status": { "currentReplicas": now, "desiredReplicas": now, "currentMetrics": current, "conditions": conditions },
+        })
+    }
+
+    fn pod(name: &str, requests: Value, ready: &str) -> Value {
+        json!({
+            "metadata": { "name": name },
+            "spec": { "containers": [{ "name": "c", "resources": { "requests": requests } }] },
+            "status": { "phase": "Running", "conditions": [cond("Ready", ready, "")] },
+        })
+    }
+
+    fn world() -> World {
+        World {
+            target: Lookup::Found(json!({})),
+            pods: Ok(vec![pod("a", json!({ "cpu": "1" }), "True")]),
+            autoscalers: vec![],
+            apis: vec![],
+        }
+    }
+
+    /// The checks after the headline, and the headline's severity.
+    fn checks(f: &[Finding]) -> (Severity, Vec<&'static str>) {
+        assert_eq!(f[0].check, "now");
+        (f[0].severity, f[1..].iter().map(|f| f.check).collect())
+    }
+
+    fn asks(v: &Value) -> Vec<Option<i64>> {
+        metrics(v).iter().map(|m| m.asks).collect()
+    }
+
+    #[test]
+    fn what_each_metric_asks_for() {
+        assert_eq!(asks(&hpa(3, Some(100), vec![])), [Some(6)]);
+        assert_eq!(asks(&hpa(3, Some(51), vec![])), [Some(3)], "within the tolerance");
+        assert_eq!(asks(&hpa(3, Some(55), vec![])), [Some(3)], "just within it");
+        assert_eq!(asks(&hpa(3, Some(56), vec![])), [Some(4)]);
+        assert_eq!(asks(&hpa(4, Some(20), vec![])), [Some(2)]);
+        assert_eq!(asks(&hpa(3, None, vec![])), [None]);
+        let mut h = hpa(3, Some(51), vec![]);
+        h["spec"]["behavior"] = json!({ "scaleUp": { "tolerance": "0.01" } });
+        assert_eq!(asks(&h), [Some(4)], "its own tolerance");
+        // Average values, whole values, and the metric that asks for most.
+        h["spec"]["metrics"] = json!([
+            { "type": "Pods", "pods": { "metric": { "name": "reqs" }, "target": { "type": "AverageValue", "averageValue": "10" } } },
+            { "type": "External", "external": { "metric": { "name": "lag" }, "target": { "type": "Value", "value": "100" } } },
+            { "type": "ContainerResource", "containerResource": { "name": "cpu", "container": "app", "target": { "type": "Utilization", "averageUtilization": 50 } } },
+        ]);
+        h["status"]["currentMetrics"] = json!([
+            { "type": "External", "external": { "metric": { "name": "lag" }, "current": { "value": "300" } } },
+            { "type": "Pods", "pods": { "metric": { "name": "reqs" }, "current": { "averageValue": "20500m" } } },
+        ]);
+        assert_eq!(asks(&h), [Some(7), Some(9), None]);
+        assert_eq!(metrics(&h)[2].text, "cpu of container app unknown of 50%");
+    }
+
+    #[test]
+    fn why_it_stays_at_its_size() {
+        let ok =
+            || vec![cond("AbleToScale", "True", "ReadyForNewScale"), cond("ScalingActive", "True", "ValidMetricFound")];
+        let f = check(&hpa(3, Some(50), ok()), &world());
+        assert_eq!(checks(&f), (Severity::Ok, vec![]));
+        assert_eq!(f[0].title, "Deployment web: 3 replicas, wants 3 (1 to 10)");
+        let gone = World { target: Lookup::Missing, ..world() };
+        assert_eq!(
+            checks(&check(&hpa(0, None, vec![cond("AbleToScale", "False", "FailedGetScale")]), &gone)),
+            (Severity::Error, vec!["target"])
+        );
+        let no_metrics = || vec![cond("ScalingActive", "False", "FailedGetResourceMetric")];
+        let w = World { pods: Ok(vec![pod("a", json!({}), "True")]), ..world() };
+        let f = check(&hpa(1, None, no_metrics()), &w);
+        assert_eq!(checks(&f), (Severity::Error, vec!["metrics"]));
+        assert_eq!(f[1].evidence[0], "container c has no cpu request");
+        assert!(!f[0].title.contains("wants"), "{}", f[0].title);
+        let down = World { apis: vec![("metrics.k8s.io", "not served by this cluster".into())], ..world() };
+        assert!(check(&hpa(1, None, no_metrics()), &down)[1].title.contains("metrics-server"));
+        let custom = check(&hpa(1, None, vec![cond("ScalingActive", "False", "FailedGetPodsMetric")]), &world());
+        assert!(custom[1].title.contains("nobody serves"));
+        // Two on one target, whatever the controller calls it.
+        let mut other = hpa(1, None, vec![]);
+        other["metadata"]["name"] = json!("other");
+        let two = World { autoscalers: vec![other.clone(), hpa(1, None, vec![])], ..world() };
+        assert_eq!(
+            checks(&check(&hpa(1, None, vec![cond("ScalingActive", "False", "AmbiguousSelector")]), &two)).1,
+            ["two"]
+        );
+        other["spec"]["scaleTargetRef"]["name"] = json!("else");
+        let apart = World { autoscalers: vec![other], ..world() };
+        assert_eq!(checks(&check(&hpa(3, Some(50), ok()), &apart)).1, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn what_holds_it() {
+        let held = check(&hpa(10, Some(100), vec![cond("ScalingLimited", "True", "TooManyReplicas")]), &world());
+        assert_eq!(checks(&held), (Severity::Warn, vec!["maximum"]));
+        assert_eq!(held[1].evidence[0], "the metrics ask for 20");
+        let low = check(&hpa(1, Some(10), vec![cond("ScalingLimited", "True", "TooFewReplicas")]), &world());
+        assert_eq!(checks(&low), (Severity::Ok, vec!["minimum"]));
+        let waits = check(&hpa(4, Some(10), vec![cond("AbleToScale", "True", "ScaleDownStabilized")]), &world());
+        assert!(waits[1].title.contains("300s before scaling down"), "{}", waits[1].title);
+        let mut off = hpa(4, Some(10), vec![]);
+        off["spec"]["behavior"] = json!({ "scaleDown": { "selectPolicy": "Disabled" } });
+        assert_eq!(checks(&check(&off, &world())).1, ["disabled"]);
+        assert_eq!(checks(&check(&hpa(3, Some(51), vec![]), &world())).1, ["tolerance"]);
+        let w = World {
+            pods: Ok(vec![pod("a", json!({ "cpu": "1" }), "False"), pod("b", json!({ "cpu": "1" }), "True")]),
+            ..world()
+        };
+        assert_eq!(checks(&check(&hpa(2, Some(50), vec![]), &w)), (Severity::Warn, vec!["pods"]));
+        // At zero: by hand, by itself, or by KEDA.
+        let zero = || vec![cond("ScalingActive", "False", "ScalingDisabled")];
+        assert_eq!(checks(&check(&hpa(0, None, zero()), &world())), (Severity::Warn, vec!["zero"]));
+        assert_eq!(
+            checks(&check(&hpa(0, None, vec![cond("ScaledToZero", "True", "ScaledToZero")]), &world())),
+            (Severity::Ok, vec!["zero"])
+        );
+        let mut keda = hpa(0, None, zero());
+        keda["metadata"]["ownerReferences"] = json!([{ "kind": "ScaledObject", "name": "web" }]);
+        assert_eq!(checks(&check(&keda, &world())), (Severity::Ok, vec!["zero", "keda"]));
+        assert!(hand_note("Deployment", "web", &[keda]).unwrap().starts_with("KEDA ScaledObject web"));
+    }
+
+    #[test]
+    fn requests_the_metric_needs() {
+        let h = hpa(1, None, vec![]);
+        assert!(without_request(&h, &[pod("a", json!({ "cpu": "1" }), "True")]).is_empty());
+        let mut whole = pod("a", json!({}), "True");
+        assert_eq!(without_request(&h, &[whole.clone(), whole.clone()]).len(), 1, "said once");
+        whole["spec"]["resources"] = json!({ "requests": { "cpu": "1" } });
+        assert!(without_request(&h, &[whole]).is_empty(), "set for the whole pod");
+        let mut value = h;
+        value["spec"]["metrics"][0]["resource"]["target"] = json!({ "type": "AverageValue", "averageValue": "1" });
+        assert!(without_request(&value, &[pod("a", json!({}), "True")]).is_empty(), "not a percentage");
+    }
+
+    #[test]
+    fn scaled_objects() {
+        let so = |ann: Value, conditions: Vec<Value>| {
+            json!({
+                "metadata": { "name": "web", "annotations": ann },
+                "spec": { "scaleTargetRef": { "name": "web" }, "maxReplicaCount": 3, "triggers": [{ "type": "cron" }] },
+                "status": { "conditions": conditions },
+            })
+        };
+        let ready = || vec![cond("Ready", "True", ""), cond("Active", "True", "")];
+        let f = check_scaled_object(&so(Value::Null, ready()), &[]);
+        assert_eq!(checks(&f), (Severity::Ok, vec![]));
+        assert_eq!(f[0].title, "Deployment web: 0 to 3 replicas, by KEDA");
+        assert_eq!(
+            checks(&check_scaled_object(&so(Value::Null, ready()), &["TriggerAuthentication x/y".into()])),
+            (Severity::Error, vec!["auth"])
+        );
+        assert_eq!(checks(&check_scaled_object(&so(Value::Null, vec![]), &[])).1, ["ready"], "nobody looked at it");
+        let paused = json!({ "autoscaling.keda.sh/paused-replicas": "0" });
+        assert_eq!(check_scaled_object(&so(paused, ready()), &[])[1].title, "paused at 0 replicas");
+        assert_eq!(
+            checks(&check_scaled_object(&so(json!({ "autoscaling.keda.sh/paused": "false" }), ready()), &[])).1,
+            Vec::<&str>::new()
+        );
+        let idle = vec![cond("Ready", "True", ""), cond("Active", "False", "")];
+        assert_eq!(checks(&check_scaled_object(&so(Value::Null, idle), &[])), (Severity::Ok, vec!["active"]));
+        let mut sick = so(Value::Null, ready());
+        sick["status"]["health"] =
+            json!({ "s0-redis": { "status": "Failing", "numberOfFailures": 4 }, "s1": { "status": "Happy" } });
+        assert_eq!(checks(&check_scaled_object(&sick, &[])).1, ["trigger"]);
+    }
+
+    #[test]
+    fn workloads_and_the_doctor() {
+        let max = hpa(10, Some(100), vec![cond("ScalingLimited", "True", "TooManyReplicas")]);
+        assert!(on_workload("Deployment", "web", std::slice::from_ref(&max)).unwrap().1.contains("maximum of 10"));
+        assert!(on_workload("StatefulSet", "web", &[max]).is_none());
+        let broken = hpa(1, None, vec![cond("ScalingActive", "False", "FailedGetResourceMetric")]);
+        assert!(doctor(&broken).is_some() && on_workload("Deployment", "web", &[broken]).is_some());
+        let off = hpa(0, None, vec![cond("ScalingActive", "False", "ScalingDisabled")]);
+        assert!(doctor(&off).is_none() && on_workload("Deployment", "web", std::slice::from_ref(&off)).is_none());
+        assert!(hand_note("Deployment", "web", &[off]).unwrap().contains("(1 to 10)"));
+    }
 }

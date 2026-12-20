@@ -590,7 +590,8 @@ pub async fn run(kube: &Kube, namespace: Option<&str>) -> Report {
     }
     if let Ok(classes) = &classes {
         for (class, n) in nginx_classes(classes, ings.as_deref().unwrap_or_default()) {
-            let used = format!("{n} Ingress{} {} it", if n == 1 { "" } else { "es" }, if n == 1 { "uses" } else { "use" });
+            let used =
+                format!("{n} Ingress{} {} it", if n == 1 { "" } else { "es" }, if n == 1 { "uses" } else { "use" });
             let message = format!("{}; {used}", traffic::NGINX_NOTE);
             scan.record("IngressClass", None, class, vec![(Severity::Warn, "ingress-nginx", message)]);
         }
