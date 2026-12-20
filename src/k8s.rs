@@ -1706,16 +1706,27 @@ fn decoded_entry(key: &str, value: &[u8]) -> String {
     }
 }
 
+/// The object's pod selector as a `labelSelector` query. A Service's or
+/// ReplicationController's is a plain map; the others' is a LabelSelector,
+/// whose `matchExpressions` count too: left out, the query would select the
+/// pods of other workloads (a canary's beside the stable one's), and one with
+/// only expressions would seem to have no selector.
 pub fn selector_of(kind: &str, obj: &Value) -> Option<String> {
-    let sel = match kind {
-        "Service" | "ReplicationController" => &obj["spec"]["selector"],
-        _ => &obj["spec"]["selector"]["matchLabels"],
+    let sel = &obj["spec"]["selector"];
+    let query = match kind {
+        "Service" | "ReplicationController" => sel
+            .as_object()?
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => {
+            let sel: k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector =
+                serde_json::from_value(sel.clone()).ok()?;
+            crate::netpol::selector_query(Some(&sel))
+        }
     };
-    let map = sel.as_object()?;
-    if map.is_empty() {
-        return None;
-    }
-    Some(map.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default())).collect::<Vec<_>>().join(","))
+    (!query.is_empty()).then_some(query)
 }
 
 /// Rows describing a pod's containers (init containers first).
@@ -1779,6 +1790,23 @@ pub fn container_rows(pod: &Value) -> TableData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selectors_keep_their_expressions() {
+        let svc = serde_json::json!({ "spec": { "selector": { "app": "web" } } });
+        assert_eq!(selector_of("Service", &svc).as_deref(), Some("app=web"));
+        let dep = serde_json::json!({ "spec": { "selector": {
+            "matchLabels": { "app": "web" },
+            "matchExpressions": [{ "key": "track", "operator": "NotIn", "values": ["canary"] }],
+        } } });
+        assert_eq!(selector_of("Deployment", &dep).as_deref(), Some("app=web,track notin (canary)"));
+        let only = serde_json::json!({ "spec": { "selector": {
+            "matchExpressions": [{ "key": "app", "operator": "In", "values": ["web", "api"] }],
+        } } });
+        assert_eq!(selector_of("StatefulSet", &only).as_deref(), Some("app in (web,api)"));
+        assert_eq!(selector_of("Deployment", &serde_json::json!({ "spec": { "selector": {} } })), None);
+        assert_eq!(selector_of("Service", &serde_json::json!({ "spec": {} })), None);
+    }
 
     /// A list of `n` pods as Table pages of 2, with `fail` at a page index.
     fn pages(
