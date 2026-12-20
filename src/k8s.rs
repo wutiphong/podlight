@@ -753,9 +753,25 @@ impl Kube {
                 };
                 let tag = if multi_pod { format!("[{pod}/{container}] ") } else { format!("[{container}] ") };
                 let res: Result<()> = async {
-                    let mut lines = api.log_stream(&pod, &lp).await?.lines().ready_chunks(256);
+                    // Split on bytes, not `lines()`: one byte that is not UTF-8
+                    // (Latin-1 text, binary output) would end the stream with an error.
+                    let reader = Box::pin(api.log_stream(&pod, &lp).await?);
+                    let lines = futures::stream::unfold(reader, |mut r| async move {
+                        let mut buf = Vec::new();
+                        match r.read_until(b'\n', &mut buf).await {
+                            Ok(0) => None,
+                            Ok(_) => {
+                                if buf.last() == Some(&b'\n') {
+                                    buf.pop();
+                                }
+                                Some((Ok(log_line(buf)), r))
+                            }
+                            Err(e) => Some((Err(e), r)),
+                        }
+                    });
+                    let mut lines = std::pin::pin!(lines.ready_chunks(256));
                     while let Some(batch) = lines.next().await {
-                        let mut batch = batch.into_iter().collect::<Result<Vec<_>, _>>()?;
+                        let mut batch = batch.into_iter().collect::<Result<Vec<_>, std::io::Error>>()?;
                         if tagged {
                             for l in &mut batch {
                                 // Keep the timestamp first: "<ts> [tag] message".
@@ -802,7 +818,7 @@ impl Kube {
                     ..Default::default()
                 };
                 let tag = if multi_pod { format!("[{pod}/{container}] ") } else { format!("[{container}] ") };
-                match api.logs(&pod, &lp).await {
+                match logs_text(&api, &pod, &lp).await {
                     Ok(text) => text
                         .lines()
                         .map(|l| {
@@ -1687,6 +1703,24 @@ pub struct DrainResult {
     pub failed: Vec<String>,
 }
 
+/// One log line from its bytes: without the `\r` of a CRLF ending, and read
+/// lossily when it is not UTF-8.
+fn log_line(mut bytes: Vec<u8>) -> String {
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// A pod's log without following, as text. `Api::logs` fails the whole
+/// request when one byte is not UTF-8; this reads such bytes lossily.
+pub async fn logs_text(api: &Api<Pod>, pod: &str, lp: &LogParams) -> kube::Result<String> {
+    use futures::AsyncReadExt as _;
+    let mut buf = Vec::new();
+    Box::pin(api.log_stream(pod, lp).await?).read_to_end(&mut buf).await.map_err(kube::Error::ReadEvents)?;
+    Ok(String::from_utf8(buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
 pub fn short_error(e: kube::Error) -> String {
     match e {
         kube::Error::Api(s) => s.message.clone(),
@@ -1896,6 +1930,14 @@ mod tests {
         };
         let r = read_pages(flaky, |_: &TableData, _, _| {}).await.unwrap();
         assert_eq!((r.table.rows.len(), r.incomplete.as_deref()), (2, Some("down")));
+    }
+
+    #[test]
+    fn log_lines_read_any_bytes() {
+        assert_eq!(log_line(b"plain".to_vec()), "plain");
+        assert_eq!(log_line(b"crlf\r".to_vec()), "crlf");
+        // Latin-1 "café": read lossily instead of failing the stream.
+        assert_eq!(log_line(b"caf\xe9".to_vec()), "caf\u{fffd}");
     }
 
     #[test]

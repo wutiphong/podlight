@@ -1907,7 +1907,7 @@ async fn gather(kube: &Kube, ns: &str, pods: Vec<Pod>, now: Timestamp) -> (Vec<P
                     ..Default::default()
                 };
                 // A kubelet that cannot be reached must not hold up the report.
-                let r = match tokio::time::timeout(LOG_TIMEOUT, api.logs(&name, &lp)).await {
+                let r = match tokio::time::timeout(LOG_TIMEOUT, crate::k8s::logs_text(&api, &name, &lp)).await {
                     Ok(r) => r.map(|t| t.lines().map(str::to_string).collect()).map_err(short_error),
                     Err(_) => Err(format!("no answer in {}s", LOG_TIMEOUT.as_secs())),
                 };
