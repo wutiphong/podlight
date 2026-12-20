@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use super::{ApiError, ApiResult, S, act::writable, bad, find_resource};
 use crate::{
     config::{self, Config},
+    doctor, events,
     explain::{Item, note, q},
     history,
     k8s::{self, Kube, Resource},
@@ -269,7 +270,7 @@ pub async fn plugin_command(
 ) -> Result<(config::Plugin, Vec<String>), ApiError> {
     let p = cfg.plugins.iter().find(|p| p.name == b.name).ok_or_else(|| bad(format!("no plugin {:?}", b.name)))?;
     let vars = if b.object.is_empty() {
-        if p.uses(&["NAME", "NAMESPACE", "KIND", "RESOURCE", "POD", "CONTAINER"]) {
+        if p.needs_row() {
             return Err(bad(format!("plugin {} runs on an object: say which resource, namespace and object", p.name)));
         }
         vec![("CONTEXT".to_string(), kube.context.clone())]
@@ -312,9 +313,16 @@ async fn object_vars(
         // podlight's own columns, when the plugin uses them.
         if matches!(res.kind.as_str(), "Pod" | "Node") && p.uses(&["CPU", "MEM"]) {
             let scope = ns.map_or(metrics::PodScope::None, |n| metrics::PodScope::Namespace(n.into()));
-            if let Ok(snap) = metrics::fetch(kube, &scope).await {
-                metrics::add_columns(&snap, &res.kind, &mut table);
-            }
+            // An error rather than a command with `$CPU` in it.
+            let snap = metrics::fetch(kube, &scope).await.map_err(|e| bad(format!("plugin {}: {e}", p.name)))?;
+            metrics::add_columns(&snap, &res.kind, &mut table);
+        }
+        if res.kind == "Pod" && p.uses(&["WARN"]) {
+            events::add_warn_column(&mut table, &events::pod_warnings(kube, ns).await?);
+        }
+        if doctor::is_secrets(&res) && p.uses(&["EXPIRES"]) {
+            let expiry = doctor::tls_expiry(kube, ns).await.map_err(bad)?;
+            doctor::add_expires_column(&mut table, &expiry, jiff::Timestamp::now());
         }
         table
     };
@@ -406,7 +414,7 @@ mod tests {
     #[tokio::test]
     async fn a_plugin_runs_only_on_an_object_it_is_for() {
         let cfg = Config::parse(
-            "plugins:\n  - {name: echo, key: f5, scopes: [pods], command: echo, args: [$NAMESPACE/$NAME]}\n  - {name: ctx, key: f6, command: echo, args: [$CONTEXT, $HOME]}\n",
+            "plugins:\n  - {name: echo, key: f5, scopes: [pods], command: echo, args: [$NAMESPACE/$NAME]}\n  - {name: ctx, key: f6, command: echo, args: [$CONTEXT, $1]}\n",
         )
         .unwrap();
         let mut kube = Kube::offline().unwrap();
@@ -420,7 +428,7 @@ mod tests {
         };
         let run = async |b: PluginBody| plugin_command(&cfg, &b, &kube, &k8s::builtin_resources()).await;
         // One that uses no row needs no object; a name podlight does not know stays.
-        assert_eq!(run(body("ctx", "", "", "")).await.ok().unwrap().1, ["echo", "kind-test", "$HOME"]);
+        assert_eq!(run(body("ctx", "", "", "")).await.ok().unwrap().1, ["echo", "kind-test", "$1"]);
         for (b, why) in [
             (body("nope", "", "", ""), "no plugin"),
             (body("echo", "", "", ""), "say which"),
