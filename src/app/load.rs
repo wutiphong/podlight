@@ -275,6 +275,14 @@ impl App {
                     }
                 });
             }
+            Source::Timeline(q) => {
+                t.inflight = true;
+                let q = q.clone();
+                self.spawn(async move {
+                    let result = timeline::run(&kube, &q).await.map(Box::new).map_err(|e| format!("{e:#}"));
+                    Msg::Timeline { id, result }
+                });
+            }
             Source::GitopsManaged { kind, ns, name } => {
                 t.inflight = true;
                 let (kind, ns, name) = (*kind, ns.clone(), name.clone());

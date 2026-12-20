@@ -82,6 +82,11 @@ impl App {
             cmd("Deprecated APIs in all namespaces", "deprecations all"),
             cmd("Workloads: deployments, statefulsets, daemonsets, jobs, cronjobs", "workloads"),
             cmd("Workloads in all namespaces", "workloads all"),
+            cmd(
+                "Timeline: what changed and broke in the last hour, of the selected object or this namespace",
+                "timeline",
+            ),
+            cmd("Timeline of the last day", "timeline -s 1d"),
             cmd("GitOps: Argo CD and Flux objects of this namespace, with sync and health", "gitops"),
             cmd("GitOps: Argo CD and Flux in all namespaces", "gitops all"),
             cmd("Xray: every workload of this namespace as a tree, by health", "xray"),
@@ -320,6 +325,14 @@ impl App {
                         a.push(k('z', "z", "Suspend or resume"));
                         a.push(k('d', "d", &format!("Describe {sel}")));
                         a.push(k('y', "y", &format!("YAML of {sel}")));
+                    }
+                    Source::Timeline(_) => {
+                        a.push(k('c', "c", "Show only changes, or all"));
+                        a.push(k('W', "W", "Show only warnings, or all"));
+                        a.push((KeyCode::Enter, none, "enter", "Describe the row's object".into()));
+                        a.push(k('=', "=", "Diff the revision this row made with the one before"));
+                        a.push(k('y', "y", "YAML of the row's object"));
+                        a.push(k('!', "!", "Why is the row's object not working"));
                     }
                     Source::GitopsManaged { .. } if !sel.is_empty() => {
                         a.push((KeyCode::Enter, none, "enter", format!("Open {sel}")));
@@ -915,6 +928,40 @@ impl App {
                 self.views.truncate(1);
                 self.push_table(Source::Workloads { namespace });
             }
+            "timeline" => {
+                // `[ns|all] [-s WINDOW]`, in either order; without a namespace,
+                // the object selected in a list, else the namespace.
+                let mut words = arg.into_iter().chain(parts.by_ref());
+                let (mut ns, mut window) = (None, timeline::DEFAULT_WINDOW);
+                while let Some(w) = words.next() {
+                    if w == "-s" {
+                        match words.next().map(crate::rightsize::parse_window) {
+                            Some(Ok(d)) => window = d,
+                            Some(Err(e)) => {
+                                self.flash(Level::Error, format!("Window: {e}"));
+                                return false;
+                            }
+                            None => {
+                                self.flash(Level::Error, "Usage: :timeline [ns|all] [-s WINDOW], e.g. -s 6h");
+                                return false;
+                            }
+                        }
+                    } else {
+                        ns = Some(w);
+                    }
+                }
+                let object = if ns.is_none() { self.selected_object() } else { None };
+                let q = match object {
+                    Some(o) => timeline::Query { namespace: None, object: Some(o), window },
+                    None => {
+                        let Some(namespace) = self.ns_arg(ns, false) else { return false };
+                        self.views.truncate(1);
+                        timeline::Query { namespace, object: None, window }
+                    }
+                };
+                self.push_table(Source::Timeline(q));
+                self.flash(Level::Info, "Reading what the cluster still remembers...");
+            }
             "gitops" => {
                 let Some(namespace) = self.ns_arg(arg, true) else { return false };
                 self.views.truncate(1);
@@ -1151,6 +1198,24 @@ impl App {
 }
 
 impl App {
+    /// The object selected in a resource list, for `:timeline`.
+    fn selected_object(&self) -> Option<timeline::Object> {
+        let Some(View::Table(t)) = self.views.last() else { return None };
+        let row = t.selected()?;
+        let kind = match &t.source {
+            Source::List(q) => q.resource.kind.clone(),
+            Source::Workloads { .. } | Source::Gitops { .. } => {
+                let i = t.data.columns.iter().position(|c| c.name == "KIND")?;
+                row.cells.get(i)?.clone()
+            }
+            _ => return None,
+        };
+        // The list of namespaces asks for the one selected.
+        (kind != "Namespace").then(|| (kind, row.namespace.clone().unwrap_or_default(), row.name.clone()))
+    }
+}
+
+impl App {
     /// The pod the view on top points at: a selected pod row, or the pod
     /// whose containers are listed.
     pub(super) fn selected_pod(&self) -> Option<(String, String)> {
@@ -1312,6 +1377,7 @@ pub(super) const BUILTIN_COMMANDS: &[&str] = &[
     "mouse",
     "xray",
     "gitops",
+    "timeline",
     "diff",
     "notify",
     "reach",

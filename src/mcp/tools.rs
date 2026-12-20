@@ -207,12 +207,23 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "why",
-            "Call this first when a pod or workload is unhealthy (Pending, CrashLoopBackOff, not Ready, stuck terminating, failed, a rollout that does not finish): why it is not running, as findings ordered by what blocks it first, each with its evidence (the scheduler's message and each node's free CPU and memory, missing ConfigMaps, Secrets or keys, image pull errors and pull secrets, the last exit code and its meaning, OOMKilled with the limit, the previous container's last 20 log lines, failing probes, finalizers, FailedCreate events such as a full ResourceQuota) and the tool to call next. A workload's own state comes first, then each pod that is not ready (at most 5). Secret values are never read out; only whether a Secret and key exist. For an Argo CD Application or a Flux Kustomization or HelmRelease: why it does not sync (the failed sync and each refused resource, conditions, resources out of sync or unhealthy, a source or dependency that is not ready). For a Gateway, route or Ingress: the path of a request from class to ready pods, step by step, and each broken step. For a HorizontalPodAutoscaler or KEDA ScaledObject: what each metric asks for and why it does not scale.",
+            "Call this first when a pod or workload is unhealthy (Pending, CrashLoopBackOff, not Ready, stuck terminating, failed, a rollout that does not finish): why it is not running, as findings ordered by what blocks it first, each with its evidence (the scheduler's message and each node's free CPU and memory, missing ConfigMaps, Secrets or keys, image pull errors and pull secrets, the last exit code and its meaning, OOMKilled with the limit, the previous container's last 20 log lines, failing probes, finalizers, FailedCreate events such as a full ResourceQuota) and the tool to call next. A workload's own state comes first, then each pod that is not ready (at most 5). Secret values are never read out; only whether a Secret and key exist. For an Argo CD Application or a Flux Kustomization or HelmRelease: why it does not sync (the failed sync and each refused resource, conditions, resources out of sync or unhealthy, a source or dependency that is not ready). For a Gateway, route or Ingress: the path of a request from class to ready pods, step by step, and each broken step. For a HorizontalPodAutoscaler or KEDA ScaledObject: what each metric asks for and why it does not scale. The timeline tool shows what changed before.",
             json!({
                 "kind": enum_p("What to explain", &["pod", "deployment", "statefulset", "daemonset", "replicaset", "job", "application", "kustomization", "helmrelease", "gateway", "httproute", "grpcroute", "tlsroute", "tcproute", "udproute", "ingress", "horizontalpodautoscaler", "scaledobject"]),
                 "namespace": str_p(NS_ONE), "name": str_p("Object name"),
             }),
             &["kind", "name"],
+            false,
+        ),
+        t(
+            "timeline",
+            "What changed before something broke, newest first: events, new revisions of workloads with the images that changed, the last change by each writer of an object (who, when, which fields; never values), Helm revisions, Argo CD and Flux syncs, container exits with their code, node conditions, and changes made from podlight. Of a namespace, or of one object with what belongs to it (give kind and name). Only what the cluster still has: events live about an hour, and of changes only the last by each writer is known. After why says what is broken, this shows what came before.",
+            json!({
+                "namespace": str_p(NS_ANY), "kind": str_p("Kind of the object, e.g. Deployment"), "name": str_p("Object name"),
+                "window": str_p("How far back: 15m, 1h (default), 6h, 1d, at most 30d"),
+                "only": enum_p("Only these rows", &["change", "warning"]),
+            }),
+            &[],
             false,
         ),
         t(
@@ -1381,6 +1392,34 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let r = why::run(k, kind, &ns_one(home, a)?, &a.req("name")?).await.map_err(e)?;
             let s = why::Surface::Mcp;
             Ok(format!("{}\n\n{}\n\nJSON:\n{}", r.title(), r.render(s), r.to_json(s)))
+        }
+        "timeline" => {
+            use crate::timeline::{DEFAULT_WINDOW, Query, What, run};
+            let window = match a.opt("window") {
+                Some(w) => crate::rightsize::parse_window(&w).map_err(|err| format!("window: {err}"))?,
+                None => DEFAULT_WINDOW,
+            };
+            let q = match a.opt("name") {
+                Some(name) => {
+                    let kind = a.req("kind")?;
+                    let list = srv.resources.read().await;
+                    let res = crate::web::find_resource(&list, &kind)
+                        .or_else(|| list.iter().find(|r| r.kind.eq_ignore_ascii_case(&kind)).cloned())
+                        .ok_or_else(|| format!("unknown kind {kind:?}"))?;
+                    let ns = if res.namespaced { ns_one(home, a)? } else { String::new() };
+                    Query { namespace: None, object: Some((res.kind, ns, name)), window }
+                }
+                None => Query { namespace: a.ns_any()?, object: None, window },
+            };
+            let only = match a.opt("only").as_deref() {
+                None => None,
+                Some("change") => Some(What::Change),
+                Some("warning") => Some(What::Warning),
+                Some(o) => return Err(format!("only must be change or warning, not {o:?}")),
+            };
+            let r = run(k, &q).await.map_err(e)?;
+            let notes: Vec<String> = r.notes.iter().map(|n| format!("- {n}")).collect();
+            Ok(format!("{}\n{}\n\n{}", r.title, notes.join("\n"), table_text(&r.to_table(only), 300)))
         }
         "gitops" => {
             let ns = a.ns_any()?;

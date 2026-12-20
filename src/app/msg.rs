@@ -493,6 +493,21 @@ impl App {
                     self.confirm(message, *action);
                 }
             }
+            Msg::Timeline { id, result } => {
+                if let Some(View::Table(t)) = self.views.iter_mut().find(|v| matches!(v, View::Table(t) if t.id == id))
+                {
+                    t.inflight = false;
+                    t.loaded = true;
+                    match result {
+                        Ok(r) => {
+                            t.replace_data(r.to_table(t.timeline_keep));
+                            t.timeline = Some(r);
+                            t.error = None;
+                        }
+                        Err(e) => t.error = Some(e),
+                    }
+                }
+            }
             Msg::OpenRelease { ns, name } => {
                 if matches!(self.mode, Mode::Normal) {
                     self.push_table(Source::HelmHistory { ns, name });

@@ -53,7 +53,7 @@ use crate::{
     k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
     manifests,
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot},
-    prom, pulses, rbac, relations, revdiff, vulns, why,
+    prom, pulses, rbac, relations, revdiff, timeline, vulns, why,
 };
 
 const MAX_LOG_LINES: usize = 10_000;
@@ -295,6 +295,11 @@ pub enum Msg {
         ns: String,
         name: String,
     },
+    /// A timeline, for the table view `id`.
+    Timeline {
+        id: u64,
+        result: Result<Box<timeline::Report>, String>,
+    },
     /// Who manages what the open confirm (the one opened `since`) is about.
     ManagedNote {
         since: Instant,
@@ -423,6 +428,8 @@ pub enum Source {
     Gitops {
         namespace: Option<String>,
     },
+    /// What changed and what broke, in order of time.
+    Timeline(timeline::Query),
     /// The resources one of them manages.
     GitopsManaged {
         kind: gitops::Kind,
@@ -546,6 +553,9 @@ pub struct TableView {
     /// Cost views: the latest estimate.
     pub cost: Option<CostReport>,
     /// Deprecated APIs views: the latest report.
+    /// The timeline shown, and the only kind of row kept (`c`, `W`).
+    pub timeline: Option<Box<timeline::Report>>,
+    pub timeline_keep: Option<timeline::What>,
     pub deprecations: Option<crate::deprecations::Report>,
     /// Right-size views: what was loaded, the metrics-server sampler, the report.
     pub rightsize: Option<Box<crate::rightsize::Live>>,
@@ -673,6 +683,8 @@ impl TableView {
             min_level: Severity::Info,
             cost: None,
             deprecations: None,
+            timeline: None,
+            timeline_keep: None,
             rightsize: None,
             marked: BTreeSet::new(),
             faults: false,
@@ -815,6 +827,10 @@ impl TableView {
             Source::Helm { namespace } => format!("Helm({})", namespace.as_deref().unwrap_or("all")),
             Source::Workloads { namespace } => format!("Workloads({})", namespace.as_deref().unwrap_or("all")),
             Source::Gitops { namespace } => format!("GitOps({})", namespace.as_deref().unwrap_or("all")),
+            Source::Timeline(q) => match self.timeline_keep {
+                Some(k) => format!("{} {}s only", q.title(), k.name()),
+                None => q.title(),
+            },
             Source::GitopsManaged { kind, ns, name } => format!("Managed by {} {ns}/{name}", kind.name()),
             Source::Xray { kind, namespace, name } => {
                 let ns = namespace.as_deref().unwrap_or("all");
@@ -889,6 +905,7 @@ impl TableView {
             Source::Workloads { .. } => "workloads".into(),
             Source::Gitops { .. } => "gitops".into(),
             Source::GitopsManaged { .. } => "managed".into(),
+            Source::Timeline(_) => "timeline".into(),
             Source::Xray { .. } => "xray".into(),
             Source::HelmHistory { .. } => "history".into(),
             Source::Charts { .. } => "charts".into(),
@@ -2685,6 +2702,7 @@ impl App {
                     | Source::Cost { .. }
                     | Source::Deprecations { .. }
                     | Source::Rightsize { .. }
+                    | Source::Timeline(_)
                     | Source::Helm { .. }
                     | Source::HelmHistory { .. }
                     | Source::Charts { .. }

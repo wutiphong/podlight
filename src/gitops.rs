@@ -110,7 +110,7 @@ fn condition<'a>(o: &'a Value, kind: &str) -> Option<&'a Value> {
 
 /// A commit shortened, with what is in front of it kept: `main@sha1:abc...` →
 /// `main@abc1234`; a chart version or tag as it is.
-fn short_revision(r: &str) -> String {
+pub(crate) fn short_revision(r: &str) -> String {
     let (head, tail) = match r.rsplit_once('@') {
         Some((h, t)) => (format!("{h}@"), t),
         None => (String::new(), r),
