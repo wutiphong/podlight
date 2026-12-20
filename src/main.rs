@@ -1,4 +1,5 @@
 mod app;
+mod autoscale;
 mod bench;
 mod clipboard;
 mod config;
@@ -30,6 +31,7 @@ mod relations;
 mod revdiff;
 mod rightsize;
 mod theme;
+mod traffic;
 mod ui;
 mod update;
 mod vulns;

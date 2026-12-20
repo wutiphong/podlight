@@ -1,6 +1,6 @@
 # 68. Gateway API: the path of a request
 
-Status: approved · Roadmap: #68 · Branch: `feat/gateway-and-autoscaling`
+Status: done · Roadmap: #68 · Branch: `feat/gateway-and-autoscaling`
 
 ## Goal
 
@@ -13,12 +13,12 @@ ingress-nginx is no longer maintained, and clusters move to the Gateway API. A r
 `!` ("why") also works on Gateway, HTTPRoute, GRPCRoute, TLSRoute, TCPRoute and UDPRoute, and on Ingress. It opens the same findings view: the path drawn as steps, each marked, then a finding for each broken one.
 
 ```
-✗ HTTPRoute shop/web: requests do not reach a pod
-
-✓ GatewayClass  example            accepted
-✓ Gateway       infra/public       programmed, 203.0.113.10
-✓ Listener      https :443         *.example.com, 3 routes
-✗ Route         rule 2 → cart:8080 Service cart has no port 8080
+✗ HTTPRoute shop/web: some requests do not reach a pod
+    ✓ GatewayClass  example  accepted
+    ✓ Gateway       infra/public  programmed, 203.0.113.10
+    ✓ Listener      https :443  HTTPS *.example.com, 3 routes
+    ✓ Attached      infra/public (https)  accepted
+    ✗ Backend       rule 2 → cart:8080  Service cart has no port 8080
 ```
 
 What is checked, in this order:
@@ -39,15 +39,15 @@ For a Gateway, the view also lists the routes attached to each listener. For an 
 
 ## Surfaces
 
-- [ ] Terminal UI: `!` on those kinds, with the key hint
-- [ ] `ctrl-p` palette entry
-- [ ] `draw_help` line
-- [ ] `ctrl-k` explain
-- [ ] Read-only mode: only reads
-- [ ] Web UI: the **Why** tab on those kinds
-- [ ] MCP tool: `why` takes these kinds
-- [ ] README Features/Keys sections
-- [ ] Config file options: the doctor's, which already turn checks off
+- [x] Terminal UI: `!` on those kinds, with the key hint
+- [x] `ctrl-p` palette entry
+- [x] `draw_help` line
+- [x] `ctrl-k` explain
+- [x] Read-only mode: only reads
+- [x] Web UI: the **Why** tab on those kinds
+- [x] MCP tool: `why` takes these kinds
+- [x] README Features/Keys sections
+- [x] Config file options: none
 
 ## Acceptance criteria
 

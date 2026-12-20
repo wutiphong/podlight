@@ -912,7 +912,7 @@ impl App {
                     KeyCode::Char('y') => self.open_yaml(res, ns, row.name),
                     KeyCode::Char('!') => match (why::Kind::of_resource(&res.group, &res.kind), ns) {
                         (Some(kind), Some(ns)) => self.open_why(kind, ns, row.name),
-                        _ => self.flash(Level::Info, "! explains pods and workloads"),
+                        _ => self.flash(Level::Info, "! does not explain this kind"),
                     },
                     _ => {}
                 }
@@ -1142,7 +1142,7 @@ impl App {
                     KeyCode::Char('d') => self.open_describe(res, ns, row.name),
                     KeyCode::Char('!') => match (why::Kind::of_resource(&res.group, &res.kind), ns) {
                         (Some(kind), Some(ns)) => self.open_why(kind, ns, row.name),
-                        _ => self.flash(Level::Info, "! explains pods, workloads and GitOps objects"),
+                        _ => self.flash(Level::Info, "! does not explain this kind"),
                     },
                     _ => {}
                 }
@@ -1317,7 +1317,7 @@ impl App {
                 Some(kind) => self.open_why(kind, ns.unwrap_or_default(), name),
                 None => self.flash(
                     Level::Info,
-                    "! explains pods, Deployments, StatefulSets, DaemonSets, ReplicaSets and Jobs that are not running",
+                    "! explains pods, workloads, Gateways, routes, Ingresses, autoscalers and GitOps objects",
                 ),
             },
             KeyCode::Char('u') if res.kind == "Deployment" => self.confirm(

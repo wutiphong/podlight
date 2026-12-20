@@ -184,6 +184,9 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - probes that fail (`Unhealthy` events), with the probe and how often it failed; a pod stuck terminating, with its finalizers and whether its node is ready; a pod that failed or was evicted, with the reason;
   - on a workload: pods that could not be created (`FailedCreate` on it or its ReplicaSets: a full ResourceQuota, a LimitRange, a webhook, a missing ServiceAccount), a stuck rollout (`ProgressDeadlineExceeded`), replicas ready against wanted, a Job's `BackoffLimitExceeded`, then the checks above for each pod that is not ready (at most 5).
   - When nothing is found: `Nothing wrong found: Running, 2/2 ready, 0 restarts`. Without permission to list nodes the scheduler's message stands alone, and says so. `ctrl-r` checks again. The web UI has a **Why** tab on the same kinds (next steps name its buttons), and MCP a `why` tool.
+- `!` on a Gateway, an HTTPRoute, GRPCRoute, TLSRoute, TCPRoute, UDPRoute or an Ingress follows a request: GatewayClass, Gateway, listener, attachment, Service and ready pods (for an Ingress its class, address, certificates and Services), and names each step where requests stop: a controller that has not picked it up, a hostname or namespace no listener takes, an expired certificate, a wrong port, a missing ReferenceGrant, no ready pod. On a Gateway it lists the routes that name it. It reads the objects and their conditions; no request is sent.
+- `!` on a HorizontalPodAutoscaler or a KEDA ScaledObject says why it does not scale: what each metric asks for, no metrics, a request that is not set, a missing target, two autoscalers on one workload, held at its maximum, waiting for its window, too small a difference, pods that are not ready, scaled to zero by hand, paused, a failing trigger. `!` on the workload says when its autoscaler holds it back, and `s` (scale) says when an autoscaler will change the number back.
+- The doctor reports ingress-nginx, which gets no security fixes since March 2026, routes and Gateways their controller refuses, and autoscalers that cannot work.
 - Events:
   - `:events [ns|all]` lists events newest first, with warnings in yellow. `:warnings` shows warnings only, and `W` toggles that.
   - `enter` on an event jumps to its object, and `E` on any row lists that object's events.
@@ -368,7 +371,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - Every object's **Relations** tab shows its owner (click to walk up the chain), the pods that use a ConfigMap, Secret, PersistentVolumeClaim or ServiceAccount, and the xray tree of a workload, service or pod.
   - **Helm releases**, read from helm's storage Secrets (no helm binary needed): each release's revision history, and any revision's values and rendered manifest. Roll back (to the previous revision, or to any revision in the history) and uninstall run `helm`, are confirmed first, and are refused in `--readonly`. **Install chart…** searches the added repositories and installs with the values edited on the page; a release's **Edit values / upgrade** upgrades it (to the same or another chart version) with edited values; the **Helm repositories** page adds, updates and removes repositories. Each shows the helm command in its confirm, and all but updating the indexes are refused in `--readonly`.
   - A Deployment's, StatefulSet's or DaemonSet's **Revisions** tab lists its revisions (age, change cause, images) and diffs one with the one before, or two checked ones; a Helm release's **Diff** tab (and a **Diff** button per revision in its history) diffs a revision's values or manifest with the one before, as `=` does.
-  - A pod's, Deployment's, StatefulSet's, DaemonSet's, ReplicaSet's or Job's **Why** tab says why it is not running, with the same findings as `!` (the next steps name the page's buttons), and **Check again**.
+  - A pod's, Deployment's, StatefulSet's, DaemonSet's, ReplicaSet's or Job's **Why** tab (also a Gateway's, route's, Ingress's and autoscaler's) says why it is not running, with the same findings as `!` (the next steps name the page's buttons), and **Check again**.
   - A pod's **Network** tab shows the NetworkPolicies that select it, as `:policies` does; the NetworkPolicies list has a **Reach** form (pod A, pod B, port) that answers as `:reach`, with its kubectl commands.
   - Events, doctor (grade, score, findings that open their object), cost (per workload or namespace) and history.
   - **Right-size**: requests suggested from measured usage, with a window field; a row shows its values, and **Apply…** opens the CPU/memory form with the suggestion filled in.
@@ -530,6 +533,8 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | ReplicaSet | `=` | diff with the Deployment's current revision (two marked: with each other) |
 | ReplicaSet | `u` | roll the owning Deployment back to this ReplicaSet |
 | Pod, container, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job | `!` | why it is not running (`ctrl-r` in the view checks again) |
+| Gateway, routes, Ingress | `!` | where a request stops on its way to a pod |
+| HorizontalPodAutoscaler, ScaledObject | `!` | why it does not scale |
 | NetworkPolicy | Enter | the pods it selects |
 | Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, CronJob | `I` / `R` | set image / resize CPU and memory |
 | Node | `c` `u` `n` | cordon, uncordon, drain: shows what it would do, and `enter` there drains (`r` is restart everywhere else, so drain has its own key) |

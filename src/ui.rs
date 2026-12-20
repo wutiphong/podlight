@@ -456,7 +456,7 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 if crate::revdiff::Kind::of(kind).is_some() {
                     h.push(("=", "diff"));
                 }
-                if crate::why::Kind::of(kind).is_some() {
+                if crate::why::Kind::of_resource(&q.resource.group, kind).is_some() {
                     h.push(("!", "why"));
                 }
                 match kind {
@@ -1331,6 +1331,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("u", "roll back a deploy (or its owner, to a replicaset)"),
                 ("=", "diff revisions: deploy, sts, ds (last two), rs (against current; two marked: each other)"),
                 ("!", "why is it not running: pod, deploy, sts, ds, rs, job, a pod's container (ctrl-r checks again)"),
+                ("!", "gateway, *route, ingress: where a request stops; hpa, scaledobject: why it does not scale"),
                 ("I / R", "set container image / CPU and memory form (requests and limits per container)"),
                 ("V", "scan the images for vulnerabilities (trivy or grype)"),
                 ("H", "Prometheus history charts (also namespaces and nodes)"),

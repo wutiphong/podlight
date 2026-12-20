@@ -232,8 +232,8 @@ impl App {
                                 };
                                 a.push(k('=', "=", what));
                             }
-                            if why::Kind::of(kind).is_some() {
-                                a.push(k('!', "!", "Why is it not running"));
+                            if why::Kind::of_resource(&q.resource.group, kind).is_some() {
+                                a.push(k('!', "!", "Why is it not working"));
                             }
                             match kind {
                                 "Deployment" => a.push(k('u', "u", "Roll back to the previous revision")),

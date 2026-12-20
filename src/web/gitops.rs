@@ -84,7 +84,20 @@ pub async fn manager(State(srv): S, Query(a): Query<Ask>) -> ApiResult {
             let note = gitops::rollback_note(&c.kube, &res, ns.as_deref().unwrap_or_default(), &a.name).await;
             return Ok(Json(json!({ "note": note })));
         }
-        gitops::managed_note(&c.kube, &res, &[(ns, a.name.clone())]).await
+        let target = [(ns.clone(), a.name.clone())];
+        let managed = gitops::managed_note(&c.kube, &res, &target);
+        if a.verb == "scale" {
+            // An autoscaler changes the size back too.
+            let space = ns.unwrap_or_default();
+            let (scaler, managed) =
+                tokio::join!(crate::autoscale::scale_note(&c.kube, &res.kind, &space, &a.name), managed);
+            match (scaler, managed) {
+                (Some(a), Some(b)) => Some(format!("{b} {a}")),
+                (a, b) => a.or(b),
+            }
+        } else {
+            managed.await
+        }
     };
     Ok(Json(json!({ "note": note })))
 }

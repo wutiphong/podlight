@@ -1,6 +1,6 @@
 # 70. Why it does not scale
 
-Status: approved · Roadmap: #70 · Branch: `feat/gateway-and-autoscaling`
+Status: done · Roadmap: #70 · Branch: `feat/gateway-and-autoscaling`
 
 ## Goal
 
@@ -16,7 +16,7 @@ The findings view of `!`. First what it does now: `3 replicas, wants 3 (1 to 10)
 - **two autoscalers on one target**;
 - **held**: at the maximum (`ScalingLimited`), with how many replicas the metric asks for; at the minimum; a scale-down waiting for its stabilization window; scaling down or up turned off in `behavior`; the metric within the tolerance (10%, or the one set);
 - **wants more but cannot have them**: replicas asked for but pods not ready, which leads to `why` on those pods;
-- **scaled to zero**: by the autoscaler (`ScaledToZero`), or by hand, which turns an autoscaler off until someone scales up.
+- **scaled to zero**: by the autoscaler (`ScaledToZero`) or KEDA, or by hand, which turns an autoscaler off until someone scales up.
 
 For a ScaledObject: the Ready, Active, Fallback and Paused conditions, the paused annotations, each trigger's health, a TriggerAuthentication that does not exist, then the autoscaler it made.
 
@@ -28,7 +28,7 @@ For a ScaledObject: the Ready, Active, Fallback and Paused conditions, the pause
 
 ### Scaling by hand
 
-`s` on a workload an autoscaler controls says so in the prompt: `HorizontalPodAutoscaler web (2 to 10) will change this`. When the new count is 0 it says that this turns the autoscaler off.
+`s` on a workload an autoscaler controls says so in the prompt: `Autoscaler web (2 to 10) will change this`. When the new count is 0 it says that this turns the autoscaler off.
 
 ### Doctor
 
@@ -36,15 +36,15 @@ For a ScaledObject: the Ready, Active, Fallback and Paused conditions, the pause
 
 ## Surfaces
 
-- [ ] Terminal UI: `!` on both kinds, the line in the scale prompt
-- [ ] `ctrl-p` palette entry
-- [ ] `draw_help` line and key hints
-- [ ] `ctrl-k` explain
-- [ ] Read-only mode: only reads
-- [ ] Web UI: the **Why** tab on both kinds, the line in the scale dialog
-- [ ] MCP tool: `why` takes both kinds; `scale` returns the line
-- [ ] README Features/Keys sections
-- [ ] Config file options: the doctor's
+- [x] Terminal UI: `!` on both kinds, the line in the scale prompt
+- [x] `ctrl-p` palette entry
+- [x] `draw_help` line and key hints
+- [x] `ctrl-k` explain
+- [x] Read-only mode: only reads
+- [x] Web UI: the **Why** tab on both kinds, the line in the scale dialog
+- [x] MCP tool: `why` takes both kinds; `scale` returns the line
+- [x] README Features/Keys sections
+- [x] Config file options: none
 
 ## Acceptance criteria
 

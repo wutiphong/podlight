@@ -398,6 +398,23 @@ fn meta_name(m: &kube::api::ObjectMeta) -> (Option<String>, String) {
 /// Scan `namespace` (or all namespaces) plus cluster-scoped nodes.
 pub async fn run(kube: &Kube, namespace: Option<&str>) -> Report {
     let c = &kube.client;
+    use crate::traffic;
+    let edge = async {
+        let kinds = [
+            ("Gateway", traffic::Kind::Gateway),
+            ("HTTPRoute", traffic::Kind::HTTPRoute),
+            ("GRPCRoute", traffic::Kind::GRPCRoute),
+            ("TLSRoute", traffic::Kind::TLSRoute),
+            ("TCPRoute", traffic::Kind::TCPRoute),
+            ("UDPRoute", traffic::Kind::UDPRoute),
+        ];
+        futures::future::join_all(
+            kinds.map(|(name, k)| async move { (name, k, traffic::list_kind(kube, k, namespace).await) }),
+        )
+        .await
+    };
+    let (edge, classes, scalers) =
+        tokio::join!(edge, traffic::ingress_classes(kube), crate::autoscale::list_autoscalers(kube, namespace));
     let (pods, deploys, stss, dss, jobs, cjs, svcs, cms, secrets, pvcs, ings, nodes, usage, certs) = tokio::join!(
         list_ns::<Pod>(c, namespace),
         list_ns::<Deployment>(c, namespace),
@@ -570,6 +587,36 @@ pub async fn run(kube: &Kube, namespace: Option<&str>) -> Report {
     for ing in ings.iter().flatten() {
         let (ns, name) = meta_name(&ing.metadata);
         scan.record("Ingress", ns.clone(), name, check_ingress(ing, ns, svcs.as_deref(), secrets.as_deref()));
+    }
+    if let Ok(classes) = &classes {
+        for (class, n) in nginx_classes(classes, ings.as_deref()) {
+            let used = match n {
+                Some(1) => "; 1 Ingress uses it".to_string(),
+                Some(n) => format!("; {n} Ingresses use it"),
+                None => String::new(),
+            };
+            let message = format!("{}{used}", traffic::NGINX_NOTE);
+            scan.record("IngressClass", None, class, vec![(Severity::Warn, "ingress-nginx", message)]);
+        }
+    }
+    for (name, kind, list) in edge {
+        // Nothing to say for a cluster without the kind.
+        let Some(list) = scan.list(name, list) else { continue };
+        for o in &list {
+            let m = &o["metadata"];
+            let issues = traffic::doctor(kind, o, now).into_iter().map(|(c, t)| (Severity::Error, c, t)).collect();
+            let text = |v: &serde_json::Value| v.as_str().map(str::to_string);
+            scan.record(name, text(&m["namespace"]), text(&m["name"]).unwrap_or_default(), issues);
+        }
+    }
+    if let Some(list) = scan.list("HorizontalPodAutoscaler", scalers) {
+        for o in &list {
+            let issues = crate::autoscale::doctor(o).map(|t| (Severity::Warn, "hpa-broken", t)).into_iter().collect();
+            let text = |v: &serde_json::Value| v.as_str().map(str::to_string);
+            let m = &o["metadata"];
+            let name = text(&m["name"]).unwrap_or_default();
+            scan.record("HorizontalPodAutoscaler", text(&m["namespace"]), name, issues);
+        }
     }
     if let Some(list) = scan.list("Node", nodes) {
         let usage = usage.ok();
@@ -794,6 +841,21 @@ fn check_service(s: &Service, ns: Option<&str>, pods: Option<&[Pod]>) -> Issues 
         }
     }
     i
+}
+
+/// The IngressClasses of ingress-nginx, with how many of `ings` use each
+/// (`None`: the Ingresses could not be listed).
+fn nginx_classes(classes: &[serde_json::Value], ings: Option<&[Ingress]>) -> Vec<(String, Option<usize>)> {
+    let known = ings.is_some();
+    let ings: Vec<_> = ings.unwrap_or_default().iter().filter_map(|i| serde_json::to_value(i).ok()).collect();
+    let nginx = classes.iter().filter(|c| c["spec"]["controller"] == crate::traffic::NGINX);
+    nginx
+        .filter_map(|c| c["metadata"]["name"].as_str())
+        .map(|name| {
+            let uses = |i: &&serde_json::Value| crate::traffic::ingress_class(i, classes).as_deref() == Some(name);
+            (name.to_string(), known.then(|| ings.iter().filter(uses).count()))
+        })
+        .collect()
 }
 
 fn check_ingress(ing: &Ingress, ns: Option<String>, svcs: Option<&[Service]>, secrets: Option<&[Secret]>) -> Issues {

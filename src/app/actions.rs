@@ -400,7 +400,15 @@ impl App {
         self.spawn(async move {
             match k.get_json(&res, ns.as_deref(), &name).await {
                 Ok(obj) => {
-                    let managed = gitops::object_note(&k, &res, &obj).await;
+                    let space = ns.as_deref().unwrap_or_default();
+                    let (managed, scaler) = tokio::join!(
+                        gitops::object_note(&k, &res, &obj),
+                        crate::autoscale::scale_note(&k, &res.kind, space, &name),
+                    );
+                    let managed = match (scaler, managed) {
+                        (Some(a), Some(b)) => Some(format!("{b} {a}")),
+                        (a, b) => a.or(b),
+                    };
                     Msg::ManagedPrompt {
                         managed,
                         prompt: format!("Scale {} {name} to replicas", res.kind),
