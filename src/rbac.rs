@@ -149,12 +149,25 @@ pub fn allows(rule: &Value, verb: &str, resource: &str) -> bool {
     group_ok && has(&rule["verbs"], verb) && has(&rule["resources"], res)
 }
 
-/// Does binding `b` name this subject? ServiceAccounts match on namespace too.
+/// Does binding `b` grant to this subject? ServiceAccounts match on namespace
+/// too. The groups the API server puts a subject in count as well: every
+/// ServiceAccount is in `system:serviceaccounts`, `system:serviceaccounts:NS`
+/// and `system:authenticated`, and a User is in `system:authenticated`, so a
+/// binding to one of them grants to it.
 fn names_subject(b: &Value, kind: &str, ns: Option<&str>, name: &str) -> bool {
+    let sa_ns_group = ns.map(|n| format!("system:serviceaccounts:{n}"));
+    let in_group = |group: &str| match kind {
+        "ServiceAccount" => {
+            matches!(group, "system:serviceaccounts" | "system:authenticated") || sa_ns_group.as_deref() == Some(group)
+        }
+        "User" => group == "system:authenticated",
+        _ => false,
+    };
     b["subjects"].as_array().into_iter().flatten().any(|sub| {
-        s(&sub["kind"]) == kind
+        let direct = s(&sub["kind"]) == kind
             && s(&sub["name"]) == name
-            && (kind != "ServiceAccount" || sub["namespace"].as_str() == ns)
+            && (kind != "ServiceAccount" || sub["namespace"].as_str() == ns);
+        direct || (s(&sub["kind"]) == "Group" && in_group(s(&sub["name"])))
     })
 }
 
@@ -356,6 +369,14 @@ mod tests {
         assert_eq!(t.rows[1].cells, ["subject", "ServiceAccount", "ci", "apps"]);
         assert!(names_subject(&b, "ServiceAccount", Some("apps"), "ci"));
         assert!(!names_subject(&b, "ServiceAccount", Some("other"), "ci"));
+        // Bindings to the groups the API server puts the subject in grant to it too.
+        let group = |g: &str| json!({"subjects": [{"kind": "Group", "name": g}]});
+        assert!(names_subject(&group("system:serviceaccounts:apps"), "ServiceAccount", Some("apps"), "ci"));
+        assert!(!names_subject(&group("system:serviceaccounts:other"), "ServiceAccount", Some("apps"), "ci"));
+        assert!(names_subject(&group("system:serviceaccounts"), "ServiceAccount", Some("apps"), "ci"));
+        assert!(names_subject(&group("system:authenticated"), "User", None, "jane"));
+        assert!(!names_subject(&group("system:serviceaccounts"), "User", None, "jane"));
+        assert!(!names_subject(&group("devs"), "Group", None, "ops"));
         assert_eq!(binding_label(&b), "RoleBinding/rb");
     }
 }
