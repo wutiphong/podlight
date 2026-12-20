@@ -950,7 +950,7 @@ impl Sampling {
         };
         self.error = None;
         let since = self.last.replace(at).map(|last| at.duration_since(last));
-        self.span += since.filter(|d| *d <= GAP).unwrap_or_default();
+        self.span += since.filter(|d| (SignedDuration::ZERO..=GAP).contains(d)).unwrap_or_default();
         self.samples += 1;
         for (key, u) in snap.containers {
             let s = self.series.entry(key).or_default();
@@ -1437,6 +1437,9 @@ mod tests {
         sampler.0.lock().unwrap().ingest(t0 + SignedDuration::from_mins(17), snap(9.0));
         sampler.0.lock().unwrap().ingest(t0 + SignedDuration::from_mins(18), snap(9.0));
         assert_eq!((sampler.read().samples, sampler.read().span), (4, SignedDuration::from_mins(3)));
+        // Nor does a clock that is set back take any away.
+        sampler.0.lock().unwrap().ingest(t0 - SignedDuration::from_mins(60), snap(9.0));
+        assert_eq!(sampler.read().span, SignedDuration::from_mins(3));
     }
 
     #[tokio::test]
