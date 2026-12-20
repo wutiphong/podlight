@@ -2309,7 +2309,10 @@ impl App {
             .collect();
         vars.extend(builtin);
         let refs: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let cmd = plugin.command_line(&refs);
+        let cmd = match plugin.command_line(&refs) {
+            Ok(c) => c,
+            Err(e) => return self.flash(Level::Error, e),
+        };
         if plugin.dangerous && self.denied() {
             return;
         }

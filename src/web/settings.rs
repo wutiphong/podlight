@@ -267,7 +267,8 @@ pub fn plugin_command(cfg: &Config, b: &PluginBody, context: &str) -> Result<(co
             vars.push((k, ""));
         }
     }
-    Ok((p.clone(), p.command_line(&vars)))
+    let cmd = p.command_line(&vars).map_err(bad)?;
+    Ok((p.clone(), cmd))
 }
 
 pub fn explain(cfg: &Config, name: &str, vars: HashMap<String, String>, context: &str) -> Vec<Item> {
