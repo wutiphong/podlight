@@ -160,6 +160,11 @@ pub async fn run(
 /// A watch that ends sooner than this ended before its timeout.
 const ENDED_AT_ONCE: Duration = Duration::from_secs(10);
 
+/// A watch that ran this long before it failed was working: the callers count
+/// failures from zero again. Rows alone do not tell, as a stream cut a few
+/// seconds in delivers some before it ends.
+pub const HEALTHY: Duration = Duration::from_secs(60);
+
 /// One watch event line: its changes, nothing (a bookmark), or why to stop.
 fn parse_event(
     line: &str,

@@ -69,7 +69,8 @@ impl App {
         if seq != t.load_seq {
             return;
         }
-        t.watch_fails = 0;
+        // Rows do not reset the failures: a stream cut a few seconds in still
+        // delivers some, and would retry every second for good (see `on_watch_end`).
         if live::apply(&mut t.base, changes, kind.as_deref()) {
             // Keep the decorations: WARN for the rows it knows, CPU/MEM from the latest sample.
             let at = t.decorated_at;
@@ -104,6 +105,11 @@ impl App {
                 self.flash(Level::Warn, format!("{title}: cannot watch ({why}); refreshing it by listing instead"));
             }
             End::Failed(why) => {
+                // A watch that ran a good while before failing starts the count
+                // again; failures in quick succession (rows or not) add up.
+                if t.watched_at.is_some_and(|at| at.elapsed() >= live::HEALTHY) {
+                    t.watch_fails = 0;
+                }
                 t.watch_fails += 1;
                 if t.watch_fails >= WATCH_TRIES {
                     let title = t.title();
