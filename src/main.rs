@@ -14,6 +14,7 @@ mod helm;
 mod history;
 mod k8s;
 mod kubeconfig;
+mod login;
 mod logjson;
 mod manifests;
 mod mcp;
