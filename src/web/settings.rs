@@ -7,17 +7,20 @@
 //! `dangerous` are refused in read-only mode: a saved plugin could change
 //! the cluster.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ApiError, ApiResult, S, act::writable, bad};
+use super::{ApiError, ApiResult, S, act::writable, bad, find_resource};
 use crate::{
     config::{self, Config},
-    explain::{Item, note, q},
-    history, theme,
+    doctor, events,
+    explain::q,
+    history,
+    k8s::{self, Kube, Resource},
+    metrics, theme,
 };
 
 /// How long a plugin may run from the page.
@@ -30,17 +33,51 @@ pub struct Settings {
     /// The file: `--config` or the default, as the terminal UI reads.
     path: Option<PathBuf>,
     state: std::sync::Mutex<(Arc<Config>, Option<String>)>,
+    /// Plugin commands shown for a confirm, newest last.
+    planned: std::sync::Mutex<Vec<Planned>>,
 }
+
+/// A plugin's command as a confirm showed it. The one confirmed is the one that
+/// runs: its object may have changed since (a pod moved to another node).
+#[derive(Clone)]
+struct Planned {
+    id: String,
+    context: String,
+    plugin: config::Plugin,
+    cmd: Vec<String>,
+}
+
+/// How many confirms are remembered at once.
+const MAX_PLANNED: usize = 32;
 
 impl Settings {
     pub fn new(path: Option<PathBuf>) -> Self {
-        let s = Settings { path, state: std::sync::Mutex::new((Arc::default(), None)) };
+        let s = Settings { path, state: std::sync::Mutex::new((Arc::default(), None)), planned: Default::default() };
         s.reload();
         s
     }
 
     pub fn path(&self) -> Option<PathBuf> {
         self.path.clone()
+    }
+
+    /// Remember a command that a confirm is about to show; its id runs it.
+    fn plan(&self, context: &str, plugin: config::Plugin, cmd: Vec<String>) -> anyhow::Result<String> {
+        let id = super::new_token()?;
+        let mut planned = self.planned.lock().unwrap_or_else(|e| e.into_inner());
+        if planned.len() >= MAX_PLANNED {
+            planned.remove(0);
+        }
+        planned.push(Planned { id: id.clone(), context: context.into(), plugin, cmd });
+        Ok(id)
+    }
+
+    /// The command shown under `id`, once, and only for the context it was for.
+    fn take_planned(&self, id: &str, context: &str) -> Option<(config::Plugin, Vec<String>)> {
+        let mut planned = self.planned.lock().unwrap_or_else(|e| e.into_inner());
+        let at = planned.iter().position(|p| p.id == id && p.context == context)?;
+        let p = planned.remove(at);
+        Some((p.plugin, p.cmd))
     }
 
     /// Read the file again; a broken file keeps the empty config and reports why.
@@ -245,47 +282,131 @@ pub async fn save_mcp(State(srv): S, Json(b): Json<McpBody>) -> ApiResult {
     Ok(Json(describe(srv.settings.path(), &cfg, error)))
 }
 
-#[derive(Deserialize)]
+/// A plugin and the row to run it on. The caller (the page, an MCP client)
+/// only says which object that is: the values of the plugin's variables are read
+/// from the API server, as any text a caller gave could end up in a command.
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct PluginBody {
     pub name: String,
-    /// `$NAME`, `$NAMESPACE`, the row's columns...; `CONTEXT` is always the server's.
-    #[serde(default)]
-    pub vars: HashMap<String, String>,
+    pub res: String,
+    pub ns: String,
+    pub object: String,
+    /// The row is this container of the pod `object` (plugins of `containers`).
+    pub container: String,
+    /// The page's confirm: `plan` gives the command and an id instead of running
+    /// it, and `planned` is that id, to run what was shown.
+    pub plan: bool,
+    pub planned: String,
 }
 
-pub fn plugin_command(cfg: &Config, b: &PluginBody, context: &str) -> Result<(config::Plugin, Vec<String>), ApiError> {
+pub async fn plugin_command(
+    cfg: &Config,
+    b: &PluginBody,
+    kube: &Kube,
+    resources: &[Resource],
+) -> Result<(config::Plugin, Vec<String>), ApiError> {
     let p = cfg.plugins.iter().find(|p| p.name == b.name).ok_or_else(|| bad(format!("no plugin {:?}", b.name)))?;
-    let mut vars: Vec<(&str, &str)> =
-        b.vars.iter().filter(|(k, _)| k.as_str() != "CONTEXT").map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    vars.push(("CONTEXT", context));
-    // Every documented variable is filled, if only with "", so `$NAMESPACE` is never read as `$NAME`.
-    for k in ["NAME", "NAMESPACE", "KIND", "RESOURCE", "POD", "CONTAINER"] {
-        if !b.vars.contains_key(k) {
-            vars.push((k, ""));
+    let vars = if b.object.is_empty() {
+        if p.needs_row() {
+            return Err(bad(format!("plugin {} runs on an object: say which resource, namespace and object", p.name)));
         }
-    }
-    let cmd = p.command_line(&vars).map_err(bad)?;
-    Ok((p.clone(), cmd))
+        vec![("CONTEXT".to_string(), kube.context.clone())]
+    } else {
+        object_vars(p, b, kube, resources).await?
+    };
+    let refs: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    Ok((p.clone(), p.command_line(&refs).map_err(bad)?))
 }
 
-pub fn explain(cfg: &Config, name: &str, vars: HashMap<String, String>, context: &str) -> Vec<Item> {
-    match plugin_command(cfg, &PluginBody { name: name.into(), vars }, context) {
-        Ok((p, cmd)) => vec![
-            note(format!("Plugin {:?} from the config file runs on this machine:", p.name)),
-            Item::Cmd(cmd.iter().map(|w| q(w)).collect::<Vec<_>>().join(" ")),
-        ],
-        Err(e) => vec![note(e.1)],
+/// The variables of the row that `b` names, as the terminal UI has them.
+async fn object_vars(
+    p: &config::Plugin,
+    b: &PluginBody,
+    kube: &Kube,
+    resources: &[Resource],
+) -> Result<Vec<(String, String)>, ApiError> {
+    let res = find_resource(resources, &b.res).ok_or_else(|| {
+        bad(format!(
+            "unknown resource {:?} (a plugin for one of podlight's own views, such as helm, runs in the terminal UI only)",
+            b.res
+        ))
+    })?;
+    let in_container = !b.container.is_empty();
+    let (scope, applies) = if in_container {
+        ("containers", res.kind == "Pod" && p.applies(None, "containers"))
+    } else {
+        (res.plural.as_str(), p.applies(Some(&res), &res.plural))
+    };
+    if !applies {
+        return Err(bad(format!("plugin {} is not for {scope} (its scopes: {})", p.name, p.scopes.join(", "))));
     }
+    // Beside an object of no namespace it is the one the page shows.
+    if b.ns.starts_with('-') || !b.ns.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return Err(bad(format!("{:?} is not a namespace", b.ns)));
+    }
+    let ns = res.namespaced.then_some(b.ns.as_str());
+    if ns == Some("") {
+        return Err(bad(format!("{} {} needs its namespace", res.kind, b.object)));
+    }
+    let table = if in_container {
+        k8s::container_rows(&kube.get_json(&res, ns, &b.object).await?)
+    } else {
+        let mut table = kube.get_row(&res, ns, &b.object).await?;
+        // podlight's own columns, when the plugin uses them.
+        if matches!(res.kind.as_str(), "Pod" | "Node") && p.uses(&["CPU", "MEM"]) {
+            let scope = ns.map_or(metrics::PodScope::None, |n| metrics::PodScope::Namespace(n.into()));
+            // An error rather than a command with `$CPU` in it.
+            let snap = metrics::fetch(kube, &scope).await.map_err(|e| bad(format!("plugin {}: {e}", p.name)))?;
+            metrics::add_columns(&snap, &res.kind, &mut table);
+        }
+        if res.kind == "Pod" && p.uses(&["WARN"]) {
+            events::add_warn_column(&mut table, &events::pod_warnings(kube, ns).await?);
+        }
+        if doctor::is_secrets(&res) && p.uses(&["EXPIRES"]) {
+            let expiry = doctor::tls_expiry(kube, ns).await.map_err(bad)?;
+            doctor::add_expires_column(&mut table, &expiry, jiff::Timestamp::now());
+        }
+        table
+    };
+    let name = if in_container { &b.container } else { &b.object };
+    let row = table.rows.iter().find(|r| r.name == *name).ok_or_else(|| bad(format!("no {scope} {name:?}")))?;
+    let own = vec![
+        ("NAME".into(), name.clone()),
+        ("NAMESPACE".into(), b.ns.clone()),
+        ("CONTEXT".into(), kube.context.clone()),
+        ("KIND".into(), if in_container { String::new() } else { res.kind.clone() }),
+        ("RESOURCE".into(), if in_container { String::new() } else { res.plural.clone() }),
+        ("POD".into(), b.object.clone()),
+        ("CONTAINER".into(), b.container.clone()),
+    ];
+    Ok(config::row_vars(&table, row, own))
 }
 
-/// POST /api/plugin: run a config plugin without a terminal and return its output.
+fn command_text(cmd: &[String]) -> String {
+    cmd.iter().map(|w| q(w)).collect::<Vec<_>>().join(" ")
+}
+
+/// POST /api/plugin: run a config plugin without a terminal and return its
+/// output, or only say what would run (`plan`).
 pub async fn run(State(srv): S, Json(b): Json<PluginBody>) -> ApiResult {
-    let context = srv.current().await.kube.context;
-    let (p, cmd) = plugin_command(&srv.settings.config(), &b, &context)?;
+    let c = srv.current().await;
+    let context = &c.kube.context;
+    let (p, cmd) = if b.planned.is_empty() {
+        plugin_command(&srv.settings.config(), &b, &c.kube, &c.resources).await?
+    } else {
+        srv.settings
+            .take_planned(&b.planned, context)
+            .ok_or_else(|| bad("this confirm is no longer known: run the plugin again"))?
+    };
     if p.dangerous {
         writable(srv.readonly)?;
     }
-    Ok(Json(run_plugin(&p, &cmd, &context).await?))
+    if b.plan {
+        let command = command_text(&cmd);
+        return Ok(Json(json!({ "command": command, "id": srv.settings.plan(context, p, cmd)? })));
+    }
+    Ok(Json(run_plugin(&p, &cmd, context).await?))
 }
 
 /// Run a plugin's command line without a terminal (stdin closed, a minute at
@@ -293,7 +414,7 @@ pub async fn run(State(srv): S, Json(b): Json<PluginBody>) -> ApiResult {
 pub async fn run_plugin(p: &config::Plugin, cmd: &[String], context: &str) -> Result<Value, ApiError> {
     let context = context.to_string();
     let child = crate::k8s::output_capped(cmd);
-    let line = cmd.iter().map(|w| q(w)).collect::<Vec<_>>().join(" ");
+    let line = command_text(cmd);
     let out = match tokio::time::timeout(PLUGIN_TIMEOUT, child).await {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => return Err(ApiError(StatusCode::BAD_GATEWAY, format!("{}: {e}", cmd[0]))),
@@ -340,21 +461,50 @@ mod tests {
     }
 
     #[test]
-    fn fills_plugin_vars_but_not_context() {
+    fn a_confirmed_command_runs_once_as_shown() {
+        let s = Settings::new(None);
+        let p: config::Plugin = serde_yaml::from_str("{name: drain, key: x, command: echo}").unwrap();
+        let cmd = |n: usize| vec!["echo".to_string(), n.to_string()];
+        let id = s.plan("one", p.clone(), cmd(0)).unwrap();
+        assert!(s.take_planned(&id, "two").is_none(), "another context");
+        assert_eq!(s.take_planned(&id, "one").unwrap().1, cmd(0));
+        assert!(s.take_planned(&id, "one").is_none() && s.take_planned("", "one").is_none());
+        // Old confirms make room for new ones.
+        let ids: Vec<String> = (0..=MAX_PLANNED).map(|n| s.plan("one", p.clone(), cmd(n)).unwrap()).collect();
+        assert!(s.take_planned(&ids[0], "one").is_none() && s.take_planned(&ids[1], "one").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_plugin_runs_only_on_an_object_it_is_for() {
         let cfg = Config::parse(
-            "plugins:\n  - name: echo\n    key: ctrl-e\n    scopes: [pods]\n    command: echo\n    args: [$NAMESPACE/$NAME, $CONTEXT]\n",
+            "plugins:\n  - {name: echo, key: f5, scopes: [pods], command: echo, args: [$NAMESPACE/$NAME]}\n  - {name: ctx, key: f6, command: echo, args: [$CONTEXT, $1]}\n",
         )
         .unwrap();
-        let vars = HashMap::from([
-            ("NAME".to_string(), "web-1".to_string()),
-            ("NAMESPACE".to_string(), "default".to_string()),
-            ("CONTEXT".to_string(), "evil".to_string()),
-        ]);
-        let (_, cmd) = plugin_command(&cfg, &PluginBody { name: "echo".into(), vars }, "kind-test").ok().unwrap();
-        assert_eq!(cmd, ["echo", "default/web-1", "kind-test"]);
-        let (_, cmd) =
-            plugin_command(&cfg, &PluginBody { name: "echo".into(), vars: HashMap::new() }, "x").ok().unwrap();
-        assert_eq!(cmd, ["echo", "/", "x"], "missing variables are empty");
-        assert!(plugin_command(&cfg, &PluginBody { name: "nope".into(), vars: HashMap::new() }, "x").is_err());
+        let mut kube = Kube::offline().unwrap();
+        kube.context = "kind-test".into();
+        let body = |name: &str, res: &str, ns: &str, object: &str| PluginBody {
+            name: name.into(),
+            res: res.into(),
+            ns: ns.into(),
+            object: object.into(),
+            ..Default::default()
+        };
+        let run = async |b: PluginBody| plugin_command(&cfg, &b, &kube, &k8s::builtin_resources()).await;
+        // One that uses no row needs no object; a name podlight does not know stays.
+        assert_eq!(run(body("ctx", "", "", "")).await.ok().unwrap().1, ["echo", "kind-test", "$1"]);
+        for (b, why) in [
+            (body("nope", "", "", ""), "no plugin"),
+            (body("echo", "", "", ""), "say which"),
+            (body("echo", "nodes", "", "n1"), "is not for nodes"),
+            (body("echo", "what", "a", "b"), "unknown resource"),
+            (body("echo", "pods", "", "web"), "needs its namespace"),
+            (body("echo", "pods", "a/b", "web"), "is not a namespace"),
+            (body("echo", "pods", "-A", "web"), "is not a namespace"),
+        ] {
+            let e = run(b).await.err().unwrap().1;
+            assert!(e.contains(why), "{e}");
+        }
+        // The row is read from the API server, never taken from the caller.
+        assert!(run(body("echo", "pods", "shop", "web")).await.is_err());
     }
 }

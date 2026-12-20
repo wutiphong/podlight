@@ -241,6 +241,9 @@ impl<Res> tower::retry::Policy<http::Request<kube::client::Body>, http::Response
     }
 }
 
+/// The `Accept` header that asks for objects as kubectl's table rows.
+const TABLE: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json";
+
 /// A connection to one kubeconfig context.
 #[derive(Clone)]
 pub struct Kube {
@@ -488,8 +491,7 @@ impl Kube {
             }
             let path = if params.is_empty() { base.clone() } else { format!("{base}?{}", params.join("&")) };
             async move {
-                let accept = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json";
-                match self.get_text(&path, accept).await {
+                match self.get_text(&path, TABLE).await {
                     Ok(text) => serde_json::from_str::<Value>(&text).map_err(|e| PageError::Other(e.into())),
                     Err(e) => Err(match e.downcast_ref::<kube::Error>() {
                         Some(kube::Error::Api(a)) if a.code == 410 => PageError::Gone,
@@ -513,6 +515,14 @@ impl Kube {
     pub async fn get_json(&self, res: &Resource, ns: Option<&str>, name: &str) -> Result<Value> {
         let text = self.get_text(&res.one_path(ns, name)?, "application/json").await?;
         Ok(serde_json::from_str(&text)?)
+    }
+
+    /// One object as its row of a list: the API server's columns and its cells.
+    pub async fn get_row(&self, res: &Resource, ns: Option<&str>, name: &str) -> Result<TableData> {
+        let text = self.get_text(&res.one_path(ns, name)?, TABLE).await?;
+        let v: Value = serde_json::from_str(&text)?;
+        // A server that has no Table for it gives the object.
+        Ok(if v["kind"] == "Table" { parse_table(&v) } else { parse_list(&serde_json::json!({ "items": [v] })) })
     }
 
     pub async fn get_yaml(&self, res: &Resource, ns: Option<&str>, name: &str) -> Result<String> {

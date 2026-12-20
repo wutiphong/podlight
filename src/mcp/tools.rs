@@ -3,7 +3,7 @@
 //! cluster or run something in it are `write` tools: hidden and refused in
 //! read-only mode, and marked destructive so clients ask before using them.
 
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
 use jiff::Timestamp;
 use k8s_openapi::api::core::v1::Pod;
@@ -629,7 +629,10 @@ fn all() -> Vec<Tool> {
             "Run a config-file plugin on this machine without a terminal (a minute at most). Plugins marked dangerous count as changes.",
             json!({
                 "name": str_p("Plugin name (see list_plugins)"),
-                "vars": json!({ "type": "object", "description": "$NAME, $NAMESPACE, $KIND, $RESOURCE, $POD, $CONTAINER and column values", "additionalProperties": { "type": "string" } }),
+                "resource": str_p("Resource of the object to run it on, one of the plugin's scopes"),
+                "namespace": str_p(NS_ONE),
+                "object": str_p("The object's name: the plugin's $NAME, $NAMESPACE, $IMAGE... are read from it. Not needed by a plugin that uses none"),
+                "container": str_p("For a plugin of containers: the container, with object the pod (resource pods)"),
             }),
             &["name"],
             false,
@@ -1515,17 +1518,23 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             if cfg.plugins.is_empty() {
                 return Ok("No plugins in the config file.".into());
             }
+            let resources = srv.resources.read().await;
+            let runs_here = |p: &config::Plugin| {
+                let known = |s: &String| s == "all" || s == "containers" || resources.iter().any(|r| r.matches(s));
+                !p.needs_row() || p.scopes.iter().any(known)
+            };
             Ok(cfg
                 .plugins
                 .iter()
                 .map(|p| {
                     format!(
-                        "{}  scopes={}  command={} {}{}",
+                        "{}  scopes={}  command={} {}{}{}",
                         p.name,
                         p.scopes.join(","),
                         p.command,
                         p.args.join(" "),
-                        if p.dangerous { "  (dangerous)" } else { "" }
+                        if p.dangerous { "  (dangerous)" } else { "" },
+                        if runs_here(p) { "" } else { "  (terminal UI only)" }
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1533,17 +1542,22 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "run_plugin" => {
             let cfg = config::Config::read(srv.config_path.as_deref()).map_err(e)?;
-            let vars: HashMap<String, String> =
-                a.0.get("vars")
-                    .and_then(Value::as_object)
-                    .map(|m| {
-                        m.iter()
-                            .map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or(v.to_string())))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-            let body = settings::PluginBody { name: a.req("name")?, vars };
-            let (p, cmd) = settings::plugin_command(&cfg, &body, &k.context).map_err(api_err)?;
+            let opt = |k: &str| a.opt(k).unwrap_or_default();
+            // A namespace only for an object that is in one, as for the other tools.
+            let cluster_wide = match opt("object").as_str() {
+                "" => true,
+                _ => resource(srv, &opt("resource")).await.is_ok_and(|r| !r.namespaced),
+            };
+            let body = settings::PluginBody {
+                name: a.req("name")?,
+                res: opt("resource"),
+                ns: if cluster_wide { String::new() } else { ns_one(home, a)? },
+                object: opt("object"),
+                container: opt("container"),
+                ..Default::default()
+            };
+            let resources = srv.resources.read().await.clone();
+            let (p, cmd) = settings::plugin_command(&cfg, &body, k, &resources).await.map_err(api_err)?;
             if p.dangerous && srv.readonly() {
                 return Err(format!("{} is marked dangerous: refused in read-only mode", p.name));
             }

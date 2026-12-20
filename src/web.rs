@@ -1262,11 +1262,6 @@ async fn explain_view(
                 scan::explain(&crate::containers::images(&obj, &res.kind)),
             )
         }
-        "plugin" => {
-            let name = raw.get("name").cloned().unwrap_or_default();
-            let vars = raw.iter().filter_map(|(k, v)| Some((k.strip_prefix("var.")?.to_string(), v.clone()))).collect();
-            (format!("plugin {name}"), settings::explain(&srv.settings.config(), &name, vars, &c.kube.context))
-        }
         "config" => (
             "config file".into(),
             vec![
