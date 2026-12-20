@@ -135,18 +135,46 @@ pub fn binding_table(b: &Value) -> TableData {
     TableData { columns: columns(&["", "KIND", "NAME", "NAMESPACE"]), rows }
 }
 
-/// Does `rule` allow `verb` on `resource` (`pods`, `pods/log`, `deployments.apps`)?
-pub fn allows(rule: &Value, verb: &str, resource: &str) -> bool {
+/// `resource` as (plural, group, subresource): `deployments.apps/scale` is
+/// (`deployments`, `apps`, `scale`); a bare `pods` has no group.
+fn parse_resource(resource: &str) -> (&str, Option<&str>, Option<&str>) {
     // `deployments.apps/scale`: the subresource comes after the group, so
     // take it off before splitting the group from the resource.
     let (base, subresource) = match resource.split_once('/') {
         Some((b, s)) => (b, Some(s)),
         None => (resource, None),
     };
-    let (plural, group) = match base.split_once('.') {
-        Some((r, g)) => (r, Some(g)),
-        None => (base, None),
-    };
+    match base.split_once('.') {
+        Some((r, g)) => (r, Some(g), subresource),
+        None => (base, None, subresource),
+    }
+}
+
+/// The group a bare resource name means, from the (plural, group) pairs the
+/// cluster serves: the core group when it has the name (`pods`, not
+/// metrics.k8s.io's `pods`), else the one group that serves it. `None` when
+/// that cannot be told (no group or several serve it): any group then.
+pub fn group_for(plural: &str, served: &[(String, String)]) -> Option<String> {
+    let groups: Vec<&str> = served.iter().filter(|(p, _)| p == plural).map(|(_, g)| g.as_str()).collect();
+    if groups.contains(&"") {
+        return Some(String::new());
+    }
+    match groups.as_slice() {
+        [one] => Some(one.to_string()),
+        _ => None,
+    }
+}
+
+/// Does `rule` allow `verb` on `resource` (`pods`, `pods/log`, `deployments.apps`)?
+/// A resource without a group matches a rule of any group.
+#[cfg(test)]
+fn allows(rule: &Value, verb: &str, resource: &str) -> bool {
+    let (plural, group, subresource) = parse_resource(resource);
+    allows_in(rule, verb, plural, group, subresource)
+}
+
+/// [`allows`] with the resource already split; `group` `Some("")` is the core group.
+fn allows_in(rule: &Value, verb: &str, plural: &str, group: Option<&str>, subresource: Option<&str>) -> bool {
     let joined = subresource.map(|s| format!("{plural}/{s}"));
     let res = joined.as_deref().unwrap_or(plural);
     let has = |list: &Value, x: &str| strs(list).iter().any(|v| v == "*" || v == x);
@@ -297,10 +325,27 @@ async fn who_can(kube: &Kube, verb: &str, resource: &str, ns: Option<&str>) -> R
     if verb.is_empty() || resource.is_empty() {
         return Err(anyhow!("usage: :who-can VERB RESOURCE [namespace|all]"));
     }
+    let (plural, group, subresource) = parse_resource(resource);
+    // A bare name is the resource the cluster serves under it, as kubectl
+    // reads it: `pods` is the core group's, so a rule for metrics.k8s.io's
+    // `pods` or custom.metrics.k8s.io's `*` does not grant it. Without
+    // discovery (or when a slow aggregated API holds it up), any group.
+    let resolved = match group {
+        Some(_) => None,
+        None => tokio::time::timeout(std::time::Duration::from_secs(10), kube.discover())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .and_then(|served| {
+                let pairs: Vec<(String, String)> = served.into_iter().map(|r| (r.plural, r.group)).collect();
+                group_for(plural, &pairs)
+            }),
+    };
+    let group = group.or(resolved.as_deref());
     let (all, skipped) = bindings_with_rules(kube, ns, None).await?;
     let mut rows = Vec::new();
     for (b, rules) in &all {
-        let matching: Vec<&Value> = rules.iter().filter(|r| allows(r, verb, resource)).collect();
+        let matching: Vec<&Value> = rules.iter().filter(|r| allows_in(r, verb, plural, group, subresource)).collect();
         if matching.is_empty() {
             continue;
         }
@@ -377,6 +422,37 @@ mod tests {
         assert!(!allows(&any_deploys, "update", "deployments.apps/scale"));
         assert!(allows(&scale, "update", "deployments.apps/scale"));
         assert!(!allows(&scale, "update", "deployments.extensions/status"));
+    }
+
+    #[test]
+    fn bare_names_mean_the_group_that_serves_them() {
+        let served: Vec<(String, String)> = [
+            ("pods", ""),
+            ("pods", "metrics.k8s.io"),
+            ("deployments", "apps"),
+            ("events", ""),
+            ("events", "events.k8s.io"),
+            ("widgets", "a.example.com"),
+            ("widgets", "b.example.com"),
+        ]
+        .iter()
+        .map(|(p, g)| (p.to_string(), g.to_string()))
+        .collect();
+        assert_eq!(group_for("pods", &served).as_deref(), Some(""));
+        assert_eq!(group_for("events", &served).as_deref(), Some(""));
+        assert_eq!(group_for("deployments", &served).as_deref(), Some("apps"));
+        assert_eq!(group_for("widgets", &served), None);
+        assert_eq!(group_for("nothing", &served), None);
+        // The core group's pods: a metrics reader's rule, or the HPA
+        // controller's custom.metrics.k8s.io `*`, does not grant them.
+        let metrics = json!({"apiGroups": ["metrics.k8s.io"], "resources": ["pods"], "verbs": ["list"]});
+        let custom = json!({"apiGroups": ["custom.metrics.k8s.io"], "resources": ["*"], "verbs": ["list"]});
+        let core = json!({"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]});
+        let admin = json!({"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]});
+        for (rule, want) in [(&metrics, false), (&custom, false), (&core, true), (&admin, true)] {
+            assert_eq!(allows_in(rule, "list", "pods", Some(""), None), want, "{rule}");
+        }
+        assert!(!allows_in(&core, "list", "pods", Some(""), Some("log")));
     }
 
     #[test]
