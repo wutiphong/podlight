@@ -126,6 +126,26 @@ pub async fn read_file(kube: &Kube, f: &FileQuery) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The upload's script: the bytes go to a file beside the target first, and
+/// over the target only once all `$2` of them are there, so an upload cut
+/// short (a dropped connection, a timeout) leaves the old file as it was.
+/// `cat >` keeps the target's owner, mode and inode (a mounted file cannot be
+/// renamed over). Where no file can be made beside it, it is written in place.
+/// The file beside it is made new (noclobber, so a link someone put at that
+/// name in a shared directory such as /tmp is not followed) and private to its
+/// owner, as the bytes may be a key or a password.
+const UPLOAD_SCRIPT: &str = r#"tmp="$1.podlight-upload"
+rm -f "$tmp" 2>/dev/null
+if (umask 077; set -C; : > "$tmp") 2>/dev/null; then
+  head -c "$2" > "$tmp" && [ "$(wc -c < "$tmp")" -eq "$2" ] && cat "$tmp" > "$1"
+  rc=$?
+  rm -f "$tmp"
+  [ "$rc" -eq 0 ] || exit "$rc"
+else
+  head -c "$2" > "$1" || exit 1
+fi
+wc -c < "$1""#;
+
 /// Upload without relying on closing stdin, which can end the exec session
 /// before the last bytes reach the container: `head -c SIZE` exits once it has
 /// them all, and prints back the size written, which must match.
@@ -133,7 +153,7 @@ pub async fn write_file(kube: &Kube, f: &FileQuery, data: &[u8]) -> Result<()> {
     let api: Api<Pod> = Api::namespaced(kube.stream.clone(), &f.ns);
     let size = data.len().to_string();
     // The path and size are arguments ($1, $2), never part of the script.
-    let cmd = ["sh", "-c", "head -c \"$2\" > \"$1\" && wc -c < \"$1\"", "sh", &f.path, &size];
+    let cmd = ["sh", "-c", UPLOAD_SCRIPT, "sh", &f.path, &size];
     let mut proc = api.exec(&f.pod, cmd, &upload_params(f.container())).await.map_err(exec_error)?;
     let mut stdin = proc.stdin().ok_or_else(|| anyhow!("no input stream"))?;
     let mut stdout = proc.stdout().ok_or_else(|| anyhow!("no output stream"))?;
@@ -189,7 +209,7 @@ pub async fn download(State(srv): S, Query(f): Query<FileQuery>) -> Response {
     let run = async {
         writable(srv.readonly)?;
         f.check()?;
-        let kube = srv.conn.read().await.kube.clone();
+        let kube = srv.current().await.kube;
         let out = read_file(&kube, &f).await;
         record(&kube, &f, false, out.as_ref().map(|_| "ok".to_string()).unwrap_or_else(|e| e.to_string()).as_str());
         out.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))
@@ -215,7 +235,7 @@ pub async fn upload(State(srv): S, Query(f): Query<FileQuery>, body: Bytes) -> A
     if body.len() > MAX_BYTES {
         return Err(bad(format!("files up to {} MiB", MAX_BYTES >> 20)));
     }
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let out = write_file(&kube, &f, &body).await;
     record(&kube, &f, true, out.as_ref().map(|_| "ok".to_string()).unwrap_or_else(|e| e.to_string()).as_str());
     out.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;

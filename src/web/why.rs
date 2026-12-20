@@ -38,7 +38,7 @@ impl WhyQuery {
 
 /// The findings, the next steps said with the page's buttons.
 pub async fn why(State(srv): S, Query(q): Query<WhyQuery>) -> ApiResult {
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let (kind, ns, name) = q.target()?;
     let c = explain::Cmds { context: &kube.context };
     note_read(&kube.context, &format!("why {}/{name}", kind.kubectl()), &why::explain(&c, kind, &ns, &name));

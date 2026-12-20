@@ -16,6 +16,7 @@ use crate::{
     explain::{self, Cmds, Item},
     helm,
     k8s::{self, Kube},
+    yamlsafe,
 };
 
 /// A diff longer than this says in its title how many lines changed.
@@ -399,7 +400,10 @@ async fn helm_diff(kube: &Kube, c: &Cmds<'_>, req: &Request) -> Result<Diff> {
         tokio::try_join!(helm::revision(kube, &req.ns, &req.name, from), helm::revision(kube, &req.ns, &req.name, to))?;
     let (la, lb) = (format!("revision {from}"), format!("revision {to}"));
     let (body, changed) = match req.part {
-        Part::Manifest => manifest_diff(&a.manifest, &b.manifest, &la, &lb),
+        Part::Manifest => {
+            let (old, new, la, lb) = (a.manifest.clone(), b.manifest.clone(), la.clone(), lb.clone());
+            tokio::task::spawn_blocking(move || manifest_diff(&old, &new, &la, &lb)).await?
+        }
         _ => unified(&values_yaml(&a.values), &values_yaml(&b.values), &la, &lb),
     };
     let part = if req.part == Part::Manifest { Part::Manifest } else { Part::Values };
@@ -478,9 +482,21 @@ fn sorted(v: Value) -> Value {
     }
 }
 
-/// A rendered manifest's documents, keyed by kind, namespace and name (in
-/// their order; documents with nothing in them left out).
-pub fn manifest_docs(manifest: &str) -> Vec<(String, String)> {
+/// One document of a rendered manifest.
+pub struct ManifestDoc {
+    /// `Kind/namespace/name`, unique in its manifest; `document N` without them.
+    pub key: String,
+    pub text: String,
+    /// `None` when it is not valid YAML or was past the limits of [`yamlsafe`].
+    pub parsed: Option<serde_yaml::Value>,
+}
+
+/// A rendered manifest's documents (in their order; documents with nothing in
+/// them left out). The manifest comes from a Secret in the cluster, so it is
+/// parsed within [`yamlsafe`]'s limits, and once one document runs out of time
+/// the rest are not tried. It may wait for the parser: call it off the async
+/// workers.
+pub fn manifest_docs(manifest: &str) -> Vec<ManifestDoc> {
     let mut chunks: Vec<Vec<&str>> = vec![Vec::new()];
     for line in manifest.lines() {
         if line.trim_end() == "---" || line.starts_with("--- ") {
@@ -489,16 +505,28 @@ pub fn manifest_docs(manifest: &str) -> Vec<(String, String)> {
             c.push(line);
         }
     }
-    let mut out: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<ManifestDoc> = Vec::new();
+    let mut gave_up = false;
     for (i, lines) in chunks.into_iter().enumerate() {
         let text = lines.join("\n").trim().to_string();
-        let parsed: serde_yaml::Value = serde_yaml::from_str(&text).unwrap_or(serde_yaml::Value::Null);
-        if parsed.is_null() {
+        if text.is_empty() {
+            continue;
+        }
+        let parsed = if gave_up {
+            None
+        } else {
+            let at = std::time::Instant::now();
+            let r = yamlsafe::from_str_in::<serde_yaml::Value>(&yamlsafe::HELM, &text);
+            gave_up = r.is_err() && at.elapsed() >= yamlsafe::TIMEOUT;
+            r.ok()
+        };
+        if parsed.as_ref().is_some_and(serde_yaml::Value::is_null) {
             continue;
         }
         let s = |v: &serde_yaml::Value| v.as_str().map(str::to_string);
-        let key = match (s(&parsed["kind"]), s(&parsed["metadata"]["name"])) {
-            (Some(kind), Some(name)) => match s(&parsed["metadata"]["namespace"]) {
+        let doc = parsed.as_ref().unwrap_or(&serde_yaml::Value::Null);
+        let key = match (s(&doc["kind"]), s(&doc["metadata"]["name"])) {
+            (Some(kind), Some(name)) => match s(&doc["metadata"]["namespace"]) {
                 Some(ns) => format!("{kind}/{ns}/{name}"),
                 None => format!("{kind}/{name}"),
             },
@@ -506,11 +534,11 @@ pub fn manifest_docs(manifest: &str) -> Vec<(String, String)> {
         };
         let mut unique = key.clone();
         let mut n = 2;
-        while out.iter().any(|(k, _)| *k == unique) {
+        while out.iter().any(|d| d.key == unique) {
             unique = format!("{key} #{n}");
             n += 1;
         }
-        out.push((unique, text + "\n"));
+        out.push(ManifestDoc { key: unique, text: text + "\n", parsed });
     }
     out
 }
@@ -519,8 +547,8 @@ pub fn manifest_docs(manifest: &str) -> Vec<(String, String)> {
 /// order, then those removed.
 pub fn manifest_diff(old: &str, new: &str, a: &str, b: &str) -> (String, usize) {
     let (old, new) = (manifest_docs(old), manifest_docs(new));
-    let find = |docs: &[(String, String)], k: &str| docs.iter().find(|(key, _)| key == k).map(|(_, t)| t.clone());
-    let keys = new.iter().map(|(k, _)| k).chain(old.iter().map(|(k, _)| k).filter(|k| find(&new, k).is_none()));
+    let find = |docs: &[ManifestDoc], k: &str| docs.iter().find(|d| d.key == k).map(|d| d.text.clone());
+    let keys = new.iter().map(|d| &d.key).chain(old.iter().map(|d| &d.key).filter(|k| find(&new, k).is_none()));
     let (mut text, mut changed) = (String::new(), 0);
     for k in keys {
         let (o, n) = (find(&old, k).unwrap_or_default(), find(&new, k).unwrap_or_default());
@@ -620,21 +648,33 @@ mod tests {
     #[test]
     fn manifests_match_documents_by_key() {
         let docs = manifest_docs(MANIFEST);
-        let keys: Vec<&str> = docs.iter().map(|(k, _)| k.as_str()).collect();
+        let keys: Vec<&str> = docs.iter().map(|d| d.key.as_str()).collect();
         assert_eq!(keys, ["Service/web", "Deployment/shop/web"]);
         // The same documents in another order: no difference.
-        let reordered = format!("---\n{}\n---\n{}", docs[1].1, docs[0].1);
+        let reordered = format!("---\n{}\n---\n{}", docs[1].text, docs[0].text);
         assert_eq!(manifest_diff(MANIFEST, &reordered, "revision 1", "revision 2"), (String::new(), 0));
         // A document removed shows as removed, under its key.
-        let (d, changed) = manifest_diff(MANIFEST, &docs[1].1, "revision 1", "revision 2");
+        let (d, changed) = manifest_diff(MANIFEST, &docs[1].text, "revision 1", "revision 2");
         assert!(d.starts_with("--- Service/web (revision 1)\n+++ Service/web (revision 2)\n"), "{d}");
         assert!(d.contains("-kind: Service") && !d.contains("Deployment"), "{d}");
-        assert_eq!(changed, docs[0].1.lines().count());
+        assert_eq!(changed, docs[0].text.lines().count());
         // A changed field.
         let (d, _) = manifest_diff(MANIFEST, &MANIFEST.replace("replicas: 2", "replicas: 3"), "a", "b");
         assert!(d.contains("-  replicas: 2\n+  replicas: 3\n") && d.contains("Deployment/shop/web (a)"), "{d}");
         // Empty documents are skipped.
         assert!(manifest_docs("---\n# Source: x\n---\n\n").is_empty());
+    }
+
+    #[test]
+    fn a_crafted_manifest_does_not_stall() {
+        let at = std::time::Instant::now();
+        let docs = manifest_docs(&format!("{}\n---\n{MANIFEST}", "{a: ".repeat(200_000)));
+        assert!(at.elapsed() < Duration::from_secs(1), "refused before parsing");
+        assert!(docs[0].parsed.is_none() && docs[0].key == "document 1");
+        assert_eq!(docs.len(), 3, "the others are still read");
+        // What cannot be read is still compared, as text.
+        let (d, _) = manifest_diff("a: [\n", "a: ]\n", "a", "b");
+        assert!(d.contains("-a: [") && d.contains("+a: ]"), "{d}");
     }
 
     #[test]

@@ -268,7 +268,7 @@ pub struct Ev {
 impl Ev {
     pub fn from_value(e: &Value) -> Self {
         let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
-        let count = e["count"].as_i64().or_else(|| e["series"]["count"].as_i64()).unwrap_or(1).max(1);
+        let count = crate::events::event_count(e);
         Ev {
             kind: s(&e["involvedObject"]["kind"]),
             name: s(&e["involvedObject"]["name"]),
@@ -545,20 +545,30 @@ fn quantity(m: Option<&BTreeMap<String, k8s_openapi::apimachinery::pkg::api::res
     m.and_then(|m| m.get(k)).and_then(|q| parse_quantity(&q.0)).unwrap_or(0.0)
 }
 
-/// A pod's requests as the scheduler counts them: the containers' sum, or
-/// the largest init container's when that is more.
+/// A pod's requests as the scheduler counts them: the containers' sum with
+/// the sidecars' (init containers with `restartPolicy: Always`, which keep
+/// running), or the largest init container's with the sidecars started before
+/// it when that is more; then the pod's overhead (its RuntimeClass) on top.
 pub fn pod_requests(spec: &PodSpec) -> (f64, f64) {
     let req = |c: &Container| {
         let r = c.resources.as_ref().and_then(|r| r.requests.as_ref());
         (quantity(r, "cpu"), quantity(r, "memory"))
     };
     let (mut cpu, mut mem) = spec.containers.iter().map(req).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let (mut side_cpu, mut side_mem, mut init_cpu, mut init_mem) = (0.0, 0.0, 0.0f64, 0.0f64);
     for c in spec.init_containers.iter().flatten() {
-        let (c, m) = req(c);
-        cpu = cpu.max(c);
-        mem = mem.max(m);
+        let (c_cpu, c_mem) = req(c);
+        if c.restart_policy.as_deref() == Some("Always") {
+            (side_cpu, side_mem) = (side_cpu + c_cpu, side_mem + c_mem);
+        } else {
+            init_cpu = init_cpu.max(c_cpu + side_cpu);
+            init_mem = init_mem.max(c_mem + side_mem);
+        }
     }
-    (cpu, mem)
+    cpu = (cpu + side_cpu).max(init_cpu);
+    mem = (mem + side_mem).max(init_mem);
+    let overhead = spec.overhead.as_ref();
+    (cpu + quantity(overhead, "cpu"), mem + quantity(overhead, "memory"))
 }
 
 /// The requests of the unfinished pods on each node.
@@ -643,11 +653,15 @@ fn affinity_ok(spec: &PodSpec, node: &Node) -> bool {
 pub fn node_misfits(spec: &PodSpec, node: &Node, used: Option<&Used>) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     let nspec = node.spec.as_ref();
-    if nspec.and_then(|s| s.unschedulable) == Some(true) {
+    // A cordoned node also carries this taint; a pod that tolerates it (a
+    // DaemonSet's) may still go there, as the scheduler allows. The taint is
+    // said as "cordoned", not a second time as a taint.
+    const UNSCHEDULABLE: &str = "node.kubernetes.io/unschedulable";
+    if nspec.and_then(|s| s.unschedulable) == Some(true) && !tolerates(spec, UNSCHEDULABLE, "", "NoSchedule") {
         out.push(("cordoned", "cordoned".to_string()));
     }
     for t in nspec.and_then(|s| s.taints.as_ref()).into_iter().flatten() {
-        if !matches!(t.effect.as_str(), "NoSchedule" | "NoExecute") {
+        if !matches!(t.effect.as_str(), "NoSchedule" | "NoExecute") || t.key == UNSCHEDULABLE {
             continue;
         }
         let value = t.value.as_deref().unwrap_or_default();
@@ -1893,7 +1907,7 @@ async fn gather(kube: &Kube, ns: &str, pods: Vec<Pod>, now: Timestamp) -> (Vec<P
                     ..Default::default()
                 };
                 // A kubelet that cannot be reached must not hold up the report.
-                let r = match tokio::time::timeout(LOG_TIMEOUT, api.logs(&name, &lp)).await {
+                let r = match tokio::time::timeout(LOG_TIMEOUT, crate::k8s::logs_text(&api, &name, &lp)).await {
                     Ok(r) => r.map(|t| t.lines().map(str::to_string).collect()).map_err(short_error),
                     Err(_) => Err(format!("no answer in {}s", LOG_TIMEOUT.as_secs())),
                 };
@@ -2147,6 +2161,31 @@ mod tests {
             json!({ "spec": { "initContainers": [{ "name": "init", "resources": { "requests": { "cpu": "2" } } }] } }),
         );
         assert_eq!(pod_requests(pod(v).spec.as_ref().unwrap()), (2.0, 64.0 * 1024.0 * 1024.0));
+
+        // A sidecar (an init container that keeps running) adds to the
+        // containers, and to the init containers started after it; the
+        // RuntimeClass's overhead comes on top.
+        let mut v = requests("500m", "64Mi");
+        merge(
+            &mut v,
+            json!({ "spec": {
+                "initContainers": [
+                    { "name": "proxy", "restartPolicy": "Always", "resources": { "requests": { "cpu": "250m" } } },
+                    { "name": "migrate", "resources": { "requests": { "cpu": "1" } } },
+                ],
+                "overhead": { "cpu": "100m" },
+            } }),
+        );
+        let (cpu, mem) = pod_requests(pod(v).spec.as_ref().unwrap());
+        assert!((cpu - 1.35).abs() < 1e-9 && mem == 64.0 * 1024.0 * 1024.0, "{cpu}");
+        let mut v = requests("500m", "64Mi");
+        merge(
+            &mut v,
+            json!({ "spec": { "initContainers": [
+                { "name": "proxy", "restartPolicy": "Always", "resources": { "requests": { "cpu": "250m" } } },
+            ] } }),
+        );
+        assert_eq!(pod_requests(pod(v).spec.as_ref().unwrap()).0, 0.75);
     }
 
     #[test]
@@ -2209,6 +2248,22 @@ mod tests {
         assert_eq!(m[0].1, "taint dedicated=db:NoExecute not tolerated");
         let cordoned = node("n", "4", "8Gi", json!({ "spec": { "unschedulable": true } }));
         assert_eq!(node_misfits(spec, &cordoned, None)[0].0, "cordoned");
+        // A cordoned node as the node controller leaves it: said once, as cordoned.
+        let cordoned = node(
+            "n",
+            "4",
+            "8Gi",
+            json!({ "spec": { "unschedulable": true, "taints": [
+                { "key": "node.kubernetes.io/unschedulable", "effect": "NoSchedule" }
+            ] } }),
+        );
+        let m: Vec<&str> = node_misfits(spec, &cordoned, None).iter().map(|m| m.0).collect();
+        assert_eq!(m, ["cordoned"]);
+        // A DaemonSet's pod tolerates it, and the scheduler lets it go there.
+        let ds = pod(json!({ "spec": { "tolerations": [
+            { "key": "node.kubernetes.io/unschedulable", "operator": "Exists", "effect": "NoSchedule" }
+        ] } }));
+        assert!(node_misfits(ds.spec.as_ref().unwrap(), &cordoned, None).is_empty());
     }
 
     #[test]

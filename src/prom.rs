@@ -20,10 +20,15 @@ pub enum Endpoint {
 impl Endpoint {
     pub fn describe(&self) -> String {
         match self {
-            Endpoint::Url { host, port, base } => format!("http://{host}:{port}{base}"),
+            Endpoint::Url { host, port, base } => format!("http://{}{base}", host_port(host, *port)),
             Endpoint::Service { ns, name, port } => format!("service {ns}/{name}:{port}"),
         }
     }
+}
+
+/// `host:port`, with an IPv6 address in brackets (`[::1]:9090`).
+pub fn host_port(host: &str, port: u16) -> String {
+    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
 }
 
 pub fn parse_url(url: &str) -> Result<Endpoint> {
@@ -35,9 +40,21 @@ pub fn parse_url(url: &str) -> Result<Endpoint> {
         None => bail!("PODLIGHT_PROMETHEUS_URL must start with http://"),
     };
     let (hostport, base) = rest.split_once('/').map(|(h, b)| (h, format!("/{b}"))).unwrap_or((rest, String::new()));
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().map_err(|_| anyhow!("bad port in {url}"))?),
-        None => (hostport.to_string(), 80),
+    // An IPv6 address is in brackets (`[::1]:9090`); its colons are not the port's.
+    let (host, port) = match hostport.strip_prefix('[') {
+        Some(v6) => {
+            let (h, rest) = v6.split_once(']').ok_or_else(|| anyhow!("bad address in {url}"))?;
+            let port = match rest.strip_prefix(':') {
+                Some(p) => p.parse().map_err(|_| anyhow!("bad port in {url}"))?,
+                None if rest.is_empty() => 80,
+                None => bail!("bad address in {url}"),
+            };
+            (h.to_string(), port)
+        }
+        None => match hostport.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse().map_err(|_| anyhow!("bad port in {url}"))?),
+            None => (hostport.to_string(), 80),
+        },
     };
     Ok(Endpoint::Url { host, port, base: base.trim_end_matches('/').to_string() })
 }
@@ -86,31 +103,51 @@ pub async fn locate(kube: &Kube) -> Result<Endpoint> {
     pick_service(&items).ok_or_else(|| anyhow!("no Prometheus service found; set PODLIGHT_PROMETHEUS_URL"))
 }
 
-/// Plain HTTP/1.1 GET, the whole body.
+/// How long a request to `PODLIGHT_PROMETHEUS_URL` may take, as the API
+/// client's read timeout bounds one through the service proxy.
+const URL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Plain HTTP/1.1 GET, the whole body, within [`URL_TIMEOUT`]: a server that
+/// takes the connection and never answers must not hold the view (or a web
+/// or MCP request) for good.
 async fn http_get(host: &str, port: u16, path: &str) -> Result<String> {
-    let mut sock = tokio::net::TcpStream::connect((host, port)).await.with_context(|| format!("{host}:{port}"))?;
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
-    sock.write_all(req.as_bytes()).await?;
-    let mut buf = Vec::new();
-    sock.read_to_end(&mut buf).await?;
-    let text = String::from_utf8_lossy(&buf);
-    let (head, body) = text.split_once("\r\n\r\n").ok_or_else(|| anyhow!("bad HTTP response"))?;
-    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        return Ok(dechunk(body));
-    }
-    Ok(body.to_string())
+    let buf = tokio::time::timeout(URL_TIMEOUT, async {
+        let mut sock = tokio::net::TcpStream::connect((host, port)).await.with_context(|| host_port(host, port))?;
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            host_port(host, port)
+        );
+        sock.write_all(req.as_bytes()).await?;
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await?;
+        anyhow::Ok(buf)
+    })
+    .await
+    .map_err(|_| anyhow!("{} did not answer within {}s", host_port(host, port), URL_TIMEOUT.as_secs()))??;
+    // Split and join the chunks as bytes, and decode text only then: a chunk
+    // may end inside a multi-byte character.
+    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| anyhow!("bad HTTP response"))?;
+    let (head, body) = (String::from_utf8_lossy(&buf[..end]), &buf[end + 4..]);
+    let body =
+        if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { dechunk(body) } else { body.to_vec() };
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-fn dechunk(body: &str) -> String {
-    let mut out = String::new();
+/// A chunked body's data. A chunk's size line may carry extensions
+/// (`1a;name=value`), which are ignored.
+fn dechunk(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
     let mut rest = body;
-    while let Some((size, after)) = rest.split_once("\r\n") {
-        let Ok(n) = usize::from_str_radix(size.trim(), 16) else { break };
+    while let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") {
+        let line = String::from_utf8_lossy(&rest[..eol]);
+        let size = line.split(';').next().unwrap_or_default().trim();
+        let after = &rest[eol + 2..];
+        let Ok(n) = usize::from_str_radix(size, 16) else { break };
         if n == 0 || after.len() < n {
             break;
         }
-        out.push_str(&after[..n]);
-        rest = after[n..].trim_start_matches("\r\n");
+        out.extend_from_slice(&after[..n]);
+        rest = after[n..].strip_prefix(b"\r\n").unwrap_or(&after[n..]);
     }
     out
 }
@@ -228,13 +265,16 @@ pub fn parse_range(s: &str) -> Result<SignedDuration> {
     let s = s.trim();
     let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
     let n: i64 = n.parse().map_err(|_| anyhow!("expected a range like 30m, 1h, 6h, 1d, 7d"))?;
+    let hours = |per: i64| n.checked_mul(per).and_then(SignedDuration::try_from_hours);
+    // A number too large for a duration is out of range, not a panic.
     let d = match unit {
-        "m" => SignedDuration::from_mins(n),
-        "h" | "" => SignedDuration::from_hours(n),
-        "d" => SignedDuration::from_hours(24 * n),
-        "w" => SignedDuration::from_hours(24 * 7 * n),
+        "m" => SignedDuration::try_from_mins(n),
+        "h" | "" => hours(1),
+        "d" => hours(24),
+        "w" => hours(24 * 7),
         _ => bail!("unknown unit {unit:?}: use m, h, d or w"),
     };
+    let d = d.unwrap_or(SignedDuration::MAX);
     if d < SignedDuration::from_mins(5) || d > SignedDuration::from_hours(24 * 90) {
         bail!("range must be between 5m and 90d");
     }
@@ -425,6 +465,11 @@ mod tests {
             Endpoint::Url { host: "localhost".into(), port: 9090, base: "/prom".into() }
         );
         assert!(parse_url("https://prom.example.com").is_err());
+        let v6 = parse_url("http://[::1]:9090").unwrap();
+        assert_eq!(v6, Endpoint::Url { host: "::1".into(), port: 9090, base: String::new() });
+        assert_eq!(parse_url(&v6.describe()).unwrap(), v6);
+        assert_eq!(parse_url("http://[fd00::1]/prom").unwrap().describe(), "http://[fd00::1]:80/prom");
+        assert!(parse_url("http://[::1:9090").is_err());
     }
 
     #[test]
@@ -438,7 +483,14 @@ mod tests {
         assert_eq!(parse_matrix(body).unwrap(), [(100, 1.5), (160, 2.0)]);
         let err = r#"{"status":"error","errorType":"bad_data","error":"parse error"}"#;
         assert_eq!(parse_matrix(err).unwrap_err().to_string(), "bad_data: parse error");
-        assert_eq!(dechunk("4\r\nabcd\r\n2\r\nef\r\n0\r\n\r\n"), "abcdef");
+        assert_eq!(dechunk(b"4\r\nabcd\r\n2\r\nef\r\n0\r\n\r\n"), b"abcdef");
+        // A chunk that ends inside a character, and a size line with an extension.
+        let split = [b"2\r\na\xc3\r\n3;x=y\r\n\xa9bc\r\n0\r\n\r\n".as_slice()].concat();
+        assert_eq!(String::from_utf8(dechunk(&split)).unwrap(), "a\u{e9}bc");
+        // A number too large for a duration is refused, not a panic.
+        for big in ["9223372036854775807h", "99999999999999999d", "9223372036854775807m", "999999999999999999w"] {
+            assert!(parse_range(big).is_err(), "{big}");
+        }
         assert_eq!(fmt(0.25, Unit::Cores), "250m");
         assert_eq!(fmt(64.0 * 1024.0 * 1024.0, Unit::Bytes), "64Mi");
     }

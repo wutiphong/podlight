@@ -25,7 +25,7 @@ fn owner(obj: &Value) -> Option<(String, String)> {
 /// Everything the Relations tab shows, in one call.
 pub async fn relations(State(srv): S, Query(t): Query<Target>) -> ApiResult {
     let (kube, res) = {
-        let c = srv.conn.read().await;
+        let c = srv.current().await;
         (c.kube.clone(), t.resource(&c.resources)?)
     };
     let name = t.name()?.to_string();

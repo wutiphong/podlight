@@ -118,7 +118,12 @@ pub(crate) struct Srv {
     policy: std::sync::RwLock<Policy>,
     pub prices: Prices,
     pub weight: Weighting,
-    pub namespace: Option<String>,
+    /// Namespace tools use when one is needed and none is given (`-n`, or the
+    /// terminal UI's); `None`, as after a context switch: the context's own.
+    pub namespace: RwLock<Option<String>>,
+    /// `use_context` calls begun, so that the context picked last wins, not
+    /// the one that connects last ([`Srv::switch`]).
+    switches: std::sync::atomic::AtomicU64,
     /// The config file this server was started with (`--config` or the default).
     pub config_path: Option<PathBuf>,
     pub forwards: web::forward::Forwards,
@@ -142,7 +147,8 @@ impl Srv {
             policy: std::sync::RwLock::new(Policy::of(&opts.config)),
             prices: opts.prices.clone(),
             weight: opts.weight,
-            namespace: opts.namespace.clone(),
+            namespace: RwLock::new(opts.namespace.clone()),
+            switches: Default::default(),
             config_path: opts.config_path.clone(),
             forwards: Default::default(),
             rightsize: Default::default(),
@@ -150,6 +156,27 @@ impl Srv {
             tools_changed: tokio::sync::watch::channel(0).0,
             shutdown: tokio::sync::watch::channel(false).0,
         })
+    }
+
+    /// A context switch begins: its ticket for [`Srv::switch`].
+    pub fn begin_switch(&self) -> u64 {
+        self.switches.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+
+    /// Point the server at another context, unless a switch begun after this
+    /// one (`ticket`) is under way or done: a connection that logs in slowly
+    /// (a browser sign-in, an agent's call that timed out) must not take over
+    /// from the context picked after it. The namespace it was started in
+    /// belongs to the old one, so the new context's own takes over (as in the
+    /// terminal UI): a delete without a namespace must not land elsewhere.
+    pub async fn switch(&self, kube: Kube, resources: Vec<Resource>, ticket: u64) -> bool {
+        let (mut k, mut r, mut ns) =
+            (self.kube.write().await, self.resources.write().await, self.namespace.write().await);
+        if self.switches.load(std::sync::atomic::Ordering::SeqCst) != ticket {
+            return false;
+        }
+        (*k, *r, *ns) = (kube, resources, None);
+        true
     }
 
     /// Apply a config `mcp` section. When the tools a client sees change,
@@ -247,14 +274,18 @@ pub struct Running {
     /// The endpoint, e.g. `http://127.0.0.1:7787/mcp`.
     pub url: String,
     pub token: String,
-    pub context: String,
     pub started: Timestamp,
     task: tokio::task::AbortHandle,
     srv: Arc<Srv>,
 }
 
 impl Running {
-    /// Stop serving, and stop the port-forwards started through it.
+    /// The context the server is on now (an agent may move it with
+    /// `use_context`), or None in the moment a switch holds the connection.
+    pub fn context(&self) -> Option<String> {
+        self.srv.kube.try_read().ok().map(|k| k.context.clone())
+    }
+
     /// Tools a client sees, and the tools the config turned off.
     pub fn tools(&self) -> (usize, usize) {
         (self.srv.tool_count(), tools::catalog().len() - self.srv.enabled_count())
@@ -276,6 +307,7 @@ impl Running {
         self.srv.set_policy(c);
     }
 
+    /// Stop serving, and stop the port-forwards started through it.
     pub fn stop(&self) {
         self.srv.forwards.stop_all();
         self.srv.shutdown.send_replace(true);
@@ -345,7 +377,6 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
         .with_context(|| format!("listening on 127.0.0.1:{} (is another podlight serving MCP?)", opts.port))?;
     let port = listener.local_addr()?.port();
     let token = token()?;
-    let context = kube.context.clone();
     let srv = Srv::new(kube, &opts).await;
     srv.watch_config(opts.config_path.clone());
     let guard = Guard { token: token.clone(), port };
@@ -359,7 +390,6 @@ pub async fn start(kube: Kube, opts: Options) -> Result<Running> {
     Ok(Running {
         url: format!("http://127.0.0.1:{port}/mcp"),
         token,
-        context,
         started: Timestamp::now(),
         task: task.abort_handle(),
         srv,
@@ -633,7 +663,8 @@ mod tests {
             policy: std::sync::RwLock::new(Policy::of(&opts.config)),
             prices: opts.prices,
             weight: opts.weight,
-            namespace: opts.namespace,
+            namespace: RwLock::new(opts.namespace),
+            switches: Default::default(),
             config_path: opts.config_path,
             forwards: Default::default(),
             rightsize: Default::default(),
@@ -656,6 +687,32 @@ mod tests {
         }
         let err = serde_json::from_str::<Value>(&"[".repeat(1_000_000)).unwrap_err().to_string();
         assert!(err.contains("recursion limit"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn switching_context_drops_the_old_namespace() {
+        let s = srv(false).await.expect("an offline client");
+        *s.namespace.write().await = Some("team-a".into());
+        let mut next = Kube::offline().unwrap();
+        next.context = "other".into();
+        next.default_ns = "shop".into();
+        let running = Running {
+            url: String::new(),
+            token: String::new(),
+            started: Timestamp::now(),
+            task: tokio::spawn(async {}).abort_handle(),
+            srv: s.clone(),
+        };
+        let (first, second) = (s.begin_switch(), s.begin_switch());
+        let mut late = Kube::offline().unwrap();
+        late.context = "picked-first".into();
+        assert!(!s.switch(late, k8s::builtin_resources(), first).await, "a later switch is under way");
+        assert!(s.switch(next, k8s::builtin_resources(), second).await);
+        assert_eq!(s.kube.read().await.context, "other");
+        assert_eq!(running.context().as_deref(), Some("other"), "the terminal UI names the context it moved to");
+        assert_eq!(tools::namespace_of(&s, &json!({})).await.unwrap(), "shop");
+        assert_eq!(tools::namespace_of(&s, &json!({"namespace": "ops"})).await.unwrap(), "ops");
+        assert!(tools::namespace_of(&s, &json!({"namespace": "all"})).await.is_err());
     }
 
     #[tokio::test]

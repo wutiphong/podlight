@@ -73,8 +73,8 @@ async fn one(spec: &Spec) -> Result<(u16, usize)> {
         spec.method, spec.path, spec.port
     );
     sock.write_all(req.as_bytes()).await?;
-    let buf = read_response(&mut sock).await?;
-    let line = buf.split(|b| *b == b'\n').next().unwrap_or_default();
+    let buf = read_response(&mut sock, spec.method == "HEAD").await?;
+    let line = final_response(&buf).split(|b| *b == b'\n').next().unwrap_or_default();
     let status = std::str::from_utf8(line)
         .ok()
         .and_then(|l| l.split_whitespace().nth(1))
@@ -86,7 +86,7 @@ async fn one(spec: &Spec) -> Result<(u16, usize)> {
 /// Read one response, stopping at the end of its body (Content-Length or the last
 /// chunk) rather than waiting for the server to close, which a port-forward can
 /// pass on late.
-async fn read_response(sock: &mut TcpStream) -> Result<Vec<u8>> {
+async fn read_response(sock: &mut TcpStream, head_only: bool) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     loop {
@@ -95,15 +95,38 @@ async fn read_response(sock: &mut TcpStream) -> Result<Vec<u8>> {
             return Ok(buf);
         }
         buf.extend_from_slice(&chunk[..n]);
-        if body_complete(&buf) {
+        if body_complete(&buf, head_only) {
             return Ok(buf);
         }
     }
 }
 
-/// Whether `buf` holds a whole response, judged by its headers.
-fn body_complete(buf: &[u8]) -> bool {
+/// The response after any interim ones (`100 Continue`, `103 Early Hints`):
+/// a server may send those first, and the request is answered only by the
+/// final one. Empty while only interim responses have arrived.
+fn final_response(mut buf: &[u8]) -> &[u8] {
+    loop {
+        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return buf };
+        // The status line only: without a reason phrase (`HTTP/1.1 103\r\n`),
+        // splitting the whole head would run the code into the next header.
+        let line = buf[..end].split(|b| *b == b'\n').next().unwrap_or_default();
+        let status = line.split(|b| b.is_ascii_whitespace()).filter(|t| !t.is_empty()).nth(1).unwrap_or_default();
+        // 101 Switching Protocols is final: nothing HTTP follows it.
+        if status.len() != 3 || status[0] != b'1' || status == b"101" {
+            return buf;
+        }
+        buf = &buf[end + 4..];
+    }
+}
+
+/// Whether `buf` holds a whole response, judged by its headers. The answer
+/// to a HEAD request (`head_only`) has no body, whatever its Content-Length says.
+fn body_complete(buf: &[u8], head_only: bool) -> bool {
+    let buf = final_response(buf);
     let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
+    if head_only {
+        return true;
+    }
     let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
     let body = &buf[end + 4..];
     let header = |name: &str| head.lines().find_map(|l| l.strip_prefix(name).map(|v| v.trim().to_string()));
@@ -239,12 +262,26 @@ mod tests {
 
     #[test]
     fn knows_when_a_body_is_complete() {
-        assert!(!body_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc"));
-        assert!(body_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabcde"));
-        assert!(!body_complete(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"));
-        assert!(body_complete(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"));
-        assert!(body_complete(b"HTTP/1.1 204 No Content\r\n\r\n"));
-        assert!(!body_complete(b"HTTP/1.1 200 OK\r\n\r\nuntil close"));
+        assert!(!body_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc", false));
+        assert!(body_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabcde", false));
+        assert!(!body_complete(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n", false));
+        assert!(body_complete(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", false));
+        assert!(body_complete(b"HTTP/1.1 204 No Content\r\n\r\n", false));
+        assert!(!body_complete(b"HTTP/1.1 200 OK\r\n\r\nuntil close", false));
+        // HEAD: the headers are the whole answer, Content-Length or not.
+        assert!(body_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", true));
+        assert!(!body_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n", true));
+        // An interim response is not the answer: read on to the final one.
+        let hints = b"HTTP/1.1 103 Early Hints\r\nLink: </app.css>\r\n\r\n";
+        assert!(!body_complete(hints, false));
+        assert!(!body_complete(hints, true));
+        let full = [&hints[..], b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"].concat();
+        assert!(body_complete(&full, false));
+        assert!(final_response(&full).starts_with(b"HTTP/1.1 200 OK"));
+        // An interim response without a reason phrase is still interim.
+        let bare = b"HTTP/1.1 103\r\nLink: </app.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert!(final_response(bare).starts_with(b"HTTP/1.1 200 OK"));
+        assert!(!body_complete(b"HTTP/1.1 103\r\nLink: </app.css>\r\n\r\n", false));
     }
 
     #[tokio::test]

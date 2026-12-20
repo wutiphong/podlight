@@ -88,8 +88,9 @@ async fn run(srv: &Srv, kube: &Kube, q: &ListQuery, tx: &mpsc::UnboundedSender<E
         let wait = loop {
             tokio::select! {
                 ev = erx.recv() => match ev {
+                    // Rows do not reset the failures: a stream cut a few seconds
+                    // in delivers some, and would be retried every second for good.
                     Some(Ev::Rows(kind, changes)) => {
-                        fails = 0;
                         if !live::apply(&mut base, changes, kind.as_deref()) {
                             break None;
                         }
@@ -101,6 +102,10 @@ async fn run(srv: &Srv, kube: &Kube, q: &ListQuery, tx: &mpsc::UnboundedSender<E
                     }
                     Some(Ev::End(End::Unsupported(why))) => return Event::default().event("poll").data(why),
                     Some(Ev::End(End::Failed(why))) => {
+                        // A round that watched a good while was working: count again.
+                        if started.elapsed() >= live::HEALTHY {
+                            fails = 0;
+                        }
                         fails += 1;
                         if fails >= 3 {
                             return Event::default().event("poll").data(why);

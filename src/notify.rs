@@ -317,6 +317,10 @@ pub async fn watch(kube: Kube, ns: Option<String>, send: impl Fn(Problem) -> boo
                 continue;
             }
         };
+        // A stream that ends at once (an ERROR event that is not 410, a proxy
+        // that cuts it) is not opened again straight away, or the API server
+        // would be asked in a loop; one that ran until its timeout is.
+        let opened = Instant::now();
         let mut lines = body.lines();
         while let Some(line) = lines.next().await {
             let Ok(line) = line else { break };
@@ -343,6 +347,9 @@ pub async fn watch(kube: Kube, ns: Option<String>, send: impl Fn(Problem) -> boo
                 }
                 _ => {}
             }
+        }
+        if rv.is_some() && opened.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
     }
 }

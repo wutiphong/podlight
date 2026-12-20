@@ -109,6 +109,14 @@ fn when(v: &Value) -> String {
     }
 }
 
+/// The size of a base64 value once decoded, as kubectl's describe gives it:
+/// the `=` padding at its end holds no data.
+fn decoded_len(b64: &str) -> usize {
+    let b64 = b64.trim_end();
+    let pad = b64.bytes().rev().take_while(|b| *b == b'=').count().min(2);
+    (b64.len() * 3 / 4).saturating_sub(pad)
+}
+
 fn containers(out: &mut Out, title: &str, specs: &Value, statuses: &Value) {
     let Some(list) = specs.as_array().filter(|l| !l.is_empty()) else { return };
     out.head(0, title);
@@ -423,7 +431,7 @@ pub fn render(obj: &Value, events: &[Value]) -> String {
             }
             out.head(0, "Data");
             for (k, v) in obj["data"].as_object().into_iter().flatten() {
-                let len = v.as_str().map(|x| if kind == "Secret" { x.len() * 3 / 4 } else { x.len() }).unwrap_or(0);
+                let len = v.as_str().map(|x| if kind == "Secret" { decoded_len(x) } else { x.len() }).unwrap_or(0);
                 out.field(2, k, format!("{len} bytes"));
             }
         }
@@ -447,7 +455,7 @@ pub fn render(obj: &Value, events: &[Value]) -> String {
             .into_iter()
             .map(|e| {
                 let t: Option<Timestamp> = crate::events::event_time(e);
-                let count = e["count"].as_i64().unwrap_or(1);
+                let count = crate::events::event_count(e);
                 let age = t.map(age_string).unwrap_or_default();
                 let age = if count > 1 { format!("{age} (x{count})") } else { age };
                 let from = e["source"]["component"].as_str().or(e["reportingComponent"].as_str()).unwrap_or("");
@@ -464,6 +472,18 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn secret_sizes_leave_out_the_padding() {
+        // "a", "ab", "abc", "abc\n": 1, 2, 3 and 4 bytes.
+        for (b64, n) in [("YQ==", 1), ("YWI=", 2), ("YWJj", 3), ("YWJjCg==", 4), ("", 0)] {
+            assert_eq!(decoded_len(b64), n, "{b64}");
+        }
+        let secret =
+            json!({"kind": "Secret", "metadata": {"name": "db"}, "type": "Opaque", "data": {"password": "YWJjCg=="}});
+        let text = render(&secret, &[]);
+        assert!(text.lines().any(|l| l.trim_start().starts_with("password:") && l.ends_with(" 4 bytes")), "{text}");
+    }
 
     #[test]
     fn describes_a_pod() {

@@ -472,7 +472,7 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "set_resources",
-            "Change container requests/limits; a pod is resized in place. Format: \"app cpu=100m/500m mem=64Mi/128Mi; sidecar cpu=-/-\" (request/limit, - removes). Suggested requests from measured usage come from the rightsize tool.",
+            "Change container requests/limits; a pod is resized in place. Format: \"app cpu=100m/500m mem=64Mi/128Mi; sidecar cpu=-/-\" (request/limit, - removes; without /LIM the limit stays as it is). Suggested requests from measured usage come from the rightsize tool.",
             object(json!({ "resources": str_p("name cpu=REQ/LIM mem=REQ/LIM; ...") })),
             &["resource", "name", "resources"],
             true,
@@ -709,6 +709,11 @@ impl Args<'_> {
             _ => None,
         }
     }
+    /// Text whose line breaks and indentation count (YAML): as given, not
+    /// trimmed. A `|` block that ends the text keeps its last line break.
+    fn text(&self, k: &str) -> Option<String> {
+        self.0.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string)
+    }
     fn req(&self, k: &str) -> Result<String, String> {
         self.opt(k).ok_or_else(|| format!("missing argument {k:?}"))
     }
@@ -753,17 +758,31 @@ fn api_err(err: crate::web::ApiError) -> String {
     err.1
 }
 
-/// The namespace an object tool works in: the argument, else podlight's.
-async fn ns_one(srv: &Srv, a: &Args<'_>) -> Result<String, String> {
-    Ok(match a.opt("namespace").filter(|n| n != "all" && n != "*") {
+/// The server's connection and the namespace an object tool works in when
+/// none is given, read together: a `use_context` switches both, and a call
+/// must not act on one cluster in the namespace of another.
+async fn connection(srv: &Srv) -> (Kube, String) {
+    let k = srv.kube.read().await;
+    let ns = srv.namespace.read().await.clone();
+    // The server's namespace may be a set (`-n a,b`): its first one.
+    let home = match ns.as_deref().and_then(|n| k8s::namespaces(Some(n)).first().map(|f| f.to_string())) {
+        Some(n) => n,
+        None => k.default_ns.clone(),
+    };
+    (k.clone(), home)
+}
+
+/// The namespace an object tool works in: the argument, else podlight's (`home`).
+/// "all" is refused rather than read as `home`: a delete or an exec asked for
+/// "all" namespaces must not act on an object of that name in the default one.
+fn ns_one(home: &str, a: &Args<'_>) -> Result<String, String> {
+    Ok(match a.opt("namespace") {
+        Some(n) if n == "all" || n == "*" => {
+            return Err("give one namespace here (or none for podlight's), not all".into());
+        }
         Some(n) if n.contains(',') => return Err("one namespace here, not several".into()),
         Some(n) => n,
-        // The server's namespace may be a set (`-n a,b`): its first one.
-        None => srv
-            .namespace
-            .as_deref()
-            .and_then(|n| k8s::namespaces(Some(n)).first().map(|f| f.to_string()))
-            .unwrap_or(srv.kube.read().await.default_ns.clone()),
+        None => home.to_string(),
     })
 }
 
@@ -773,9 +792,9 @@ async fn resource(srv: &Srv, name: &str) -> Result<Resource, String> {
 }
 
 /// The object an object tool names: (resource, namespace if namespaced, name).
-async fn target(srv: &Srv, a: &Args<'_>) -> Result<(Resource, Option<String>, String), String> {
+async fn target(srv: &Srv, home: &str, a: &Args<'_>) -> Result<(Resource, Option<String>, String), String> {
     let res = resource(srv, &a.req("resource")?).await?;
-    let ns = if res.namespaced { Some(ns_one(srv, a).await?) } else { None };
+    let ns = if res.namespaced { Some(ns_one(home, a)?) } else { None };
     Ok((res, ns, a.req("name")?))
 }
 
@@ -856,7 +875,8 @@ pub async fn call(srv: &Srv, name: &str, args: &Value) -> Out {
 }
 
 async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
-    let kube = srv.kube.read().await.clone();
+    let (kube, home) = connection(srv).await;
+    let home = home.as_str();
     let k = &kube;
     match name {
         "cluster_info" => {
@@ -866,7 +886,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 format!("cluster: {}", k.cluster),
                 format!("user: {}", k.user),
                 format!("server version: {version}"),
-                format!("default namespace: {}", srv.namespace.clone().unwrap_or(k.default_ns.clone())),
+                format!("default namespace: {}", srv.namespace.read().await.clone().unwrap_or(k.default_ns.clone())),
                 format!("read-only: {}", srv.readonly()),
                 format!("resource kinds: {}", srv.resources.read().await.len()),
             ]
@@ -885,12 +905,15 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "use_context" => {
             let name = a.req("name")?;
+            let ticket = srv.begin_switch();
             let next = Kube::connect(Some(name.clone())).await.map_err(e)?;
             let resources = next.discover().await.unwrap_or_else(|_| k8s::builtin_resources());
-            *srv.resources.write().await = resources;
-            *srv.kube.write().await = next;
+            let ns = next.default_ns.clone();
+            if !srv.switch(next, resources, ticket).await {
+                return Err(format!("not switched to {name}: a use_context called after this one came first"));
+            }
             history::add(&name, history::Kind::Command, "mcp use_context", &name, &format!("use_context {name}"), "ok");
-            Ok(format!("Now using context {name}"))
+            Ok(format!("Now using context {name}; tools given no namespace use {ns}"))
         }
         "api_resources" => {
             let f = a.opt("filter").map(|f| f.to_lowercase());
@@ -966,7 +989,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(if failed.is_empty() { text } else { format!("{text}\nLeft out: {}", failed.join("; ")) })
         }
         "get" => {
-            let (res, ns, name) = target(srv, a).await?;
+            let (res, ns, name) = target(srv, home, a).await?;
             if a.opt("format").as_deref() == Some("json") {
                 let v = k.get_json(&res, ns.as_deref(), &name).await.map_err(e)?;
                 serde_json::to_string_pretty(&v).map_err(e)
@@ -975,7 +998,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             }
         }
         "describe" => {
-            let (res, ns, name) = target(srv, a).await?;
+            let (res, ns, name) = target(srv, home, a).await?;
             k.describe(&res, ns.as_deref(), &name).await.map_err(e)
         }
         "events" => {
@@ -995,7 +1018,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(table_text(&t, a.int("limit").map(|l| l.max(1) as usize).unwrap_or(DEFAULT_ROWS)))
         }
         "logs" => {
-            let ns = ns_one(srv, a).await?;
+            let ns = ns_one(home, a)?;
             let target = match (a.opt("pod"), a.opt("resource"), a.opt("name")) {
                 (Some(pod), _, _) => LogTarget::Pod { pod, container: a.opt("container") },
                 (None, Some(r), Some(name)) => {
@@ -1054,17 +1077,17 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(out)
         }
         "containers" => {
-            let ns = ns_one(srv, a).await?;
+            let ns = ns_one(home, a)?;
             let pods = resource(srv, "pods").await?;
             let pod = k.get_json(&pods, Some(&ns), &a.req("pod")?).await.map_err(e)?;
             Ok(table_text(&k8s::container_rows(&pod), DEFAULT_ROWS))
         }
         "decode_secret" => {
-            let ns = ns_one(srv, a).await?;
+            let ns = ns_one(home, a)?;
             k.decoded_secret(&ns, &a.req("name")?).await.map_err(e)
         }
         "relations" => {
-            let (res, ns, name) = target(srv, a).await?;
+            let (res, ns, name) = target(srv, home, a).await?;
             let obj = k.get_json(&res, ns.as_deref(), &name).await.map_err(e)?;
             let mut out = Vec::new();
             let refs = obj["metadata"]["ownerReferences"].as_array().cloned().unwrap_or_default();
@@ -1195,7 +1218,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         "prometheus" => {
             let kind = a.req("kind")?;
             let name = a.req("name")?;
-            let ns = ns_one(srv, a).await?;
+            let ns = ns_one(home, a)?;
             let queries = prom::queries(&kind, &ns, &name).ok_or_else(|| format!("no Prometheus charts for {kind}"))?;
             let range = prom::parse_range(a.opt("range").as_deref().unwrap_or("1h")).map_err(e)?;
             let ep = prom::locate(k).await.map_err(e)?;
@@ -1260,12 +1283,12 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(table_text(&helm::list_table(helm::latest(revs)), DEFAULT_ROWS))
         }
         "helm_history" => {
-            let ns = ns_one(srv, a).await?;
+            let ns = ns_one(home, a)?;
             let revs = helm::revisions(k, Some(&ns), Some(&a.req("name")?)).await.map_err(e)?;
             Ok(table_text(&helm::history_table(revs), DEFAULT_ROWS))
         }
         "helm_get" => {
-            let ns = ns_one(srv, a).await?;
+            let ns = ns_one(home, a)?;
             let name = a.req("name")?;
             let rel = match a.int("revision") {
                 Some(r) => helm::revision(k, &ns, &name, r).await.map_err(e)?,
@@ -1279,7 +1302,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(if a.req("part")? == "manifest" { rel.manifest } else { rel.values_yaml() })
         }
         "network_policies" => {
-            let ns = ns_one(srv, a).await?;
+            let ns = ns_one(home, a)?;
             match a.opt("pod") {
                 Some(p) => {
                     let (ns, p) = netpol::parse_target(&p, &ns);
@@ -1295,7 +1318,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             }
         }
         "can_reach" => {
-            let ns = ns_one(srv, a).await?;
+            let ns = ns_one(home, a)?;
             let mut port = a.req("port")?;
             if let Some(proto) = a.opt("protocol").filter(|_| !port.contains('/')) {
                 port = format!("{port}/{proto}");
@@ -1326,7 +1349,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let kind = why::Kind::parse(&kind).ok_or_else(|| {
                 format!("kind must be pod, deployment, statefulset, daemonset, replicaset or job, not {kind:?}")
             })?;
-            let r = why::run(k, kind, &ns_one(srv, a).await?, &a.req("name")?).await.map_err(e)?;
+            let r = why::run(k, kind, &ns_one(home, a)?, &a.req("name")?).await.map_err(e)?;
             let s = why::Surface::Mcp;
             Ok(format!("{}\n\n{}\n\nJSON:\n{}", r.title(), r.render(s), r.to_json(s)))
         }
@@ -1346,7 +1369,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             };
             let req = revdiff::Request {
                 kind,
-                ns: ns_one(srv, a).await?,
+                ns: ns_one(home, a)?,
                 name: a.req("name")?,
                 from: a.int("from"),
                 to: a.int("to"),
@@ -1358,7 +1381,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         "scan_images" => {
             let scanner =
                 vulns::Scanner::find().ok_or("no scanner found: install trivy or grype (or set PODLIGHT_SCANNER)")?;
-            let (res, ns, name) = target(srv, a).await?;
+            let (res, ns, name) = target(srv, home, a).await?;
             if !containers::editable(&res.kind) {
                 return Err(format!("{} has no images to scan", res.kind));
             }
@@ -1386,7 +1409,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         },
         "manifest_template" => {
             let kind = a.req("kind")?;
-            let ns = ns_one(srv, a).await?;
+            let ns = ns_one(home, a)?;
             manifests::template(&kind, &ns).ok_or_else(|| format!("no template for {kind:?}"))
         }
         "diff_manifest" | "apply_manifest" => {
@@ -1400,7 +1423,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 Some(local::Target::File(p)) => Some(p),
                 None => None,
             };
-            let text = a.opt("text");
+            let text = a.text("text");
             if file.is_none() && text.is_none() {
                 return Err("give text or path".into());
             }
@@ -1435,7 +1458,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "port_forward" => {
             let kind = if a.req("kind")? == "service" { "Service" } else { "Pod" };
-            let ns = ns_one(srv, a).await?;
+            let ns = ns_one(home, a)?;
             let started = srv
                 .forwards
                 .start(k, kind, &ns, &a.req("name")?, &a.opt("ports").unwrap_or_default())
@@ -1537,7 +1560,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         // ----- writes, through the web UI's action code -----
         "delete" | "scale" | "restart" | "rollback" | "set_image" | "set_resources" | "force_finalize"
         | "replace_object" => {
-            let (res, ns, obj) = target(srv, a).await?;
+            let (res, ns, obj) = target(srv, home, a).await?;
             let verb = match name {
                 "set_image" => "image",
                 "set_resources" => "resources",
@@ -1559,7 +1582,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                     )
                 }
                 "resources" => Some(a.req("resources")?),
-                "apply" => Some(a.req("yaml")?),
+                "apply" => Some(a.text("yaml").ok_or("missing argument \"yaml\"")?),
                 _ => None,
             };
             let body = act::ActionBody {
@@ -1580,11 +1603,11 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 "secret" | "secrets" => true,
                 other => return Err(format!("kind must be configmap or secret, not {other:?}")),
             };
-            let ns = ns_one(srv, a).await?;
+            let ns = ns_one(home, a)?;
             let name = a.req("name")?;
             let set = match a.0.get("set") {
                 Some(Value::Object(m)) => Value::Object(m.clone()).to_string(),
-                _ => a.opt("set").unwrap_or_default(),
+                _ => a.text("set").unwrap_or_default(),
             };
             // Parsed on a blocking thread, so a slow text does not hold an async worker.
             let set = tokio::task::spawn_blocking(move || crate::data::parse(&set))
@@ -1622,7 +1645,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let body = act::ActionBody {
                 verb: "kill".into(),
                 res: res.kubectl_name(),
-                ns: Some(ns_one(srv, a).await?),
+                ns: Some(ns_one(home, a)?),
                 name: a.req("name")?,
                 ..Default::default()
             };
@@ -1643,7 +1666,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let body = act::ActionBody {
                 verb: a.req("action")?,
                 res: res.kubectl_name(),
-                ns: Some(ns_one(srv, a).await?),
+                ns: Some(ns_one(home, a)?),
                 name: a.req("name")?,
                 ..Default::default()
             };
@@ -1654,7 +1677,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let body = act::ActionBody {
                 verb: "kubeconfig".into(),
                 res: res.kubectl_name(),
-                ns: Some(ns_one(srv, a).await?),
+                ns: Some(ns_one(home, a)?),
                 name: a.req("name")?,
                 hours: Some(a.int("hours").unwrap_or(1)),
                 ..Default::default()
@@ -1688,11 +1711,11 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(format!("Added repository {repo}"))
         }
         "helm_install" | "helm_upgrade" => {
-            let ns = ns_one(srv, a).await?;
+            let ns = ns_one(home, a)?;
             let release = a.req("name")?;
             // Values keep their indentation: not trimmed like other arguments.
             // Blank counts as omitted, as for every other argument.
-            let values = a.0.get("values").and_then(Value::as_str).filter(|v| !v.trim().is_empty()).map(str::to_string);
+            let values = a.text("values");
             let change = if name == "helm_install" {
                 helm::Change {
                     install: true,
@@ -1738,7 +1761,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             change.run(k).await.map_err(e)
         }
         "helm_rollback" | "helm_uninstall" => {
-            let ns = ns_one(srv, a).await?;
+            let ns = ns_one(home, a)?;
             let release = a.req("name")?;
             if !helm::valid_release_name(&release) {
                 return Err(format!("{release:?} is not a Helm release name"));
@@ -1757,7 +1780,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             Ok(if out.trim().is_empty() { format!("{name} {release}: done") } else { out })
         }
         "exec" => {
-            let ns = ns_one(srv, a).await?;
+            let ns = ns_one(home, a)?;
             let pod = a.req("pod")?;
             let command: Vec<String> =
                 a.0.get("command")
@@ -1770,7 +1793,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         }
         "read_pod_file" | "write_pod_file" => {
             let f = files::FileQuery {
-                ns: ns_one(srv, a).await?,
+                ns: ns_one(home, a)?,
                 pod: a.req("pod")?,
                 container: a.opt("container"),
                 path: a.req("path")?,
@@ -1901,9 +1924,23 @@ async fn exec(k: &Kube, ns: &str, pod: &str, container: Option<String>, command:
 }
 
 #[cfg(test)]
+pub async fn namespace_of(srv: &Srv, args: &Value) -> Result<String, String> {
+    ns_one(&connection(srv).await.1, &Args(args.as_object().unwrap()))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::k8s::{Column, Row};
+
+    #[test]
+    fn yaml_text_is_not_trimmed() {
+        let args = json!({ "set": "run.conf: |\n  a=1\n  b=2\n", "none": " \n" });
+        let a = Args(args.as_object().unwrap());
+        let set = crate::data::parse(&a.text("set").unwrap()).unwrap();
+        assert_eq!(set["run.conf"], "a=1\nb=2\n", "the last line break stays");
+        assert!(a.text("none").is_none() && a.text("missing").is_none());
+    }
 
     #[test]
     fn cost_samples_only_when_told() {

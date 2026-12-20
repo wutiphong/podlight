@@ -119,6 +119,10 @@ pub async fn run(
         }
         Err(e) => return End::Failed(e.to_string()),
     };
+    // The server keeps a watch open until its timeout (minutes); one that ends
+    // at once (a proxy that cuts streams) is a failure, so the caller waits
+    // before listing again instead of asking the API server in a loop.
+    let opened = tokio::time::Instant::now();
     let mut lines = body.lines().ready_chunks(512);
     while let Some(chunk) = lines.next().await {
         let mut changes = Vec::new();
@@ -147,8 +151,19 @@ pub async fn run(
         // Batches at most every 100ms: a big rollout redraws a few times a second.
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    if opened.elapsed() < ENDED_AT_ONCE {
+        return End::Failed("the watch ended at once".into());
+    }
     End::Closed
 }
+
+/// A watch that ends sooner than this ended before its timeout.
+const ENDED_AT_ONCE: Duration = Duration::from_secs(10);
+
+/// A watch that ran this long before it failed was working: the callers count
+/// failures from zero again. Rows alone do not tell, as a stream cut a few
+/// seconds in delivers some before it ends.
+pub const HEALTHY: Duration = Duration::from_secs(60);
 
 /// One watch event line: its changes, nothing (a bookmark), or why to stop.
 fn parse_event(

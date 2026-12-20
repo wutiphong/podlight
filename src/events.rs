@@ -21,12 +21,20 @@ pub struct EventQuery {
     pub object: Option<(String, String)>,
 }
 
-/// When an event last happened.
+/// When an event last happened. Events recorded through events.k8s.io (the
+/// scheduler's, for one) have no `lastTimestamp`: a repeated one keeps its
+/// first `eventTime` and moves `series.lastObservedTime`, as kubectl reads it.
 pub(crate) fn event_time(e: &Value) -> Option<Timestamp> {
-    ["lastTimestamp", "eventTime", "firstTimestamp"]
+    [&e["series"]["lastObservedTime"], &e["lastTimestamp"], &e["eventTime"], &e["firstTimestamp"]]
         .iter()
-        .find_map(|k| e[*k].as_str().and_then(parse_time))
+        .find_map(|v| v.as_str().and_then(parse_time))
         .or_else(|| e["metadata"]["creationTimestamp"].as_str().and_then(parse_time))
+}
+
+/// How many times an event happened: `count`, or `series.count` for one
+/// recorded through events.k8s.io; at least 1.
+pub(crate) fn event_count(e: &Value) -> i64 {
+    e["count"].as_i64().filter(|c| *c > 0).or_else(|| e["series"]["count"].as_i64()).unwrap_or(1).max(1)
 }
 
 fn s(v: &Value) -> &str {
@@ -88,7 +96,7 @@ pub fn table(items: &[Value], all_namespaces: bool) -> TableData {
                 s(&e["type"]).to_string(),
                 s(&e["reason"]).to_string(),
                 format!("{}/{}", s(&obj["kind"]), s(&obj["name"])),
-                e["count"].as_i64().unwrap_or(1).to_string(),
+                event_count(e).to_string(),
                 s(&e["message"]).trim().replace('\n', " "),
             ]);
             Row { name: s(&e["metadata"]["name"]).to_string(), namespace: ns, created: t, cells, ..Default::default() }
@@ -155,7 +163,7 @@ fn count_warnings(items: &[Value], now: Timestamp) -> HashMap<(Option<String>, S
         }
         let obj = &e["involvedObject"];
         let key = (obj["namespace"].as_str().map(str::to_string), s(&obj["name"]).to_string());
-        *out.entry(key).or_default() += e["count"].as_i64().unwrap_or(1);
+        *out.entry(key).or_default() += event_count(e);
     }
     out
 }
@@ -202,6 +210,24 @@ mod tests {
         assert_eq!(t.rows[0].name, "b");
         assert_eq!(&t.rows[0].cells[1..], ["Warning", "BackOff", "Pod/web-2", "3", "back-off"]);
         assert_eq!(object_of(&t.columns, &t.rows[0]), Some(("Pod".into(), "web-2".into())));
+    }
+
+    #[test]
+    fn series_events_count_from_their_last_observation() {
+        // The scheduler's events come through events.k8s.io: no lastTimestamp
+        // or count, the first eventTime, and a series that moves on.
+        let e = serde_json::json!({
+            "metadata": {"name": "s", "namespace": "apps"},
+            "involvedObject": {"kind": "Pod", "name": "web-1", "namespace": "apps"},
+            "type": "Warning", "reason": "FailedScheduling", "message": "0/3 nodes",
+            "eventTime": "2026-01-01T00:00:00.000000Z",
+            "series": {"count": 7, "lastObservedTime": "2026-01-01T01:55:00.000000Z"}
+        });
+        assert_eq!(event_time(&e), "2026-01-01T01:55:00Z".parse().ok());
+        assert_eq!(event_count(&e), 7);
+        let now: Timestamp = "2026-01-01T02:00:00Z".parse().unwrap();
+        assert_eq!(count_warnings(std::slice::from_ref(&e), now).get(&(Some("apps".into()), "web-1".into())), Some(&7));
+        assert_eq!(table(std::slice::from_ref(&e), false).rows[0].cells[4], "7");
     }
 
     #[test]

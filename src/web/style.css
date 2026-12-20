@@ -145,6 +145,8 @@ kbd {
 .side li .muted { font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
 
 main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+#elsewhere { display: flex; align-items: center; gap: 10px; padding: 8px 16px; background: var(--warn-soft); color: var(--warn); border-bottom: 1px solid var(--line); }
+#elsewhere[hidden] { display: none; }
 .bar { display: flex; align-items: center; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .bar h1 { font-size: 18px; margin: 0; }
 .bar #filter { width: 180px; }
@@ -217,7 +219,7 @@ td.name { font-weight: 600; }
 .tabs { display: flex; gap: 2px; padding: 0 10px; border-bottom: 1px solid var(--line); }
 .tabs button { background: transparent; color: var(--muted); border-radius: 0; border-bottom: 2px solid transparent; padding: 8px 12px; }
 .tabs button.on { color: var(--accent); border-bottom-color: var(--accent); }
-#dbody { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+#dbody, #dbody > .pane { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
 .tools { display: flex; gap: 10px; align-items: center; padding: 8px 14px; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
 pre.text {
   flex: 1;
@@ -380,7 +382,7 @@ button:disabled { opacity: .5; cursor: default; }
 pre.text.xray { flex: none; border-radius: 6px; max-height: none; }
 td.acts { white-space: nowrap; }
 td.acts button { margin-right: 4px; }
-#dbody > .note { padding: 8px 14px 0; }
+#dbody > .pane > .note { padding: 8px 14px 0; }
 .note.jqerr { color: var(--bad); }
 .note.jqerr:empty { display: none; }
 

@@ -58,6 +58,16 @@ use crate::{
 const MAX_LOG_LINES: usize = 10_000;
 /// Image for ephemeral debug containers, unless PODLIGHT_DEBUG_IMAGE says otherwise.
 pub(crate) const DEBUG_IMAGE: &str = "busybox:1.37";
+
+/// The image for debug containers and node shells: `PODLIGHT_DEBUG_IMAGE`
+/// (set but empty counts as unset), else [`DEBUG_IMAGE`].
+pub(crate) fn debug_image() -> String {
+    std::env::var("PODLIGHT_DEBUG_IMAGE")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEBUG_IMAGE.into())
+}
 const FLASH_TTL: Duration = Duration::from_secs(5);
 /// The update's flash stays longer: it is said once a run.
 const UPDATE_FLASH_TTL: Duration = Duration::from_secs(15);
@@ -89,8 +99,17 @@ pub enum Msg {
         key: DetailsKey,
         result: Result<Box<k8s::Details>, String>,
     },
-    Discovered(Result<Vec<Resource>, String>),
-    Version(String),
+    /// The connection's resource kinds, and the context they are of: one that
+    /// answers after a context switch is of the old cluster and is dropped.
+    Discovered {
+        context: String,
+        result: Result<Vec<Resource>, String>,
+    },
+    /// The server version, and the context it is of.
+    Version {
+        context: String,
+        version: String,
+    },
     /// The cluster's namespace names, for completion, and the context they are from.
     NsNames {
         context: String,
@@ -107,6 +126,17 @@ pub enum Msg {
     Text {
         id: u64,
         result: Result<String, String>,
+    },
+    /// A jq filter for the log view `id`, tried on its lines off the UI
+    /// thread first: one that does not end (`last(range(1e12))`) is refused
+    /// rather than freezing the screen.
+    /// `seq` is the view's `jq_try` when it was sent: a filter given there
+    /// (or the filter turned off) since then wins over this one.
+    JqChecked {
+        id: u64,
+        seq: u64,
+        expr: String,
+        result: Result<(), String>,
     },
     /// A diff between two revisions, for the text view `id`.
     Diff {
@@ -151,7 +181,9 @@ pub enum Msg {
         initial: String,
         action: Action,
     },
-    Connected(Result<Kube, String>),
+    /// A context switch's connection, with the connection generation it was
+    /// started as: only the latest switch's is used.
+    Connected(u64, Result<Kube, String>),
     Flash(Level, String),
     /// A Warning event from the notifications' watch started as `generation`.
     Notify {
@@ -267,11 +299,14 @@ pub enum Msg {
 impl Msg {
     /// Messages that ask the user something, act on the cluster, or open a view
     /// of a named object. Coming from a task started before a context switch,
-    /// they would apply to the wrong cluster, so `App::spawn` drops them.
+    /// they would apply to the wrong cluster, so `App::spawn` drops them. So is
+    /// a connection that a newer switch replaced while it was still logging in:
+    /// the context picked last wins, not the one that answers last.
     fn acts_on_cluster(&self) -> bool {
         matches!(
             self,
-            Msg::Prompt { .. }
+            Msg::Connected(..)
+                | Msg::Prompt { .. }
                 | Msg::Resources(_)
                 | Msg::ConfirmExternal { .. }
                 | Msg::HelmEdit(_)
@@ -1009,6 +1044,9 @@ pub struct TextView {
     /// Logs: JSON lines indented (`J`), and the jq filter (`|`).
     pub pretty: bool,
     pub jq: Option<crate::logjson::Jq>,
+    /// The jq prompt's last `enter` here (an `App::jq_try` number): a filter
+    /// still being tried applies only if it is that one.
+    pub jq_try: u64,
     /// Diffs: what `u` rolls back to (the left-hand revision).
     pub rollback: Option<revdiff::Rollback>,
     /// Why views: what is checked again on ctrl-r.
@@ -1078,6 +1116,7 @@ impl TextView {
             how: Vec::new(),
             pretty: false,
             jq: None,
+            jq_try: 0,
             rollback: None,
             why: None,
             netpol: None,
@@ -1966,6 +2005,8 @@ pub struct App {
     /// filters used this session, oldest first.
     pub log_pretty: bool,
     pub jq_history: Vec<String>,
+    /// Counts the jq prompt's `enter`s, to number them (`TextView::jq_try`).
+    jq_try: u64,
     /// The start command (`start:`, `-c`), waiting for discovery to know its resource.
     /// Dropped when the user acts or switches context first.
     pending_start: Option<String>,
@@ -2060,6 +2101,7 @@ impl App {
             cmd_hist: None,
             log_pretty: false,
             jq_history: Vec::new(),
+            jq_try: 0,
             pending_start: None,
             ns_names: None,
             cmd_cycle: None,
@@ -2129,8 +2171,24 @@ impl App {
     }
 
     fn connect_tasks(&mut self) {
-        // Poll metrics-server for as long as this connection is active,
-        // re-polling at once when the on-screen pod scope changes.
+        self.poll_metrics();
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let result = k.discover().await.map_err(|e| e.to_string());
+            Msg::Discovered { context: k.context, result }
+        });
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let version = k.server_version().await.unwrap_or_else(|_| "n/a".into());
+            Msg::Version { context: k.context, version }
+        });
+    }
+
+    /// Poll metrics-server for as long as this connection is active (the
+    /// connection generation it starts in), re-polling at once when the
+    /// on-screen pod scope changes. Started again after a context switch that
+    /// failed: the switch moved the generation on, which stopped the old poller.
+    fn poll_metrics(&mut self) {
         let (k, tx) = (self.kube.clone(), self.tx.clone());
         let mut scope_rx = self.metrics_scope.subscribe();
         let (conn_gen, gen_now) = (self.conn_gen.clone(), self.conn_gen.load(Ordering::SeqCst));
@@ -2151,10 +2209,6 @@ impl App {
         if let Some(old) = self.metrics_task.replace(poller.abort_handle()) {
             old.abort();
         }
-        let k = self.kube.clone();
-        self.spawn(async move { Msg::Discovered(k.discover().await.map_err(|e| e.to_string())) });
-        let k = self.kube.clone();
-        self.spawn(async move { Msg::Version(k.server_version().await.unwrap_or_else(|_| "n/a".into())) });
     }
 
     /// Copy text to the clipboard and say what was copied.
@@ -2234,8 +2288,6 @@ impl App {
         let Some(View::Table(t)) = self.views.last() else { return };
         let Some(row) = t.selected() else { return };
         let (res, _) = plugin_scope(t);
-        let mut vars: Vec<(String, String)> =
-            t.data.columns.iter().zip(&row.cells).map(|(c, v)| (c.name.replace([' ', '-'], "_"), v.clone())).collect();
         let ns = row.namespace.clone().or_else(|| match &t.source {
             Source::Containers { ns, .. } => Some(ns.clone()),
             _ => self.namespace.clone(),
@@ -2244,7 +2296,7 @@ impl App {
             Source::Containers { pod, .. } => (pod.clone(), row.name.clone()),
             _ => (row.name.clone(), String::new()),
         };
-        vars.extend([
+        let builtin: Vec<(String, String)> = vec![
             ("NAME".into(), row.name.clone()),
             ("NAMESPACE".into(), ns.unwrap_or_default()),
             ("CONTEXT".into(), self.kube.context.clone()),
@@ -2252,9 +2304,25 @@ impl App {
             ("RESOURCE".into(), res.map(|r| r.plural.clone()).unwrap_or_default()),
             ("POD".into(), pod),
             ("CONTAINER".into(), container),
-        ]);
+        ];
+        // A column named like a built-in variable (a CRD's printer column
+        // "Context" or "Namespace") must not replace it: its value comes from
+        // the object, so it could point the plugin at another cluster. Only a
+        // built-in left empty (KIND in the workloads view) gives way to one.
+        let mut vars: Vec<(String, String)> = t
+            .data
+            .columns
+            .iter()
+            .zip(&row.cells)
+            .map(|(c, v)| (c.name.replace([' ', '-'], "_"), v.clone()))
+            .filter(|(k, _)| !builtin.iter().any(|(b, v)| b == k && !v.is_empty()))
+            .collect();
+        vars.extend(builtin);
         let refs: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let cmd = plugin.command_line(&refs);
+        let cmd = match plugin.command_line(&refs) {
+            Ok(c) => c,
+            Err(e) => return self.flash(Level::Error, e),
+        };
         if plugin.dangerous && self.denied() {
             return;
         }
@@ -2307,9 +2375,9 @@ impl App {
     }
 
     fn switch_context(&mut self, name: String) {
-        self.conn_gen.fetch_add(1, Ordering::SeqCst);
+        let started = self.conn_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.flash(Level::Info, format!("Switching to context {name}..."));
-        self.spawn(async move { Msg::Connected(Kube::connect(Some(name)).await.map_err(|e| e.to_string())) });
+        self.spawn(async move { Msg::Connected(started, Kube::connect(Some(name)).await.map_err(|e| e.to_string())) });
     }
 
     // ------------------------------------------------------------- messages
@@ -2500,7 +2568,7 @@ fn dump_file(title: &str, ext: &str, body: &str) -> std::io::Result<std::path::P
         .unwrap_or_else(|| std::env::temp_dir().join("podlight"));
     let stem: String =
         title.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
-    let path = dir.join(format!("{stem}-{}.{ext}", jiff::Zoned::now().strftime("%Y%m%d-%H%M%S")));
+    let at = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
     let mut mkdir = std::fs::DirBuilder::new();
     mkdir.recursive(true);
     let mut opts = std::fs::OpenOptions::new();
@@ -2512,8 +2580,23 @@ fn dump_file(title: &str, ext: &str, body: &str) -> std::io::Result<std::path::P
         opts.mode(0o600);
     }
     mkdir.create(&dir)?;
-    std::io::Write::write_all(&mut opts.open(&path)?, body.as_bytes())?;
-    Ok(path)
+    // The name has the second it was saved; a second save within it gets `-2`, `-3`...
+    for n in 1..100 {
+        let name = if n == 1 { format!("{stem}-{at}.{ext}") } else { format!("{stem}-{at}-{n}.{ext}") };
+        let path = dir.join(name);
+        match opts.open(&path) {
+            Ok(mut f) => {
+                std::io::Write::write_all(&mut f, body.as_bytes())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("{stem}-{at}: too many files saved this second"),
+    ))
 }
 
 /// Open a URL in the default browser.
@@ -2534,13 +2617,20 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-/// `podlight-shell-<node>-<n>`, cut to the 63 characters a pod name allows.
+/// `podlight-shell-<node>-<n>`, cut to 63 characters. `kubectl run` names
+/// the container after the pod, and a container name is an RFC 1123 label:
+/// the dots of a node name (`ip-10-0-1-2.ec2.internal`) become dashes.
 fn node_shell_pod_name(node: &str, unique: i64) -> String {
     let suffix = format!("-{}", unique % 1_000_000);
     let prefix = "podlight-shell-";
     let room = 63 - prefix.len() - suffix.len();
-    let node: String = node.to_lowercase().chars().take(room).collect();
-    format!("{prefix}{}{suffix}", node.trim_end_matches(['-', '.']))
+    let node: String = node
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() { c } else { '-' })
+        .take(room)
+        .collect();
+    format!("{prefix}{}{suffix}", node.trim_end_matches('-'))
 }
 
 /// "5m", "1h".
@@ -2816,6 +2906,8 @@ mod tests {
         assert_eq!(fmt_window(300), "5m");
         assert_eq!(fmt_window(3600), "1h");
         assert_eq!(node_shell_pod_name("Worker-1", 1_234_567), "podlight-shell-worker-1-234567");
+        // A container name is a label: no dots.
+        assert_eq!(node_shell_pod_name("ip-10-0-1-2.ec2.internal", 7), "podlight-shell-ip-10-0-1-2-ec2-internal-7");
         let long = node_shell_pod_name(&"n".repeat(100), 42);
         assert!(long.len() <= 63 && long.ends_with("-42"));
     }

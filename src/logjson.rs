@@ -10,6 +10,9 @@ use std::rc::Rc;
 
 /// A line longer than this is never parsed as JSON.
 const MAX_JSON: usize = 1 << 20;
+/// The longest jq filter compiled, and how deeply its brackets may nest.
+const MAX_EXPR: usize = 1000;
+const MAX_NESTING: usize = 64;
 /// A line giving more outputs than this counts as an error, so `repeat(1)` ends.
 const MAX_OUTPUTS: usize = 1000;
 /// Filters left out: `env` reads podlight's environment (`$ENV` is not
@@ -122,29 +125,32 @@ fn dismantle(v: Val) {
     }
 }
 
-/// Whether a jq expression defines its own filters: `def` is refused, as a
-/// filter that calls itself without end overflows the stack instead of failing.
-fn defines(expr: &str) -> bool {
-    // String contents taken out, so `"def"` and `"\(...)"` text do not count.
-    let mut code = String::new();
-    let (mut in_str, mut esc) = (false, false);
+/// How deeply `(`, `[` and `{` nest in a jq expression, counted over its
+/// raw text: brackets inside strings and comments count too, so no string
+/// or comment form can hide a deep filter from the count.
+fn nesting(expr: &str) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0usize);
     for c in expr.chars() {
-        if in_str {
-            match c {
-                _ if esc => esc = false,
-                '\\' => esc = true,
-                '"' => in_str = false,
-                _ => {}
+        match c {
+            '(' | '[' | '{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
             }
-            code.push(' ');
-            continue;
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
         }
-        if c == '"' {
-            in_str = true;
-        }
-        code.push(c);
     }
-    code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).any(|w| w == "def")
+    deepest
+}
+
+/// Whether a jq expression may define its own filters: `def` is refused, as
+/// a filter that calls itself without end overflows the stack instead of
+/// failing. The word is looked for in the raw text, strings and comments
+/// included: jq has no eval, so a definition must spell `def` out, and no
+/// way of hiding it (an interpolation, a comment carried past its line) is
+/// left to read.
+fn defines(expr: &str) -> bool {
+    expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).any(|w| w == "def")
 }
 
 /// What a piece of a row is, for its color.
@@ -284,6 +290,15 @@ pub struct Jq {
 
 impl Jq {
     pub fn compile(expr: &str) -> Result<Jq, String> {
+        // jaq parses, compiles and runs a filter by recursion, once per level
+        // of nesting or pipe: a long or deep one would overflow the stack of
+        // the thread it is compiled on (an async worker's is 2 MiB).
+        if expr.len() > MAX_EXPR {
+            return Err(format!("the filter is {} bytes; the limit is {MAX_EXPR}", expr.len()));
+        }
+        if nesting(expr) > MAX_NESTING {
+            return Err(format!("the filter nests more than {MAX_NESTING} deep"));
+        }
         if defines(expr) {
             return Err("def is not supported".into());
         }
@@ -641,8 +656,19 @@ mod tests {
         assert!(jq.run(Val::utf8_str(deep.into_bytes())).is_err());
         assert!(jq.run(Val::utf8_str(b"[1]".to_vec())).is_ok());
         assert_eq!(Jq::compile("def f: [f]; f").err().unwrap(), "def is not supported");
-        assert!(Jq::compile(r#""def \(.a)""#).is_ok());
         assert!(Jq::compile(".define").is_ok());
+        // The word is refused anywhere, so no string or comment form hides it.
+        for hidden in
+            [r#""\(def f: [f]; f)""#, r#""a\("b\(def f: [f]; f)")""#, "# \"\ndef f: [f]; f", "# \\\n\"\ndef f: [f]; f"]
+        {
+            assert_eq!(Jq::compile(hidden).err().unwrap(), "def is not supported", "{hidden}");
+        }
+        assert!(Jq::compile(r#""def \(.a)""#).is_err() && Jq::compile(".a # def").is_err());
+        // Long or deep filters are refused before jaq recurses through them.
+        assert!(Jq::compile(&format!(".{}", "|.".repeat(600))).err().unwrap().contains("the limit is 1000"));
+        let deep = format!("{}.{}", "(".repeat(65), ")".repeat(65));
+        assert_eq!(Jq::compile(&deep).err().unwrap(), "the filter nests more than 64 deep");
+        assert!(Jq::compile(&format!("{}.{}", "(".repeat(64), ")".repeat(64))).is_ok());
     }
 
     #[test]

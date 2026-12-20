@@ -5,16 +5,18 @@ use super::*;
 impl App {
     pub fn on_msg(&mut self, msg: Msg) {
         match msg {
-            Msg::Discovered(Ok(list)) => {
+            // Of the cluster before a context switch (it answered late): dropped.
+            Msg::Discovered { context, .. } | Msg::Version { context, .. } if context != self.kube.context => {}
+            Msg::Discovered { result: Ok(list), .. } => {
                 self.resources = list;
                 self.run_start();
             }
-            Msg::Discovered(Err(e)) => {
+            Msg::Discovered { result: Err(e), .. } => {
                 self.flash(Level::Error, format!("Discovery failed: {e}"));
                 // Built-in views need no discovery; a resource gets the usual error.
                 self.run_start();
             }
-            Msg::Version(v) => self.server_version = v,
+            Msg::Version { version, .. } => self.server_version = version,
             // Refused or failed: those visited and the favorites stand in, without a word.
             // A reply about the cluster before a context switch is dropped.
             Msg::NsNames { context, result: Ok(names) } if context == self.kube.context => {
@@ -30,12 +32,28 @@ impl App {
                 self.update = update;
                 self.show_update_news();
             }
+            // `:web` given again while the first was still starting: a second
+            // server came up on another port. Stop it, or nothing would stop it.
+            Msg::Web(Ok(running)) if self.web.is_some() => {
+                running.stop();
+                if let Some(w) = &self.web {
+                    self.flash(Level::Info, format!("Web UI: {} (:web stop to stop it)", w.url));
+                }
+            }
             Msg::Web(Ok(running)) => {
-                let _ = open_url(&running.url);
+                running.open();
                 self.flash(Level::Info, format!("Web UI: {} (:web stop to stop it)", running.url));
                 self.web = Some(running);
             }
             Msg::Web(Err(e)) => self.flash(Level::Error, format!("Web UI failed to start: {e}")),
+            // `:mcp` given again while the first was still starting (on a free
+            // port, `port: 0`): stop the second, or nothing would stop it.
+            Msg::Mcp(Ok(running)) if self.mcp.is_some() => {
+                running.stop();
+                if let Some(m) = &self.mcp {
+                    self.flash(Level::Info, format!("MCP server: {} (:mcp stop to stop it)", m.url));
+                }
+            }
             Msg::Mcp(Ok(running)) => {
                 let ro = if running.readonly() { " read-only" } else { "" };
                 self.flash(Level::Info, format!("MCP server{ro}: {} (i: how to connect, :mcp stop)", running.url));
@@ -140,6 +158,22 @@ impl App {
                         tree::sync(t);
                     }
                     Err(e) => t.error = Some(e),
+                }
+            }
+            // Another filter was given in that view (or the filter turned off) since: it wins.
+            Msg::JqChecked { id, seq, .. } if self.find_text(id).is_none_or(|t| t.jq_try != seq) => {}
+            Msg::JqChecked { id, expr, result, .. } => {
+                match result.and_then(|()| crate::logjson::Jq::compile(&expr).map_err(|e| format!("jq: {e}"))) {
+                    Ok(jq) => self.apply_jq(id, expr, Some(jq)),
+                    Err(e) => {
+                        self.flash(Level::Error, e);
+                        // Still on that view: the prompt comes back with the filter, to fix it.
+                        if matches!(self.views.last(), Some(View::Text(t)) if t.id == id)
+                            && matches!(self.mode, Mode::Normal)
+                        {
+                            self.mode = Mode::Jq { buf: expr, hist: None };
+                        }
+                    }
                 }
             }
             Msg::Text { id, result } => {
@@ -271,7 +305,10 @@ impl App {
                     self.mode = Mode::Input { prompt, buf: initial, action };
                 }
             }
-            Msg::Connected(Ok(kube)) => {
+            // A switch picked after this one is under way (its result may have
+            // been queued before that switch began): the context picked last wins.
+            Msg::Connected(started, _) if started != self.conn_gen.load(Ordering::SeqCst) => {}
+            Msg::Connected(_, Ok(kube)) => {
                 self.conn_gen.fetch_add(1, Ordering::SeqCst);
                 // The start view is for the cluster podlight opened on.
                 self.pending_start = None;
@@ -295,10 +332,10 @@ impl App {
                 // The MCP server and the web UI keep their own connections
                 // (each switches its own), so say which cluster they still show.
                 let mut stays = Vec::new();
-                if let Some(m) = &self.mcp
-                    && m.context != kube.context
+                if let Some(c) = self.mcp.as_ref().and_then(|m| m.context())
+                    && c != kube.context
                 {
-                    stays.push(format!("the MCP server stays on {}", m.context));
+                    stays.push(format!("the MCP server stays on {c}"));
                 }
                 if let Some(c) = self.web.as_ref().and_then(|w| w.context())
                     && c != kube.context
@@ -339,7 +376,12 @@ impl App {
                 let pods = self.pods();
                 self.set_root_list(pods);
             }
-            Msg::Connected(Err(e)) => self.flash(Level::Error, e),
+            Msg::Connected(_, Err(e)) => {
+                // Still on the old connection: the switch moved the generation
+                // on, which stopped its metrics poller, so start it again.
+                self.poll_metrics();
+                self.flash(Level::Error, e);
+            }
             Msg::Flash(level, text) => self.flash(level, text),
             Msg::Notify { generation, problem } => self.on_notify(generation, problem),
             Msg::Watch { id, seq, targets, shape } => self.start_watches(id, seq, targets, shape),

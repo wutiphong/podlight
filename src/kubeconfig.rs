@@ -287,13 +287,17 @@ fn parse_pasted(text: &str) -> Result<Value> {
     Ok(doc)
 }
 
+/// Refuse a file that is one of the kubeconfig files: the first is the one
+/// added to, and another one's names all count as taken, so each of its
+/// contexts would come in again as a `-2` copy of itself.
 fn not_main(path: &Path) -> Result<()> {
-    if let (Ok(a), Ok(b)) = (path.canonicalize(), main_file().canonicalize())
-        && a == b
-    {
-        bail!("{} is the kubeconfig itself", short(path));
+    let Ok(a) = path.canonicalize() else { return Ok(()) };
+    let all = files();
+    match all.iter().position(|f| f.canonicalize().is_ok_and(|b| b == a)) {
+        Some(0) => bail!("{} is the kubeconfig itself", short(path)),
+        Some(_) => bail!("{} is read already (it is in $KUBECONFIG): its contexts are there", short(path)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn add_doc(incoming: &Value) -> Result<Added> {
@@ -499,42 +503,29 @@ fn relative_path(doc: &Value) -> Option<String> {
     None
 }
 
-/// File paths in an added kubeconfig, relative to it, made absolute.
+/// File paths in an added kubeconfig, relative to it, made absolute. Fields
+/// are looked up without indexing, which would add the missing ones (as
+/// nulls, or a `user:` key on every cluster) to what is written.
 fn absolute_paths(doc: &mut Value, base: &Path) {
-    let fix = |v: &mut Value| {
+    fn at<'a>(v: &'a mut Value, path: &[&str]) -> Option<&'a mut Value> {
+        path.iter().try_fold(v, |v, k| v.as_mapping_mut()?.get_mut(*k))
+    }
+    let fix = |v: Option<&mut Value>| {
+        let Some(v) = v else { return };
         if let Some(p) = v.as_str().filter(|p| !p.is_empty() && Path::new(p).is_relative()) {
             *v = Value::String(base.join(p).display().to_string());
         }
     };
-    if let Some(list) = doc["clusters"].as_sequence_mut() {
-        for c in list {
-            fix(&mut c["cluster"]["certificate-authority"]);
-        }
+    for c in at(doc, &["clusters"]).and_then(Value::as_sequence_mut).into_iter().flatten() {
+        fix(at(c, &["cluster", "certificate-authority"]));
     }
-    if let Some(list) = doc["users"].as_sequence_mut() {
-        for u in list {
-            for f in ["client-certificate", "client-key", "tokenFile"] {
-                fix(&mut u["user"][f]);
-            }
-            // A command given as a relative path (`./bin/token`), not a name on PATH.
-            if u["user"]["exec"]["command"].as_str().is_some_and(|c| c.contains('/')) {
-                fix(&mut u["user"]["exec"]["command"]);
-            }
+    for u in at(doc, &["users"]).and_then(Value::as_sequence_mut).into_iter().flatten() {
+        for f in ["client-certificate", "client-key", "tokenFile"] {
+            fix(at(u, &["user", f]));
         }
-    }
-    // Indexing a mapping with a missing key added nulls; drop them again.
-    for sec in ["clusters", "users"] {
-        if let Some(list) = doc[sec].as_sequence_mut() {
-            for item in list {
-                for inner in ["cluster", "user"] {
-                    if let Some(m) = item[inner].as_mapping_mut() {
-                        m.retain(|_, v| !v.is_null());
-                        if let Some(exec) = m.get_mut("exec").and_then(Value::as_mapping_mut) {
-                            exec.retain(|_, v| !v.is_null());
-                        }
-                    }
-                }
-            }
+        // A command given as a relative path (`./bin/token`), not a name on PATH.
+        if let Some(cmd) = at(u, &["user", "exec", "command"]).filter(|c| c.as_str().is_some_and(|c| c.contains('/'))) {
+            fix(Some(cmd));
         }
     }
 }
@@ -626,8 +617,8 @@ fn edit_lock() -> std::sync::MutexGuard<'static, ()> {
     EDIT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Files backed up in this run.
-static BACKED_UP: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Files backed up in this run, as (file, where its backup is).
+static BACKED_UP: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
 
 fn backup_path(file: &Path) -> PathBuf {
     let mut name = file.file_name().unwrap_or_default().to_os_string();
@@ -635,14 +626,37 @@ fn backup_path(file: &Path) -> PathBuf {
     file.with_file_name(name)
 }
 
+/// Where the backup goes when the file's folder takes no new file (a folder
+/// only root may write to holding a kubeconfig the user may): podlight's
+/// state directory, named after the file and its folder (two files named
+/// `config` in two folders do not share one).
+fn backup_elsewhere(file: &Path) -> Option<PathBuf> {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    file.hash(&mut h);
+    let mut name = std::ffi::OsString::from("kubeconfig-");
+    name.push(file.file_name().unwrap_or_default());
+    name.push(format!("-{:08x}.podlight-backup", h.finish() as u32));
+    Some(crate::mcp::log::state_dir()?.join(name))
+}
+
 fn backup_note(file: &Path) -> String {
     let target = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    let p = backup_path(&target);
+    let made = BACKED_UP.lock().unwrap().iter().find(|(f, _)| *f == target).map(|(_, b)| b.clone());
+    let p = made.unwrap_or_else(|| backup_path(&target));
     if p.exists() { format!(" (backup: {})", short(&p)) } else { String::new() }
+}
+
+/// Whether an error means no new file can be made in the folder.
+fn folder_locked(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
 /// Write `doc` over `file`: a backup first if this run has not made one,
 /// then a temporary file beside it renamed over it, with the file's mode.
+/// Where that cannot be done, the file is rewritten in place, as kubectl
+/// writes it: a folder that takes no new file (the backup then goes to the
+/// state directory), or a file mounted on its own.
 fn write(file: &Path, doc: &Value) -> Result<()> {
     let text = serde_yaml::to_string(doc)?;
     // A symlinked kubeconfig: write where it points, keeping the link.
@@ -650,10 +664,27 @@ fn write(file: &Path, doc: &Value) -> Result<()> {
     let mode = file_mode(&target);
     if target.exists() {
         let mut done = BACKED_UP.lock().unwrap();
-        if !done.contains(&target) {
+        if !done.iter().any(|(f, _)| *f == target) {
             let old = std::fs::read(&target)?;
-            write_new(&backup_path(&target), &old, 0o600)?;
-            done.push(target.clone());
+            let beside = backup_path(&target);
+            let at = match write_new(&beside, &old, 0o600) {
+                Ok(()) => beside,
+                Err(e) if folder_locked(&e) => {
+                    let elsewhere = backup_elsewhere(&target).ok_or(e)?;
+                    if let Some(dir) = elsewhere.parent() {
+                        // Private, as the logs make it.
+                        let mut mkdir = std::fs::DirBuilder::new();
+                        mkdir.recursive(true);
+                        #[cfg(unix)]
+                        std::os::unix::fs::DirBuilderExt::mode(&mut mkdir, 0o700);
+                        mkdir.create(dir)?;
+                    }
+                    write_new(&elsewhere, &old, 0o600)?;
+                    elsewhere
+                }
+                Err(e) => return Err(e),
+            };
+            done.push((target.clone(), at));
         }
     } else if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)?;
@@ -665,10 +696,23 @@ fn write(file: &Path, doc: &Value) -> Result<()> {
         std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    write_new(&tmp, text.as_bytes(), mode)?;
-    std::fs::rename(&tmp, &target).inspect_err(|_| {
+    if let Err(e) = write_new(&tmp, text.as_bytes(), mode) {
         let _ = std::fs::remove_file(&tmp);
-    })?;
+        if folder_locked(&e) && target.is_file() {
+            return std::fs::write(&target, text).with_context(|| format!("writing {}", short(file)));
+        }
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        // A file mounted on its own (a container's bind mount of the
+        // kubeconfig) cannot be replaced by a rename, only rewritten in place.
+        if matches!(e.kind(), std::io::ErrorKind::ResourceBusy | std::io::ErrorKind::CrossesDevices) && target.is_file()
+        {
+            return std::fs::write(&target, text).with_context(|| format!("writing {}", short(file)));
+        }
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -808,6 +852,8 @@ users:
         assert_eq!(u["exec"]["command"], Value::String("/home/me/dl/./bin/tok".into()));
         assert_eq!(d["users"][1]["user"]["exec"]["command"], Value::String("aws".into()));
         assert!(d["users"][1]["user"].as_mapping().unwrap().get("client-key").is_none(), "no null fields added");
+        assert!(d["users"][0].as_mapping().unwrap().get("cluster").is_none(), "no cluster key on a user");
+        assert!(d["clusters"][0].as_mapping().unwrap().get("user").is_none(), "no user key on a cluster");
     }
 
     #[test]

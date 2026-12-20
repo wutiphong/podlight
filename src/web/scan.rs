@@ -39,7 +39,7 @@ pub async fn scan(State(srv): S, Query(t): Query<Target>) -> ApiResult {
         )
     })?;
     let (kube, res) = {
-        let c = srv.conn.read().await;
+        let c = srv.current().await;
         (c.kube.clone(), t.resource(&c.resources)?)
     };
     if !containers::editable(&res.kind) {

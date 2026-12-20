@@ -87,6 +87,18 @@ pub fn pod_refs(spec: &Value, kind: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The PVCs of a pod's generic ephemeral volumes, with how: the API server
+/// names each `POD-VOLUME`, and the pod spec names none.
+pub fn ephemeral_claims(pod: &Value) -> Vec<(String, String)> {
+    pod["spec"]["volumes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v["ephemeral"].is_object())
+        .map(|v| (format!("{}-{}", name(pod), s(&v["name"])), format!("ephemeral volume {}", s(&v["name"]))))
+        .collect()
+}
+
 /// Kinds `used_by` understands.
 pub fn has_users(kind: &str) -> bool {
     matches!(kind, "ConfigMap" | "Secret" | "PersistentVolumeClaim" | "ServiceAccount")
@@ -98,8 +110,11 @@ pub async fn used_by(kube: &Kube, ns: &str, kind: &str, target: &str) -> Result<
     let rows = pods
         .iter()
         .filter_map(|p| {
-            let hows: Vec<String> =
-                pod_refs(&p["spec"], kind).into_iter().filter(|(n, _)| n == target).map(|(_, how)| how).collect();
+            let mut refs = pod_refs(&p["spec"], kind);
+            if kind == "PersistentVolumeClaim" {
+                refs.extend(ephemeral_claims(p));
+            }
+            let hows: Vec<String> = refs.into_iter().filter(|(n, _)| n == target).map(|(_, how)| how).collect();
             (!hows.is_empty()).then(|| Row {
                 name: name(p).to_string(),
                 namespace: Some(ns.to_string()),
@@ -175,5 +190,10 @@ mod tests {
         assert_eq!(names("PersistentVolumeClaim"), ["data-0"]);
         assert_eq!(names("ServiceAccount"), ["builder"]);
         assert_eq!(pod_refs(&spec, "Secret")[1].1, "env PASSWORD in app");
+        let pod = serde_json::json!({"metadata": {"name": "web-0"}, "spec": {"volumes": [
+            {"name": "scratch", "ephemeral": {"volumeClaimTemplate": {"spec": {}}}},
+            {"name": "cfg", "configMap": {"name": "app-config"}}
+        ]}});
+        assert_eq!(ephemeral_claims(&pod), [("web-0-scratch".to_string(), "ephemeral volume scratch".to_string())]);
     }
 }

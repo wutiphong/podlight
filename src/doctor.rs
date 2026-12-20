@@ -778,7 +778,7 @@ fn check_service(s: &Service, ns: Option<&str>, pods: Option<&[Pod]>) -> Issues 
             let found = matching.iter().any(|p| {
                 p.spec
                     .iter()
-                    .flat_map(|s| &s.containers)
+                    .flat_map(crate::k8s::serving_containers)
                     .flat_map(|c| c.ports.iter().flatten())
                     .any(|cp| cp.name.as_deref() == Some(named.as_str()))
             });
@@ -1082,9 +1082,14 @@ impl References {
             for s in spec.image_pull_secrets.iter().flatten() {
                 sec(&s.name);
             }
+            let pod = p.metadata.name.as_deref().unwrap_or_default();
             for v in spec.volumes.iter().flatten() {
                 if let Some(c) = &v.persistent_volume_claim {
                     r.claims.insert((ns.clone(), c.claim_name.clone()));
+                }
+                // A generic ephemeral volume's PVC is named POD-VOLUME by the API server.
+                if v.ephemeral.is_some() {
+                    r.claims.insert((ns.clone(), format!("{pod}-{}", v.name)));
                 }
             }
         }
@@ -1189,6 +1194,36 @@ mod tests {
             cn: Some("shop.example.com".into()),
             dns: None,
         }
+    }
+
+    #[test]
+    fn a_named_target_port_may_be_a_native_sidecars() {
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "web-1", "namespace": "shop", "labels": { "app": "web" } },
+            "spec": {
+                "containers": [{ "name": "app", "ports": [{ "name": "http", "containerPort": 8080 }] }],
+                "initContainers": [
+                    { "name": "proxy", "restartPolicy": "Always", "ports": [{ "name": "https", "containerPort": 8443 }] },
+                    { "name": "setup", "ports": [{ "name": "setup", "containerPort": 9000 }] }
+                ]
+            }
+        }))
+        .unwrap();
+        let svc = |port: &str| -> Service {
+            serde_json::from_value(serde_json::json!({
+                "metadata": { "name": "web", "namespace": "shop" },
+                "spec": { "selector": { "app": "web" }, "ports": [{ "port": 443, "targetPort": port }] }
+            }))
+            .unwrap()
+        };
+        let bad = |port: &str| {
+            check_service(&svc(port), Some("shop"), Some(std::slice::from_ref(&pod)))
+                .iter()
+                .any(|(_, check, _)| *check == "bad-target-port")
+        };
+        assert!(!bad("http"));
+        assert!(!bad("https"), "a native sidecar serves its ports");
+        assert!(bad("setup"), "an init container that ends serves nothing");
     }
 
     #[test]
@@ -1413,5 +1448,21 @@ mod tests {
         assert!(!issues("nginx:1.27"));
         assert!(!issues("registry:5000/team/app:v2"));
         assert!(!issues("nginx@sha256:abc"));
+    }
+
+    #[test]
+    fn ephemeral_volume_claims_are_used() {
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "web-0", "namespace": "shop"},
+            "spec": {"containers": [], "volumes": [
+                {"name": "scratch", "ephemeral": {"volumeClaimTemplate": {"spec": {}}}},
+                {"name": "data", "persistentVolumeClaim": {"claimName": "data-0"}}
+            ]}
+        }))
+        .unwrap();
+        let r = References::from_pods(&[pod]);
+        let ns = Some("shop".to_string());
+        assert!(r.claims.contains(&(ns.clone(), "web-0-scratch".into())));
+        assert!(r.claims.contains(&(ns, "data-0".into())));
     }
 }

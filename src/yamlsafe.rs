@@ -46,6 +46,10 @@ pub static FILES: Pool = Pool::new();
 /// Text the user edits: ConfigMap and Secret data, Helm values, an object's YAML.
 pub static EDITS: Pool = Pool::new();
 
+/// Helm releases' manifests, which anyone who can create Secrets in a
+/// namespace may write.
+pub static HELM: Pool = Pool::new();
+
 /// A parse's state, between its thread and the caller waiting for it.
 const RUNNING: u8 = 0;
 const DONE: u8 = 1;

@@ -525,7 +525,22 @@ impl<'a> Builder<'a> {
         let ready = main.iter().filter(|c| c["ready"].as_bool() == Some(true)).count();
         let restarts: i64 = main.iter().filter_map(|c| c["restartCount"].as_i64()).sum();
         let phase = s(&p["status"]["phase"]);
-        let reason = statuses.iter().find_map(|c| bad_reason(&c["state"]));
+        // Native sidecars (init containers with `restartPolicy: Always`) are
+        // stopped once a pod's main containers finish, often with a non-zero
+        // exit; that does not count against a pod that Succeeded.
+        let sidecars: HashSet<&str> = if phase == "Succeeded" {
+            p["spec"]["initContainers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|c| c["restartPolicy"] == "Always")
+                .map(|c| s(&c["name"]))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let reason =
+            statuses.iter().filter(|c| !sidecars.contains(s(&c["name"]))).find_map(|c| bad_reason(&c["state"]));
         let want = p["spec"]["containers"].as_array().map_or(main.len(), Vec::len);
         let mut status = format!("{phase} {ready}/{want}");
         if let Some(r) = &reason {
@@ -545,7 +560,10 @@ impl<'a> Builder<'a> {
         for c in containers(&p["spec"]) {
             let cname = s(&c["name"]);
             let st = statuses.iter().find(|x| s(&x["name"]) == cname);
-            let (state, h) = container_state(st.copied());
+            let (state, mut h) = container_state(st.copied());
+            if sidecars.contains(cname) && h == Health::Error {
+                h = Health::Muted;
+            }
             let mut cn = Node::new("Container", ns, cname, format!("{state} · {}", s(&c["image"])), h);
             cn.pod = Some(name(p).to_string());
             node.children.push(cn);
@@ -577,8 +595,11 @@ impl<'a> Builder<'a> {
                 node.children.push(Node::new(kind, ns, &n, st, h));
             }
         }
-        let mut claims: Vec<String> =
-            pod_refs(&p["spec"], "PersistentVolumeClaim").into_iter().map(|(n, _)| n).collect();
+        let mut claims: Vec<String> = pod_refs(&p["spec"], "PersistentVolumeClaim")
+            .into_iter()
+            .chain(crate::relations::ephemeral_claims(p))
+            .map(|(n, _)| n)
+            .collect();
         claims.sort();
         claims.dedup();
         for n in claims {
@@ -929,6 +950,30 @@ mod tests {
             Some("OOMKilled".into())
         );
         assert_eq!(bad_reason(&json!({"terminated": {"exitCode": 0, "reason": "Completed"}})), None);
+    }
+
+    #[test]
+    fn a_succeeded_pods_stopped_sidecar_is_not_a_problem() {
+        let pod = |phase: &str| {
+            json!({
+                "metadata": {"name": "job-x", "namespace": "app", "uid": "p1"},
+                "spec": {"initContainers": [{"name": "proxy", "image": "envoy", "restartPolicy": "Always"}],
+                    "containers": [{"name": "main", "image": "busybox"}]},
+                "status": {"phase": phase,
+                    "initContainerStatuses": [{"name": "proxy", "ready": false,
+                        "state": {"terminated": {"exitCode": 137, "reason": "Error"}}}],
+                    "containerStatuses": [{"name": "main", "ready": false,
+                        "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}]}
+            })
+        };
+        let o = Objects { pods: vec![pod("Succeeded")], ..Default::default() };
+        let roots = build(&o, Some("Pod"), None, false).unwrap();
+        assert_eq!(roots[0].health, Health::Ok, "{}", roots[0].status);
+        let proxy = roots[0].children.iter().find(|c| c.name == "proxy").unwrap();
+        assert_eq!(proxy.health, Health::Muted);
+        // A pod that failed still shows it.
+        let o = Objects { pods: vec![pod("Failed")], ..Default::default() };
+        assert_eq!(build(&o, Some("Pod"), None, false).unwrap()[0].health, Health::Error);
     }
 
     #[test]

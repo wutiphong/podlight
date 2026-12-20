@@ -108,7 +108,7 @@ pub fn kubectl(c: &Cmds, verb: &str, res: &Resource, ns: Option<&str>, name: &st
             ]
         }
         "cordon" | "uncordon" => vec![c.kubectl(&format!("{verb} {n}"))],
-        "drain" => vec![c.kubectl(&format!("drain {n} --ignore-daemonsets --delete-emptydir-data"))],
+        "drain" => vec![c.kubectl(&format!("drain {n} --ignore-daemonsets --delete-emptydir-data --force"))],
         "trigger" => vec![c.kubectl(&format!("create job --from=cronjob/{n} {}-manual{nsf}", name))],
         "suspend" | "resume" => vec![c.kubectl(&format!(
             "patch cronjob {n}{nsf} -p {}",

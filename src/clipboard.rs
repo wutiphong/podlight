@@ -45,13 +45,19 @@ pub fn copy(text: &str) -> Result<Via> {
     if std::env::var_os("SSH_CONNECTION").is_some() {
         return Ok(Via::Terminal(None));
     }
-    let tools: &[(&str, &[&str])] = &[
-        ("pbcopy", &[]),
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard"]),
-        ("xsel", &["--clipboard", "--input"]),
+    // A tool for a display that is not there (wl-copy on an X11 desktop that
+    // has wl-clipboard installed too) is skipped, and one that fails gives
+    // way to the next.
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    let tools: &[(&str, &[&str], bool)] = &[
+        ("pbcopy", &[], cfg!(target_os = "macos")),
+        ("wl-copy", &[], wayland),
+        ("xclip", &["-selection", "clipboard"], x11),
+        ("xsel", &["--clipboard", "--input"], x11),
     ];
-    for (tool, args) in tools {
+    let mut failed = None;
+    for (tool, args, _) in tools.iter().filter(|t| t.2) {
         let child = std::process::Command::new(tool)
             .args(*args)
             .stdin(std::process::Stdio::piped())
@@ -63,9 +69,12 @@ pub fn copy(text: &str) -> Result<Via> {
         let wrote = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
         // OSC 52 went out already, so a failed tool still leaves that.
         let ok = child.wait().is_ok_and(|s| s.success()) && wrote;
-        return Ok(if ok { Via::Tool(tool) } else { Via::Terminal(Some(tool)) });
+        if ok {
+            return Ok(Via::Tool(tool));
+        }
+        failed.get_or_insert(*tool);
     }
-    Ok(Via::Terminal(None))
+    Ok(Via::Terminal(failed))
 }
 
 #[cfg(test)]

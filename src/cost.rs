@@ -210,17 +210,11 @@ fn sorted(mut v: Vec<Line>) -> Vec<Line> {
     v
 }
 
-/// Sum of a quantity across a pod's (non-init) containers.
+/// A pod's requests as (millicores, bytes), counted as the scheduler does:
+/// native sidecars (which keep running and show in its usage), init
+/// containers and the pod overhead included ([`crate::why::pod_requests`]).
 fn pod_requests(p: &Pod) -> (f64, f64) {
-    let mut cpu = 0.0;
-    let mut mem = 0.0;
-    for c in p.spec.iter().flat_map(|s| &s.containers) {
-        let req = c.resources.as_ref().and_then(|r| r.requests.as_ref());
-        let q = |k: &str| req.and_then(|m| m.get(k)).and_then(|q| parse_quantity(&q.0)).unwrap_or(0.0);
-        cpu += q("cpu") * 1000.0;
-        mem += q("memory");
-    }
-    (cpu, mem)
+    p.spec.as_ref().map(crate::why::pod_requests).map(|(cpu, mem)| (cpu * 1000.0, mem)).unwrap_or_default()
 }
 
 /// The controller that ultimately owns a pod: Deployment via ReplicaSet,
@@ -490,5 +484,20 @@ mod tests {
         let mut a = Line { cpu_usage: Some(1.0), ..Default::default() };
         a.add(&Line { cpu_usage: None, ..Default::default() });
         assert_eq!(a.cpu_usage, None);
+    }
+
+    #[test]
+    fn requests_count_native_sidecars() {
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "spec": {
+                "containers": [{"name": "app", "resources": {"requests": {"cpu": "500m", "memory": "256Mi"}}}],
+                "initContainers": [{"name": "proxy", "restartPolicy": "Always",
+                    "resources": {"requests": {"cpu": "100m", "memory": "64Mi"}}}],
+            }
+        }))
+        .unwrap();
+        let (cpu, mem) = pod_requests(&pod);
+        assert!((cpu - 600.0).abs() < 1e-6, "{cpu}");
+        assert_eq!(mem, 320.0 * 1024.0 * 1024.0);
     }
 }

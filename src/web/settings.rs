@@ -131,6 +131,25 @@ pub async fn get(State(srv): S) -> ApiResult {
 #[derive(Deserialize)]
 pub struct SaveBody {
     text: String,
+    /// The text the page loaded and edited (`""` for a file not there yet).
+    base: String,
+}
+
+/// Whether the file still reads as the page loaded it. The terminal UI
+/// (themes, columns, MCP tools) and editors write it too, and saving the
+/// page's copy over their change would undo it.
+fn unchanged(path: &std::path::Path, base: &str) -> Result<(), ApiError> {
+    let now = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(bad(format!("{}: {e}", path.display()))),
+    };
+    // A textarea gives line breaks as \n only.
+    if now.replace("\r\n", "\n") == base.replace("\r\n", "\n") {
+        return Ok(());
+    }
+    let msg = "not saved: the file changed since this page loaded it. Copy your edit, reload Config and make it again";
+    Err(ApiError(StatusCode::CONFLICT, msg.into()))
 }
 
 /// PUT /api/config: check the new text, then write it.
@@ -138,10 +157,8 @@ pub async fn save(State(srv): S, Json(b): Json<SaveBody>) -> ApiResult {
     writable(srv.readonly)?;
     Config::parse(&b.text).map_err(|e| bad(format!("not saved: {e:#}")))?;
     let path = srv.settings.path().ok_or_else(|| bad("no config path: set PODLIGHT_CONFIG or HOME"))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| bad(format!("{}: {e}", dir.display())))?;
-    }
-    std::fs::write(&path, &b.text).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+    unchanged(&path, &b.base)?;
+    config::write_file(&path, &b.text).map_err(|e| bad(format!("{e:#}")))?;
     let (cfg, error) = srv.settings.reload();
     Ok(Json(describe(srv.settings.path(), &cfg, error)))
 }
@@ -247,7 +264,8 @@ pub fn plugin_command(cfg: &Config, b: &PluginBody, context: &str) -> Result<(co
             vars.push((k, ""));
         }
     }
-    Ok((p.clone(), p.command_line(&vars)))
+    let cmd = p.command_line(&vars).map_err(bad)?;
+    Ok((p.clone(), cmd))
 }
 
 pub fn explain(cfg: &Config, name: &str, vars: HashMap<String, String>, context: &str) -> Vec<Item> {
@@ -262,7 +280,7 @@ pub fn explain(cfg: &Config, name: &str, vars: HashMap<String, String>, context:
 
 /// POST /api/plugin: run a config plugin without a terminal and return its output.
 pub async fn run(State(srv): S, Json(b): Json<PluginBody>) -> ApiResult {
-    let context = srv.conn.read().await.kube.context.clone();
+    let context = srv.current().await.kube.context;
     let (p, cmd) = plugin_command(&srv.settings.config(), &b, &context)?;
     if p.dangerous {
         writable(srv.readonly)?;
@@ -306,6 +324,20 @@ pub async fn run_plugin(p: &config::Plugin, cmd: &[String], context: &str) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_does_not_undo_another_change() {
+        let path = std::env::temp_dir().join(format!("podlight-config-base-{}.yaml", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(unchanged(&path, "").is_ok(), "not created yet");
+        std::fs::write(&path, "theme: terminal\r\n").unwrap();
+        assert!(unchanged(&path, "theme: terminal\n").is_ok(), "a textarea drops \\r");
+        std::fs::write(&path, "theme: terminal\nmcp:\n  disable: [exec]\n").unwrap();
+        let err = unchanged(&path, "theme: terminal\n").err().unwrap();
+        assert!(err.0 == StatusCode::CONFLICT && err.1.contains("changed since"), "{}", err.1);
+        assert!(unchanged(&path, "").is_err(), "created meanwhile");
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn fills_plugin_vars_but_not_context() {

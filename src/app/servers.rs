@@ -17,7 +17,7 @@ impl App {
             (Some(other), _) => self.flash(Level::Error, format!("Usage: :web [stop] (not {other:?})")),
             (None, Some(w)) => {
                 let url = w.url.clone();
-                let _ = open_url(&url);
+                w.open();
                 self.flash(Level::Info, format!("Web UI: {url}"));
             }
             (None, None) => {
@@ -57,6 +57,15 @@ impl App {
             }
             (Some("stop" | "off"), None) => self.flash(Level::Warn, "The MCP server is not running"),
             (Some("info"), Some(_)) => self.mcp_info(),
+            // Asked for read-only while it runs with writes: say so, as the
+            // running server keeps them until it is started again.
+            (Some("ro" | "readonly"), Some(m)) if !m.readonly() => {
+                self.open_mcp_view();
+                self.flash(
+                    Level::Warn,
+                    "The MCP server is already running with writes allowed: :mcp stop, then :mcp ro to start it read-only",
+                );
+            }
             (None | Some("log" | "calls" | "ro" | "readonly"), Some(_)) => self.open_mcp_view(),
             (None | Some("ro" | "readonly"), None) => {
                 // Read the file again, so a change to its mcp section applies on
@@ -155,6 +164,12 @@ impl App {
 
     /// Save a changed mcp section, apply it to the running server, and redraw.
     pub(super) fn mcp_save(&mut self, c: crate::config::McpConfig, what: String) {
+        // Refused in read-only mode, as the web UI's Config page refuses it: a
+        // `podlight mcp` server started elsewhere applies the file at once, so
+        // turning write tools or MCP read-only off here would allow writes.
+        if self.denied() {
+            return;
+        }
         let Some(path) = self.config_path.clone() else {
             return self.flash(Level::Error, "No config file path: set PODLIGHT_CONFIG or HOME");
         };
@@ -258,7 +273,11 @@ impl App {
         };
         let text = [
             format!("podlight MCP server on {}", m.url),
-            format!("Context {}, {}", m.context, if m.readonly() { "read-only" } else { "read and write" }),
+            format!(
+                "Context {}, {}",
+                m.context().unwrap_or_else(|| "(switching)".into()),
+                if m.readonly() { "read-only" } else { "read and write" }
+            ),
             format!("Started {}, {} calls answered", history::local_time(m.started), crate::mcp::log::count()),
             {
                 let (shown, off) = m.tools();

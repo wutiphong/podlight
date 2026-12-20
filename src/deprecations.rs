@@ -370,12 +370,16 @@ fn sort(findings: &mut [Finding]) {
 
 // ---------------------------------------------------------------- the checks
 
-/// The documents of a release's manifest that use a removed API.
-pub fn helm_findings(rel: &helm::Release, target: Minor) -> Vec<Finding> {
+/// The documents of a release's manifest that use a removed API, and how many
+/// could not be read as YAML.
+pub fn helm_findings(rel: &helm::Release, target: Minor) -> (Vec<Finding>, usize) {
     let (manifest, release_ns, release) = (&rel.manifest, &rel.namespace, &rel.name);
-    let mut out = Vec::new();
-    for (_, text) in crate::revdiff::manifest_docs(manifest) {
-        let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(&text) else { continue };
+    let (mut out, mut unread) = (Vec::new(), 0);
+    for doc in crate::revdiff::manifest_docs(manifest) {
+        let Some(doc) = doc.parsed else {
+            unread += 1;
+            continue;
+        };
         let s = |v: &serde_yaml::Value| v.as_str().map(str::to_string);
         let (Some(api), Some(kind)) = (s(&doc["apiVersion"]), s(&doc["kind"])) else { continue };
         let Some(r) = removed_by(&api, &kind, target) else { continue };
@@ -385,7 +389,7 @@ pub fn helm_findings(rel: &helm::Release, target: Minor) -> Vec<Finding> {
         f.revision = Some(rel.revision);
         out.push(f);
     }
-    out
+    (out, unread)
 }
 
 /// The `apiVersion` in a last-applied-configuration annotation; `None` when
@@ -678,14 +682,23 @@ pub async fn run(kube: &Kube, target: Option<&str>, ns: Option<&str>) -> Result<
 
     match helm {
         Ok(releases) => {
-            for r in &releases {
-                findings.extend(helm_findings(r, target));
+            let read = releases.len();
+            let (found, unread) = tokio::task::spawn_blocking(move || {
+                let (mut found, mut unread) = (Vec::new(), 0);
+                for r in &releases {
+                    let (f, n) = helm_findings(r, target);
+                    found.extend(f);
+                    unread += n;
+                }
+                (found, unread)
+            })
+            .await?;
+            findings.extend(found);
+            let mut detail = format!("{read} deployed releases read");
+            if unread > 0 {
+                detail.push_str(&format!(" ({unread} of their documents could not be read as YAML)"));
             }
-            checks.push(Check {
-                name: "helm",
-                ran: true,
-                detail: format!("{} deployed releases read", releases.len()),
-            });
+            checks.push(Check { name: "helm", ran: true, detail });
         }
         Err(e) => checks.push(Check { name: "helm", ran: false, detail: format!("{e:#}") }),
     }
@@ -826,13 +839,14 @@ mod tests {
             manifest: manifest.into(),
             ..Default::default()
         };
-        let found = helm_findings(&rel, Minor(1, 25));
+        let (found, unread) = helm_findings(&rel, Minor(1, 25));
+        assert_eq!(unread, 0);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].kind, "PodDisruptionBudget");
         assert_eq!(found[0].object(), "release shop/app: PodDisruptionBudget/shop/web");
         assert_eq!(found[0].release, Some(("shop".into(), "app".into())));
         assert_eq!(found[0].revision, Some(3));
-        let found = helm_findings(&rel, Minor(1, 26));
+        let (found, _) = helm_findings(&rel, Minor(1, 26));
         assert_eq!(found.iter().map(|f| f.api.as_str()).collect::<Vec<_>>(), ["policy/v1beta1", "autoscaling/v2beta2"]);
     }
 

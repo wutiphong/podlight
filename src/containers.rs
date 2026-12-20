@@ -88,7 +88,8 @@ fn valid_quantity(q: &str) -> bool {
         && ["", "m", "k", "M", "G", "T", "P", "E", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei"].contains(&unit)
 }
 
-/// Parse `name cpu=REQ/LIM mem=REQ/LIM; ...` into container patches. `-` removes a value.
+/// Parse `name cpu=REQ/LIM mem=REQ/LIM; ...` into container patches. `-`
+/// removes a value; without a `/LIM` (`cpu=200m`) the limit stays as it is.
 pub fn parse_resources(input: &str, names: &[String]) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for part in input.split(';').map(str::trim).filter(|p| !p.is_empty()) {
@@ -106,8 +107,12 @@ pub fn parse_resources(input: &str, names: &[String]) -> Result<Vec<Value>> {
                 "mem" | "memory" => "memory",
                 _ => bail!("unknown resource {key:?} (use cpu or mem)"),
             };
-            let (req, lim) = val.split_once('/').unwrap_or((val, "-"));
-            for (map, q) in [(&mut requests, req), (&mut limits, lim)] {
+            let (req, lim) = match val.split_once('/') {
+                Some((req, lim)) => (req, Some(lim)),
+                None => (val, None),
+            };
+            for (map, q) in [(&mut requests, Some(req)), (&mut limits, lim)] {
+                let Some(q) = q else { continue };
                 let v = match q.trim() {
                     "-" | "" => Value::Null,
                     q if valid_quantity(q) => Value::String(q.to_string()),
@@ -365,6 +370,9 @@ mod tests {
         assert_eq!(p[0]["resources"]["limits"], json!({"cpu": "1", "memory": "256Mi"}));
         let p = parse_resources("app cpu=-/- mem=64Mi/-", &names).unwrap();
         assert_eq!(p[0]["resources"]["requests"]["cpu"], Value::Null);
+        // Only the request is given: the limit is not in the patch, so it stays.
+        let p = parse_resources("app mem=256Mi", &names).unwrap();
+        assert_eq!(p[0]["resources"], json!({"requests": {"memory": "256Mi"}, "limits": {}}));
         assert!(parse_resources("app cpu=lots/1", &names).is_err());
         assert!(parse_resources("app gpu=1/1", &names).is_err());
     }

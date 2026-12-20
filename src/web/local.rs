@@ -218,7 +218,7 @@ pub async fn run(State(srv): S, Json(b): Json<RunBody>) -> ApiResult {
         (_, Some(t)) if !t.trim().is_empty() => None,
         _ => return Err(bad("give a manifest file or its text")),
     };
-    let kube = srv.conn.read().await.kube.clone();
+    let kube = srv.current().await.kube;
     let text = match target {
         Some(Target::Kustomize(dir)) => {
             let verb = kustomize_verb(&b.verb).ok_or_else(|| bad("verb must be apply, diff or build"))?;
@@ -422,17 +422,32 @@ async fn run_kubectl(kube: &Kube, cmd: &[String], diff: bool, stdin: Option<&str
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("kubectl: {e} (is it installed?)")))?;
-    if let (Some(text), Some(mut w)) = (stdin, child.stdin.take()) {
-        w.write_all(text.as_bytes()).await.map_err(|e| bad(e.to_string()))?;
-    }
-    // Close stdin: kubectl must not wait on it.
-    drop(child.stdin.take());
+    // Fed alongside the wait, as helm's input is: kubectl may fail (no cluster)
+    // before it reads a large manifest, and its error matters more than the
+    // broken pipe. The writer drops stdin when done, so kubectl sees the end.
+    let feed = match (stdin, child.stdin.take()) {
+        (Some(text), Some(mut w)) => {
+            let text = text.to_string();
+            Some(tokio::spawn(async move { w.write_all(text.as_bytes()).await }))
+        }
+        // Close stdin: kubectl must not wait on it.
+        _ => None,
+    };
     let out = child.wait_with_output().await.map_err(|e| bad(e.to_string()))?;
+    let fed = match feed {
+        Some(f) => f.await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string())),
+        None => Ok(()),
+    };
     let code = out.status.code();
     // kubectl diff exits 1 when there are differences.
-    let ok = code == Some(0) || (diff && code == Some(1));
+    let exited_ok = code == Some(0) || (diff && code == Some(1));
+    // A kubectl that ended well without reading all of its input did not see the manifest.
+    let ok = exited_ok && fed.is_ok();
     history::add_command(&kube.context, cmd, if ok { "ok" } else { "failed" });
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    if let (true, Err(e)) = (exited_ok, &fed) {
+        return Err(bad(format!("kubectl did not read the whole manifest: {e}")));
+    }
     if !ok {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(ApiError(

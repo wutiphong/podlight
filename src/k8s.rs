@@ -13,7 +13,7 @@ use k8s_openapi::{
     api::{
         apps::v1::{Deployment, ReplicaSet},
         batch::v1::{CronJob, Job},
-        core::v1::{Node, Pod, Secret, Service},
+        core::v1::{Container, Node, Pod, PodSpec, Secret, Service},
     },
     apimachinery::pkg::{
         apis::meta::v1::{ObjectMeta, OwnerReference},
@@ -573,7 +573,7 @@ impl Kube {
         if kind != "Service" {
             let pod = pods.get(name).await?;
             let annotation = auto(&pod.metadata);
-            let containers = pod.spec.map(|s| s.containers).unwrap_or_default();
+            let containers: Vec<_> = pod.spec.iter().flat_map(serving_containers).cloned().collect();
             let c = match container {
                 Some(n) => containers.iter().find(|c| c.name == n),
                 None => containers.iter().find(|c| c.ports.as_ref().is_some_and(|p| !p.is_empty())),
@@ -589,18 +589,14 @@ impl Kube {
             spec.selector.filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("service {name} has no selector"))?;
         let labels = selector.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
         let list = pods.list(&ListParams::default().labels(&labels)).await?;
-        let pod = list
-            .items
-            .into_iter()
-            .find(|p| p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running"))
-            .ok_or_else(|| anyhow!("no running pod behind service {name}"))?;
+        let pod = pick_forward_pod(list.items).ok_or_else(|| anyhow!("no running pod behind service {name}"))?;
         let pod_name = pod.metadata.name.clone().unwrap_or_default();
         let port = spec.ports.unwrap_or_default().into_iter().next().and_then(|p| match p.target_port {
             Some(IntOrString::Int(n)) => Some(n as u16),
             Some(IntOrString::String(named)) => pod
                 .spec
                 .iter()
-                .flat_map(|s| &s.containers)
+                .flat_map(serving_containers)
                 .flat_map(|c| c.ports.iter().flatten())
                 .find(|cp| cp.name.as_deref() == Some(named.as_str()))
                 .map(|cp| cp.container_port as u16),
@@ -753,9 +749,25 @@ impl Kube {
                 };
                 let tag = if multi_pod { format!("[{pod}/{container}] ") } else { format!("[{container}] ") };
                 let res: Result<()> = async {
-                    let mut lines = api.log_stream(&pod, &lp).await?.lines().ready_chunks(256);
+                    // Split on bytes, not `lines()`: one byte that is not UTF-8
+                    // (Latin-1 text, binary output) would end the stream with an error.
+                    let reader = Box::pin(api.log_stream(&pod, &lp).await?);
+                    let lines = futures::stream::unfold(reader, |mut r| async move {
+                        let mut buf = Vec::new();
+                        match r.read_until(b'\n', &mut buf).await {
+                            Ok(0) => None,
+                            Ok(_) => {
+                                if buf.last() == Some(&b'\n') {
+                                    buf.pop();
+                                }
+                                Some((Ok(log_line(buf)), r))
+                            }
+                            Err(e) => Some((Err(e), r)),
+                        }
+                    });
+                    let mut lines = std::pin::pin!(lines.ready_chunks(256));
                     while let Some(batch) = lines.next().await {
-                        let mut batch = batch.into_iter().collect::<Result<Vec<_>, _>>()?;
+                        let mut batch = batch.into_iter().collect::<Result<Vec<_>, std::io::Error>>()?;
                         if tagged {
                             for l in &mut batch {
                                 // Keep the timestamp first: "<ts> [tag] message".
@@ -802,7 +814,7 @@ impl Kube {
                     ..Default::default()
                 };
                 let tag = if multi_pod { format!("[{pod}/{container}] ") } else { format!("[{container}] ") };
-                match api.logs(&pod, &lp).await {
+                match logs_text(&api, &pod, &lp).await {
                     Ok(text) => text
                         .lines()
                         .map(|l| {
@@ -1554,17 +1566,12 @@ impl Details {
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|e| {
-                let t = ["lastTimestamp", "eventTime", "firstTimestamp"]
-                    .iter()
-                    .find_map(|k| e[*k].as_str().and_then(parse_time))
-                    .or_else(|| e["metadata"]["creationTimestamp"].as_str().and_then(parse_time))?;
-                Some((t, e))
-            })
+            .filter_map(|e| Some((crate::events::event_time(e)?, e)))
             .collect();
         evs.sort_by_key(|e| std::cmp::Reverse(e.0));
         for (t, e) in evs.into_iter().take(8) {
-            let count = e["count"].as_i64().filter(|c| *c > 1).map(|c| format!(" (x{c})")).unwrap_or_default();
+            let count =
+                Some(crate::events::event_count(e)).filter(|c| *c > 1).map(|c| format!(" (x{c})")).unwrap_or_default();
             d.events.push((
                 age_string(t),
                 s(&e["type"]),
@@ -1692,6 +1699,24 @@ pub struct DrainResult {
     pub failed: Vec<String>,
 }
 
+/// One log line from its bytes: without the `\r` of a CRLF ending, and read
+/// lossily when it is not UTF-8.
+fn log_line(mut bytes: Vec<u8>) -> String {
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// A pod's log without following, as text. `Api::logs` fails the whole
+/// request when one byte is not UTF-8; this reads such bytes lossily.
+pub async fn logs_text(api: &Api<Pod>, pod: &str, lp: &LogParams) -> kube::Result<String> {
+    use futures::AsyncReadExt as _;
+    let mut buf = Vec::new();
+    Box::pin(api.log_stream(pod, lp).await?).read_to_end(&mut buf).await.map_err(kube::Error::ReadEvents)?;
+    Ok(String::from_utf8(buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
 pub fn short_error(e: kube::Error) -> String {
     match e {
         kube::Error::Api(s) => s.message.clone(),
@@ -1711,16 +1736,57 @@ fn decoded_entry(key: &str, value: &[u8]) -> String {
     }
 }
 
+/// The object's pod selector as a `labelSelector` query. A Service's or
+/// ReplicationController's is a plain map; the others' is a LabelSelector,
+/// whose `matchExpressions` count too: left out, the query would select the
+/// pods of other workloads (a canary's beside the stable one's), and one with
+/// only expressions would seem to have no selector.
 pub fn selector_of(kind: &str, obj: &Value) -> Option<String> {
-    let sel = match kind {
-        "Service" | "ReplicationController" => &obj["spec"]["selector"],
-        _ => &obj["spec"]["selector"]["matchLabels"],
+    let sel = &obj["spec"]["selector"];
+    let query = match kind {
+        "Service" | "ReplicationController" => sel
+            .as_object()?
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => {
+            let sel: k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector =
+                serde_json::from_value(sel.clone()).ok()?;
+            crate::netpol::selector_query(Some(&sel))
+        }
     };
-    let map = sel.as_object()?;
-    if map.is_empty() {
-        return None;
-    }
-    Some(map.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default())).collect::<Vec<_>>().join(","))
+    (!query.is_empty()).then_some(query)
+}
+
+/// The pod a Service's port-forward goes to: a running one, preferring one
+/// that is Ready and not being deleted (as the Service itself would send
+/// traffic), so a crash-looping or terminating pod is not picked while a
+/// healthy one is there.
+fn pick_forward_pod(pods: Vec<Pod>) -> Option<Pod> {
+    let rank = |p: &Pod| {
+        let ready = p
+            .status
+            .as_ref()
+            .and_then(|s| s.conditions.as_ref())
+            .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"));
+        let deleting = p.metadata.deletion_timestamp.is_some();
+        (!deleting, ready)
+    };
+    pods.into_iter()
+        .filter(|p| p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running"))
+        .enumerate()
+        // The best rank; the first listed among equals.
+        .max_by_key(|(i, p)| (rank(p), std::cmp::Reverse(*i)))
+        .map(|(_, p)| p)
+}
+
+/// The containers that serve a pod's ports: its containers, then its native
+/// sidecars (init containers with `restartPolicy: Always`), whose named ports a
+/// Service's targetPort reaches as the API server resolves it.
+pub fn serving_containers(spec: &PodSpec) -> impl Iterator<Item = &Container> {
+    let sidecars = spec.init_containers.iter().flatten().filter(|c| c.restart_policy.as_deref() == Some("Always"));
+    spec.containers.iter().chain(sidecars)
 }
 
 /// Rows describing a pod's containers (init containers first).
@@ -1784,6 +1850,50 @@ pub fn container_rows(pod: &Value) -> TableData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_service_forward_picks_a_ready_pod() {
+        let pod = |name: &str, phase: &str, ready: bool, deleting: bool| -> Pod {
+            let mut v = serde_json::json!({
+                "metadata": {"name": name},
+                "status": {"phase": phase, "conditions": [{"type": "Ready", "status": if ready { "True" } else { "False" }}]},
+            });
+            if deleting {
+                v["metadata"]["deletionTimestamp"] = "2026-12-20T00:00:00Z".into();
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let name = |p: Option<Pod>| p.and_then(|p| p.metadata.name);
+        let pods = vec![
+            pod("pending", "Pending", false, false),
+            pod("crashing", "Running", false, false),
+            pod("leaving", "Running", true, true),
+            pod("ok-1", "Running", true, false),
+            pod("ok-2", "Running", true, false),
+        ];
+        assert_eq!(name(pick_forward_pod(pods)), Some("ok-1".into()));
+        // Only unready ones: still one that runs.
+        let pods = vec![pod("pending", "Pending", true, false), pod("crashing", "Running", false, false)];
+        assert_eq!(name(pick_forward_pod(pods)), Some("crashing".into()));
+        assert_eq!(name(pick_forward_pod(vec![pod("pending", "Pending", true, false)])), None);
+    }
+
+    #[test]
+    fn selectors_keep_their_expressions() {
+        let svc = serde_json::json!({ "spec": { "selector": { "app": "web" } } });
+        assert_eq!(selector_of("Service", &svc).as_deref(), Some("app=web"));
+        let dep = serde_json::json!({ "spec": { "selector": {
+            "matchLabels": { "app": "web" },
+            "matchExpressions": [{ "key": "track", "operator": "NotIn", "values": ["canary"] }],
+        } } });
+        assert_eq!(selector_of("Deployment", &dep).as_deref(), Some("app=web,track notin (canary)"));
+        let only = serde_json::json!({ "spec": { "selector": {
+            "matchExpressions": [{ "key": "app", "operator": "In", "values": ["web", "api"] }],
+        } } });
+        assert_eq!(selector_of("StatefulSet", &only).as_deref(), Some("app in (web,api)"));
+        assert_eq!(selector_of("Deployment", &serde_json::json!({ "spec": { "selector": {} } })), None);
+        assert_eq!(selector_of("Service", &serde_json::json!({ "spec": {} })), None);
+    }
 
     /// A list of `n` pods as Table pages of 2, with `fail` at a page index.
     fn pages(
@@ -1868,6 +1978,14 @@ mod tests {
     }
 
     #[test]
+    fn log_lines_read_any_bytes() {
+        assert_eq!(log_line(b"plain".to_vec()), "plain");
+        assert_eq!(log_line(b"crlf\r".to_vec()), "crlf");
+        // Latin-1 "café": read lossily instead of failing the stream.
+        assert_eq!(log_line(b"caf\xe9".to_vec()), "caf\u{fffd}");
+    }
+
+    #[test]
     fn retries_only_what_is_safe() {
         use http::{Method, StatusCode};
         assert!(retryable(&Method::GET, StatusCode::TOO_MANY_REQUESTS));
@@ -1921,7 +2039,9 @@ mod tests {
                 .expect("endless output must not hang")
                 .unwrap();
             assert!(o.stdout.starts_with(b"y\ny\n") && String::from_utf8_lossy(&o.stdout).ends_with("[output cut]\n"));
-            assert!(!o.status.success());
+            // Under `; true` the shell may end by itself, with success, when
+            // yes gets SIGPIPE before the kill arrives.
+            assert!(script != "yes" || !o.status.success());
         }
     }
 

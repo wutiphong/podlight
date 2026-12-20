@@ -663,6 +663,18 @@ impl Loaded {
     }
 }
 
+/// A window as a PromQL range, exactly: [`fmt_span`] rounds for reading
+/// (`60h` reads `2d`, `90m` reads `1h`), which would query a shorter window.
+fn prom_range(d: SignedDuration) -> String {
+    let s = d.as_secs().max(1);
+    match s {
+        s if s % 86_400 == 0 => format!("{}d", s / 86_400),
+        s if s % 3600 == 0 => format!("{}h", s / 3600),
+        s if s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
+
 /// The selector of the PromQL queries for a namespace, or all.
 fn selector(ns: Option<&str>) -> String {
     let ns = match ns {
@@ -675,7 +687,7 @@ fn selector(ns: Option<&str>) -> String {
 /// The two queries: CPU p95 of the 5-minute rate, and memory maximum, over
 /// `window`, one series per (namespace, pod, container).
 pub fn queries(ns: Option<&str>, window: SignedDuration) -> [String; 2] {
-    let (sel, w) = (selector(ns), fmt_span(window));
+    let (sel, w) = (selector(ns), prom_range(window));
     [
         format!(
             "max by (namespace, pod, container) (quantile_over_time(0.95, rate(container_cpu_usage_seconds_total{{{sel}}}[5m])[{w}:5m]))"
@@ -1118,7 +1130,8 @@ pub fn explain(
                         out.push(c.raw(&prom::query_path(&ep, &cpu)));
                     }
                     Endpoint::Url { host, port, .. } => {
-                        out.push(Item::Cmd(format!("curl -s 'http://{host}:{port}{}'", prom::query_path(&ep, &cpu))));
+                        let at = prom::host_port(host, *port);
+                        out.push(Item::Cmd(format!("curl -s 'http://{at}{}'", prom::query_path(&ep, &cpu))));
                     }
                 }
             }
@@ -1474,6 +1487,10 @@ mod tests {
             r#"max by (namespace, pod, container) (quantile_over_time(0.95, rate(container_cpu_usage_seconds_total{namespace="shop",container!="",container!="POD"}[5m])[7d:5m]))"#
         );
         assert!(m.contains("max_over_time(container_memory_working_set_bytes{") && m.ends_with("[7d]))"));
+        // The window is queried as asked, not as it reads.
+        let [c, m] = queries(None, parse_window("60h").unwrap());
+        assert!(c.contains("[60h:5m]") && m.ends_with("[60h]))"), "{c} {m}");
+        assert!(queries(None, parse_window("90m").unwrap())[1].ends_with("[90m]))"));
         assert_eq!(
             endpoint_of("service monitoring/prom:9090"),
             Some(Endpoint::Service { ns: "monitoring".into(), name: "prom".into(), port: "9090".into() })
