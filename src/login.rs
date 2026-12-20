@@ -68,6 +68,10 @@ impl Token {
     fn expiring(&self) -> bool {
         self.expires.is_some_and(|at| Timestamp::now() + MARGIN >= at)
     }
+
+    fn expired(&self) -> bool {
+        self.expires.is_some_and(|at| Timestamp::now() >= at)
+    }
 }
 
 /// The plugin's token, shared by a connection's clients.
@@ -83,14 +87,16 @@ struct State {
 }
 
 impl State {
-    /// The header while the token lasts, or the error of a renewal that just
-    /// failed; None when the plugin has to run.
+    /// The header, or the error of a renewal that just failed; None when the
+    /// plugin has to run. A token about to expire is still good when its
+    /// renewal failed, so one failure (a network blip) does not fail requests.
     fn answer(&self) -> Option<Result<HeaderValue>> {
+        let header = || Some(Ok(self.token.header.clone()));
         if !self.token.expiring() {
-            return Some(Ok(self.token.header.clone()));
+            return header();
         }
-        let (at, why) = self.failed.as_ref()?;
-        (at.elapsed() < FAILED_FOR).then(|| Err(anyhow!("{why}")))
+        let (_, why) = self.failed.as_ref().filter(|(at, _)| at.elapsed() < FAILED_FOR)?;
+        if self.token.expired() { Some(Err(anyhow!("{why}"))) } else { header() }
     }
 }
 
@@ -118,7 +124,7 @@ impl Login {
                 }
                 Err(e) => {
                     state.failed = Some((Instant::now(), e.to_string()));
-                    Err(e)
+                    state.answer().unwrap_or(Err(e))
                 }
             }
         })
@@ -398,6 +404,24 @@ mod tests {
             assert!(r.unwrap_err().to_string().contains("sign in again"));
         }
         assert_eq!(runs(&calls), 2);
+        let _ = std::fs::remove_file(calls);
+    }
+
+    #[tokio::test]
+    async fn a_token_that_still_lasts_is_used_when_its_renewal_fails() {
+        let soon = Timestamp::now() + SignedDuration::from_secs(40);
+        let (mut c, calls) = config(
+            "blip",
+            &format!(
+                r#"[ "$(wc -c < "$0" | tr -d ' ')" = 1 ] || exit 1
+                   echo '{{"status":{{"token":"t","expirationTimestamp":"{soon}"}}}}'"#
+            ),
+        );
+        let login = take(&mut c).await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(sent(&login).await.unwrap(), "Bearer t");
+        }
+        assert_eq!(runs(&calls), 2, "the next renewal waits a little");
         let _ = std::fs::remove_file(calls);
     }
 
