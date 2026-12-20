@@ -712,6 +712,7 @@ mod tests {
         assert_eq!(running.context().as_deref(), Some("other"), "the terminal UI names the context it moved to");
         assert_eq!(tools::namespace_of(&s, &json!({})).await.unwrap(), "shop");
         assert_eq!(tools::namespace_of(&s, &json!({"namespace": "ops"})).await.unwrap(), "ops");
+        assert!(tools::namespace_of(&s, &json!({"namespace": "all"})).await.is_err());
     }
 
     #[tokio::test]

@@ -773,8 +773,13 @@ async fn connection(srv: &Srv) -> (Kube, String) {
 }
 
 /// The namespace an object tool works in: the argument, else podlight's (`home`).
+/// "all" is refused rather than read as `home`: a delete or an exec asked for
+/// "all" namespaces must not act on an object of that name in the default one.
 fn ns_one(home: &str, a: &Args<'_>) -> Result<String, String> {
-    Ok(match a.opt("namespace").filter(|n| n != "all" && n != "*") {
+    Ok(match a.opt("namespace") {
+        Some(n) if n == "all" || n == "*" => {
+            return Err("give one namespace here (or none for podlight's), not all".into());
+        }
         Some(n) if n.contains(',') => return Err("one namespace here, not several".into()),
         Some(n) => n,
         None => home.to_string(),
