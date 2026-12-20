@@ -289,6 +289,8 @@ impl Kube {
         // (metrics-server answering 503) held a request for many minutes.
         let mut config = config;
         config.default_retry = false;
+        // Run here, once: kube would run the login plugin three times per client.
+        let login = crate::login::take(&mut config).await?;
         // Every write request is recorded in the activity history.
         let build = |config: Config| -> Result<Client> {
             Ok(kube::client::ClientBuilder::try_from(config)?
@@ -297,6 +299,7 @@ impl Kube {
                 .with_layer(
                     &tower::ServiceBuilder::new()
                         .layer(tower::retry::RetryLayer::new(short_retry()))
+                        .layer(crate::login::LoginLayer(login.clone()))
                         .layer(tower::buffer::BufferLayer::new(1024)),
                 )
                 .with_layer(&crate::history::AuditLayer { context: ctx.clone() })
