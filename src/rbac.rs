@@ -185,6 +185,18 @@ pub fn resolve_bare(name: &str, served: &[Resource]) -> (String, Option<String>)
     (plural, group)
 }
 
+/// A resource name given with its group (`deploy.apps`, `Deployment.apps`)
+/// as the plural of the resource that group serves under it, as kubectl
+/// reads it; the name as given (lowercased) when the group serves none.
+pub fn resolve_in_group(name: &str, group: &str, served: &[Resource]) -> String {
+    let lower = name.to_lowercase();
+    let in_group = || served.iter().filter(|r| r.group == group);
+    if in_group().any(|r| r.plural == lower) {
+        return lower;
+    }
+    in_group().find(|r| r.matches(&lower)).map_or(lower, |r| r.plural.clone())
+}
+
 /// Does `rule` allow `verb` on `resource` (`pods`, `pods/log`, `deployments.apps`)?
 /// A resource without a group matches a rule of any group.
 #[cfg(test)]
@@ -352,13 +364,14 @@ async fn who_can(kube: &Kube, verb: &str, resource: &str, ns: Option<&str>) -> R
     // name, kind or singular (`deploy`, `Pod`) is that resource's plural,
     // which is what rules name. Without discovery (or when a slow aggregated
     // API holds it up), the name as given, in any group.
-    let resolved = match group {
-        Some(_) => None,
-        None => tokio::time::timeout(std::time::Duration::from_secs(10), kube.discover())
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .map(|served| resolve_bare(plural, &served)),
+    // With a group (`deploy.apps`), a short name or kind is that group's
+    // plural in the same way.
+    let served =
+        tokio::time::timeout(std::time::Duration::from_secs(10), kube.discover()).await.ok().and_then(|r| r.ok());
+    let resolved = match (group, served) {
+        (_, None) => None,
+        (Some(g), Some(served)) => Some((resolve_in_group(plural, g, &served), Some(g.to_string()))),
+        (None, Some(served)) => Some(resolve_bare(plural, &served)),
     };
     let (plural, group) = match &resolved {
         Some((p, g)) => (p.as_str(), g.as_deref()),
@@ -498,6 +511,12 @@ mod tests {
         let rule = json!({"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["delete"]});
         let (plural, group) = r("deploy");
         assert!(allows_in(&rule, "delete", &plural, group.as_deref(), None));
+        // With a group: that group's resource.
+        assert_eq!(resolve_in_group("deploy", "apps", &served), "deployments");
+        assert_eq!(resolve_in_group("Deployment", "apps", &served), "deployments");
+        assert_eq!(resolve_in_group("pods", "metrics.k8s.io", &served), "pods");
+        assert_eq!(resolve_in_group("PodMetrics", "metrics.k8s.io", &served), "pods");
+        assert_eq!(resolve_in_group("deploy", "extensions", &served), "deploy");
     }
 
     #[test]
