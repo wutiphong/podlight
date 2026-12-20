@@ -43,7 +43,10 @@ const REVISION_KINDS = ['Deployment', 'StatefulSet', 'DaemonSet']; // the Revisi
 const WHY_KINDS = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Job']; // the Why tab
 const GITOPS = { Application: 'argoproj.io', Kustomization: 'kustomize.toolkit.fluxcd.io', HelmRelease: 'helm.toolkit.fluxcd.io' };
 const gitopsKind = (res) => GITOPS[res.kind] === res.group;
-const whyKind = (res) => (WHY_KINDS.includes(res.kind) && ['', 'apps', 'batch'].includes(res.group)) || gitopsKind(res);
+const whyKind = (res) => (WHY_KINDS.includes(res.kind) && ['', 'apps', 'batch'].includes(res.group)) || gitopsKind(res)
+  || (res.group === 'gateway.networking.k8s.io' && /^(Gateway|(HTTP|GRPC|TLS|TCP|UDP)Route)$/.test(res.kind))
+  || (res.group === 'networking.k8s.io' && res.kind === 'Ingress')
+  || (res.group === 'autoscaling' && res.kind === 'HorizontalPodAutoscaler') || (res.group === 'keda.sh' && res.kind === 'ScaledObject');
 const WITH_LOGS = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Job', 'Service', 'ReplicationController'];
 const BAD = /CrashLoopBackOff|Error|Failed|ImagePull|ErrImage|OOMKilled|Evicted|NotReady|Unknown|Terminating|ContainerCannotRun|Pending|Lost/;
 const MAX_LOG_LINES = 20000;
@@ -1347,7 +1350,7 @@ async function scaleDialog(what) {
   const input = el('input', { type: 'number', min: '0', value: String(current) });
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') $('modal').querySelector('.foot button:last-child').click(); });
   const how = await verbCommands(d, 'scale');
-  modal(`Scale ${what}`, el('div', {}, el('p', {}, 'Replicas: ', input), managedNote(d), ...how), [
+  modal(`Scale ${what}`, el('div', {}, el('p', {}, 'Replicas: ', input), managedNote(d, 'scale'), ...how), [
     { label: 'Cancel' },
     {
       label: 'Scale',

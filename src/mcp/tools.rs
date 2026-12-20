@@ -207,9 +207,9 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "why",
-            "Call this first when a pod or workload is unhealthy (Pending, CrashLoopBackOff, not Ready, stuck terminating, failed, a rollout that does not finish): why it is not running, as findings ordered by what blocks it first, each with its evidence (the scheduler's message and each node's free CPU and memory, missing ConfigMaps, Secrets or keys, image pull errors and pull secrets, the last exit code and its meaning, OOMKilled with the limit, the previous container's last 20 log lines, failing probes, finalizers, FailedCreate events such as a full ResourceQuota) and the tool to call next. A workload's own state comes first, then each pod that is not ready (at most 5). Secret values are never read out; only whether a Secret and key exist. For an Argo CD Application or a Flux Kustomization or HelmRelease: why it does not sync (the failed sync and each refused resource, conditions, resources out of sync or unhealthy, a source or dependency that is not ready).",
+            "Call this first when a pod or workload is unhealthy (Pending, CrashLoopBackOff, not Ready, stuck terminating, failed, a rollout that does not finish): why it is not running, as findings ordered by what blocks it first, each with its evidence (the scheduler's message and each node's free CPU and memory, missing ConfigMaps, Secrets or keys, image pull errors and pull secrets, the last exit code and its meaning, OOMKilled with the limit, the previous container's last 20 log lines, failing probes, finalizers, FailedCreate events such as a full ResourceQuota) and the tool to call next. A workload's own state comes first, then each pod that is not ready (at most 5). Secret values are never read out; only whether a Secret and key exist. For an Argo CD Application or a Flux Kustomization or HelmRelease: why it does not sync (the failed sync and each refused resource, conditions, resources out of sync or unhealthy, a source or dependency that is not ready). For a Gateway, route or Ingress: the path of a request from class to ready pods, step by step, and each broken step. For a HorizontalPodAutoscaler or KEDA ScaledObject: what each metric asks for and why it does not scale.",
             json!({
-                "kind": enum_p("What to explain", &["pod", "deployment", "statefulset", "daemonset", "replicaset", "job", "application", "kustomization", "helmrelease"]),
+                "kind": enum_p("What to explain", &["pod", "deployment", "statefulset", "daemonset", "replicaset", "job", "application", "kustomization", "helmrelease", "gateway", "httproute", "grpcroute", "tlsroute", "tcproute", "udproute", "ingress", "horizontalpodautoscaler", "scaledobject"]),
                 "namespace": str_p(NS_ONE), "name": str_p("Object name"),
             }),
             &["kind", "name"],
@@ -1907,11 +1907,20 @@ fn with_note(out: String, managed: Option<String>) -> String {
 async fn action(k: &Kube, res: &Resource, body: &act::ActionBody) -> Out {
     // Before the change: a deleted object cannot be asked.
     let ns = body.ns.clone().filter(|n| !n.is_empty() && res.namespaced);
+    let ns_of = ns.clone();
     let managed = match &ns {
         Some(ns) if body.verb == "rollback" && res.kind == "ReplicaSet" => {
             gitops::rollback_note(k, res, ns, &body.name).await
         }
         _ => gitops::managed_note(k, res, &[(ns, body.name.clone())]).await,
+    };
+    let scaler = match &ns_of {
+        Some(ns) if body.verb == "scale" => crate::autoscale::scale_note(k, &res.kind, ns, &body.name).await,
+        _ => None,
+    };
+    let managed = match (scaler, managed) {
+        (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+        (a, b) => a.or(b),
     };
     let out = act::run(k, res, body).await.map_err(api_err)?;
     let msg = with_note(out["message"].as_str().unwrap_or("done").to_string(), managed);

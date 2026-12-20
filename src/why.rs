@@ -33,10 +33,12 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
+    autoscale,
     explain::{Cmds, Item, note, q},
     gitops,
     k8s::{Kube, encode, short_error},
     metrics::{fmt_mem, parse_quantity},
+    traffic,
 };
 
 /// How long to wait for a crashed container's log.
@@ -62,6 +64,10 @@ pub enum Kind {
     Job,
     /// An Application, Kustomization or HelmRelease: why it does not sync.
     Gitops(gitops::Kind),
+    /// A Gateway, a route or an Ingress: where a request stops.
+    Traffic(traffic::Kind),
+    /// An autoscaler: why it does not scale.
+    Scaler(autoscale::Kind),
 }
 
 impl Kind {
@@ -82,7 +88,10 @@ impl Kind {
     pub fn of_resource(group: &str, kind: &str) -> Option<Self> {
         match group {
             "" | "apps" | "batch" => Kind::of(kind),
-            _ => gitops::Kind::of(group, kind).map(Kind::Gitops),
+            _ => gitops::Kind::of(group, kind)
+                .map(Kind::Gitops)
+                .or_else(|| traffic::Kind::of(group, kind).map(Kind::Traffic))
+                .or_else(|| autoscale::Kind::of(group, kind).map(Kind::Scaler)),
         }
     }
 
@@ -97,7 +106,12 @@ impl Kind {
             "daemonset" | "daemonsets" | "ds" => Kind::DaemonSet,
             "replicaset" | "replicasets" | "rs" => Kind::ReplicaSet,
             "job" | "jobs" => Kind::Job,
-            _ => return gitops::Kind::parse(s).map(Kind::Gitops),
+            _ => {
+                return gitops::Kind::parse(s)
+                    .map(Kind::Gitops)
+                    .or_else(|| traffic::Kind::parse(s).map(Kind::Traffic))
+                    .or_else(|| autoscale::Kind::parse(s).map(Kind::Scaler));
+            }
         })
     }
 
@@ -110,6 +124,8 @@ impl Kind {
             Kind::ReplicaSet => "ReplicaSet",
             Kind::Job => "Job",
             Kind::Gitops(k) => k.name(),
+            Kind::Traffic(k) => k.name(),
+            Kind::Scaler(k) => k.name(),
         }
     }
 
@@ -125,6 +141,8 @@ impl Kind {
             Kind::Gitops(gitops::Kind::Application) => "application",
             Kind::Gitops(gitops::Kind::Kustomization) => "kustomization",
             Kind::Gitops(gitops::Kind::HelmRelease) => "helmrelease",
+            Kind::Traffic(k) => k.lower(),
+            Kind::Scaler(k) => k.lower(),
         }
     }
 
@@ -136,8 +154,10 @@ impl Kind {
             Kind::DaemonSet => ("/apis/apps/v1", "daemonsets"),
             Kind::ReplicaSet => ("/apis/apps/v1", "replicasets"),
             Kind::Job => ("/apis/batch/v1", "jobs"),
-            // Read by `gitops`, which finds the version.
+            // Read by their own modules, which find the version.
             Kind::Gitops(k) => ("", k.plural()),
+            Kind::Traffic(k) => ("", k.plural()),
+            Kind::Scaler(k) => ("", k.plural()),
         };
         format!("{group}/namespaces/{}/{plural}/{}", encode(ns), encode(name))
     }
@@ -1999,8 +2019,13 @@ pub async fn run(kube: &Kube, kind: Kind, ns: &str, name: &str) -> Result<Report
     if name.is_empty() || ns.is_empty() {
         return Err(anyhow!("a namespace and a name are needed"));
     }
-    if let Kind::Gitops(k) = kind {
-        let findings = gitops::findings(kube, k, ns, name).await?;
+    let other = match kind {
+        Kind::Gitops(k) => Some(gitops::findings(kube, k, ns, name).await?),
+        Kind::Traffic(k) => Some(traffic::run(kube, k, ns, name).await?),
+        Kind::Scaler(k) => Some(autoscale::run(kube, k, ns, name).await?),
+        _ => None,
+    };
+    if let Some(findings) = other {
         return Ok(Report { kind, namespace: ns.to_string(), name: name.to_string(), findings });
     }
     let now = Timestamp::now();
@@ -2058,17 +2083,38 @@ pub async fn run(kube: &Kube, kind: Kind, ns: &str, name: &str) -> Result<Report
                 })
                 .map_err(|e| e.to_string())
         };
-        let ((inputs, cl), events) = futures::join!(gather(kube, ns, pods, now), events);
+        let scalers = async {
+            match kind {
+                Kind::Deployment | Kind::StatefulSet => autoscale::list_autoscalers(kube, Some(ns)).await.ok(),
+                _ => None,
+            }
+        };
+        let ((inputs, cl), events, scalers) = futures::join!(gather(kube, ns, pods, now), events, scalers);
         let w = WorkloadInput { kind, obj, events, pods: inputs, not_ready };
-        check_workload(&w, &cl, now)
+        let mut findings = check_workload(&w, &cl, now);
+        let held = scalers.and_then(|all| autoscale::on_workload(kind.name(), name, &all));
+        if let Some((severity, title, evidence)) = held {
+            findings.retain(|f| f.severity != Severity::Ok);
+            let next = next(
+                "`!` on the autoscaler (:hpa)",
+                "the Why tab of the HorizontalPodAutoscaler",
+                "why on the horizontalpodautoscaler",
+            );
+            let object = format!("{}/{name}", kind.kubectl());
+            findings.push(Finding { object, check: "autoscaler", severity, title, evidence, next });
+        }
+        findings
     };
     Ok(Report { kind, namespace: ns.to_string(), name: name.to_string(), findings })
 }
 
 /// ctrl-k: the requests `why` makes, and the kubectl commands that show the same.
 pub fn explain(c: &Cmds, kind: Kind, ns: &str, name: &str) -> Vec<Item> {
-    if let Kind::Gitops(k) = kind {
-        return gitops::explain_one(c, k, ns, name);
+    match kind {
+        Kind::Gitops(k) => return gitops::explain_one(c, k, ns, name),
+        Kind::Traffic(k) => return traffic::explain(c, k, ns, name),
+        Kind::Scaler(k) => return autoscale::explain(c, k, ns, name),
+        _ => {}
     }
     let nsf = format!("-n {}", q(ns));
     let mut out = Vec::new();
