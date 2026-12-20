@@ -2540,10 +2540,17 @@ async function runPlugin(p, res, obj) {
   };
   if (!p.confirm && !p.dangerous) return go();
   let plan;
+  const at = location.hash;
+  toast(`Reading ${obj.name} for ${p.name}…`);
   try {
     plan = await post('/api/plugin', { name: p.name, ...row, plan: true });
   } catch (e) {
     toast(`${p.name}: ${e.message}`, 'error');
+    return;
+  }
+  // Not over a dialog opened since, whose Enter would then run this.
+  if ($('modal').open || location.hash !== at) {
+    toast(`${p.name}: not run, as the page moved on meanwhile`);
     return;
   }
   modal(`Run ${p.name}?`, el('code', { class: 'cmdline', text: plan.command }), [{ label: 'Cancel' }, { label: 'Run', class: p.dangerous ? 'danger' : '', primary: true, run: () => go(plan.id) }]);
