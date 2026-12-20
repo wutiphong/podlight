@@ -28,7 +28,8 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Sen
     tokio::task::spawn_blocking(f).await.map_err(|e| bad(e.to_string()))?.map_err(err)
 }
 
-/// Every context, read from the files now, with the page's own marked.
+/// Every context, read from the files now, with the server's marked (the page
+/// marks its own, which another tab may have switched the server away from).
 pub async fn list(State(srv): S) -> ApiResult {
     let current = srv.conn.read().await.kube.context.clone();
     let entries = blocking(kubeconfig::list).await?;
