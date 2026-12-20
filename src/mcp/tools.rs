@@ -1693,7 +1693,9 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 }
             }
             new.extend(set);
-            crate::data::apply(k, &d, &new).await.map_err(e)
+            let res = resource(srv, if secret { "secrets" } else { "configmaps" }).await?;
+            let managed = gitops::managed_note(k, &res, &[(Some(ns), name)]).await;
+            crate::data::apply(k, &d, &new).await.map(|out| with_note(out, managed)).map_err(e)
         }
         "kill_pod" => {
             let res = resource(srv, "pods").await?;
@@ -1822,7 +1824,8 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                     values: values.unwrap_or_else(|| rel.values_yaml()),
                 }
             };
-            change.run(k).await.map_err(e)
+            let managed = if change.install { None } else { gitops::release_note(k, &change.ns, &change.name).await };
+            change.run(k).await.map(|out| with_note(out, managed)).map_err(e)
         }
         "helm_rollback" | "helm_uninstall" => {
             let ns = ns_one(home, a)?;
@@ -1843,7 +1846,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let managed = gitops::release_note(k, &ns, &release).await;
             let out = helm::cli(k, &argv).await.map_err(e)?;
             let out = if out.trim().is_empty() { format!("{name} {release}: done") } else { out };
-            Ok(managed.into_iter().fold(out, |o, note| format!("{}\n{note}", o.trim_end())))
+            Ok(with_note(out, managed))
         }
         "exec" => {
             let ns = ns_one(home, a)?;
@@ -1892,16 +1895,21 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
     }
 }
 
+/// An answer, and who manages the object changed when a GitOps tool does.
+fn with_note(out: String, managed: Option<String>) -> String {
+    match managed {
+        Some(note) => format!("{}\n{note}", out.trim_end()),
+        None => out,
+    }
+}
+
 /// Ends with who manages the object, when a GitOps tool does: it may undo this.
 async fn action(k: &Kube, res: &Resource, body: &act::ActionBody) -> Out {
     // Before the change: a deleted object cannot be asked.
     let ns = body.ns.clone().filter(|n| !n.is_empty() && res.namespaced);
     let managed = gitops::managed_note(k, res, &[(ns, body.name.clone())]).await;
     let out = act::run(k, res, body).await.map_err(api_err)?;
-    let mut msg = out["message"].as_str().unwrap_or("done").to_string();
-    if let Some(note) = managed {
-        msg.push_str(&format!("\n{note}"));
-    }
+    let msg = with_note(out["message"].as_str().unwrap_or("done").to_string(), managed);
     Ok(if out["warn"] == true { format!("warning: {msg}") } else { msg })
 }
 

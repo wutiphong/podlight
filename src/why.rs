@@ -161,7 +161,7 @@ pub struct Next {
     pub mcp: String,
 }
 
-fn next(tui: impl Into<String>, web: impl Into<String>, mcp: impl Into<String>) -> Option<Next> {
+pub(crate) fn next(tui: impl Into<String>, web: impl Into<String>, mcp: impl Into<String>) -> Option<Next> {
     Some(Next { tui: tui.into(), web: web.into(), mcp: mcp.into() })
 }
 

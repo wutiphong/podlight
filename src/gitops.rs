@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::{
     explain::{Cmds, Item, note, q},
     k8s::{Column, Kube, Resource, Row, TableData, encode, short_error},
-    why::{Finding, Severity},
+    why::{Finding, Severity, next},
 };
 
 /// How long the lookup for a warning may hold up a question.
@@ -447,6 +447,10 @@ pub fn check(kind: Kind, o: &Value, blocked: &[NotReady]) -> Vec<Finding> {
         }
         for c in list(&st["conditions"]) {
             let t = s(&c["type"]);
+            // The failed sync above, said again.
+            if t == "SyncError" && sync_failed(o) {
+                continue;
+            }
             let sev = if t.ends_with("Error") { Severity::Error } else { Severity::Warn };
             push("condition", sev, t.to_string(), vec![s(&c["message"]).to_string()]);
         }
@@ -494,15 +498,14 @@ pub fn check(kind: Kind, o: &Value, blocked: &[NotReady]) -> Vec<Finding> {
     match e.suspended {
         Suspended::Yes => {
             let sev = if e.sync == "Synced" { Severity::Info } else { Severity::Warn };
-            push("suspended", sev, "suspended: changes in Git are not applied (z in :gitops resumes)".into(), vec![]);
+            push("suspended", sev, "suspended: changes in Git are not applied".into(), vec![]);
+            out.last_mut().expect("pushed").next =
+                next("`z` in :gitops resumes it", "More… → Resume", "gitops_action with action resume");
         }
         Suspended::Manual if e.sync == "OutOfSync" => {
-            push(
-                "suspended",
-                Severity::Info,
-                "automated sync is not set up: someone has to sync it (s in :gitops)".into(),
-                vec![],
-            );
+            push("suspended", Severity::Info, "automated sync is not set up: someone has to sync it".into(), vec![]);
+            out.last_mut().expect("pushed").next =
+                next("`s` in :gitops syncs it", "More… → Sync", "gitops_action with action sync");
         }
         _ => {}
     }

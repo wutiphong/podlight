@@ -120,7 +120,27 @@ impl App {
                         }
                         items
                     }
-                    Source::Gitops { namespace } => gitops::explain_list(&c, namespace.as_deref()),
+                    Source::Gitops { namespace } => {
+                        let mut items = gitops::explain_list(&c, namespace.as_deref());
+                        let kind = row.and_then(|r| r.cells.iter().find_map(|c| gitops::Kind::parse(c)));
+                        if let Some((r, kind)) = row.zip(kind) {
+                            let ns = r.namespace.as_deref().unwrap_or_default();
+                            let verbs = [
+                                ("s", gitops::Verb::Sync),
+                                ("r", gitops::Verb::Refresh),
+                                ("z", gitops::Verb::Suspend),
+                                ("z again", gitops::Verb::Resume),
+                            ];
+                            for (key, verb) in verbs {
+                                if verb == gitops::Verb::Refresh && kind != gitops::Kind::Application {
+                                    continue;
+                                }
+                                items.push(note(format!("{key} on {}:", r.name)));
+                                items.extend(gitops::explain_action(&c, kind, ns, &r.name, verb));
+                            }
+                        }
+                        items
+                    }
                     Source::GitopsManaged { kind, ns, name } => gitops::explain_one(&c, *kind, ns, name),
                     Source::Xray { namespace, .. } => explain::xray(&c, namespace.as_deref()),
                     Source::HelmHistory { ns, name } => explain::helm_history(&c, ns, name),

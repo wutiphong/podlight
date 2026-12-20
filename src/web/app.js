@@ -2847,7 +2847,7 @@ function renderHelmActions() {
   a.append(el('button', { class: 'danger small', text: 'Uninstall', onclick: () =>
     confirmAction(`Uninstall release ${d.name} from ${d.ns}? This deletes everything it installed.`, 'Uninstall', async () => {
       if (await helmAction({ verb: 'uninstall', ns: d.ns, name: d.name })) closeDetail();
-    }) }));
+    }, managedNote(d)) }));
 }
 
 function renderHelmTabs() {
@@ -3073,7 +3073,7 @@ function repoDialog(name, url) {
       label: 'Remove',
       class: 'danger',
       run: () => { confirmAction(`Remove repository ${name}? This runs helm repo remove.`, 'Remove', () => helmAction({ verb: 'repo-remove', name }, 'Removed')); return false; },
-    }, managedNote(d));
+    });
   }
   modal(`Repository ${name}`, el('p', { text: url }), buttons);
 }

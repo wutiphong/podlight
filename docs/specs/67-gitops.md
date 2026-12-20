@@ -1,6 +1,6 @@
 # 67. GitOps: Argo CD and Flux
 
-Status: approved · Roadmap: #67 · Branch: `feat/gitops`
+Status: done · Roadmap: #67 · Branch: `feat/gitops`
 
 ## Goal
 
@@ -21,7 +21,7 @@ Each kind is read in the version discovery gives. With neither tool in the clust
 
 ### The list
 
-`:gitops [ns|all]`: TOOL, KIND, NAME, SYNC, HEALTH, REVISION, SUSPENDED, AGE, MESSAGE. Failing ones first, then out of sync, then the rest by name. It watches, as other lists do.
+`:gitops [ns|all]`: TOOL, KIND, NAME, SYNC, HEALTH, REVISION, SUSPENDED, AGE, MESSAGE. Failing ones first, then out of sync, then the rest by name. It is read again every few seconds.
 
 | Column | Argo CD | Flux |
 |---|---|---|
@@ -40,7 +40,7 @@ Each kind is read in the version discovery gives. With neither tool in the clust
 - Flux: a source that is not ready, with its own message, and a `dependsOn` that is not ready;
 - suspended, or automated sync off, with a revision waiting.
 
-`enter` lists the resources it manages with their sync and health; from there `enter`, `d`, `y` and `!` work on the object. For a Flux HelmRelease this is the Helm release's manifest.
+`enter` lists the resources it manages with their sync and health; from there `enter`, `d`, `y` and `!` work on the object. Flux says only which resources, not the state of each. `v` on a HelmRelease opens the Helm release it installs.
 
 ### Actions
 
@@ -59,19 +59,19 @@ Before podlight changes an object (edit, scale, set image, resources, ConfigMap 
 - Argo CD: the annotation `argocd.argoproj.io/tracking-id` when it names that same object;
 - Flux: the labels `kustomize.toolkit.fluxcd.io/name` and `/namespace`, or `helm.toolkit.fluxcd.io/name` and `/namespace`.
 
-The confirm, form or editor then says: `Managed by Argo CD application shop: it will put this back (self-heal is on)`, or `... until the next sync` when nothing would undo it at once. It never blocks. An object owned by a managed one (a ReplicaSet, a pod) is not looked up further.
+The confirm, form or editor then says: `Managed by Argo CD application shop: it will put this back (self-heal is on)`, or `... until the next sync` when nothing would undo it at once. It never blocks. An object owned by a managed one (a ReplicaSet, a pod) is not looked up further. `e` asks only when the object is managed.
 
 ## Surfaces
 
-- [ ] Terminal UI: `:gitops`; `enter`, `!`, `s`, `z`, `r` on its rows; the warning in confirms and forms
-- [ ] `ctrl-p` palette entries
-- [ ] `draw_help` line and key hints
-- [ ] `ctrl-k` explain: the lists, and the `kubectl patch`/`annotate` behind each action
-- [ ] Read-only mode: refuses sync, refresh, suspend and resume; README list
-- [ ] Web UI: a **GitOps** page, findings, the actions, and the warning in confirms
-- [ ] MCP tools: `gitops` (read: the list, or one with its findings) and `gitops_action` (write); write tools return the warning
-- [ ] README Features/Keys sections
-- [ ] Config file options: none
+- [x] Terminal UI: `:gitops`; `enter`, `!`, `s`, `z`, `r` on its rows; the warning in confirms and forms
+- [x] `ctrl-p` palette entries
+- [x] `draw_help` line and key hints
+- [x] `ctrl-k` explain: the lists, and the `kubectl patch`/`annotate` behind each action
+- [x] Read-only mode: refuses sync, refresh, suspend and resume; README list
+- [x] Web UI: a **GitOps** page, findings, the actions, and the warning in confirms
+- [x] MCP tools: `gitops` (read: the list; `why` takes the three kinds) and `gitops_action` (write); write tools return the warning
+- [x] README Features/Keys sections
+- [x] Config file options: none
 
 ## Acceptance criteria
 
@@ -84,6 +84,7 @@ The confirm, form or editor then says: `Managed by Argo CD application shop: it 
 
 ## Edge cases
 
+- **A sync being tried again** is Running for Argo CD; with a retry counted it shows as failed, with its message, and another sync is refused until it ends.
 - **`app.kubernetes.io/instance` alone** is not taken as proof of Argo CD: Helm charts set it too. Argo CD set to track by label only gives no warning.
 - **Applications in other namespaces** are listed like any other.
 - **An Application for another cluster**: listed; its resources are named but cannot be opened, and the view says so.
