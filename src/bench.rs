@@ -74,7 +74,7 @@ async fn one(spec: &Spec) -> Result<(u16, usize)> {
     );
     sock.write_all(req.as_bytes()).await?;
     let buf = read_response(&mut sock, spec.method == "HEAD").await?;
-    let line = buf.split(|b| *b == b'\n').next().unwrap_or_default();
+    let line = final_response(&buf).split(|b| *b == b'\n').next().unwrap_or_default();
     let status = std::str::from_utf8(line)
         .ok()
         .and_then(|l| l.split_whitespace().nth(1))
@@ -101,9 +101,25 @@ async fn read_response(sock: &mut TcpStream, head_only: bool) -> Result<Vec<u8>>
     }
 }
 
+/// The response after any interim ones (`100 Continue`, `103 Early Hints`):
+/// a server may send those first, and the request is answered only by the
+/// final one. Empty while only interim responses have arrived.
+fn final_response(mut buf: &[u8]) -> &[u8] {
+    loop {
+        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return buf };
+        let status = buf[..end].split(|b| *b == b' ').nth(1).unwrap_or_default();
+        // 101 Switching Protocols is final: nothing HTTP follows it.
+        if status.len() != 3 || status[0] != b'1' || status == b"101" {
+            return buf;
+        }
+        buf = &buf[end + 4..];
+    }
+}
+
 /// Whether `buf` holds a whole response, judged by its headers. The answer
 /// to a HEAD request (`head_only`) has no body, whatever its Content-Length says.
 fn body_complete(buf: &[u8], head_only: bool) -> bool {
+    let buf = final_response(buf);
     let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
     if head_only {
         return true;
@@ -252,6 +268,13 @@ mod tests {
         // HEAD: the headers are the whole answer, Content-Length or not.
         assert!(body_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", true));
         assert!(!body_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n", true));
+        // An interim response is not the answer: read on to the final one.
+        let hints = b"HTTP/1.1 103 Early Hints\r\nLink: </app.css>\r\n\r\n";
+        assert!(!body_complete(hints, false));
+        assert!(!body_complete(hints, true));
+        let full = [&hints[..], b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"].concat();
+        assert!(body_complete(&full, false));
+        assert!(final_response(&full).starts_with(b"HTTP/1.1 200 OK"));
     }
 
     #[tokio::test]
