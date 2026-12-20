@@ -193,7 +193,12 @@ impl App {
                 // Tried on the lines on its own thread, with a time limit: the
                 // view runs it on the UI thread, where a filter that does not
                 // end would freeze podlight (ctrl-c included).
-                let (id, lines, pretty) = (t.id, t.lines.clone(), t.pretty);
+                // An empty object too: a view with no JSON lines yet (a quiet
+                // pod, plain-text logs) would otherwise try nothing, and the
+                // first JSON line would run a filter like `last(range(1e12))`
+                // on the UI thread.
+                let (id, mut lines, pretty) = (t.id, t.lines.clone(), t.pretty);
+                lines.push("{}".into());
                 let tagged = t.log.as_ref().is_some_and(|l| l.tagged());
                 self.flash(Level::Info, format!("jq: trying {expr}…"));
                 self.spawn(async move {
