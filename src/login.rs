@@ -33,9 +33,9 @@ const MARGIN: SignedDuration = SignedDuration::from_secs(60);
 /// How long one run may take: long enough to sign in through a browser, but a
 /// plugin stuck on a dead connection must not hold every request for good.
 const LIMIT: Duration = Duration::from_secs(5 * 60);
-/// After a renewal failed, requests get its error for this long instead of
-/// another run each: the ones that waited for it, and the next poll's.
-const FAILED_FOR: Duration = Duration::from_secs(15);
+/// After a renewal that gave no lasting token, the next one waits this long:
+/// requests get its error, or the token there is, instead of a run each.
+const RETRY: Duration = Duration::from_secs(15);
 
 /// What the plugin prints: an `ExecCredential` with its `status`.
 #[derive(Deserialize)]
@@ -55,14 +55,16 @@ struct Status {
 struct Token {
     header: HeaderValue,
     expires: Option<Timestamp>,
+    /// Expired by this machine's clock before the plugin was even asked.
+    late: bool,
 }
 
 impl Token {
-    fn new(token: &str, expires: Option<Timestamp>) -> Result<Self> {
+    fn new(token: &str, expires: Option<Timestamp>, asked: Timestamp) -> Result<Self> {
         let mut header = HeaderValue::try_from(format!("Bearer {token}"))
             .map_err(|_| anyhow!("the login plugin gave a token that is not valid in a header"))?;
         header.set_sensitive(true);
-        Ok(Token { header, expires })
+        Ok(Token { header, expires, late: expires.is_some_and(|at| asked >= at) })
     }
 
     fn expiring(&self) -> bool {
@@ -82,21 +84,28 @@ pub struct Login {
 
 struct State {
     token: Token,
-    /// The last renewal, when it failed: when, and why.
-    failed: Option<(Instant, String)>,
+    /// The last renewal: when it ended, and why it failed if it did.
+    renewed: Option<(Instant, Option<String>)>,
 }
 
 impl State {
     /// The header, or the error of a renewal that just failed; None when the
     /// plugin has to run. A token about to expire is still good when its
     /// renewal failed, so one failure (a network blip) does not fail requests.
+    /// A plugin that caches its token gives the same one until it expires, so it
+    /// is used until then. One already expired when given means that this clock
+    /// is ahead: the API server decides.
     fn answer(&self) -> Option<Result<HeaderValue>> {
         let header = || Some(Ok(self.token.header.clone()));
         if !self.token.expiring() {
             return header();
         }
-        let (_, why) = self.failed.as_ref().filter(|(at, _)| at.elapsed() < FAILED_FOR)?;
-        if self.token.expired() { Some(Err(anyhow!("{why}"))) } else { header() }
+        let (_, failed) = self.renewed.as_ref().filter(|(at, _)| at.elapsed() < RETRY)?;
+        match failed {
+            Some(why) if self.token.expired() => Some(Err(anyhow!("{why}"))),
+            None if self.token.expired() && !self.token.late => None,
+            _ => header(),
+        }
     }
 }
 
@@ -119,11 +128,11 @@ impl Login {
             match login.renew().await {
                 Ok(token) => {
                     let header = token.header.clone();
-                    *state = State { token, failed: None };
+                    *state = State { token, renewed: Some((Instant::now(), None)) };
                     Ok(header)
                 }
                 Err(e) => {
-                    state.failed = Some((Instant::now(), e.to_string()));
+                    state.renewed = Some((Instant::now(), Some(e.to_string())));
                     state.answer().unwrap_or(Err(e))
                 }
             }
@@ -132,9 +141,10 @@ impl Login {
     }
 
     async fn renew(&self) -> Result<Token> {
+        let asked = Timestamp::now();
         let s = run(&self.exec, LIMIT).await?;
         let token = s.token.ok_or_else(|| anyhow!("login plugin {} gave no token this time", name(&self.exec)))?;
-        Token::new(&token, s.expiration_timestamp)
+        Token::new(&token, s.expiration_timestamp, asked)
     }
 }
 
@@ -151,6 +161,7 @@ pub async fn take(config: &mut Config) -> Result<Option<Arc<Login>>> {
         return Ok(None);
     }
     let Some(exec) = auth.exec.take() else { return Ok(None) };
+    let asked = Timestamp::now();
     let s = run(&exec, LIMIT).await?;
     let pair = s.client_certificate_data.zip(s.client_key_data);
     if pair.is_none() && s.token.is_none() {
@@ -162,8 +173,8 @@ pub async fn take(config: &mut Config) -> Result<Option<Arc<Login>>> {
         auth.client_key_data = Some(b64(key).into());
     }
     let Some(token) = s.token else { return Ok(None) };
-    let token = Token::new(&token, s.expiration_timestamp)?;
-    Ok(Some(Arc::new(Login { exec, state: Mutex::new(State { token, failed: None }) })))
+    let token = Token::new(&token, s.expiration_timestamp, asked)?;
+    Ok(Some(Arc::new(Login { exec, state: Mutex::new(State { token, renewed: None }) })))
 }
 
 fn name(exec: &ExecConfig) -> &str {
@@ -422,6 +433,44 @@ mod tests {
             assert_eq!(sent(&login).await.unwrap(), "Bearer t");
         }
         assert_eq!(runs(&calls), 2, "the next renewal waits a little");
+        let _ = std::fs::remove_file(calls);
+    }
+
+    #[tokio::test]
+    async fn a_plugin_that_gives_an_expiring_token_is_not_run_for_each_request() {
+        // One that caches its token until it expires, and a clock that is ahead.
+        for (test, at) in
+            [("cached", Timestamp::now() + SignedDuration::from_secs(40)), ("skewed", Timestamp::UNIX_EPOCH)]
+        {
+            let script = format!(r#"echo '{{"status":{{"token":"t","expirationTimestamp":"{at}"}}}}'"#);
+            let (mut c, calls) = config(test, &script);
+            let login = take(&mut c).await.unwrap();
+            let all = tokio::join!(sent(&login), sent(&login), sent(&login));
+            for h in [all.0, all.1, all.2, sent(&login).await] {
+                assert_eq!(h.unwrap(), "Bearer t");
+            }
+            assert_eq!(runs(&calls), 2, "{test}: the connection's run and one renewal");
+            let _ = std::fs::remove_file(calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cached_token_is_renewed_once_it_expires() {
+        // The second run gives the first one's token again; the third a new one.
+        let soon = Timestamp::now() + SignedDuration::from_millis(1500);
+        let (mut c, calls) = config(
+            "expires",
+            &format!(
+                r#"n=$(wc -c < "$0" | tr -d ' '); [ "$n" = 3 ] && at=2999-01-01T00:00:00Z || at={soon}
+                   echo "{{\"status\":{{\"token\":\"t$n\",\"expirationTimestamp\":\"$at\"}}}}""#
+            ),
+        );
+        let login = take(&mut c).await.unwrap();
+        assert_eq!(sent(&login).await.unwrap(), "Bearer t2");
+        assert_eq!(sent(&login).await.unwrap(), "Bearer t2");
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert_eq!(sent(&login).await.unwrap(), "Bearer t3", "not the expired one for the rest of the wait");
+        assert_eq!(runs(&calls), 3);
         let _ = std::fs::remove_file(calls);
     }
 
