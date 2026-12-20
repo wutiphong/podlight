@@ -622,6 +622,9 @@ fn server_of(secrets: &Value, name: &str) -> Option<String> {
     text(&found["data"]["server"])
 }
 
+/// In what [`elsewhere`] says when it could not find out.
+pub const UNSURE: &str = ", perhaps:";
+
 /// The other cluster an object deploys to, if it is not this one. A cluster
 /// named in an Application is looked up in Argo CD's cluster Secrets (only
 /// their name and server); one that cannot be counts as another cluster.
@@ -648,7 +651,7 @@ pub async fn elsewhere(kube: &Kube, kind: Kind, o: &Value) -> Option<String> {
             Some(server) => Some(format!("{at} ({server})")),
             None => Some(format!("{at} (not found in Argo CD's cluster Secrets)")),
         },
-        Err(e) => Some(format!("{at}, perhaps: Argo CD's cluster Secrets could not be read ({})", short_error(e))),
+        Err(e) => Some(format!("{at}{UNSURE} Argo CD's cluster Secrets could not be read ({})", short_error(e))),
     };
     kube.clusters.lock().unwrap().insert(key, (Instant::now(), answer.clone()));
     answer

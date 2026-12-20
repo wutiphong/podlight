@@ -428,15 +428,15 @@ pub fn from_gitops(kind: gitops::Kind, o: &Value) -> Vec<Entry> {
                 let mut add = |at: Option<Timestamp>, what, text| {
                     out.extend(at.map(|at| Entry::new(at, what, target.clone(), text, by)));
                 };
-                if status == "ReconciliationSucceeded" {
-                    add(first, What::Change, format!("applied {}", revision(h)));
-                } else {
+                let ok = status == "ReconciliationSucceeded";
+                add(first, What::Change, format!("{} {}", if ok { "applied" } else { "tried" }, revision(h)));
+                if !ok {
                     add(last.or(first), What::Warning, format!("{status} {}", revision(h)));
                 }
-                // Used again after a later one: it came back when that one was last seen.
+                // Another one was in use in between: it came back when that one was last seen.
                 let later = list(&o["status"]["history"])
-                    .filter(|x| time(&x["firstReconciled"]) > first && time(&x["lastReconciled"]) < last)
                     .filter_map(|x| time(&x["lastReconciled"]))
+                    .filter(|x| Some(*x) > first && Some(*x) < last)
                     .max();
                 add(later, What::Change, format!("back to {}, about this time", revision(h)));
             }
@@ -591,7 +591,12 @@ pub fn assemble(mut all: Vec<Entry>, only: Option<&Scope>, since: Timestamp, now
         let same = |j: &usize| {
             let e = &all[*j];
             let (kind, ns, name) = &all[i].object;
-            let made = name.is_empty() && e.object.0 == *kind && e.object.1 == *ns && e.text.starts_with("created");
+            // A refused one made nothing.
+            let made = name.is_empty()
+                && !all[i].text.contains(" (")
+                && e.object.0 == *kind
+                && e.object.1 == *ns
+                && e.text.starts_with("created");
             *j != i
                 && !gone.contains(j)
                 && (e.object == all[i].object || made)
@@ -1018,17 +1023,34 @@ pub async fn run(kube: &Kube, resources: &[Resource], q: &Query) -> Result<Repor
     all.extend(nodes_here.into_iter().filter(|e| used.contains(e.object.2.as_str())));
     let lost = read.iter().filter(|r| r.is_err()).count();
     all.extend(read.iter().flatten().filter_map(from_release));
+    let mut unsure_of: Vec<String> = Vec::new();
     for (k, list) in &git {
         for o in list {
             let here = ns.is_none_or(|n| s(&o["metadata"]["namespace"]) == n) || only.is_some();
             // A namespace of this name may be in another cluster.
-            if here || deploys_to(*k, o, ns) && gitops::elsewhere(kube, *k, o).await.is_none() {
+            let mut shown = here;
+            if !here && deploys_to(*k, o, ns) {
+                let at = gitops::elsewhere(kube, *k, o).await;
+                // Where the cluster is not known, shown and said so.
+                let unsure = at.as_ref().is_some_and(|a| a.contains(gitops::UNSURE));
+                if unsure {
+                    unsure_of.push(s(&o["metadata"]["name"]).to_string());
+                }
+                shown = unsure || at.is_none();
+            }
+            if shown {
                 all.extend(from_gitops(*k, o));
                 all.extend(from_managed_fields(k.name(), o));
             }
         }
     }
-    let kinds = resources.iter().map(|r| ((r.group.as_str(), r.plural.as_str()), r.kind.as_str())).collect();
+    // The ones read here are known also when discovery failed.
+    let kinds = KINDS
+        .iter()
+        .map(|k| ((k.0, k.2), k.3))
+        .chain(gitops::KINDS.map(|k| ((k.group(), k.plural()), k.name())))
+        .chain(resources.iter().map(|r| ((r.group.as_str(), r.plural.as_str()), r.kind.as_str())))
+        .collect();
     let mine = from_history(&history::entries(Some(history::Kind::Write)), &kube.context, &kinds);
     all.extend(mine.into_iter().filter(|e| {
         ns.is_none_or(|n| e.object.1 == n || (e.object.0 == "Node" && used.contains(e.object.2.as_str())))
@@ -1044,6 +1066,12 @@ pub async fn run(kube: &Kube, resources: &[Resource], q: &Query) -> Result<Repor
     }
     if unread && let Some((kind, ..)) = &q.object {
         notes.push(format!("not read: {kind}, so only events and changes made from podlight show for it"));
+    }
+    if !unsure_of.is_empty() {
+        notes.push(format!(
+            "not read: Argo CD's cluster Secrets, so these may deploy to another cluster: {}",
+            unsure_of.join(", ")
+        ));
     }
     notes.push(match first_event {
         Some(t) if t > since => format!("events since {} (the cluster keeps them about an hour)", clock(t)),
@@ -1267,13 +1295,28 @@ mod tests {
             from_gitops(gitops::Kind::Kustomization, &o).into_iter().map(|e| (e.at, e.text)).collect::<Vec<_>>()
         };
         // Failing now, though it was applied long ago.
-        assert_eq!(flux(vec![applied("1", 0, 50, "HealthCheckFailed")]), [(at(50), "HealthCheckFailed 1".into())]);
+        assert_eq!(
+            flux(vec![applied("1", 0, 50, "HealthCheckFailed")]),
+            [(at(0), "tried 1".into()), (at(50), "HealthCheckFailed 1".into())]
+        );
         let back =
             flux(vec![applied("1", 0, 50, "ReconciliationSucceeded"), applied("2", 10, 30, "ReconciliationSucceeded")]);
         assert_eq!(
             back,
             [(at(0), "applied 1".into()), (at(30), "back to 1, about this time".into()), (at(10), "applied 2".into())]
         );
+    }
+
+    #[test]
+    fn a_flux_revision_used_again_after_an_older_one() {
+        let used = |revision: &str, first: i64, last: i64| json!({ "firstReconciled": t(first), "lastReconciled": t(last), "lastReconciledStatus": "ReconciliationSucceeded", "metadata": { "revision": revision } });
+        let o = json!({ "status": { "history": [used("b", 10, 50), used("a", 0, 30)] } });
+        let e = from_gitops(gitops::Kind::Kustomization, &o);
+        assert_eq!(texts(&e), ["applied b", "back to b, about this time", "applied a"]);
+        assert_eq!(e[1].at, at(30));
+        // One after the other is no return.
+        let o = json!({ "status": { "history": [used("b", 10, 50), used("a", 0, 9)] } });
+        assert_eq!(texts(&from_gitops(gitops::Kind::Kustomization, &o)), ["applied b", "applied a"]);
     }
 
     fn entry(minutes: i64, what: What, o: Object, text: &str, by: &str) -> Entry {
@@ -1303,6 +1346,11 @@ mod tests {
         let scope = Scope { all: BTreeSet::from([job.clone()]), below: BTreeSet::new() };
         let (e, _) = assemble(made, Some(&scope), at(2), at(30));
         assert_eq!((texts(&e), &e[0].object), (vec!["create; its fields: spec.template"], &job));
+        let refused = vec![
+            entry(10, What::Change, object("Job", "shop", ""), "create (403 Forbidden)", "podlight (you)"),
+            entry(10, What::Change, job.clone(), "created; its fields: spec.template", "podlight"),
+        ];
+        assert_eq!(assemble(refused, Some(&scope), at(2), at(30)).0[0].text, "created; its fields: spec.template");
         let many = (0..MAX_ROWS as i64 + 5).map(|i| entry(i, What::Info, web(), "x", "")).collect();
         let (e, left) = assemble(many, None, at(0), at(MAX_ROWS as i64 + 5));
         assert_eq!((e.len(), left, e[0].at), (MAX_ROWS, 5, at(MAX_ROWS as i64 + 4)));
