@@ -589,11 +589,7 @@ impl Kube {
             spec.selector.filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("service {name} has no selector"))?;
         let labels = selector.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
         let list = pods.list(&ListParams::default().labels(&labels)).await?;
-        let pod = list
-            .items
-            .into_iter()
-            .find(|p| p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running"))
-            .ok_or_else(|| anyhow!("no running pod behind service {name}"))?;
+        let pod = pick_forward_pod(list.items).ok_or_else(|| anyhow!("no running pod behind service {name}"))?;
         let pod_name = pod.metadata.name.clone().unwrap_or_default();
         let port = spec.ports.unwrap_or_default().into_iter().next().and_then(|p| match p.target_port {
             Some(IntOrString::Int(n)) => Some(n as u16),
@@ -1763,6 +1759,28 @@ pub fn selector_of(kind: &str, obj: &Value) -> Option<String> {
     (!query.is_empty()).then_some(query)
 }
 
+/// The pod a Service's port-forward goes to: a running one, preferring one
+/// that is Ready and not being deleted (as the Service itself would send
+/// traffic), so a crash-looping or terminating pod is not picked while a
+/// healthy one is there.
+fn pick_forward_pod(pods: Vec<Pod>) -> Option<Pod> {
+    let rank = |p: &Pod| {
+        let ready = p
+            .status
+            .as_ref()
+            .and_then(|s| s.conditions.as_ref())
+            .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"));
+        let deleting = p.metadata.deletion_timestamp.is_some();
+        (!deleting, ready)
+    };
+    pods.into_iter()
+        .filter(|p| p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running"))
+        .enumerate()
+        // The best rank; the first listed among equals.
+        .max_by_key(|(i, p)| (rank(p), std::cmp::Reverse(*i)))
+        .map(|(_, p)| p)
+}
+
 /// The containers that serve a pod's ports: its containers, then its native
 /// sidecars (init containers with `restartPolicy: Always`), whose named ports a
 /// Service's targetPort reaches as the API server resolves it.
@@ -1832,6 +1850,33 @@ pub fn container_rows(pod: &Value) -> TableData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_service_forward_picks_a_ready_pod() {
+        let pod = |name: &str, phase: &str, ready: bool, deleting: bool| -> Pod {
+            let mut v = serde_json::json!({
+                "metadata": {"name": name},
+                "status": {"phase": phase, "conditions": [{"type": "Ready", "status": if ready { "True" } else { "False" }}]},
+            });
+            if deleting {
+                v["metadata"]["deletionTimestamp"] = "2026-12-20T00:00:00Z".into();
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let name = |p: Option<Pod>| p.and_then(|p| p.metadata.name);
+        let pods = vec![
+            pod("pending", "Pending", false, false),
+            pod("crashing", "Running", false, false),
+            pod("leaving", "Running", true, true),
+            pod("ok-1", "Running", true, false),
+            pod("ok-2", "Running", true, false),
+        ];
+        assert_eq!(name(pick_forward_pod(pods)), Some("ok-1".into()));
+        // Only unready ones: still one that runs.
+        let pods = vec![pod("pending", "Pending", true, false), pod("crashing", "Running", false, false)];
+        assert_eq!(name(pick_forward_pod(pods)), Some("crashing".into()));
+        assert_eq!(name(pick_forward_pod(vec![pod("pending", "Pending", true, false)])), None);
+    }
 
     #[test]
     fn selectors_keep_their_expressions() {
