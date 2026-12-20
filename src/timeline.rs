@@ -47,11 +47,35 @@ impl What {
     }
 }
 
-/// An object by kind, namespace (empty: none) and name.
+/// An object by kind ([`kind_in`]), namespace (empty: none) and name.
 pub type Object = (String, String, String);
 
 fn object(kind: &str, ns: &str, name: &str) -> Object {
     (kind.into(), ns.into(), name.into())
+}
+
+/// A Kind as it is named here: alone for the kinds of Kubernetes and the ones
+/// read below, with its group for any other (`Gateway.networking.istio.io`), as
+/// several groups may have a Kind of one name.
+pub fn kind_in(group: &str, kind: &str) -> String {
+    if group.is_empty() || group == group_of(kind) { kind.into() } else { format!("{kind}.{group}") }
+}
+
+/// The group of a Kind named alone.
+fn group_of(kind: &str) -> &'static str {
+    let read = KINDS.iter().find(|k| k.3 == kind).map(|k| k.0);
+    read.or_else(|| gitops::KINDS.iter().find(|k| k.name() == kind).map(|k| k.group()))
+        .unwrap_or(if matches!(kind, "ReplicaSet" | "ControllerRevision") { "apps" } else { "" })
+}
+
+/// (group, Kind) of what [`kind_in`] named.
+pub fn split_kind(kind: &str) -> (&str, &str) {
+    kind.split_once('.').map_or_else(|| (group_of(kind), kind), |(k, g)| (g, k))
+}
+
+/// The group in an `apiVersion`.
+fn group_in(api_version: &str) -> &str {
+    api_version.split_once('/').map_or("", |(g, _)| g)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -65,11 +89,14 @@ pub struct Entry {
     /// The revision this made, and the one before it, to diff them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<(i64, i64)>,
+    /// The revision of the Helm release the row is about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<i64>,
 }
 
 impl Entry {
     fn new(at: Timestamp, what: What, object: Object, text: impl Into<String>, by: impl Into<String>) -> Entry {
-        Entry { at, what, object, text: text.into(), by: by.into(), revision: None }
+        Entry { at, what, object, text: text.into(), by: by.into(), revision: None, release: None }
     }
 }
 
@@ -93,20 +120,26 @@ fn id(kind: &str, o: &Value) -> Object {
     object(kind, s(&o["metadata"]["namespace"]), s(&o["metadata"]["name"]))
 }
 
-fn owner(o: &Value) -> Option<(&str, &str)> {
-    list(&o["metadata"]["ownerReferences"]).find(|r| r["controller"] == true).map(|r| (s(&r["kind"]), s(&r["name"])))
+fn owner(o: &Value) -> Option<(String, &str)> {
+    let r = list(&o["metadata"]["ownerReferences"]).find(|r| r["controller"] == true)?;
+    Some((kind_in(group_in(s(&r["apiVersion"])), s(&r["kind"])), s(&r["name"])))
 }
 
 // ----- one reader per source -----
 
-/// An event's repeats are one row, at the last one.
+/// An event's repeats are one row, at the last one, which says when they began.
 pub fn from_events(items: &[Value]) -> Vec<Entry> {
     items
         .iter()
         .filter_map(|e| {
             let o = &e["involvedObject"];
             let n = event_count(e);
-            let times = if n > 1 { format!(" (×{n})") } else { String::new() };
+            let first = [&e["firstTimestamp"], &e["eventTime"], &e["metadata"]["creationTimestamp"]];
+            let times = match first.into_iter().find_map(time) {
+                Some(t) if n > 1 => format!(" (×{n} since {})", history::local(t, "%m-%d %H:%M")),
+                _ if n > 1 => format!(" (×{n})"),
+                _ => String::new(),
+            };
             let text = format!("{}: {}{times}", s(&e["reason"]), one_line(s(&e["message"])));
             let what = if e["type"] == "Warning" { What::Warning } else { What::Info };
             let by = if s(&e["reportingComponent"]).is_empty() {
@@ -117,12 +150,20 @@ pub fn from_events(items: &[Value]) -> Vec<Entry> {
             Some(Entry::new(
                 event_time(e)?,
                 what,
-                object(s(&o["kind"]), s(&o["namespace"]), s(&o["name"])),
+                object(&event_kind(o), s(&o["namespace"]), s(&o["name"])),
                 text,
                 s(by),
             ))
         })
         .collect()
+}
+
+/// Some events give no `apiVersion`: their Kind is taken as the usual one.
+fn event_kind(o: &Value) -> String {
+    match o["apiVersion"].as_str().filter(|v| !v.is_empty()) {
+        Some(v) => kind_in(group_in(v), s(&o["kind"])),
+        None => s(&o["kind"]).to_string(),
+    }
 }
 
 fn images(template: &Value) -> BTreeMap<String, String> {
@@ -132,12 +173,32 @@ fn images(template: &Value) -> BTreeMap<String, String> {
     of("initContainers").into_iter().chain(of("containers")).collect()
 }
 
+impl Revision {
+    fn first(&self) -> i64 {
+        self.numbers.first().copied().unwrap_or_default()
+    }
+
+    fn now(&self) -> i64 {
+        self.numbers.last().copied().unwrap_or_default()
+    }
+}
+
+/// The one the workload was at when `r` was made: the highest number below its
+/// own. ControllerRevisions lose their first number when rolled back to, so
+/// only older ones count, and the last made when no number fits.
+fn before<'a>(r: &Revision, revs: &'a [Revision]) -> Option<&'a Revision> {
+    let older = || revs.iter().filter(|o| (o.at, o.first()) < (r.at, r.first()));
+    let number = |o: &Revision| o.numbers.iter().copied().filter(|n| *n < r.first()).max();
+    let by_number = older().filter_map(|o| Some((number(o)?, o))).max_by_key(|(n, _)| *n).map(|(_, o)| o);
+    by_number.or_else(|| older().max_by_key(|o| o.at))
+}
+
 /// A ReplicaSet or ControllerRevision.
 struct Revision {
     at: Timestamp,
-    /// Its number now, and the one it was made with.
-    number: i64,
-    first: i64,
+    /// The numbers it has had, the one it was made with first and the one it
+    /// has now last: rolled back to, a ReplicaSet gets a new one.
+    numbers: Vec<i64>,
     images: BTreeMap<String, String>,
 }
 
@@ -147,7 +208,7 @@ pub fn from_revisions(items: &[Value]) -> Vec<Entry> {
     let mut by: HashMap<Object, Vec<Revision>> = HashMap::new();
     for o in items {
         let Some((kind, name)) = owner(o) else { continue };
-        let number = match kind {
+        let number: Option<i64> = match kind.as_str() {
             "Deployment" => s(&o["metadata"]["annotations"]["deployment.kubernetes.io/revision"]).parse().ok(),
             "StatefulSet" | "DaemonSet" => o["revision"].as_i64(),
             _ => None,
@@ -155,17 +216,15 @@ pub fn from_revisions(items: &[Value]) -> Vec<Entry> {
         let Some(number) = number else { continue };
         let Some(at) = time(&o["metadata"]["creationTimestamp"]) else { continue };
         let template = if o["data"].is_null() { &o["spec"]["template"] } else { &o["data"]["spec"]["template"] };
-        // Rolled back to, a ReplicaSet gets a new number; the ones it had are kept aside.
-        let before = s(&o["metadata"]["annotations"]["deployment.kubernetes.io/revision-history"]);
-        let first = before.split(',').next().and_then(|n| n.trim().parse().ok()).unwrap_or(number);
-        let rev = Revision { at, number, first, images: images(template) };
-        by.entry(object(kind, s(&o["metadata"]["namespace"]), name)).or_default().push(rev);
+        let had = s(&o["metadata"]["annotations"]["deployment.kubernetes.io/revision-history"]);
+        let numbers = had.split(',').filter_map(|n| n.trim().parse().ok()).chain([number]).collect();
+        let rev = Revision { at, numbers, images: images(template) };
+        by.entry(object(&kind, s(&o["metadata"]["namespace"]), name)).or_default().push(rev);
     }
     let mut out = Vec::new();
-    for (target, mut revs) in by {
-        revs.sort_by_key(|r| (r.at, r.first));
-        for (i, r) in revs.iter().enumerate() {
-            let before = i.checked_sub(1).map(|p| &revs[p]);
+    for (target, revs) in by {
+        for r in &revs {
+            let before = before(r, &revs);
             let text = match before {
                 None => r.images.values().cloned().collect::<Vec<_>>().join(", "),
                 Some(old) => {
@@ -181,8 +240,8 @@ pub fn from_revisions(items: &[Value]) -> Vec<Entry> {
                     if changed.is_empty() { "the same images, another template".into() } else { changed.join(", ") }
                 }
             };
-            let mut e = Entry::new(r.at, What::Change, target.clone(), format!("revision {}: {text}", r.first), "");
-            e.revision = before.map(|old| (old.number, r.number));
+            let mut e = Entry::new(r.at, What::Change, target.clone(), format!("revision {}: {text}", r.first()), "");
+            e.revision = before.map(|old| (old.now(), r.now()));
             out.push(e);
         }
     }
@@ -222,7 +281,9 @@ pub fn field_paths(fields: &Value) -> Vec<String> {
     }
     let mut out = Vec::new();
     walk(fields, "", &mut out);
-    out.retain(|p| !p.starts_with("status") && p != "metadata" && !p.contains("leader"));
+    // A lease kept in an annotation is written every few seconds.
+    let lease = "metadata.annotations.control-plane.alpha.kubernetes.io/leader";
+    out.retain(|p| !p.starts_with("status") && p != "metadata" && p != lease);
     out.dedup();
     out
 }
@@ -412,30 +473,56 @@ pub fn from_release(r: &helm::Release) -> Option<Entry> {
     let what = if r.status == "failed" { What::Warning } else { What::Change };
     let mut e = Entry::new(r.updated?, what, object("HelmRelease.helm", &r.namespace, &r.name), text, "Helm");
     e.revision = (r.revision > 1).then_some((r.revision - 1, r.revision));
+    e.release = Some(r.revision);
     Some(e)
 }
 
 /// The Kind shown for a Helm release, which is not an object of its own.
 pub const RELEASE: &str = "HelmRelease.helm";
 
-/// Changes made from podlight in this context, from its own history. The target
-/// reads `deployments shop/web`; `kinds` gives the Kind of a plural name.
-pub fn from_history(entries: &[history::Entry], context: &str, kinds: &HashMap<String, String>) -> Vec<Entry> {
+/// Changes made from podlight in this context, from its own history: its API
+/// requests (`deployments shop/web`, with the path in the detail), `kubectl edit`
+/// and what Helm did to a release. Other commands name their objects in too many
+/// ways; what they changed shows by its managed fields. `kinds` gives the Kind of
+/// a (group, plural).
+pub fn from_history(
+    entries: &[history::Entry],
+    context: &str,
+    kinds: &HashMap<(&str, &str), &'static str>,
+) -> Vec<Entry> {
+    let named = |group: &str, plural: &str| kind_in(group, kinds.get(&(group, plural)).copied().unwrap_or(plural));
     entries
         .iter()
         .filter(|e| e.kind == history::Kind::Write && e.context == context)
         .filter_map(|e| {
             let (resource, name) = e.target.split_once(' ')?;
-            let plural = resource.split(['/', '.']).next().unwrap_or(resource);
-            let (ns, name) = match name.split_once('/') {
-                Some(x) => x,
-                // A create names only the namespace.
-                None if e.verb.starts_with("create") && plural != "namespaces" => (name, ""),
-                None => ("", name),
+            let words: Vec<&str> = e.detail.split_whitespace().collect();
+            let o = if let Some((_, path)) = e.detail.split_once(" /") {
+                let group = path.strip_prefix("apis/").and_then(|p| p.split('/').next()).unwrap_or_default();
+                let (ns, name) = match name.split_once('/') {
+                    Some(x) => x,
+                    // A create names only the namespace.
+                    None if e.verb.starts_with("create") && resource != "namespaces" => (name, ""),
+                    None => ("", name),
+                };
+                object(&named(group, resource), ns, name)
+            } else {
+                let ns = words.iter().position(|w| matches!(*w, "-n" | "--namespace")).and_then(|i| words.get(i + 1));
+                let ns = ns.copied().unwrap_or_default();
+                match e.verb.as_str() {
+                    "edit" => {
+                        let (plural, group) = resource.split_once('.').unwrap_or((resource, ""));
+                        object(&named(group, plural), ns, name)
+                    }
+                    "helm install" | "helm upgrade" | "helm rollback" | "helm uninstall" if !ns.is_empty() => {
+                        // Values of flags are words too; the release comes after `--`.
+                        let after = words.iter().position(|w| *w == "--").and_then(|i| words.get(i + 1));
+                        object(RELEASE, ns, after.copied().unwrap_or(resource))
+                    }
+                    _ => return None,
+                }
             };
-            let kind = kinds.get(plural).cloned().unwrap_or_else(|| plural.to_string());
             let failed = if e.result == "ok" { String::new() } else { format!(" ({})", one_line(&e.result)) };
-            let o = object(&kind, ns, name.split_whitespace().next().unwrap_or(name));
             Some(Entry::new(e.at, What::Change, o, format!("{}{failed}", e.verb), "podlight (you)"))
         })
         .collect()
@@ -451,24 +538,28 @@ fn made_by(pod: &str) -> Option<&str> {
     (generated || (!tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()))).then_some(base)
 }
 
+/// What a timeline of one object is about.
+#[derive(Debug, Default)]
+pub struct Scope {
+    pub all: BTreeSet<Object>,
+    /// The object asked about and what it made: the pods of these belong to it
+    /// when they are gone too, and not those of what is above it.
+    pub below: BTreeSet<Object>,
+}
+
 /// The rows about the objects of `only` (`None`: all), within the window,
 /// newest first: (rows, how many older ones were left out).
-pub fn assemble(
-    mut all: Vec<Entry>,
-    only: Option<&BTreeSet<Object>>,
-    since: Timestamp,
-    now: Timestamp,
-) -> (Vec<Entry>, usize) {
+pub fn assemble(mut all: Vec<Entry>, only: Option<&Scope>, since: Timestamp, now: Timestamp) -> (Vec<Entry>, usize) {
     all.retain(|e| e.at >= since && e.at <= now + SignedDuration::from_mins(5));
     if let Some(only) = only {
         all.retain(|e| {
             let (kind, ns, name) = &e.object;
-            only.contains(&e.object)
+            only.all.contains(&e.object)
                 || (kind == "Pod"
                     && made_by(name).is_some_and(|w| {
                         ["ReplicaSet", "StatefulSet", "DaemonSet", "Job"]
                             .iter()
-                            .any(|k| only.contains(&object(k, ns, w)))
+                            .any(|k| only.below.contains(&object(k, ns, w)))
                     }))
         });
     }
@@ -560,6 +651,29 @@ impl Report {
         TableData { columns: names.map(|n| Column { name: n.into(), priority: 0 }).to_vec(), rows }
     }
 
+    /// One line for each entry with its whole text, for MCP.
+    pub fn to_lines(&self, keep: Option<What>, limit: usize) -> String {
+        let kept: Vec<&Entry> = self.entries.iter().filter(|e| keep.is_none_or(|k| e.what == k)).collect();
+        if kept.is_empty() {
+            return "nothing in this window".into();
+        }
+        let line = |e: &&Entry| {
+            let (kind, ns, name) = &e.object;
+            let at = if ns.is_empty() { String::new() } else { format!("{ns}/") };
+            let kind = if kind == RELEASE { "Helm release" } else { kind };
+            let by = if e.by.is_empty() { String::new() } else { format!(" [by {}]", e.by) };
+            format!("{}  {:<7}  {kind} {at}{name}: {}{by}", history::local_time(e.at), e.what.name(), e.text)
+        };
+        let mut out: Vec<String> = kept.iter().take(limit).map(line).collect();
+        if kept.len() > limit {
+            out.push(format!(
+                "... {} older rows not shown: use a shorter window, one object or only",
+                kept.len() - limit
+            ));
+        }
+        out.join("\n")
+    }
+
     /// The entry behind a row of [`Self::to_table`].
     pub fn entry(&self, row: &Row) -> Option<&Entry> {
         self.entries.get(row.name.parse::<usize>().ok()?)
@@ -610,11 +724,18 @@ async fn items(kube: &Kube, path: &str, meta_only: bool) -> Result<Vec<Value>, S
 
 /// The objects of a workload or pod: itself, what it owns or is owned by, what
 /// its pods use, their nodes, and the release or GitOps object it comes from.
-fn related(target: &Object, metas: &[(&str, Value)], sets: &[Value], pods: &[Value]) -> BTreeSet<Object> {
+/// `template` is the pod spec it makes pods from, as it may have none now.
+fn related(
+    target: &Object,
+    template: Option<&Value>,
+    metas: &[(&str, Value)],
+    sets: &[Value],
+    pods: &[Value],
+) -> Scope {
     let mut out = BTreeSet::from([target.clone()]);
     let ns = target.1.as_str();
     let own = |o: &Value, kind: &str| id(kind, o);
-    let above = |o: &Value| owner(o).map(|(k, n)| object(k, ns, n));
+    let above = |o: &Value| owner(o).map(|(k, n)| object(&k, ns, n));
     let metas_here = || metas.iter().filter(|(_, o)| s(&o["metadata"]["namespace"]) == ns);
     // Up: a pod's ReplicaSet and its Deployment.
     let find_owner = |t: &Object| -> Option<Object> {
@@ -646,17 +767,17 @@ fn related(target: &Object, metas: &[(&str, Value)], sets: &[Value], pods: &[Val
             .collect();
         below.extend(next);
     }
-    let its_pods: Vec<&Value> = pods.iter().filter(|p| below.contains(&own(p, "Pod"))).collect();
-    for p in its_pods {
+    let its_pods = pods.iter().filter(|p| below.contains(&own(p, "Pod"))).map(|p| &p["spec"]);
+    for spec in its_pods.chain(template) {
         for kind in ["ConfigMap", "Secret", "PersistentVolumeClaim"] {
-            below.extend(relations::pod_refs(&p["spec"], kind).into_iter().map(|(n, _)| object(kind, ns, &n)));
+            out.extend(relations::pod_refs(spec, kind).into_iter().map(|(n, _)| object(kind, ns, &n)));
         }
-        let node = s(&p["spec"]["nodeName"]);
+        let node = s(&spec["nodeName"]);
         if !node.is_empty() {
-            below.insert(object("Node", "", node));
+            out.insert(object("Node", "", node));
         }
     }
-    out.extend(below);
+    out.extend(below.iter().cloned());
     // An autoscaler has the name of its target in its spec, which is not read:
     // one of the same name is most often it.
     for (k, o) in metas_here().filter(|(k, _)| matches!(*k, "HorizontalPodAutoscaler" | "ScaledObject")) {
@@ -679,7 +800,24 @@ fn related(target: &Object, metas: &[(&str, Value)], sets: &[Value], pods: &[Val
         }
     }
     out.extend(from);
-    out
+    Scope { all: out, below }
+}
+
+/// The pod spec a workload makes its pods from; `None` for other kinds.
+async fn pod_spec(kube: &Kube, target: &Object) -> Option<Result<Vec<Value>, String>> {
+    let (kind, ns, name) = target;
+    let at = match kind.as_str() {
+        "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" => "/spec/template/spec",
+        "CronJob" => "/spec/jobTemplate/spec/template/spec",
+        _ => return None,
+    };
+    let plural = KINDS.iter().find(|k| k.3 == kind).map_or("replicasets", |k| k.2);
+    let path = format!("{}/{}", path(group_of(kind), "v1", Some(ns), plural), encode(name));
+    match kube.get_value(&path).await {
+        Ok(o) => Some(Ok(o.pointer(at).cloned().into_iter().collect())),
+        Err(kube::Error::Api(e)) if e.code == 404 => None,
+        Err(e) => Some(Err(short_error(e))),
+    }
 }
 
 /// Read every source and put it together.
@@ -700,7 +838,8 @@ pub async fn run(kube: &Kube, q: &Query) -> Result<Report> {
         let version = if version.is_empty() {
             match gitops::served(kube, group, plural).await {
                 Ok(Some(v)) => v,
-                _ => return (kind, Ok(Vec::new())),
+                Ok(None) => return (kind, Ok(Vec::new())),
+                Err(e) => return (kind, Err(e.to_string())),
             }
         } else {
             version.to_string()
@@ -717,18 +856,34 @@ pub async fn run(kube: &Kube, q: &Query) -> Result<Report> {
         match gitops::served(kube, k.group(), k.plural()).await {
             // They live in namespaces of their own.
             Ok(Some(v)) => (k, items(kube, &path(k.group(), &v, None, k.plural()), false).await),
-            _ => (k, Ok(Vec::new())),
+            Ok(None) => (k, Ok(Vec::new())),
+            Err(e) => (k, Err(e.to_string())),
         }
     }));
-    let (metas, events, sets, controllers, pods, nodes, git) = futures::join!(
+    // Events about a node are in the namespace `default`.
+    let node_events = format!("{}?fieldSelector=involvedObject.kind%3DNode", path("", "v1", Some("default"), "events"));
+    let (metas, events, node_events, template, sets, controllers, pods, nodes, git) = futures::join!(
         metas,
         items(kube, &events, false),
+        async {
+            if ns.is_none_or(|n| n == "default") { Ok(Vec::new()) } else { items(kube, &node_events, false).await }
+        },
+        async {
+            match &q.object {
+                Some(o) => pod_spec(kube, o).await,
+                None => None,
+            }
+        },
         items(kube, &sets, false),
         items(kube, &controllers, false),
         items(kube, &pods, false),
         items(kube, &nodes, false),
         git,
     );
+    // Whether all objects of a Kind are known, by the name it is taken under.
+    let mut known: BTreeSet<&str> = metas.iter().filter(|(_, r)| r.is_ok()).map(|(k, _)| *k).collect();
+    known.extend(git.iter().filter(|(_, r)| r.is_ok()).map(|(k, _)| k.name()));
+    known.extend([("Pod", &pods), ("Node", &nodes), ("ReplicaSet", &sets)].iter().filter(|x| x.1.is_ok()).map(|x| x.0));
     // What could not be read, by why.
     let mut failed: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut take = |what: &str, r: Result<Vec<Value>, String>| {
@@ -740,6 +895,8 @@ pub async fn run(kube: &Kube, q: &Query) -> Result<Report> {
         })
     };
     let events = take("events", events);
+    let node_events = take("events about nodes", node_events);
+    let template = template.map(|r| take("the pod template", r)).unwrap_or_default();
     let (sets, controllers) = (take("ReplicaSets", sets), take("ControllerRevisions", controllers));
     let (pods, nodes) = (take("pods", pods), take("nodes", nodes));
     let mut objects: Vec<(&str, Value)> = Vec::new();
@@ -748,6 +905,7 @@ pub async fn run(kube: &Kube, q: &Query) -> Result<Report> {
     }
     let git: Vec<(gitops::Kind, Vec<Value>)> = git.into_iter().map(|(k, r)| (k, take(k.name(), r))).collect();
 
+    let mut unread = false;
     let only = match &q.object {
         None => None,
         Some(target) => {
@@ -756,10 +914,15 @@ pub async fn run(kube: &Kube, q: &Query) -> Result<Report> {
                 || sets.iter().any(|r| id("ReplicaSet", r) == *target)
                 || objects.iter().any(|(k, o)| id(k, o) == *target)
                 || events.iter().any(|e| from_events(std::slice::from_ref(e)).iter().any(|e| e.object == *target));
-            if !there {
+            let in_git = || git.iter().any(|(k, list)| list.iter().any(|o| id(k.name(), o) == *target));
+            if !there && !in_git() {
+                unread = !known.contains(target.0.as_str());
+            }
+            if !there && !in_git() && !unread {
                 return Err(anyhow!("{} {} was not found, and no event is about it", target.0, target.2));
             }
-            let mut set = related(target, &objects, &sets, &pods);
+            let mut scope = related(target, template.first(), &objects, &sets, &pods);
+            let set = &mut scope.all;
             // An Application's annotation has only its name.
             for (k, list) in &git {
                 for o in list {
@@ -773,7 +936,7 @@ pub async fn run(kube: &Kube, q: &Query) -> Result<Report> {
                 let here = |p: &&Value| s(&p["spec"]["nodeName"]) == target.2;
                 set.extend(pods.iter().filter(here).map(|p| id("Pod", p)));
             }
-            Some(set)
+            Some(scope)
         }
     };
 
@@ -791,7 +954,7 @@ pub async fn run(kube: &Kube, q: &Query) -> Result<Report> {
                 s(&l["version"]).parse().ok()?,
             ))
         })
-        .filter(|(_, ns, name, _)| only.as_ref().is_none_or(|set| set.contains(&object(RELEASE, ns, name))))
+        .filter(|(_, ns, name, _)| only.as_ref().is_none_or(|o| o.all.contains(&object(RELEASE, ns, name))))
         .collect();
     releases.sort_by_key(|r| std::cmp::Reverse(r.0));
     let more = releases.len().saturating_sub(HELM_READ);
@@ -815,6 +978,9 @@ pub async fn run(kube: &Kube, q: &Query) -> Result<Report> {
         nodes.into_iter().filter(|n| ns.is_none() || used.contains(s(&n["metadata"]["name"]))).collect();
     all.extend(from_nodes(&shown));
     all.extend(shown.iter().flat_map(|n| from_managed_fields("Node", n)));
+    let nodes_here = from_events(&node_events);
+    all.extend(nodes_here.into_iter().filter(|e| used.contains(e.object.2.as_str())));
+    let lost = read.iter().filter(|r| r.is_err()).count();
     all.extend(read.iter().flatten().filter_map(from_release));
     for (k, list) in &git {
         let here = |o: &&Value| {
@@ -822,11 +988,11 @@ pub async fn run(kube: &Kube, q: &Query) -> Result<Report> {
         };
         all.extend(list.iter().filter(here).flat_map(|o| from_gitops(*k, o)));
     }
-    let kinds: HashMap<String, String> = KINDS
+    let kinds: HashMap<(&str, &str), &'static str> = KINDS
         .iter()
-        .map(|k| (k.2.to_string(), k.3.to_string()))
-        .chain([("pods", "Pod"), ("nodes", "Node"), ("replicasets", "ReplicaSet")].map(|(p, k)| (p.into(), k.into())))
-        .chain(gitops::KINDS.map(|k| (k.plural().into(), k.name().into())))
+        .map(|k| ((k.0, k.2), k.3))
+        .chain([(("", "pods"), "Pod"), (("", "nodes"), "Node"), (("apps", "replicasets"), "ReplicaSet")])
+        .chain(gitops::KINDS.map(|k| ((k.group(), k.plural()), k.name())))
         .collect();
     let mine = from_history(&history::entries(Some(history::Kind::Write)), &kube.context, &kinds);
     all.extend(mine.into_iter().filter(|e| {
@@ -835,11 +1001,20 @@ pub async fn run(kube: &Kube, q: &Query) -> Result<Report> {
 
     let (entries, left_out) = assemble(all, only.as_ref(), since, now);
     let clock = |t: Timestamp| history::local(t, "%m-%d %H:%M");
-    let mut notes = vec![match first_event {
+    // What is missing comes first: a small terminal cuts the rest.
+    let mut notes: Vec<String> =
+        failed.into_iter().map(|(why, what)| format!("not read ({why}): {}", what.join(", "))).collect();
+    if lost > 0 {
+        notes.push(format!("not read: {lost} of the Helm revisions in this window"));
+    }
+    if unread && let Some((kind, ..)) = &q.object {
+        notes.push(format!("not read: {kind}, so only events and changes made from podlight show for it"));
+    }
+    notes.push(match first_event {
         Some(t) if t > since => format!("events since {} (the cluster keeps them about an hour)", clock(t)),
         Some(_) => "events: the whole window".into(),
         None => "events: none left (the cluster keeps them about an hour)".into(),
-    }];
+    });
     notes.push("changes: the last one by each writer of an object; an earlier one by the same writer, and deleted objects, are not known".into());
     if more > 0 {
         notes.push(format!("Helm: {more} older revisions in this window are not shown"));
@@ -847,7 +1022,6 @@ pub async fn run(kube: &Kube, q: &Query) -> Result<Report> {
     if left_out > 0 {
         notes.push(format!("{left_out} older rows left out: a shorter window (-s) or one object shows them"));
     }
-    notes.extend(failed.into_iter().map(|(why, what)| format!("not read ({why}): {}", what.join(", "))));
     Ok(Report { title: q.title(), entries, notes })
 }
 
@@ -919,7 +1093,8 @@ mod tests {
             "message": "Back-off\n restarting", "count": 7, "firstTimestamp": t(0), "lastTimestamp": t(9), "source": { "component": "kubelet" },
         })]);
         assert_eq!((e[0].at, e[0].what, e[0].by.as_str()), (at(9), What::Warning, "kubelet"));
-        assert_eq!(e[0].text, "BackOff: Back-off restarting (×7)");
+        let since = history::local(at(0), "%m-%d %H:%M");
+        assert_eq!(e[0].text, format!("BackOff: Back-off restarting (×7 since {since})"));
     }
 
     #[test]
@@ -949,6 +1124,14 @@ mod tests {
         assert_eq!(texts(&e), ["revision 1: x:1", "revision 2: app x:1 → x:2"]);
         assert_eq!(e[1].revision, Some((3, 2)), "diffed by the numbers they have now");
         assert_eq!(diff_of(&e[1]).map(|d| (d.from, d.to)), Some((Some(3), Some(2))));
+        // The next one came after the rollback, so from x:1 and not from x:2.
+        let e = from_revisions(&[
+            rs("a", 0, "3", Some("1"), "x:1"),
+            rs("b", 5, "2", None, "x:2"),
+            rs("c", 9, "4", None, "x:3"),
+        ]);
+        let last = e.iter().max_by_key(|e| e.at).unwrap();
+        assert_eq!((last.text.as_str(), last.revision), ("revision 4: app x:1 → x:3", Some((3, 4))));
         let stateful = json!({
             "metadata": { "creationTimestamp": t(1), "namespace": "shop", "ownerReferences": [{ "kind": "StatefulSet", "name": "db", "controller": true }] },
             "revision": 4, "data": { "spec": { "template": { "spec": { "containers": [{ "name": "c", "image": "pg:1" }] } } } },
@@ -985,6 +1168,10 @@ mod tests {
             json!({ "manager": "x", "time": t(3), "fieldsV1": { "f:metadata": { "f:annotations": { "f:control-plane.alpha.kubernetes.io/leader": {} } } } }),
         ]);
         assert!(from_managed_fields("ConfigMap", &lock).is_empty(), "a lease kept in a ConfigMap");
+        let named = managed(vec![
+            json!({ "manager": "x", "time": t(3), "fieldsV1": { "f:data": { "f:leader_election": {} } } }),
+        ]);
+        assert_eq!(texts(&from_managed_fields("ConfigMap", &named)), ["changed; its fields: data.leader_election"]);
     }
 
     #[test]
@@ -1064,7 +1251,7 @@ mod tests {
 
     #[test]
     fn what_belongs_to_an_object() {
-        let owned = |name: &str, kind: &str, by: &str| json!({ "metadata": { "name": name, "namespace": "shop", "ownerReferences": [{ "kind": kind, "name": by, "controller": true }] } });
+        let owned = |name: &str, kind: &str, by: &str| json!({ "metadata": { "name": name, "namespace": "shop", "ownerReferences": [{ "apiVersion": "apps/v1", "kind": kind, "name": by, "controller": true }] } });
         let mut pod = owned("web-5d9f8c7b6-abcde", "ReplicaSet", "web-5d9f8c7b6");
         pod["spec"] = json!({ "nodeName": "n1", "containers": [{ "name": "c", "envFrom": [{ "configMapRef": { "name": "conf" } }] }] });
         let other = owned("api-5d9f8c7b6-abcde", "ReplicaSet", "api-5d9f8c7b6");
@@ -1072,7 +1259,9 @@ mod tests {
         let sets = [owned("web-5d9f8c7b6", "Deployment", "web"), owned("api-5d9f8c7b6", "Deployment", "api")];
         let metas = [("Deployment", deploy)];
         let pods = [pod, other];
-        let set = related(&object("Deployment", "shop", "web"), &metas, &sets, &pods);
+        let web = object("Deployment", "shop", "web");
+        let scope = related(&web, None, &metas, &sets, &pods);
+        let set = &scope.all;
         for o in [
             ("ReplicaSet", "shop", "web-5d9f8c7b6"),
             ("Pod", "shop", "web-5d9f8c7b6-abcde"),
@@ -1084,14 +1273,18 @@ mod tests {
         }
         assert!(!set.iter().any(|o| o.2.starts_with("api")), "{set:?}");
         // From the pod, up to its Deployment; and a pod that is gone, by its name.
-        assert!(related(&object("Pod", "shop", "web-5d9f8c7b6-abcde"), &metas, &sets, &pods).contains(&object(
-            "Deployment",
-            "shop",
-            "web"
-        )));
+        let of_pod = related(&object("Pod", "shop", "web-5d9f8c7b6-abcde"), None, &metas, &sets, &pods);
+        assert!(of_pod.all.contains(&web));
         let gone = |name: &str| entry(1, What::Warning, object("Pod", "shop", name), name, "");
-        let (e, _) = assemble(vec![gone("web-5d9f8c7b6-zzzzz"), gone("api-5d9f8c7b6-zzzzz")], Some(&set), at(0), at(5));
+        let (e, _) =
+            assemble(vec![gone("web-5d9f8c7b6-zzzzz"), gone("api-5d9f8c7b6-zzzzz")], Some(&scope), at(0), at(5));
         assert_eq!(texts(&e), ["web-5d9f8c7b6-zzzzz"]);
+        // The pods beside one are not of it.
+        let (e, _) = assemble(vec![gone("web-5d9f8c7b6-zzzzz")], Some(&of_pod), at(0), at(5));
+        assert!(e.is_empty(), "{e:?}");
+        // With no pod now, what its template uses.
+        let spec = json!({ "volumes": [{ "name": "v", "configMap": { "name": "conf" } }] });
+        assert!(related(&web, Some(&spec), &metas, &[], &[]).all.contains(&object("ConfigMap", "shop", "conf")));
     }
 
     #[test]
@@ -1102,10 +1295,10 @@ mod tests {
             kind,
             verb: "patch scale".into(),
             target: target.into(),
-            detail: String::new(),
+            detail: "PATCH /apis/apps/v1/namespaces/shop/deployments/web/scale".into(),
             result: "ok".into(),
         };
-        let kinds = HashMap::from([("deployments".to_string(), "Deployment".to_string())]);
+        let kinds = HashMap::from([(("apps", "deployments"), "Deployment")]);
         let all = [
             h("deployments shop/web", "prod", history::Kind::Write),
             h("deployments shop/web", "dev", history::Kind::Write),
@@ -1116,6 +1309,36 @@ mod tests {
         assert_eq!((e[0].object.clone(), e[0].text.as_str()), (object("Deployment", "shop", "web"), "patch scale"));
         let mut made = h("jobs shop", "prod", history::Kind::Write);
         made.verb = "create".into();
-        assert_eq!(from_history(&[made], "prod", &kinds)[0].object, object("jobs", "shop", ""));
+        made.detail = "POST /apis/batch/v1/namespaces/shop/jobs".into();
+        assert_eq!(from_history(&[made], "prod", &kinds)[0].object, object("jobs.batch", "shop", ""));
+        // Commands: kubectl edit and Helm, others are left out.
+        let ran = |line: &str| {
+            let cmd: Vec<String> = line.split(' ').map(str::to_string).collect();
+            let (kind, verb, target) = history::classify_command(&cmd).unwrap();
+            let e = history::Entry { verb, kind, detail: line.into(), ..h(&target, "prod", history::Kind::Write) };
+            from_history(&[e], "prod", &kinds).pop().map(|e| e.object)
+        };
+        let web = object("Deployment", "shop", "web");
+        assert_eq!(ran("kubectl --context prod edit deployments.apps -n shop -- web"), Some(web));
+        let release = Some(object(RELEASE, "shop", "web"));
+        assert_eq!(ran("helm --kube-context prod rollback web 3 -n shop"), release);
+        let release = Some(object(RELEASE, "shop", "web"));
+        assert_eq!(ran("helm --kube-context prod upgrade -n shop --version 1 -f v.yaml -- web a/b"), release);
+        assert_eq!(ran("kubectl exec -it -n shop web-1 -- sh"), None);
+    }
+
+    #[test]
+    fn kinds_of_one_name() {
+        assert_eq!(kind_in("gateway.networking.k8s.io", "Gateway"), "Gateway");
+        assert_eq!(kind_in("networking.istio.io", "Gateway"), "Gateway.networking.istio.io");
+        assert_eq!(split_kind("Gateway.networking.istio.io"), ("networking.istio.io", "Gateway"));
+        assert_eq!((split_kind("Deployment"), split_kind("Pod")), (("apps", "Deployment"), ("", "Pod")));
+        let event = |version: Value| {
+            let of = json!({ "kind": "Service", "apiVersion": version, "namespace": "shop", "name": "web" });
+            from_events(&[json!({ "involvedObject": of, "lastTimestamp": t(1) })])[0].object.0.clone()
+        };
+        assert_eq!(event(json!("v1")), "Service");
+        assert_eq!(event(json!("serving.knative.dev/v1")), "Service.serving.knative.dev");
+        assert_eq!(event(Value::Null), "Service");
     }
 }

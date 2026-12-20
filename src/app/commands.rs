@@ -1203,7 +1203,7 @@ impl App {
         let Some(View::Table(t)) = self.views.last() else { return None };
         let row = t.selected()?;
         let kind = match &t.source {
-            Source::List(q) => q.resource.kind.clone(),
+            Source::List(q) => timeline::kind_in(&q.resource.group, &q.resource.kind),
             Source::Workloads { .. } | Source::Gitops { .. } => {
                 let i = t.data.columns.iter().position(|c| c.name == "KIND")?;
                 row.cells.get(i)?.clone()

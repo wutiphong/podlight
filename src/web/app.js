@@ -1738,13 +1738,17 @@ function timelineInputs(go) {
 // The row's object, or its Helm release; for a row that made a revision, the diff.
 function openEntry(e) {
   const [kind, ns, name] = e.object;
-  if (kind === 'HelmRelease.helm') { openHelm({ ns, name, revision: e.revision ? e.revision[1] : undefined }); return; }
-  const res = resourceOfKind(kind);
+  if (kind === 'HelmRelease.helm') { openHelm({ ns, name, revision: e.release }); return; }
+  const res = state.resources.find((r) => r.kind === e.kind && r.group === e.group) || (e.group ? null : resourceOfKind(e.kind));
   if (res) openDetail({ res: res.name, ns, name, ...(e.revision && REVISION_KINDS.includes(kind) ? { tab: 'revisions' } : {}) });
 }
 
+function timelineParams(d) {
+  return { kind: d.kind, group: (resource(d.res) || {}).group || '', ns: d.ns, name: d.name, window: state.extra.window || '' };
+}
+
 async function timelinePane(body, d) {
-  const out = await api('/api/timeline', { kind: d.kind, ns: d.ns, name: d.name, window: state.extra.window || '' });
+  const out = await api('/api/timeline', timelineParams(d));
   if (left(body, d)) return;
   const rows = timelineTable(out, state.extra.what).rows.map((r) => el('tr', {
     class: r.entry.what === 'warning' ? 'bad' : r.entry.what === 'info' ? 'muted' : '', onclick: () => openEntry(r.entry),
@@ -2623,6 +2627,13 @@ function runCommand(input) {
       const w = words.indexOf('-w');
       if (w >= 0) { state.extra.window = words[w + 1] || ''; words.splice(w, 2); }
       setNs(words[0]);
+    } else if (tool === 'timeline') {
+      // `timeline [ns|all] [-s WINDOW]`, as in the terminal.
+      const words = [arg, ...rest].filter(Boolean);
+      const w = words.indexOf('-s');
+      state.extra.window = w >= 0 ? words[w + 1] || '' : '';
+      if (w >= 0) words.splice(w, 2);
+      setNs(words[0]);
     } else if (tool === 'deprecations' && /^v?\d+\.\d+/.test(arg || '')) {
       // `deprecations 1.34 [ns]`, as in the terminal.
       state.extra.target = arg;
@@ -2956,6 +2967,7 @@ function helmHistoryPane(body, d, t) {
   const revs = t.rows.map((r) => Number(r.name));
   if (revs.length) {
     d.latest = Math.max(...revs);
+    d.revision = d.revision || d.latest;
     renderHelmActions();
   }
   const pick = (rev, tab) => { d.revision = rev; d.tab = tab; renderHelmTabs(); showHelmTab(); };
@@ -3654,6 +3666,8 @@ async function explain() {
       : { what: 'helm', view: 'text', ns: d.ns, name: d.name, revision: d.revision, part: d.tab };
   } else if (d && d.tab === 'why') {
     params = { what: 'why', kind: d.kind, ns: d.ns, name: d.name };
+  } else if (d && d.tab === 'timeline') {
+    params = { what: 'timeline', ...timelineParams(d) };
   } else if (d && d.tab === 'network') {
     params = { what: 'netpol', ns: d.ns, name: d.name };
   } else if (d && d.tab === 'revisions') {
@@ -3675,6 +3689,7 @@ async function explain() {
     if (r && r.namespace) params.ns = r.namespace;
   } else {
     params = { what: v.tool, ns: nsParam(), warnings: state.extra.warnings };
+    if (v.tool === 'timeline') params.window = state.extra.window || '';
     if (v.tool === 'rightsize') Object.assign(params, { window: state.extra.window || '', source: state.extra.rsSource || '' });
     if (v.tool === 'whocan') params = { what: 'rbac', view: 'who-can', verb: state.extra.verb, resource: state.extra.resource, ns: nsParam() };
     if (v.tool === 'local') params = { what: 'local', verb: 'apply', path: state.extra.dir };

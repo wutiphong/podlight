@@ -1146,7 +1146,10 @@ impl App {
                     }
                     return;
                 }
-                let Some(res) = self.resources.iter().find(|r| r.kind == kind).cloned() else { return };
+                let (group, kind) = timeline::split_kind(&kind);
+                // An event may not say the group of its object.
+                let any = || self.resources.iter().find(|r| group.is_empty() && r.kind == kind).cloned();
+                let Some(res) = self.resource_of(group, kind).or_else(any) else { return };
                 let ns = res.namespaced.then_some(ns);
                 match key.code {
                     KeyCode::Enter | KeyCode::Char('d') => self.open_describe(res, ns, name),

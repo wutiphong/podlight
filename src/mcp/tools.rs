@@ -1407,7 +1407,11 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                         .or_else(|| list.iter().find(|r| r.kind.eq_ignore_ascii_case(&kind)).cloned())
                         .ok_or_else(|| format!("unknown kind {kind:?}"))?;
                     let ns = if res.namespaced { ns_one(home, a)? } else { String::new() };
-                    Query { namespace: None, object: Some((res.kind, ns, name)), window }
+                    Query {
+                        namespace: None,
+                        object: Some((crate::timeline::kind_in(&res.group, &res.kind), ns, name)),
+                        window,
+                    }
                 }
                 None => Query { namespace: a.ns_any()?, object: None, window },
             };
@@ -1419,7 +1423,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             };
             let r = run(k, &q).await.map_err(e)?;
             let notes: Vec<String> = r.notes.iter().map(|n| format!("- {n}")).collect();
-            Ok(format!("{}\n{}\n\n{}", r.title, notes.join("\n"), table_text(&r.to_table(only), 300)))
+            Ok(format!("{}\n{}\n\n{}", r.title, notes.join("\n"), r.to_lines(only, 300)))
         }
         "gitops" => {
             let ns = a.ns_any()?;

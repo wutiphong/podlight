@@ -552,10 +552,10 @@ pub struct TableView {
     pub min_level: Severity,
     /// Cost views: the latest estimate.
     pub cost: Option<CostReport>,
-    /// Deprecated APIs views: the latest report.
     /// The timeline shown, and the only kind of row kept (`c`, `W`).
     pub timeline: Option<Box<timeline::Report>>,
     pub timeline_keep: Option<timeline::What>,
+    /// Deprecated APIs views: the latest report.
     pub deprecations: Option<crate::deprecations::Report>,
     /// Right-size views: what was loaded, the metrics-server sampler, the report.
     pub rightsize: Option<Box<crate::rightsize::Live>>,
