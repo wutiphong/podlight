@@ -1082,9 +1082,14 @@ impl References {
             for s in spec.image_pull_secrets.iter().flatten() {
                 sec(&s.name);
             }
+            let pod = p.metadata.name.as_deref().unwrap_or_default();
             for v in spec.volumes.iter().flatten() {
                 if let Some(c) = &v.persistent_volume_claim {
                     r.claims.insert((ns.clone(), c.claim_name.clone()));
+                }
+                // A generic ephemeral volume's PVC is named POD-VOLUME by the API server.
+                if v.ephemeral.is_some() {
+                    r.claims.insert((ns.clone(), format!("{pod}-{}", v.name)));
                 }
             }
         }
@@ -1413,5 +1418,21 @@ mod tests {
         assert!(!issues("nginx:1.27"));
         assert!(!issues("registry:5000/team/app:v2"));
         assert!(!issues("nginx@sha256:abc"));
+    }
+
+    #[test]
+    fn ephemeral_volume_claims_are_used() {
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "web-0", "namespace": "shop"},
+            "spec": {"containers": [], "volumes": [
+                {"name": "scratch", "ephemeral": {"volumeClaimTemplate": {"spec": {}}}},
+                {"name": "data", "persistentVolumeClaim": {"claimName": "data-0"}}
+            ]}
+        }))
+        .unwrap();
+        let r = References::from_pods(&[pod]);
+        let ns = Some("shop".to_string());
+        assert!(r.claims.contains(&(ns.clone(), "web-0-scratch".into())));
+        assert!(r.claims.contains(&(ns, "data-0".into())));
     }
 }
