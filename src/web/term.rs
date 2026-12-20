@@ -55,7 +55,12 @@ impl TermQuery {
     }
 
     fn image(&self) -> String {
-        self.image.clone().filter(|i| !i.trim().is_empty()).unwrap_or_else(crate::app::debug_image)
+        // Trimmed, as the page's confirm shows it.
+        self.image
+            .as_deref()
+            .map(str::trim)
+            .filter(|i| !i.is_empty())
+            .map_or_else(crate::app::debug_image, String::from)
     }
 
     /// The kubectl command that opens the same terminal.
