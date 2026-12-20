@@ -55,16 +55,16 @@ struct Status {
 struct Token {
     header: HeaderValue,
     expires: Option<Timestamp>,
-    /// Expired by this machine's clock when the plugin gave it.
+    /// Expired by this machine's clock before the plugin was even asked.
     late: bool,
 }
 
 impl Token {
-    fn new(token: &str, expires: Option<Timestamp>) -> Result<Self> {
+    fn new(token: &str, expires: Option<Timestamp>, asked: Timestamp) -> Result<Self> {
         let mut header = HeaderValue::try_from(format!("Bearer {token}"))
             .map_err(|_| anyhow!("the login plugin gave a token that is not valid in a header"))?;
         header.set_sensitive(true);
-        Ok(Token { header, expires, late: expires.is_some_and(|at| Timestamp::now() >= at) })
+        Ok(Token { header, expires, late: expires.is_some_and(|at| asked >= at) })
     }
 
     fn expiring(&self) -> bool {
@@ -141,9 +141,10 @@ impl Login {
     }
 
     async fn renew(&self) -> Result<Token> {
+        let asked = Timestamp::now();
         let s = run(&self.exec, LIMIT).await?;
         let token = s.token.ok_or_else(|| anyhow!("login plugin {} gave no token this time", name(&self.exec)))?;
-        Token::new(&token, s.expiration_timestamp)
+        Token::new(&token, s.expiration_timestamp, asked)
     }
 }
 
@@ -160,6 +161,7 @@ pub async fn take(config: &mut Config) -> Result<Option<Arc<Login>>> {
         return Ok(None);
     }
     let Some(exec) = auth.exec.take() else { return Ok(None) };
+    let asked = Timestamp::now();
     let s = run(&exec, LIMIT).await?;
     let pair = s.client_certificate_data.zip(s.client_key_data);
     if pair.is_none() && s.token.is_none() {
@@ -171,7 +173,7 @@ pub async fn take(config: &mut Config) -> Result<Option<Arc<Login>>> {
         auth.client_key_data = Some(b64(key).into());
     }
     let Some(token) = s.token else { return Ok(None) };
-    let token = Token::new(&token, s.expiration_timestamp)?;
+    let token = Token::new(&token, s.expiration_timestamp, asked)?;
     Ok(Some(Arc::new(Login { exec, state: Mutex::new(State { token, renewed: None }) })))
 }
 
