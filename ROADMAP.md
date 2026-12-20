@@ -136,6 +136,19 @@ Items 39–59 are done (in the table above).
 
 Items 60–64 are done (in the table above).
 
+### Next features (2026-12-20)
+
+From another comparison with other Kubernetes tools and with what Kubernetes 1.36 to 1.38 added, in the order they are planned.
+
+| # | Feature | Priority | Status |
+|---|---|---|---|
+| 65 | Kubernetes 1.38: the `metrics.k8s.io/v1` API where it is served, requests and limits of the whole pod in cost, right-sizing, doctor and why, deprecated APIs checked through 1.38 ([spec](docs/specs/65-kubernetes-1.38.md)) | P1 | todo |
+| 66 | What a drain would do, before it starts: budgets that refuse, pods nothing recreates, data lost, no room on the other nodes ([spec](docs/specs/66-drain-check.md)) | P1 | todo |
+| 67 | GitOps: Argo CD Applications and Flux Kustomizations and HelmReleases in one view, with sync, health and why one fails; sync, reconcile, suspend and resume; a warning before changing an object that GitOps manages | P1 | todo |
+| 68 | Gateway API: the path Gateway → route → Service → pods with the first broken step, and a doctor check for ingress-nginx, which is no longer maintained | P2 | todo |
+| 69 | Timeline: what changed before it broke, from events, rollouts and Helm revisions in order of time | P2 | todo |
+| 70 | Autoscaling: why a HorizontalPodAutoscaler does not scale, KEDA and scale to zero included | P2 | todo |
+
 ### Web UI: the rest of the terminal UI
 
 Done: phases 1–7 (items 30–38) are in the table above, and the page now covers the terminal UI's features.
