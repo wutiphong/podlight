@@ -745,7 +745,13 @@ impl App {
 
     /// The editor for local files: $VISUAL, $EDITOR, else vi.
     pub(super) fn editor() -> String {
-        std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into())
+        // Set but empty counts as unset, as for kubectl: an empty editor would
+        // leave the file's own path as the command to run.
+        ["VISUAL", "EDITOR"]
+            .into_iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .find(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "vi".into())
     }
 
     /// Edit `path` in the editor; when it exits cleanly, offer to apply it.
