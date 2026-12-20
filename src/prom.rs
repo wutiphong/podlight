@@ -86,13 +86,25 @@ pub async fn locate(kube: &Kube) -> Result<Endpoint> {
     pick_service(&items).ok_or_else(|| anyhow!("no Prometheus service found; set PODLIGHT_PROMETHEUS_URL"))
 }
 
-/// Plain HTTP/1.1 GET, the whole body.
+/// How long a request to `PODLIGHT_PROMETHEUS_URL` may take, as the API
+/// client's read timeout bounds one through the service proxy.
+const URL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Plain HTTP/1.1 GET, the whole body, within [`URL_TIMEOUT`]: a server that
+/// takes the connection and never answers must not hold the view (or a web
+/// or MCP request) for good.
 async fn http_get(host: &str, port: u16, path: &str) -> Result<String> {
-    let mut sock = tokio::net::TcpStream::connect((host, port)).await.with_context(|| format!("{host}:{port}"))?;
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
-    sock.write_all(req.as_bytes()).await?;
-    let mut buf = Vec::new();
-    sock.read_to_end(&mut buf).await?;
+    let buf = tokio::time::timeout(URL_TIMEOUT, async {
+        let mut sock = tokio::net::TcpStream::connect((host, port)).await.with_context(|| format!("{host}:{port}"))?;
+        let req =
+            format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
+        sock.write_all(req.as_bytes()).await?;
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await?;
+        anyhow::Ok(buf)
+    })
+    .await
+    .map_err(|_| anyhow!("{host}:{port} did not answer within {}s", URL_TIMEOUT.as_secs()))??;
     // Split and join the chunks as bytes, and decode text only then: a chunk
     // may end inside a multi-byte character.
     let end = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| anyhow!("bad HTTP response"))?;
