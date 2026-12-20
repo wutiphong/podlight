@@ -653,9 +653,16 @@ fn write(file: &Path, doc: &Value) -> Result<()> {
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     write_new(&tmp, text.as_bytes(), mode)?;
-    std::fs::rename(&tmp, &target).inspect_err(|_| {
+    if let Err(e) = std::fs::rename(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);
-    })?;
+        // A file mounted on its own (a container's bind mount of the
+        // kubeconfig) cannot be replaced by a rename, only rewritten in place.
+        if matches!(e.kind(), std::io::ErrorKind::ResourceBusy | std::io::ErrorKind::CrossesDevices) && target.is_file()
+        {
+            return std::fs::write(&target, text).with_context(|| format!("writing {}", short(file)));
+        }
+        return Err(e.into());
+    }
     Ok(())
 }
 
