@@ -144,10 +144,10 @@ From another comparison with other Kubernetes tools and with what Kubernetes 1.3
 
 | # | Feature | Priority | Status |
 |---|---|---|---|
-| 67 | GitOps: Argo CD Applications and Flux Kustomizations and HelmReleases in one view, with sync, health and why one fails; sync, reconcile, suspend and resume; a warning before changing an object that GitOps manages | P1 | todo |
-| 68 | Gateway API: the path Gateway → route → Service → pods with the first broken step, and a doctor check for ingress-nginx, which is no longer maintained | P2 | todo |
-| 69 | Timeline: what changed before it broke, from events, rollouts and Helm revisions in order of time | P2 | todo |
-| 70 | Autoscaling: why a HorizontalPodAutoscaler does not scale, KEDA and scale to zero included | P2 | todo |
+| 67 | GitOps: Argo CD Applications and Flux Kustomizations and HelmReleases in one view, with sync, health and why one fails; sync, reconcile, suspend and resume; a warning before changing an object that GitOps manages ([spec](docs/specs/67-gitops.md)) | P1 | todo |
+| 68 | Gateway API: the path Gateway → route → Service → pods with the first broken step, and a doctor check for ingress-nginx, which is no longer maintained ([spec](docs/specs/68-gateway-api.md)) | P2 | todo |
+| 69 | Timeline: what changed before it broke, from events, rollouts and Helm revisions in order of time ([spec](docs/specs/69-timeline.md)) | P2 | todo |
+| 70 | Autoscaling: why a HorizontalPodAutoscaler does not scale, KEDA and scale to zero included ([spec](docs/specs/70-autoscaling.md)) | P2 | todo |
 
 ### Web UI: the rest of the terminal UI
 
