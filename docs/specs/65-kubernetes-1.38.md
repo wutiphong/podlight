@@ -1,6 +1,6 @@
 # 65. Kubernetes 1.38
 
-Status: draft · Roadmap: #65 · Branch: `feat/k8s-1.38-and-drain-check`
+Status: approved · Roadmap: #65 · Branch: `feat/k8s-1.38-and-drain-check`
 
 ## Goal
 

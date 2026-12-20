@@ -1,6 +1,6 @@
-# 66. What a drain would do, before it starts
+	# 66. What a drain would do, before it starts
 
-Status: draft · Roadmap: #66 · Branch: `feat/k8s-1.38-and-drain-check`
+Status: approved · Roadmap: #66 · Branch: `feat/k8s-1.38-and-drain-check`
 
 ## Goal
 
