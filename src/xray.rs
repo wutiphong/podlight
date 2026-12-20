@@ -577,8 +577,11 @@ impl<'a> Builder<'a> {
                 node.children.push(Node::new(kind, ns, &n, st, h));
             }
         }
-        let mut claims: Vec<String> =
-            pod_refs(&p["spec"], "PersistentVolumeClaim").into_iter().map(|(n, _)| n).collect();
+        let mut claims: Vec<String> = pod_refs(&p["spec"], "PersistentVolumeClaim")
+            .into_iter()
+            .chain(crate::relations::ephemeral_claims(p))
+            .map(|(n, _)| n)
+            .collect();
         claims.sort();
         claims.dedup();
         for n in claims {
