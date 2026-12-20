@@ -2260,8 +2260,6 @@ impl App {
         let Some(View::Table(t)) = self.views.last() else { return };
         let Some(row) = t.selected() else { return };
         let (res, _) = plugin_scope(t);
-        let mut vars: Vec<(String, String)> =
-            t.data.columns.iter().zip(&row.cells).map(|(c, v)| (c.name.replace([' ', '-'], "_"), v.clone())).collect();
         let ns = row.namespace.clone().or_else(|| match &t.source {
             Source::Containers { ns, .. } => Some(ns.clone()),
             _ => self.namespace.clone(),
@@ -2270,7 +2268,7 @@ impl App {
             Source::Containers { pod, .. } => (pod.clone(), row.name.clone()),
             _ => (row.name.clone(), String::new()),
         };
-        vars.extend([
+        let builtin: Vec<(String, String)> = vec![
             ("NAME".into(), row.name.clone()),
             ("NAMESPACE".into(), ns.unwrap_or_default()),
             ("CONTEXT".into(), self.kube.context.clone()),
@@ -2278,7 +2276,20 @@ impl App {
             ("RESOURCE".into(), res.map(|r| r.plural.clone()).unwrap_or_default()),
             ("POD".into(), pod),
             ("CONTAINER".into(), container),
-        ]);
+        ];
+        // A column named like a built-in variable (a CRD's printer column
+        // "Context" or "Namespace") must not replace it: its value comes from
+        // the object, so it could point the plugin at another cluster. Only a
+        // built-in left empty (KIND in the workloads view) gives way to one.
+        let mut vars: Vec<(String, String)> = t
+            .data
+            .columns
+            .iter()
+            .zip(&row.cells)
+            .map(|(c, v)| (c.name.replace([' ', '-'], "_"), v.clone()))
+            .filter(|(k, _)| !builtin.iter().any(|(b, v)| b == k && !v.is_empty()))
+            .collect();
+        vars.extend(builtin);
         let refs: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let cmd = plugin.command_line(&refs);
         if plugin.dangerous && self.denied() {
