@@ -517,32 +517,41 @@ impl App {
             Ok(_) => return self.flash(Level::Error, "No ports given"),
             Err(e) => return self.flash(Level::Error, e.to_string()),
         };
-        let mut started = Vec::new();
+        // All or nothing: a pair that fails stops the ones started before it
+        // (dropping a PortForward aborts it), so no forward is left running
+        // behind an error that does not mention it.
+        let mut started: Vec<PortForward> = Vec::new();
         for (local, remote) in pairs {
-            if self.port_forwards.iter().any(|pf| pf.local == local) {
-                return self.flash(Level::Error, format!("Port {local} is already forwarded (see :pf)"));
-            }
-            let tx = self.tx.clone();
-            let on_error = move |e: String| {
-                let _ = tx.send(Msg::Flash(Level::Error, e));
-            };
-            match self.kube.start_forward(&ns, &pod, local, remote, on_error) {
-                Ok(task) => {
-                    started.push(format!("127.0.0.1:{local} -> {remote}"));
-                    self.port_forwards.push(PortForward {
-                        ns: ns.clone(),
-                        target: target.clone(),
-                        pod: pod.clone(),
-                        local,
-                        remote,
-                        started: jiff::Timestamp::now(),
-                        task: task.abort_handle(),
-                    });
+            let fail = if self.port_forwards.iter().chain(&started).any(|pf| pf.local == local) {
+                Some(format!("Port {local} is already forwarded (see :pf)"))
+            } else {
+                let tx = self.tx.clone();
+                let on_error = move |e: String| {
+                    let _ = tx.send(Msg::Flash(Level::Error, e));
+                };
+                match self.kube.start_forward(&ns, &pod, local, remote, on_error) {
+                    Ok(task) => {
+                        started.push(PortForward {
+                            ns: ns.clone(),
+                            target: target.clone(),
+                            pod: pod.clone(),
+                            local,
+                            remote,
+                            started: jiff::Timestamp::now(),
+                            task: task.abort_handle(),
+                        });
+                        None
+                    }
+                    Err(e) => Some(format!("Port-forward: {e:#}")),
                 }
-                Err(e) => return self.flash(Level::Error, format!("Port-forward: {e:#}")),
+            };
+            if let Some(msg) = fail {
+                return self.flash(Level::Error, msg);
             }
         }
-        self.flash(Level::Info, format!("Forwarding {} on {ns}/{pod} (:pf to manage)", started.join(", ")));
+        let text = started.iter().map(|pf| format!("127.0.0.1:{} -> {}", pf.local, pf.remote)).collect::<Vec<_>>();
+        self.port_forwards.extend(started);
+        self.flash(Level::Info, format!("Forwarding {} on {ns}/{pod} (:pf to manage)", text.join(", ")));
     }
 
     pub(super) fn run_input(&mut self, action: Action, input: &str) {

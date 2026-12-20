@@ -126,9 +126,18 @@ impl Forwards {
             let remote = default_port.ok_or_else(|| anyhow!("{kind} {name} declares no port; give LOCAL:REMOTE"))?;
             vec![(0, remote)]
         };
-        let mut out = Vec::new();
+        // All or nothing: a pair that fails stops the ones started before it,
+        // so an error does not leave forwards running that the page never listed.
+        let mut started: Vec<Forward> = Vec::new();
+        let stop_started = |started: &[Forward]| started.iter().for_each(Forward::stop);
         for (local, remote) in pairs {
-            let local = if local == 0 { pick_local(remote)? } else { local };
+            let local = match if local == 0 { pick_local(remote) } else { Ok(local) } {
+                Ok(l) => l,
+                Err(e) => {
+                    stop_started(&started);
+                    return Err(e);
+                }
+            };
             let errors = Arc::new(Mutex::new(VecDeque::new()));
             let sink = errors.clone();
             let task = kube.start_forward(ns, &pod, local, remote, move |e| {
@@ -138,8 +147,15 @@ impl Forwards {
                     }
                     q.push_back(format!("{} {e}", Timestamp::now().strftime("%H:%M:%S")));
                 }
-            })?;
-            let f = Forward {
+            });
+            let task = match task {
+                Ok(t) => t,
+                Err(e) => {
+                    stop_started(&started);
+                    return Err(e);
+                }
+            };
+            started.push(Forward {
                 id: self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
                 ns: ns.to_string(),
                 target: format!("{kind}/{name}"),
@@ -149,11 +165,11 @@ impl Forwards {
                 started: Timestamp::now(),
                 errors,
                 task,
-            };
-            out.push(f.info());
-            if let Ok(mut l) = self.list.lock() {
-                l.push(f);
-            }
+            });
+        }
+        let out = started.iter().map(Forward::info).collect();
+        if let Ok(mut l) = self.list.lock() {
+            l.extend(started);
         }
         Ok(out)
     }
