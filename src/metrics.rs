@@ -293,8 +293,10 @@ pub async fn api(kube: &Kube) -> &'static str {
         return p;
     }
     let found = get(kube, "/apis/metrics.k8s.io").await.ok().as_ref().and_then(newest);
-    *kube.metrics_api.lock().unwrap() = found;
-    found.unwrap_or(V1BETA1)
+    let mut known = kube.metrics_api.lock().unwrap();
+    // Another request may have found it meanwhile: a failure here does not undo that.
+    *known = found.or(*known);
+    known.unwrap_or(V1BETA1)
 }
 
 pub async fn fetch(kube: &Kube, scope: &PodScope) -> Result<Snapshot> {

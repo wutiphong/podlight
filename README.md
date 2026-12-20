@@ -114,7 +114,7 @@ brew install wutiphong/tap/podlight
 ```
 
 
-podlight is in alpha: things work and are checked against real clusters, but keys, the config file and the MCP tools may still change between releases. Report security problems privately, as [SECURITY.md](SECURITY.md) describes.
+podlight is in alpha: things work and are checked against real clusters (Kubernetes 1.37 and 1.38), but keys, the config file and the MCP tools may still change between releases. Report security problems privately, as [SECURITY.md](SECURITY.md) describes.
 
 Each release archive carries a build attestation. To check that one was built by this repository's release workflow from the tagged source: `gh attestation verify podlight-vVERSION-TARGET.tar.gz --repo wutiphong/podlight`.
 
@@ -225,7 +225,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
   - `:diff KIND/NAME [FROM [TO]]` compares any two revisions by number (`:diff deploy/web 3 5`, `:diff sts/db 2` against the current one, `:diff helm/web 2 manifest`, `-n NS` for another namespace).
   - The template is written as YAML with sorted keys, without the `pod-template-hash` and `controller-revision-hash` labels and the revision annotation (`restartedAt` stays: a restart is a change). The view colors added and removed lines; `/`, `w`, `Y` and `ctrl-s` work as in other text views, and `u` rolls back to the left-hand (older) revision of a Deployment or Helm release, after a confirm.
   - The web UI has a **Revisions** tab on Deployments, StatefulSets and DaemonSets (each revision with its age, change cause and images, a **Diff** with the one before, or two checked to compare), and a **Diff** tab and buttons in a Helm release's history; MCP has `diff_revisions`.
-- Set container images (`I`) and resize CPU/memory requests and limits (`R`) on pods, deployments, statefulsets, daemonsets, replicasets and cronjobs. The image prompt starts with the current values, e.g. `app=nginx:1.27`. Workloads roll out the change. A pod is resized in place, without a restart, through the `resize` subresource (Kubernetes 1.35+).
+- Set container images (`I`) and resize CPU/memory requests and limits (`R`) on pods, deployments, statefulsets, daemonsets, replicasets and cronjobs. The image prompt starts with the current values, e.g. `app=nginx:1.27`. Workloads roll out the change. A pod is resized in place, without a restart, through the `resize` subresource (Kubernetes 1.35+). When the pod sets requests or limits for all its containers together (`spec.resources`), those count instead: the form says what they are, and YAML (`e`) changes them.
 - `R` opens a form with a row per container and a field for its CPU request, CPU limit, memory request and memory limit, filled with the current values:
   - arrows and `tab` move between fields, and typing replaces the value (`250m`, `1`, `512Mi`, `1Gi`; empty = unset)
   - `+` and `-` step through common values (CPU 10m–8 cores, memory 32Mi–16Gi), and `=` sets a limit to its request
@@ -235,7 +235,13 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Kill pods (`K`, after a confirmation, on the marked pods or the selected one): delete them at once with a grace period of 0, like `kubectl delete --force --grace-period=0`, for a pod stuck in Terminating. The containers get no time to stop, and a StatefulSet may start a replacement while the old pod still runs on a node that cannot be reached.
 - Kubeconfig for a ServiceAccount (`K`): writes a kubeconfig signed in with a token from the TokenRequest API, valid for the hours you type. The file is written to the dump dir with mode 0600, and the token is never shown on screen.
 - Scale deployments, statefulsets and replicasets through the `/scale` subresource. The prompt shows the current replica count.
-- Nodes: cordon, uncordon and drain. Drain cordons the node and evicts every pod except DaemonSet and static pods through the Eviction API, so PodDisruptionBudgets are respected and refused evictions are reported.
+- Nodes: cordon, uncordon and drain. `n` first shows what a drain would do, from reads only, and `enter` there asks before it drains (the report never stops you; `ctrl-r` checks again):
+  - pods a PodDisruptionBudget refuses now, by the API server's own rules, and those it lets go only in turns
+  - pods without a controller, which nothing recreates, and volumes only this node can use
+  - workloads whose only ready pods are on the node, and temporary volumes deleted with their pods
+  - replacements no other node has room for, from requests, taints, node selectors and required node affinity (pod anti-affinity, topology spread and volume zones are not counted)
+  - what could not be checked, for example without permission to list PodDisruptionBudgets. The web UI shows the same report in **More… → Drain** (read-only mode has a **Drain check** button), and MCP has `drain_check`.
+- Drain cordons the node and evicts every pod except DaemonSet and static pods through the Eviction API, so PodDisruptionBudgets are respected and refused evictions are reported.
 - CronJobs: run one now (creates a Job from its template, like `kubectl create job --from=cronjob/NAME`), and suspend or resume its schedule.
 - Secrets: show the decoded values. Multi-line values are shown as blocks, binary values as their size.
 - ConfigMaps and Secrets: `v` edits the data as plain keys and values in `$EDITOR` (a Secret's decoded, encoded again on save; multi-line values as `|` blocks). On save podlight lists what changed (changed, added, removed keys) and asks, then sends only those keys, with the resourceVersion it read, so a change made meanwhile is refused instead of overwritten. Binary values are listed in a comment and kept; numbers and booleans become text (quote a value to keep it exactly as typed); immutable objects are refused. The file the editor opens is private (0600) and deleted when it exits.
@@ -293,6 +299,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - `m` opens line charts for a pod (with request/limit lines) or a node (with allocatable). `:top` does the same for the whole cluster.
 - History is sampled every 5 seconds, and the last 15 minutes are kept.
 - Pod metrics are fetched only for what is on screen: the namespace of the pod list, containers view or pod chart. Other views fetch node metrics only, and switching views fetches again right away.
+- It reads `metrics.k8s.io/v1` where the cluster serves it, else `v1beta1`.
 - Without metrics-server, the header shows `n/a` and everything else works as before.
 
 **Local manifests**
@@ -376,7 +383,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Clients that start the server themselves use stdio: `podlight mcp --stdio [--context NAME] [--readonly]`.
 - Tools (67, grouped):
   - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), every workload in one table, get as YAML or JSON, describe, events, logs (merged across a workload's pods, with a line filter and a jq filter over JSON lines), containers, decoded Secrets, relations (owner, used-by, xray).
-  - **Health and usage**: why a pod or workload is not running (findings with evidence and the tool to call next; agents are told to call it first), doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost (one metrics-server reading, or `sample_seconds` (10 to 30) to average readings taken every 5 s; the call takes that long), top, pulses, Prometheus history, deprecated APIs before an upgrade (with the table's version and the checks that could not run), the NetworkPolicies of a pod or namespace, whether pod A may reach pod B on a port (worked out from the policies, with what is missing), and requests suggested from measured usage (`rightsize`; apply them with `set_resources`).
+  - **Health and usage**: why a pod or workload is not running (findings with evidence and the tool to call next; agents are told to call it first), doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost (one metrics-server reading, or `sample_seconds` (10 to 30) to average readings taken every 5 s; the call takes that long), top, pulses, Prometheus history, what draining a node would do (`drain_check`), deprecated APIs before an upgrade (with the table's version and the checks that could not run), the NetworkPolicies of a pod or namespace, whether pod A may reach pod B on a port (worked out from the policies, with what is missing), and requests suggested from measured usage (`rightsize`; apply them with `set_resources`).
   - **RBAC, Helm, images**: rules, subjects, policies and who-can; Helm releases, history, values and manifests, diffs between two revisions of a workload or Helm release, charts in the added repositories and the repositories themselves; image vulnerability scans.
   - **Local manifests**: browse a directory, read a file or build a kustomization, starter templates, diff a file or kustomization against the cluster.
   - **Other**: podlight's history, port-forwards (start, list, stop) and the HTTP benchmark, plugins from the config file, color themes (list, and set: writes only the config file's `theme:` line, so read-only mode allows it).
@@ -516,7 +523,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | Pod, container, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job | `!` | why it is not running (`ctrl-r` in the view checks again) |
 | NetworkPolicy | Enter | the pods it selects |
 | Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, CronJob | `I` / `R` | set image / resize CPU and memory |
-| Node | `c` `u` `n` | cordon, uncordon, drain (`r` is restart everywhere else, so drain has its own key) |
+| Node | `c` `u` `n` | cordon, uncordon, drain: shows what it would do, and `enter` there drains (`r` is restart everywhere else, so drain has its own key) |
 | Node | `s` | root shell (temporary privileged pod) |
 | CronJob | `t` `s` | run now, suspend or resume |
 | Secret | `x` | show decoded values |

@@ -216,6 +216,13 @@ fn all() -> Vec<Tool> {
             false,
         ),
         t(
+            "drain_check",
+            "What draining a node would do, from reads only: the pods the Eviction API would refuse now (PodDisruptionBudgets), pods nothing recreates, data lost with them, workloads whose only ready pods are there, and replacements no other node has room for. Call it before draining a node.",
+            json!({ "name": str_p("Node") }),
+            &["name"],
+            false,
+        ),
+        t(
             "network_policies",
             "The NetworkPolicies that apply to a pod: whether it is isolated for ingress and for egress, each policy that selects it, and each rule written out (from/to which pods, namespaces or IP blocks, on which ports), with a warning for a policy that denies all. Without a pod: every policy of the namespace, the pods it selects now, its rules, and the pods no policy selects. Worked out from the policies; the network plugin must enforce them.",
             json!({
@@ -492,7 +499,7 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "node",
-            "Cordon, uncordon or drain a node (drain evicts its pods; DaemonSet and static pods stay).",
+            "Cordon, uncordon or drain a node (drain evicts its pods; DaemonSet and static pods stay). Call drain_check before a drain and tell the user what it found.",
             json!({ "action": enum_p("What to do", &["cordon", "uncordon", "drain"]), "name": str_p("Node") }),
             &["action", "name"],
             true,
@@ -1356,6 +1363,11 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let r = why::run(k, kind, &ns_one(home, a)?, &a.req("name")?).await.map_err(e)?;
             let s = why::Surface::Mcp;
             Ok(format!("{}\n\n{}\n\nJSON:\n{}", r.title(), r.render(s), r.to_json(s)))
+        }
+        "drain_check" => {
+            let r = crate::drain::run(k, &a.req("name")?).await.map_err(e)?;
+            let json = serde_json::to_string_pretty(&r).map_err(e)?;
+            Ok(format!("{}\n\nJSON:\n{json}", r.render()))
         }
         "diff_revisions" => {
             use revdiff::{Kind, Part};

@@ -17,7 +17,10 @@ use jiff::{SignedDuration, Timestamp};
 use k8s_openapi::{
     api::{
         apps::v1::ReplicaSet,
-        core::v1::{ConfigMap, Container, ContainerStatus, Node, PersistentVolumeClaim, Pod, PodSpec, Probe, Secret},
+        core::v1::{
+            ConfigMap, Container, ContainerStatus, Node, NodeSelector, PersistentVolumeClaim, Pod, PodSpec, Probe,
+            Secret,
+        },
         storage::v1::StorageClass,
     },
     apimachinery::pkg::util::intstr::IntOrString,
@@ -348,7 +351,7 @@ pub struct Needs {
     pub memory: bool,
 }
 
-fn phase(p: &Pod) -> &str {
+pub(crate) fn phase(p: &Pod) -> &str {
     p.status.as_ref().and_then(|s| s.phase.as_deref()).unwrap_or("")
 }
 
@@ -637,6 +640,12 @@ fn affinity_ok(spec: &PodSpec, node: &Node) -> bool {
     else {
         return true;
     };
+    selects_node(sel, node)
+}
+
+/// Whether a node selector (a pod's required affinity, a volume's) takes a
+/// node: any one of its terms.
+pub(crate) fn selects_node(sel: &NodeSelector, node: &Node) -> bool {
     let labels = node.metadata.labels.clone().unwrap_or_default();
     let name = node.metadata.name.clone().unwrap_or_default();
     sel.node_selector_terms.iter().any(|term| {
@@ -651,6 +660,11 @@ fn affinity_ok(spec: &PodSpec, node: &Node) -> bool {
             && term.match_fields.as_ref().is_none_or(Vec::is_empty);
         !empty && exprs && fields
     })
+}
+
+/// A node's allocatable `cpu` (cores) or `memory` (bytes).
+pub(crate) fn allocatable(node: &Node, key: &str) -> f64 {
+    quantity(node.status.as_ref().and_then(|s| s.allocatable.as_ref()), key)
 }
 
 /// Why a node cannot take the pod, as (category, text); empty when it can,
@@ -1792,7 +1806,7 @@ pub fn check_workload(w: &WorkloadInput, cl: &Cluster, now: Timestamp) -> Vec<Fi
     out
 }
 
-fn pod_ready(p: &Pod) -> bool {
+pub(crate) fn pod_ready(p: &Pod) -> bool {
     p.status
         .as_ref()
         .and_then(|s| s.conditions.as_ref())

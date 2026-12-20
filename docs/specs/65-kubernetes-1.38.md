@@ -1,6 +1,6 @@
 # 65. Kubernetes 1.38
 
-Status: approved · Roadmap: #65 · Branch: `feat/k8s-1.38-and-drain-check`
+Status: done · Roadmap: #65 · Branch: `feat/k8s-1.38-and-drain-check`
 
 ## Goal
 
@@ -35,15 +35,15 @@ The table is checked through 1.38. The deprecation guide and the 1.38 changelog 
 
 ## Surfaces
 
-- [ ] Terminal UI: no new keys
-- [ ] `ctrl-p` palette entry: none needed
-- [ ] `draw_help`: none needed
-- [ ] `ctrl-k` explain: the metrics version in use
-- [ ] Read-only mode: only reads change
-- [ ] Web UI: the same functions; the line above the CPU/memory form
-- [ ] MCP tool: none new; `rightsize` says which workloads were left out and why
-- [ ] README: the newest Kubernetes version tested
-- [ ] Config file options: none
+- [x] Terminal UI: no new keys
+- [x] `ctrl-p` palette entry: none needed
+- [x] `draw_help`: none needed
+- [x] `ctrl-k` explain: the metrics version in use
+- [x] Read-only mode: only reads change
+- [x] Web UI: the same functions; the line above the CPU/memory form
+- [x] MCP tool: none new; `rightsize` says which workloads were left out and why
+- [x] README: the newest Kubernetes version tested
+- [x] Config file options: none
 
 ## Acceptance criteria
 
@@ -71,4 +71,5 @@ The table is checked through 1.38. The deprecation guide and the 1.38 changelog 
 ## Notes
 
 - `k8s-openapi` 0.29 describes 1.37, and has `spec.resources` already. Nothing here waits for a newer one.
+- metrics-server 0.9.2 still serves only `v1beta1`; `v1` was checked through a local proxy that serves it as `v1` alone.
 - There is no published `kindest/node` image for 1.38 yet (2026-12-20). `kind build node-image v1.38.0` builds one from the release's binaries; that image stays local.

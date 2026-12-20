@@ -432,6 +432,33 @@ impl App {
         });
     }
 
+    /// `n` on a node: what a drain would do, in a text view; `enter` there drains.
+    pub(super) fn open_drain(&mut self, node: String) {
+        let id = self.open_text(format!("Drain({node})"), TextKind::Drain);
+        let how = crate::drain::explain(&self.cmds(), &node);
+        self.set_how(id, how);
+        if let Some(t) = self.find_text(id) {
+            t.drain = Some((node, None));
+            t.wrap = true;
+        }
+        self.check_drain(id);
+    }
+
+    /// Run (or, on ctrl-r, run again) the checks of the drain view `id`.
+    pub(super) fn check_drain(&mut self, id: u64) {
+        let Some(t) = self.find_text(id) else { return };
+        let Some((node, counts)) = &mut t.drain else { return };
+        *counts = None;
+        let node = node.clone();
+        t.loading = true;
+        t.ended = None;
+        let k = self.kube.clone();
+        self.spawn(async move {
+            let result = crate::drain::run(&k, &node).await.map(Box::new).map_err(|e| e.to_string());
+            Msg::DrainCheck { id, result }
+        });
+    }
+
     /// `:policies` on a pod and `:reach`: what the NetworkPolicies say, in a text view.
     pub(super) fn open_netpol(&mut self, target: NetTarget) {
         let (title, how) = match &target {
@@ -571,6 +598,7 @@ impl App {
             TextKind::Describe => "txt",
             TextKind::Diff => "diff",
             TextKind::Why => "txt",
+            TextKind::Drain => "txt",
             TextKind::NetPol => "txt",
         };
         // As shown: a filtered log saves only the lines it shows.

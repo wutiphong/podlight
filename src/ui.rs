@@ -253,7 +253,7 @@ fn draw_resources(f: &mut Frame, form: &crate::app::ResForm) {
     const W: usize = 13;
     let name_w = form.rows.iter().map(|r| r.name.chars().count()).max().unwrap_or(0).clamp(9, 24);
     let width = (name_w + 2 + 4 * (W + 1) + 4) as u16;
-    let height = form.rows.len() as u16 + 11 + form.whole.is_some() as u16;
+    let height = form.rows.len() as u16 + 11 + 2 * form.whole.is_some() as u16;
     let r = centered(f.area(), width.max(84), height);
     clear(f, r);
     let block = Block::new()
@@ -265,10 +265,9 @@ fn draw_resources(f: &mut Frame, form: &crate::app::ResForm) {
     let pad = |s: &str, w: usize| format!("{s:<w$}");
     let mut lines: Vec<Line> = Vec::new();
     if let Some(w) = &form.whole {
-        lines.push(Line::styled(
-            format!("The whole pod sets {w}, which counts instead; change it in YAML (e)."),
-            Style::new().fg(pal().warn),
-        ));
+        let style = Style::new().fg(pal().warn);
+        lines.push(Line::styled(format!("The whole pod sets {w} (request/limit)."), style));
+        lines.push(Line::styled("That counts instead of these values; change it in YAML (e).", style));
     }
     lines.push(Line::from(vec![
         Span::styled(pad("CONTAINER", name_w + 2), Style::new().fg(label_color()).bold()),
@@ -578,6 +577,9 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             }
             if t.kind == TextKind::Why {
                 h.push(("ctrl-r", "check again"));
+            }
+            if t.kind == TextKind::Drain {
+                h.extend([("enter", "drain"), ("ctrl-r", "check again")]);
             }
             if t.kind == TextKind::NetPol {
                 h.push(("ctrl-r", "work out again"));
@@ -1010,7 +1012,7 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
                 let spans = match t.kind {
                     TextKind::Logs => vec![Span::raw(l)],
                     TextKind::Diff => vec![diff_span(l)],
-                    TextKind::Why => vec![why_span(l)],
+                    TextKind::Why | TextKind::Drain => vec![why_span(l)],
                     TextKind::NetPol => vec![netpol_span(l)],
                     _ => colorize(&l),
                 };
@@ -1300,7 +1302,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 ("V", "scan the images for vulnerabilities (trivy or grype)"),
                 ("H", "Prometheus history charts (also namespaces and nodes)"),
                 ("t / s", "cronjob: run now / suspend or resume"),
-                ("c / u / n", "node: cordon / uncordon / drain"),
+                ("c / u / n", "node: cordon / uncordon / drain (shows what it would do first; enter there drains)"),
                 ("s", "node: root shell through a temporary privileged pod"),
                 ("x", "secret: show decoded values"),
                 ("v", "configmap/secret: edit the data as keys and values in $EDITOR (only changed keys are sent)"),

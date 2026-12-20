@@ -999,9 +999,7 @@ impl Kube {
         let mut result = DrainResult::default();
         let mut targets = Vec::new();
         for p in pods {
-            let daemon = p.metadata.owner_references.iter().flatten().any(|o| o.kind == "DaemonSet");
-            let mirror = p.metadata.annotations.as_ref().is_some_and(|a| a.contains_key("kubernetes.io/config.mirror"));
-            if daemon || mirror {
+            if crate::drain::stays(&p).is_some() {
                 result.skipped += 1;
             } else {
                 targets.push((p.metadata.namespace.unwrap_or_default(), p.metadata.name.unwrap_or_default()));

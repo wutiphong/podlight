@@ -264,6 +264,25 @@ pub async fn run(k: &Kube, res: &Resource, b: &ActionBody) -> Result<Value, ApiE
     Ok(out)
 }
 
+#[derive(Deserialize)]
+pub struct NodeQuery {
+    #[serde(default)]
+    name: String,
+}
+
+/// What a drain of a node would do (`/api/drain`); only reads.
+pub async fn drain_check(State(srv): S, axum::extract::Query(b): axum::extract::Query<NodeQuery>) -> ApiResult {
+    if b.name.is_empty() {
+        return Err(bad("missing name"));
+    }
+    let kube = srv.current().await.kube;
+    let c = Cmds { context: &kube.context };
+    super::note_read(&kube.context, &format!("drain check {}", b.name), &crate::drain::explain(&c, &b.name));
+    let r = crate::drain::run(&kube, &b.name).await?;
+    let (severity, verdict) = r.verdict();
+    Ok(Json(json!({ "severity": severity, "verdict": verdict, "text": r.render(), "report": r })))
+}
+
 /// The current images or resources, in the form `image` / `resources` take.
 pub async fn containers_text(State(srv): S, axum::extract::Query(b): axum::extract::Query<ActionBody>) -> ApiResult {
     let c = srv.current().await;

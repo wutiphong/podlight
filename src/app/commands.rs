@@ -244,7 +244,7 @@ impl App {
                                     a.push(k('s', "s", "Root shell on the node (privileged pod)"));
                                     a.push(k('c', "c", "Cordon (stop scheduling)"));
                                     a.push(k('u', "u", "Uncordon"));
-                                    a.push(k('n', "n", "Drain (cordon and evict pods)"));
+                                    a.push(k('n', "n", "Drain: what it would do, then cordon and evict pods"));
                                 }
                                 "CronJob" => {
                                     a.push(k('t', "t", "Run the CronJob now"));
@@ -562,6 +562,10 @@ impl App {
                     a.push(k('u', "u", &format!("Roll back to revision {revision} (the left-hand side)")));
                 }
                 if t.kind == TextKind::Why {
+                    a.push((KeyCode::Char('r'), ctrl, "ctrl-r", "Check again".into()));
+                }
+                if t.kind == TextKind::Drain {
+                    a.push((KeyCode::Enter, KeyModifiers::NONE, "enter", "Drain the node (asks first)".into()));
                     a.push((KeyCode::Char('r'), ctrl, "ctrl-r", "Check again".into()));
                 }
                 if t.kind == TextKind::NetPol {

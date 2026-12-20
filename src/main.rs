@@ -8,6 +8,7 @@ mod data;
 mod deprecations;
 mod describe;
 mod doctor;
+mod drain;
 mod events;
 mod explain;
 mod helm;

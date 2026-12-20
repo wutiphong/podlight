@@ -347,6 +347,7 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/relations", get(relate::relations))
         .route("/api/diff", get(revisions::diff))
         .route("/api/why", get(why::why))
+        .route("/api/drain", get(act::drain_check))
         .route("/api/netpol", get(netpol::netpol))
         .route("/api/reach", get(netpol::reach))
         .route("/api/metrics", get(live::chart))
@@ -1155,6 +1156,10 @@ async fn explain_view(
         "why" => {
             let (kind, ns, name) = why::WhyQuery::from_raw(&raw).target()?;
             (format!("why {}/{name}", kind.kubectl()), crate::why::explain(&cmds, kind, &ns, &name))
+        }
+        "drain" => {
+            let node = t.name.clone().filter(|n| !n.is_empty()).ok_or_else(|| bad("missing name"))?;
+            (format!("drain {node}"), crate::drain::explain(&cmds, &node))
         }
         "netpol" => {
             let (ns, pod) = netpol::netpol_target(&raw)?;
