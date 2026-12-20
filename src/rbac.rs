@@ -146,7 +146,11 @@ pub fn allows(rule: &Value, verb: &str, resource: &str) -> bool {
         Some(g) => has(&rule["apiGroups"], g),
         None => rule["apiGroups"].is_array(),
     };
-    group_ok && has(&rule["verbs"], verb) && has(&rule["resources"], res)
+    // `*/scale` grants that subresource of every resource, as the API server reads it.
+    let sub = res.split_once('/').map(|(_, sub)| sub);
+    let res_ok = has(&rule["resources"], res)
+        || sub.is_some_and(|sub| strs(&rule["resources"]).iter().any(|v| v.strip_prefix("*/") == Some(sub)));
+    group_ok && has(&rule["verbs"], verb) && res_ok
 }
 
 /// Does binding `b` grant to this subject? ServiceAccounts match on namespace
@@ -353,6 +357,11 @@ mod tests {
         assert!(allows(&apps, "patch", "deployments.apps"));
         assert!(allows(&apps, "patch", "deployments"));
         assert!(!allows(&apps, "patch", "deployments.extensions"));
+        // `*/scale` (the HPA controller's role) grants every resource's scale subresource.
+        let scale = json!({"apiGroups": ["*"], "resources": ["*/scale"], "verbs": ["get", "update"]});
+        assert!(allows(&scale, "update", "deployments/scale"));
+        assert!(!allows(&scale, "update", "deployments"));
+        assert!(!allows(&scale, "get", "pods/log"));
     }
 
     #[test]
