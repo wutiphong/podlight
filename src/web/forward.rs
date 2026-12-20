@@ -60,14 +60,14 @@ impl Forward {
         }
     }
 
-    /// `kubectl port-forward` for the same thing.
+    /// `kubectl port-forward` for the same thing. It names the pod even for a
+    /// Service: `remote` is a pod port, and kubectl would read the port after
+    /// `svc/NAME` as one of the Service's ports.
     pub fn kubectl(&self, cmds: &explain::Cmds) -> Item {
-        let (kind, name) = self.target.split_once('/').unwrap_or(("pod", &self.target));
-        let kind = if kind == "Service" { "svc" } else { "pod" };
         cmds.kubectl(&format!(
-            "port-forward -n {} {kind}/{} {}:{}",
+            "port-forward -n {} pod/{} {}:{}",
             explain::q(&self.ns),
-            explain::q(name),
+            explain::q(&self.pod),
             self.local,
             self.remote
         ))

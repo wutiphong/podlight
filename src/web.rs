@@ -1490,11 +1490,11 @@ async fn forward_start(State(srv): S, Json(b): Json<ForwardBody>) -> ApiResult {
     let started = srv.forwards.start(&c.kube, &res.kind, &b.ns, &b.name, &b.ports).await?;
     let cmds = explain::Cmds { context: &c.kube.context };
     for f in &started {
-        let kind = if res.kind == "Service" { "svc" } else { "pod" };
+        // The pod, even for a Service: `remote` is a pod port (see `Forward::kubectl`).
         let cmd = cmds.kubectl(&format!(
-            "port-forward -n {} {kind}/{} {}:{}",
+            "port-forward -n {} pod/{} {}:{}",
             explain::q(&b.ns),
-            explain::q(&b.name),
+            explain::q(&f.pod),
             f.local,
             f.remote
         ));
