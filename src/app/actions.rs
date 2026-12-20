@@ -178,7 +178,13 @@ impl App {
     /// host's namespaces with nsenter, and `kubectl run --rm` deletes it on exit.
     pub(super) fn node_shell(&mut self, node: String) {
         let image = super::debug_image();
-        let ns = std::env::var("PODLIGHT_NODE_SHELL_NAMESPACE").unwrap_or_else(|_| "default".into());
+        // Set but empty counts as unset: `-n ""` would run the pod in the
+        // context's namespace while the confirm names none.
+        let ns = std::env::var("PODLIGHT_NODE_SHELL_NAMESPACE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "default".into());
         let name = node_shell_pod_name(&node, jiff::Timestamp::now().as_second());
         let overrides = serde_json::json!({
             "apiVersion": "v1",
