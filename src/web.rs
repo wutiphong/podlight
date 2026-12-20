@@ -1450,7 +1450,10 @@ struct JqBody {
 /// filter, then the line filter, as the terminal UI shapes them.
 async fn jq_lines(Json(b): Json<JqBody>) -> ApiResult {
     let expr = Some(b.jq.trim().to_string()).filter(|e| !e.is_empty());
-    let s = crate::logjson::summarize(b.lines, b.tagged, b.pretty, expr, b.filter).await.map_err(bad)?;
+    let s = crate::logjson::summarize(b.lines, b.tagged, b.pretty, expr, b.filter).await;
+    // Busy is not the filter's fault: the page tries again.
+    let busy = |e: &str| e == crate::logjson::BUSY;
+    let s = s.map_err(|e| if busy(&e) { ApiError(StatusCode::TOO_MANY_REQUESTS, e) } else { bad(e) })?;
     Ok(Json(json!({ "text": s.text, "entries": s.entries, "not_json": s.not_json, "errors": s.errors })))
 }
 

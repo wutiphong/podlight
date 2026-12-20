@@ -263,7 +263,11 @@ impl App {
             Ok(shapes) => t.take_shapes(key, lines, shapes),
             // Again for each new line would be no use.
             Err(e) if t.jq == key.jq => {
+                let anchor = t.anchor().or(t.jq_anchor);
                 t.jq = None;
+                if anchor.is_some() {
+                    t.restore(anchor);
+                }
                 self.flash(Level::Error, format!("{e}; the filter is off"));
             }
             Err(_) => {}
@@ -282,7 +286,7 @@ impl App {
         let Some(View::Text(t)) = self.views.iter_mut().find(|v| matches!(v, View::Text(t) if t.id == id)) else {
             return;
         };
-        let anchor = t.anchor();
+        let anchor = t.anchor().or(t.jq_anchor);
         let on = jq.is_some();
         t.jq = on.then(|| expr.clone());
         if let Some((key, lines, shapes)) = jq {
@@ -507,7 +511,7 @@ impl App {
                     t.search.clear();
                     t.restore(anchor);
                 } else if t.jq.is_some() && key.code == KeyCode::Esc {
-                    let anchor = t.anchor();
+                    let anchor = t.anchor().or(t.jq_anchor);
                     t.jq = None;
                     if anchor.is_some() {
                         t.restore(anchor);
@@ -519,11 +523,14 @@ impl App {
             }
             KeyCode::Char('Y') => {
                 // As shown: a filtered log copies only the lines it shows.
-                if t.json_mode() && t.json_rows().waiting > 0 {
+                let Ok(left_out) = t.left_out() else {
                     return self.flash(Level::Warn, "The jq filter is still running; copy again in a moment");
-                }
+                };
                 let text = t.shown_text(false);
                 self.copy(text);
+                if !left_out.is_empty() {
+                    self.flash(Level::Info, format!("Copied{left_out}"));
+                }
             }
             KeyCode::Down | KeyCode::Char('j') => t.scroll_by(1),
             KeyCode::Up | KeyCode::Char('k') => t.scroll_by(-1),
@@ -533,6 +540,7 @@ impl App {
             KeyCode::Char('b') if ctrl => t.scroll_by(-page),
             KeyCode::Home | KeyCode::Char('g') => {
                 t.follow = false;
+                t.jq_anchor = None;
                 t.scroll = 0;
             }
             KeyCode::End | KeyCode::Char('G') => {

@@ -161,7 +161,7 @@ fn defines(expr: &str) -> bool {
 }
 
 /// What a piece of a row is, for its color.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Tok {
     Plain,
     Key,
@@ -279,16 +279,6 @@ fn write(v: &Val, level: usize, pretty: bool, out: &mut Vec<Row>) {
     }
 }
 
-/// A jq output as rows: a string as it is (as `jq -r`), anything else as JSON.
-fn output_rows(v: &Val, pretty: bool) -> Vec<Row> {
-    match v {
-        Val::TStr(s) | Val::BStr(s) => {
-            String::from_utf8_lossy(s).split('\n').map(|l| vec![(l.to_string(), Tok::Plain)]).collect()
-        }
-        v => rows(v, pretty),
-    }
-}
-
 /// A compiled jq filter.
 pub struct Jq {
     filter: jaq_core::Filter<D>,
@@ -388,7 +378,6 @@ impl Shaped {
 }
 
 /// What one line becomes, before the `/` filter picks among lines.
-#[derive(Serialize, Deserialize)]
 pub enum Shape {
     /// Shown as it is.
     Text,
@@ -407,30 +396,72 @@ pub enum Shape {
 /// Shape one line (as shown). `tagged`: the log's lines start with a
 /// `[container]` tag, which then stays in front of the JSON.
 pub fn shape_line(line: &str, tagged: bool, pretty: bool, jq: Option<&Jq>) -> Shape {
-    let (prefix, body) = if tagged { split(line) } else { line.split_at(line.len() - strip_ts(line).len()) };
-    let with = |mut rows: Vec<Row>| {
-        if !prefix.is_empty() {
-            rows[0].insert(0, (prefix.to_string(), Tok::Plain));
-        }
-        Arc::new(rows)
+    if let Some(jq) = jq {
+        return lay_out(line, tagged, pretty, run_line(line, tagged, jq));
+    }
+    let (prefix, body) = parts(line, tagged);
+    match parse(body).filter(|_| pretty) {
+        Some(v) => Shape::Pretty(after(prefix, rows(&v, true))),
+        None => Shape::Text,
+    }
+}
+
+/// What stays in front of a line's JSON, and the rest.
+fn parts(line: &str, tagged: bool) -> (&str, &str) {
+    if tagged { split(line) } else { line.split_at(line.len() - strip_ts(line).len()) }
+}
+
+fn after(prefix: &str, mut rows: Vec<Row>) -> Arc<Vec<Row>> {
+    if !prefix.is_empty() {
+        rows[0].insert(0, (prefix.to_string(), Tok::Plain));
+    }
+    Arc::new(rows)
+}
+
+/// What a jq filter gives for a line, as short as it can be said: the jq
+/// process sends these, and podlight lays them out.
+#[derive(Serialize, Deserialize)]
+enum Outcome {
+    NotJson,
+    Failed,
+    Outs(Vec<Output>),
+}
+
+#[derive(Serialize, Deserialize)]
+enum Output {
+    /// A string, shown as it is.
+    Str(String),
+    /// Anything else, as JSON on one line.
+    Json(String),
+}
+
+fn run_line(line: &str, tagged: bool, jq: &Jq) -> Outcome {
+    let Some(v) = parse(parts(line, tagged).1) else { return Outcome::NotJson };
+    let output = |o: Val| match &o {
+        Val::TStr(s) | Val::BStr(s) => Output::Str(String::from_utf8_lossy(s).into_owned()),
+        v => Output::Json(rows(v, false).iter().map(row_text).collect()),
     };
-    let Some(jq) = jq else {
-        return match parse(body).filter(|_| pretty) {
-            Some(v) => Shape::Pretty(with(rows(&v, true))),
-            None => Shape::Text,
-        };
-    };
-    let Some(v) = parse(body) else { return Shape::NotJson };
     match jq.run(v) {
-        Err(_) => Shape::Failed,
-        Ok(outs) => Shape::Outs(
-            outs.iter()
-                .map(|o| {
-                    let flat = output_rows(o, false).iter().map(row_text).collect::<Vec<_>>().join(" ");
-                    (format!("{prefix}{flat}"), with(output_rows(o, pretty)))
-                })
-                .collect(),
-        ),
+        Err(_) => Outcome::Failed,
+        Ok(outs) => Outcome::Outs(outs.into_iter().map(output).collect()),
+    }
+}
+
+/// An [`Outcome`] on screen.
+fn lay_out(line: &str, tagged: bool, pretty: bool, outcome: Outcome) -> Shape {
+    let prefix = parts(line, tagged).0;
+    let plain = |s: &str| s.split('\n').map(|l| vec![(l.to_string(), Tok::Plain)]).collect();
+    let output = |o: Output| match o {
+        Output::Str(s) => (format!("{prefix}{}", s.replace('\n', " ")), after(prefix, plain(&s))),
+        Output::Json(s) => {
+            let v = depth_ok(s.as_bytes()).then(|| jaq_json::read::parse_single(s.as_bytes()).ok()).flatten();
+            (format!("{prefix}{s}"), after(prefix, v.map_or_else(|| plain(&s), |v| rows(&v, pretty))))
+        }
+    };
+    match outcome {
+        Outcome::NotJson => Shape::NotJson,
+        Outcome::Failed => Shape::Failed,
+        Outcome::Outs(outs) => Shape::Outs(outs.into_iter().map(output).collect()),
     }
 }
 
@@ -492,9 +523,12 @@ pub const TIMEOUT: Duration = Duration::from_secs(10);
 /// The memory its process may use.
 const MAX_MEMORY: u64 = 1 << 30;
 /// The most it may give back.
-const MAX_OUTPUT: u64 = 64 << 20;
+const MAX_OUTPUT: u64 = 128 << 20;
 /// Filters of the web UI and MCP that run at once; more are refused.
 static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// The refusal, which says nothing about the filter itself.
+pub const BUSY: &str = "jq: other filters are running; try again in a moment";
 
 /// podlight's first argument when it is the jq process.
 pub const WORKER: &str = "__jq";
@@ -503,21 +537,20 @@ const TOOK_TOO_LONG: i32 = 124;
 const USED_TOO_MUCH: i32 = 125;
 
 /// What the jq process is given on stdin, as JSON. It answers on stdout with
-/// `Result<Vec<Shape>, String>`.
+/// `Result<Vec<Outcome>, String>`.
 #[derive(Serialize, Deserialize)]
 struct Job {
     /// The program may have been replaced (an upgrade) while podlight runs.
     version: String,
     lines: Vec<String>,
     tagged: bool,
-    pretty: bool,
     expr: String,
 }
 
 impl Job {
-    fn run(&self) -> Result<Vec<Shape>, String> {
+    fn run(&self) -> Result<Vec<Outcome>, String> {
         let jq = Jq::compile(&self.expr).map_err(|e| format!("jq: {e}"))?;
-        Ok(self.lines.iter().map(|l| shape_line(l, self.tagged, self.pretty, Some(&jq))).collect())
+        Ok(self.lines.iter().map(|l| run_line(l, self.tagged, &jq)).collect())
     }
 }
 
@@ -568,19 +601,25 @@ fn memory_used() -> Option<u64> {
 /// Each line shaped with a jq filter, in a process of its own. Dropping this
 /// ends the process.
 pub async fn shapes(lines: Vec<String>, tagged: bool, pretty: bool, expr: String) -> Result<Vec<Shape>, String> {
-    let n = lines.len();
-    let job = Job { version: env!("CARGO_PKG_VERSION").into(), lines, tagged, pretty, expr };
+    let job = Job { version: env!("CARGO_PKG_VERSION").into(), lines, tagged, expr };
     // The tests' program is not podlight.
-    if cfg!(test) {
-        return job.run();
+    let outcomes = if cfg!(test) { job.run()? } else { run_apart(&job).await? };
+    if outcomes.len() != job.lines.len() {
+        return Err("jq: the filter stopped".into());
     }
+    let shape = move || job.lines.iter().zip(outcomes).map(|(l, o)| lay_out(l, tagged, pretty, o)).collect();
+    tokio::task::spawn_blocking(shape).await.map_err(|e| format!("jq: {e}"))
+}
+
+async fn run_apart(job: &Job) -> Result<Vec<Outcome>, String> {
     let exe = std::env::current_exe().map_err(|e| format!("jq: {e}"))?;
     let mut cmd = tokio::process::Command::new(exe);
     cmd.arg(WORKER).env_clear();
-    let input = serde_json::to_vec(&job).map_err(|e| format!("jq: {e}"))?;
+    // What the local time is, for `localtime` and `strflocaltime`.
+    cmd.envs(["TZ", "TZDIR"].into_iter().filter_map(|k| Some((k, std::env::var_os(k)?))));
+    let input = serde_json::to_vec(job).map_err(|e| format!("jq: {e}"))?;
     let out = run_limited(cmd, input, TIMEOUT, MAX_OUTPUT).await?;
-    let shapes: Result<Vec<Shape>, String> = serde_json::from_slice(&out).map_err(|e| format!("jq: {e}"))?;
-    shapes.and_then(|s| if s.len() == n { Ok(s) } else { Err("jq: the filter stopped".into()) })
+    serde_json::from_slice(&out).map_err(|e| format!("jq: {e}"))?
 }
 
 /// Run `cmd` with `input` on stdin and give its stdout, within a time and an
@@ -648,7 +687,7 @@ pub async fn summarize(
 ) -> Result<Summary, String> {
     let shapes = match expr {
         Some(expr) => {
-            let _job = JOBS.try_acquire().map_err(|_| "jq: other filters are running; try again in a moment")?;
+            let _job = JOBS.try_acquire().map_err(|_| BUSY)?;
             Some(shapes(lines.clone(), tagged, pretty, expr).await?)
         }
         None => None,
@@ -713,14 +752,25 @@ mod tests {
         assert_eq!((s.entries, s.text.lines().count()), (2, 6));
         assert!(summarize(lines(), false, false, Some("nosuchfn".into()), String::new()).await.is_err());
         // The process's answer reads back as it was.
-        let job = Job { version: String::new(), lines: lines(), tagged: false, pretty: true, expr: "{a}".into() };
+        let jq = r#"., {a: [1.50, "x\ny", null, {}]}, "two\nrows", nan, 123456789012345678901234567890"#;
+        let job = Job { version: String::new(), lines: lines(), tagged: false, expr: jq.into() };
         let answer = serde_json::to_vec(&job.run()).unwrap();
-        let back: Result<Vec<Shape>, String> = serde_json::from_slice(&answer).unwrap();
-        let back = back.unwrap();
-        assert_eq!(
-            assemble(job.lines.iter().map(String::as_str).zip(&back), |_| true).text(),
-            "{\n  \"a\": 1\n}\n{\n  \"a\": 2\n}"
+        let back: Result<Vec<Outcome>, String> = serde_json::from_slice(&answer).unwrap();
+        let jq = Jq::compile(jq).unwrap();
+        for pretty in [true, false] {
+            for (line, outcome) in
+                job.lines.iter().zip(serde_json::from_slice::<Result<Vec<Outcome>, String>>(&answer).unwrap().unwrap())
+            {
+                let (a, b) = (lay_out(line, false, pretty, outcome), shape_line(line, false, pretty, Some(&jq)));
+                let text = |s: Shape| assemble([("", Box::new(s))], |_| true).text();
+                assert_eq!(text(a), text(b));
+            }
+        }
+        let s = assemble(
+            job.lines.iter().zip(back.unwrap()).map(|(l, o)| (l.as_str(), Box::new(lay_out(l, false, true, o)))),
+            |l| l.contains("rows") || l.contains("1234"),
         );
+        assert_eq!(s.text().lines().take(3).collect::<Vec<_>>(), ["two", "rows", "123456789012345678901234567890"]);
     }
 
     #[test]

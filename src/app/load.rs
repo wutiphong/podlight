@@ -556,6 +556,7 @@ impl App {
             t.version += 1;
             t.scroll = 0;
             t.follow = true;
+            t.jq_anchor = None;
             t.loading = true;
             t.ended = None;
         }
@@ -575,9 +576,9 @@ impl App {
         // As shown: a filtered log saves only the lines it shows.
         // Lines, not rows: a pretty JSON line is one line.
         let count = if t.json_mode() { t.json_rows().shaped.entries.len() } else { t.shown().len() };
-        if t.json_mode() && t.json_rows().waiting > 0 {
+        let Ok(left_out) = t.left_out() else {
             return self.flash(Level::Warn, "The jq filter is still running; save again in a moment");
-        }
+        };
         let mut body = t.shown_text(true);
         body.push('\n');
         let n = match &t.jq {
@@ -586,7 +587,7 @@ impl App {
             None => format!("{count} lines"),
         };
         match dump_file(&t.title, ext, &body) {
-            Ok(path) => self.flash(Level::Info, format!("Saved {n} to {}", path.display())),
+            Ok(path) => self.flash(Level::Info, format!("Saved {n} to {}{left_out}", path.display())),
             Err(e) => self.flash(Level::Error, format!("Saving: {e}")),
         }
     }
