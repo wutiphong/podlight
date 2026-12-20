@@ -279,10 +279,13 @@ impl App {
                 t.inflight = true;
                 let (kind, ns, name) = (*kind, ns.clone(), name.clone());
                 self.spawn(async move {
-                    let result = gitops::get(&kube, kind, &ns, &name)
-                        .await
-                        .map(|o| gitops::managed_table(&gitops::managed(kind, &o), gitops::remote(kind, &o).as_deref()))
-                        .map_err(|e| format!("{e:#}"));
+                    let result = match gitops::get(&kube, kind, &ns, &name).await {
+                        Ok(o) => {
+                            let at = gitops::elsewhere(&kube, kind, &o).await;
+                            Ok(gitops::managed_table(&gitops::managed(kind, &o), at.as_deref()))
+                        }
+                        Err(e) => Err(format!("{e:#}")),
+                    };
                     Msg::Table { id, seq: 0, result }
                 });
             }

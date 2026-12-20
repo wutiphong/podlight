@@ -47,7 +47,7 @@ impl App {
         let k = self.kube.clone();
         self.spawn(async move {
             match gitops::get(&k, gitops::Kind::HelmRelease, &ns, &name).await {
-                Ok(o) if gitops::remote(gitops::Kind::HelmRelease, &o).is_some() => {
+                Ok(o) if gitops::elsewhere(&k, gitops::Kind::HelmRelease, &o).await.is_some() => {
                     Msg::Flash(Level::Warn, format!("{name} installs its release in another cluster"))
                 }
                 Ok(o) => {

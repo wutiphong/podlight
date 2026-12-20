@@ -52,7 +52,7 @@ pub async fn managed(State(srv): S, Query(a): Query<Ask>) -> ApiResult {
     let kube = srv.current().await.kube;
     let (kind, ns) = a.target()?;
     let o = gitops::get(&kube, kind, &ns, &a.name).await?;
-    let remote = gitops::remote(kind, &o);
+    let remote = gitops::elsewhere(&kube, kind, &o).await;
     let release = (kind == gitops::Kind::HelmRelease && remote.is_none()).then(|| {
         let (ns, name) = gitops::release_of(&o);
         json!({ "ns": ns, "name": name, "revision": o["status"]["history"][0]["version"] })

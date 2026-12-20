@@ -33,6 +33,8 @@ const NAMED: usize = 20;
 const ARGO_SYNC: &str = "argocd.argoproj.io/tracking-id";
 const ARGO_REFRESH: &str = "argocd.argoproj.io/refresh";
 const FLUX_REQUEST: &str = "reconcile.fluxcd.io/requestedAt";
+/// The API server as Argo CD names the cluster it runs in.
+const HERE: &str = "https://kubernetes.default.svc";
 const KUSTOMIZE: &str = "kustomize.toolkit.fluxcd.io";
 const HELM: &str = "helm.toolkit.fluxcd.io";
 const SOURCE: &str = "source.toolkit.fluxcd.io";
@@ -313,8 +315,9 @@ impl Managed {
     }
 }
 
-/// The other cluster an object deploys to, if it is not this one.
-pub fn remote(kind: Kind, o: &Value) -> Option<String> {
+/// The other cluster an object deploys to, if it is not this one. An
+/// Application may name this one as it likes: [`elsewhere`] looks that up.
+fn remote(kind: Kind, o: &Value) -> Option<String> {
     let spec = &o["spec"];
     if kind != Kind::Application {
         return (!spec["kubeConfig"].is_null()).then(|| "another cluster (spec.kubeConfig)".into());
@@ -322,7 +325,7 @@ pub fn remote(kind: Kind, o: &Value) -> Option<String> {
     let (server, name) = (s(&spec["destination"]["server"]), s(&spec["destination"]["name"]));
     let local = match (server, name) {
         ("", n) => matches!(n, "" | "in-cluster"),
-        (srv, _) => srv.trim_end_matches('/') == "https://kubernetes.default.svc",
+        (srv, _) => srv.trim_end_matches('/') == HERE,
     };
     (!local).then(|| if server.is_empty() { name } else { server }.to_string())
 }
@@ -487,7 +490,7 @@ pub fn check(kind: Kind, o: &Value, blocked: &[NotReady]) -> Vec<Finding> {
         } else if !matches!(e.health.as_str(), "Healthy" | "Suspended") {
             // Argo CD 3 keeps the health of each resource elsewhere by default.
             let sev = match e.health.as_str() {
-                "Degraded" => Severity::Error,
+                "Degraded" | "Missing" => Severity::Error,
                 "Progressing" => Severity::Info,
                 _ => Severity::Warn,
             };
@@ -601,6 +604,38 @@ pub fn manager(group: &str, o: &Value) -> Option<Manager> {
         }
     }
     None
+}
+
+/// The server of the cluster Argo CD knows as `name`, from its cluster Secrets.
+fn server_of(secrets: &Value, name: &str) -> Option<String> {
+    use base64::Engine as _;
+    let text = |v: &Value| {
+        let raw = base64::engine::general_purpose::STANDARD.decode(s(v)).ok()?;
+        String::from_utf8(raw).ok()
+    };
+    let found = list(&secrets["items"]).find(|x| text(&x["data"]["name"]).as_deref() == Some(name))?;
+    text(&found["data"]["server"])
+}
+
+/// The other cluster an object deploys to, if it is not this one. A cluster
+/// named in an Application is looked up in Argo CD's cluster Secrets (only
+/// their name and server); one that cannot be counts as another cluster.
+pub async fn elsewhere(kube: &Kube, kind: Kind, o: &Value) -> Option<String> {
+    let at = remote(kind, o)?;
+    if kind != Kind::Application || !s(&o["spec"]["destination"]["server"]).is_empty() {
+        return Some(at);
+    }
+    let ns = match s(&o["status"]["controllerNamespace"]) {
+        "" => s(&o["metadata"]["namespace"]),
+        n => n,
+    };
+    let path =
+        format!("/api/v1/namespaces/{}/secrets?labelSelector=argocd.argoproj.io%2Fsecret-type%3Dcluster", encode(ns));
+    match kube.get_value(&path).await.ok().and_then(|v| server_of(&v, &at)) {
+        Some(server) if server.trim_end_matches('/') == HERE => None,
+        Some(server) => Some(format!("{at} ({server})")),
+        None => Some(format!("{at} (not found in Argo CD's cluster Secrets)")),
+    }
 }
 
 /// What becomes of a change made by hand, from the manager's own object
@@ -973,10 +1008,16 @@ pub async fn act(kube: &Kube, kind: Kind, ns: &str, name: &str, verb: Verb) -> R
         // does not keep the object itself from being reconciled.
         for (k, sns, sname) in sources(kind, &o) {
             let Some(plural) = source_plural(&k) else { continue };
-            let Ok(Some(v)) = served(kube, SOURCE, plural).await else { continue };
-            let p = path(SOURCE, &v, plural, Some(&sns), Some(&sname));
-            if let Err(e) = kube.patch_value(&p, &body).await {
-                not_fetched = format!("; {k} {sns}/{sname} was not fetched again: {}", short_error(e));
+            let asked = match served(kube, SOURCE, plural).await {
+                Ok(Some(v)) => {
+                    let p = path(SOURCE, &v, plural, Some(&sns), Some(&sname));
+                    kube.patch_value(&p, &body).await.map(drop).map_err(short_error)
+                }
+                Ok(None) => Err(format!("the cluster does not serve {plural}")),
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(e) = asked {
+                not_fetched = format!("; {k} {sns}/{sname} was not fetched again: {e}");
             }
         }
     }
@@ -1305,6 +1346,10 @@ mod tests {
         assert_eq!(at(json!({ "name": "prod" })).as_deref(), Some("prod"));
         assert_eq!(remote(Kind::HelmRelease, &json!({ "spec": {} })), None);
         assert!(remote(Kind::HelmRelease, &json!({ "spec": { "kubeConfig": { "secretRef": {} } } })).is_some());
+        // `management` and its server, in base64.
+        let secrets = json!({ "items": [{ "data": { "name": "bWFuYWdlbWVudA==", "server": "aHR0cHM6Ly9rdWJlcm5ldGVzLmRlZmF1bHQuc3Zj" } }] });
+        assert_eq!(server_of(&secrets, "management").as_deref(), Some(HERE));
+        assert_eq!(server_of(&secrets, "prod"), None);
         let t = managed_table(&managed(Kind::Application, &refused()), Some("prod"));
         assert_eq!((t.columns.len(), t.rows[0].cells.last().unwrap().as_str()), (7, "prod"));
     }
