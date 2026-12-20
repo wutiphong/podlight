@@ -108,9 +108,19 @@ fn condition<'a>(o: &'a Value, kind: &str) -> Option<&'a Value> {
     list(&o["status"]["conditions"]).find(|c| c["type"] == kind)
 }
 
+/// The revision of an Application's sync, and how many more it has with several sources.
+pub(crate) fn revision_of(sync: &Value) -> String {
+    let revisions: Vec<&str> = list(&sync["revisions"]).map(s).collect();
+    match revisions[..] {
+        [] => short_revision(s(&sync["revision"])),
+        [one] => short_revision(one),
+        [first, ..] => format!("{} +{}", short_revision(first), revisions.len() - 1),
+    }
+}
+
 /// A commit shortened, with what is in front of it kept: `main@sha1:abc...` →
 /// `main@abc1234`; a chart version or tag as it is.
-fn short_revision(r: &str) -> String {
+pub(crate) fn short_revision(r: &str) -> String {
     let (head, tail) = match r.rsplit_once('@') {
         Some((h, t)) => (format!("{h}@"), t),
         None => (String::new(), r),
@@ -191,12 +201,7 @@ impl Entry {
         let meta = &o["metadata"];
         let or = |v: &str, d: &str| if v.is_empty() { d.to_string() } else { v.to_string() };
         let (sync, health, revision, suspended, message) = if kind == Kind::Application {
-            let revisions: Vec<&str> = list(&st["sync"]["revisions"]).map(s).collect();
-            let revision = match revisions[..] {
-                [] => short_revision(s(&st["sync"]["revision"])),
-                [one] => short_revision(one),
-                [first, ..] => format!("{} +{}", short_revision(first), revisions.len() - 1),
-            };
+            let revision = revision_of(&st["sync"]);
             let message = if sync_failed(o) {
                 s(&st["operationState"]["message"])
             } else if let Some(c) = error_condition(o) {
@@ -617,6 +622,9 @@ fn server_of(secrets: &Value, name: &str) -> Option<String> {
     text(&found["data"]["server"])
 }
 
+/// In what [`elsewhere`] says when it could not find out.
+pub const UNSURE: &str = ", perhaps:";
+
 /// The other cluster an object deploys to, if it is not this one. A cluster
 /// named in an Application is looked up in Argo CD's cluster Secrets (only
 /// their name and server); one that cannot be counts as another cluster.
@@ -643,7 +651,7 @@ pub async fn elsewhere(kube: &Kube, kind: Kind, o: &Value) -> Option<String> {
             Some(server) => Some(format!("{at} ({server})")),
             None => Some(format!("{at} (not found in Argo CD's cluster Secrets)")),
         },
-        Err(e) => Some(format!("{at}, perhaps: Argo CD's cluster Secrets could not be read ({})", short_error(e))),
+        Err(e) => Some(format!("{at}{UNSURE} Argo CD's cluster Secrets could not be read ({})", short_error(e))),
     };
     kube.clusters.lock().unwrap().insert(key, (Instant::now(), answer.clone()));
     answer

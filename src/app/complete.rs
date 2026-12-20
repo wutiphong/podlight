@@ -237,6 +237,11 @@ impl Sources<'_> {
             ("rightsize" | "rs-suggest", _) if before.last().is_some_and(|w| w == "-w") => {
                 Slot::Fixed(&[("1d", "one day of Prometheus history"), ("7d", "the default"), ("30d", "the most")])
             }
+            ("timeline", _) if before.last().is_some_and(|w| w == "-s") => {
+                Slot::Fixed(&[("1h", "the default"), ("6h", "six hours"), ("1d", "a day"), ("7d", "a week")])
+            }
+            ("timeline", 1) => Slot::Namespace { several: false },
+            ("timeline", 2) if before[1] != "-s" => Slot::Fixed(&[("-s", "how far back, e.g. -s 6h")]),
             ("rightsize" | "rs-suggest", 1) => Slot::Namespace { several: false },
             ("rightsize" | "rs-suggest", 2) if before[1] != "-w" => {
                 Slot::Fixed(&[("-w", "the window of Prometheus history (default 7d)")])

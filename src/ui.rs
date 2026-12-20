@@ -97,6 +97,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 draw_cost_summary(f, t.cost.as_ref().unwrap(), by_ns, top);
                 draw_table(f, t, rest);
             }
+            View::Table(t) if t.timeline.is_some() && matches!(t.source, Source::Timeline(_)) => {
+                let lines = t.timeline.as_ref().map(|r| r.notes.clone()).unwrap_or_default();
+                let h = (wrapped(&lines, main.width.saturating_sub(2)) + 2).min(main.height / 2);
+                let [top, rest] = Layout::vertical([Constraint::Length(h), Constraint::Fill(1)]).areas(main);
+                draw_notes(f, " How far back ", &lines, top);
+                draw_table(f, t, rest);
+            }
             View::Table(t) if t.deprecations.is_some() && matches!(t.source, Source::Deprecations { .. }) => {
                 let lines = t.deprecations.as_ref().map(|r| r.summary()).unwrap_or_default();
                 let h = (lines.len() as u16 + 2).min(main.height / 2);
@@ -112,7 +119,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     t.rightsize.as_ref().and_then(|l| l.report.as_ref()).map(|r| r.summary()).unwrap_or_default();
                 let h = (lines.len() as u16 + 2).min(main.height / 2);
                 let [top, rest] = Layout::vertical([Constraint::Length(h), Constraint::Fill(1)]).areas(main);
-                draw_rightsize_summary(f, &lines, top);
+                draw_notes(f, " Usage ", &lines, top);
                 draw_table(f, t, rest);
             }
             View::Table(t) => match &t.report {
@@ -549,6 +556,10 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ]);
                 h.extend([("d", "describe"), ("y", "yaml"), ("esc", "back")]);
             }
+            Source::Timeline(_) => {
+                h.extend([("c", "changes only"), ("W", "warnings only"), ("enter/d", "describe"), ("=", "diff")]);
+                h.extend([("y", "yaml"), ("!", "why"), ("ctrl-r", "read again"), ("esc", "back")]);
+            }
             Source::GitopsManaged { .. } => {
                 h.extend([("enter", "pods/yaml"), ("d", "describe"), ("y", "yaml"), ("!", "why"), ("esc", "back")])
             }
@@ -655,6 +666,12 @@ fn status_color(cols: &[usize], t: &TableView, row: &crate::k8s::Row) -> Color {
     }
     if col("TYPE").is_some_and(|t| t == "Warning") {
         return pal().warn;
+    }
+    match col("WHAT").map(String::as_str) {
+        Some("change") => return accent(),
+        Some("warning") => return pal().error,
+        Some("info") => return pal().muted,
+        _ => {}
     }
     // Argo CD and Flux objects, and what they manage.
     if let (Some(sync), Some(health)) = (col("SYNC"), col("HEALTH")) {
@@ -1249,6 +1266,10 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":helm [ns|all]", "helm releases: history, values, manifest, rollback, uninstall"),
                 (":charts [term]", "charts in the added helm repositories; enter installs one"),
                 (":repos", "helm chart repositories: a add, u update, ctrl-d remove"),
+                (
+                    ":timeline [ns|all] [-s 6h]",
+                    "what changed and broke, newest first: of the selected object, or a namespace",
+                ),
                 (":gitops [ns|all]", "Argo CD and Flux: sync, health, why one fails; s sync, z suspend/resume"),
                 (":workloads [ns|all]", "deployments, statefulsets, daemonsets, jobs and cronjobs in one table"),
                 (
@@ -1709,16 +1730,37 @@ fn draw_doctor_summary(f: &mut Frame, r: &Report, min: Severity, area: Rect) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Above the right-size table: where the usage comes from, and the total.
-fn draw_rightsize_summary(f: &mut Frame, lines: &[String], area: Rect) {
+/// The rows `lines` take in [`draw_notes`] at a width, broken between words.
+fn wrapped(lines: &[String], width: u16) -> u16 {
+    let width = usize::from(width.max(1));
+    let rows = |l: &String| {
+        // Each line starts with a space.
+        let (mut rows, mut at) = (1, 0);
+        for w in l.split(' ') {
+            let n = Line::from(w).width();
+            if at > 0 && at + 1 + n > width {
+                rows += 1;
+                at = 0;
+            }
+            at += n + 1;
+            rows += (at - 1) / width;
+            at = (at - 1) % width + 1;
+        }
+        rows
+    };
+    lines.iter().map(rows).sum::<usize>().min(u16::MAX.into()) as u16
+}
+
+/// Lines in a box above a table: where its data comes from, what is missing.
+fn draw_notes(f: &mut Frame, title: &'static str, lines: &[String], area: Rect) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(accent()))
-        .title(Line::from(Span::styled(" Usage ", Style::new().fg(accent()).bold())).alignment(Alignment::Center));
+        .title(Line::from(Span::styled(title, Style::new().fg(accent()).bold())).alignment(Alignment::Center));
     let text: Vec<Line> = lines
         .iter()
         .map(|l| {
-            let color = if l.starts_with("metrics-server:") || l.contains(": not listed") {
+            let color = if l.starts_with("metrics-server:") || l.contains(": not listed") || l.starts_with("not read") {
                 pal().error
             } else if l.starts_with("suggestions") {
                 pal().warn
@@ -2232,6 +2274,25 @@ fn draw_details(f: &mut Frame, d: Option<&mut DetailsPane>, m: &Metrics, report:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_box_of_notes_shows_its_last_line() {
+        let lines: Vec<String> = [
+            "events since 12-20 10:00 (the cluster keeps them about an hour)",
+            "changes: the last one by each writer of an object; an earlier one by the same writer, and deleted objects, are not known",
+            "a/very/long/word/that/does/not/fit/on/a/narrow/terminal/and/is/broken/wherever/it/is",
+            "the end",
+        ]
+        .map(String::from)
+        .to_vec();
+        for width in 30..=200 {
+            let h = wrapped(&lines, width - 2) + 2;
+            let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, h)).unwrap();
+            t.draw(|f| draw_notes(f, " T ", &lines, f.area())).unwrap();
+            let shown: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            assert!(shown.contains("the end"), "at {width} columns");
+        }
+    }
 
     #[test]
     fn a_wrapped_confirm_keeps_its_answers() {

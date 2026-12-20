@@ -93,6 +93,7 @@ Also in the box:
 | --- | --- |
 | **Any resource** | Lists anything the API server serves, CRDs included, with `kubectl get`'s own columns. Short names work. |
 | **Logs, shell, port-forward** | Follow logs across pods, shell, attach and debug into containers, copy files, port-forward and benchmark HTTP through it. |
+| **Timeline** | What changed before it broke: events, rollouts, who last changed which fields, Helm and GitOps history, container exits, in order of time. |
 | **GitOps** | Argo CD and Flux in one list with sync, health and why one fails; sync, suspend and resume; a warning before changing by hand what they manage. |
 | **Actions** | Scale, restart, roll back, set image or resources, cordon and drain, trigger CronJobs, Helm rollback and uninstall, all with a confirm. |
 | **Cost** | `podlight cost` and `:cost` estimate the monthly bill and the idle (requested but unused) part, by pod or namespace. |
@@ -261,6 +262,13 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - `→`/`enter` open a node, `←` closes it (or goes to its parent), `*` opens everything below; `/` filters by name and keeps the way to each match; `ctrl-z` shows only the branches with problems.
 - Each node takes its kind's keys, as on a row of its own list: `d` describe, `y` YAML, `e` edit, `l` logs, `s` shell (on a container node, into that container), `r` restart, `ctrl-d` delete and the rest. `ctrl-s` saves the tree as text. It lists again every 5 seconds; open nodes and the cursor stay where they are. Secrets are read as metadata only.
 
+**Timeline** (what changed before it broke)
+- `:timeline [ns|all] [-s 6h]` puts what the cluster still remembers in one list, newest first: events, new revisions of workloads with the images that changed, the last change by each writer of an object (who, when and which fields, never the values), Helm revisions, Argo CD and Flux syncs, containers that ended with their exit code, nodes that went bad, and the changes you made from podlight. The default window is an hour, at most 30 days.
+- With an object selected in a list, `:timeline` is about that object and what belongs to it: its ReplicaSets and pods (also those already gone), the ConfigMaps and Secrets they use, their node, and the Helm release or GitOps object it comes from.
+- `c` keeps only changes, `W` only warnings, `=` diffs the revision a row made with the one before, `enter` describes the object, `ctrl-r` reads again. It does not refresh on its own.
+- Nothing is recorded, so it shows only what is left: a cluster keeps events about an hour, of an object's changes only the last one by each writer is known, and deleted objects are gone. The box above the list says how far back it reaches and what could not be read.
+- The web UI has a **Timeline** page and tab, and MCP a `timeline` tool.
+
 **GitOps** (Argo CD and Flux)
 - `:gitops [ns|all]` lists Argo CD Applications and Flux Kustomizations and HelmReleases together: sync, health, revision, whether suspended (`manual`: Argo CD without automated sync) and the error, failing ones first. It reads the tools' own objects from the API server: neither tool's CLI, server or login is needed.
 - `!` says why one fails: the failed sync and each resource the API server refused, error conditions, resources out of sync or unhealthy, a Flux source or dependency that is not ready. `enter` lists what it manages, and `v` opens the Helm release of a HelmRelease.
@@ -394,7 +402,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 - Clients that start the server themselves use stdio: `podlight mcp --stdio [--context NAME] [--readonly]`.
 - Tools (67, grouped):
   - **Cluster and objects**: cluster info, contexts and switching (the MCP server's own connection), API resources, list any resource (kubectl's columns, with CPU/MEM for pods and nodes), every workload in one table, get as YAML or JSON, describe, events, logs (merged across a workload's pods, with a line filter and a jq filter over JSON lines), containers, decoded Secrets, relations (owner, used-by, xray).
-  - **Health and usage**: why a pod or workload is not running (findings with evidence and the tool to call next; agents are told to call it first), doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost (one metrics-server reading, or `sample_seconds` (10 to 30) to average readings taken every 5 s; the call takes that long), top, pulses, Prometheus history, Argo CD and Flux objects (`gitops`; `why` takes them too), what draining a node would do (`drain_check`), deprecated APIs before an upgrade (with the table's version and the checks that could not run), the NetworkPolicies of a pod or namespace, whether pod A may reach pod B on a port (worked out from the policies, with what is missing), and requests suggested from measured usage (`rightsize`; apply them with `set_resources`).
+  - **Health and usage**: why a pod or workload is not running (findings with evidence and the tool to call next; agents are told to call it first), doctor, xray (a namespace's workloads as a tree with `[warn]`/`[error]` on what is broken), cost (one metrics-server reading, or `sample_seconds` (10 to 30) to average readings taken every 5 s; the call takes that long), top, pulses, Prometheus history, what changed before something broke (`timeline`), Argo CD and Flux objects (`gitops`; `why` takes them too), what draining a node would do (`drain_check`), deprecated APIs before an upgrade (with the table's version and the checks that could not run), the NetworkPolicies of a pod or namespace, whether pod A may reach pod B on a port (worked out from the policies, with what is missing), and requests suggested from measured usage (`rightsize`; apply them with `set_resources`).
   - **RBAC, Helm, images**: rules, subjects, policies and who-can; Helm releases, history, values and manifests, diffs between two revisions of a workload or Helm release, charts in the added repositories and the repositories themselves; image vulnerability scans.
   - **Local manifests**: browse a directory, read a file or build a kustomization, starter templates, diff a file or kustomization against the cluster.
   - **Other**: podlight's history, port-forwards (start, list, stop) and the HTTP benchmark, plugins from the config file, color themes (list, and set: writes only the config file's `theme:` line, so read-only mode allows it).
@@ -477,6 +485,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 | `:repos` | Helm chart repositories (`a` add, `u` update, `ctrl-d` remove) |
 | `:top` | cluster CPU/MEM charts |
 | `:doctor [ns\|all]` | health scan. `v` cycles the levels shown; Enter or `d` describes the object, `y` shows its YAML, `!` says why a pod or workload is not running; `ctrl-r` rescans |
+| `:timeline [ns\|all] [-s 6h]` | what changed and broke, newest first: of the selected object, or of a namespace |
 | `:gitops [ns\|all]` | Argo CD and Flux: sync and health, failing first. Enter lists what one manages, `!` why it fails, `s` sync, `r` refresh, `z` suspend/resume, `v` the Helm release of a HelmRelease |
 | `:deprecations [1.34] [ns\|all]` | APIs the next Kubernetes (or the version given) removes that are still used (alias `:deprecated`); Enter opens the Helm release or the object's YAML, `d` describes the object |
 | `:rightsize [ns\|all] [-w 7d]` | requests suggested from measured usage (alias `:rs-suggest`); Enter or `R` opens the CPU/memory form with the suggestion, `d` describes, `y` YAML |

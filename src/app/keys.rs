@@ -702,6 +702,14 @@ impl App {
             KeyCode::Char('M') => toggle_sort(t, SortKey::Mem),
             KeyCode::Char(c @ ('<' | '>')) => step_sort(t, c == '>'),
             KeyCode::Char('S') => reverse_sort(t),
+            KeyCode::Char(c @ ('c' | 'W')) if matches!(t.source, Source::Timeline(_)) => {
+                let what = if c == 'c' { timeline::What::Change } else { timeline::What::Warning };
+                t.timeline_keep = if t.timeline_keep == Some(what) { None } else { Some(what) };
+                if let Some(r) = &t.timeline {
+                    *t.data = r.to_table(t.timeline_keep);
+                }
+                t.state.select(Some(0));
+            }
             KeyCode::Char('i') if matches!(t.source, Source::Mcp) => self.mcp_info(),
             KeyCode::Char('c') if matches!(t.source, Source::Mcp) => match &self.mcp {
                 Some(m) => {
@@ -1120,6 +1128,40 @@ impl App {
                             self.open_describe(res, Some(ns), name);
                         }
                     }
+                    _ => {}
+                }
+            }
+            Source::Timeline(_) => {
+                let Some(e) = t.timeline.as_ref().and_then(|r| r.entry(&row)).cloned() else { return };
+                if key.code == KeyCode::Char('=') {
+                    return match timeline::diff_of(&e) {
+                        Some(req) => self.open_diff(req),
+                        None => self.flash(Level::Info, "= compares the two revisions of a row that made one"),
+                    };
+                }
+                let (kind, ns, name) = e.object;
+                // A create whose object is gone has no name.
+                if name.is_empty() {
+                    return self.flash(Level::Info, "This row does not say which object it was");
+                }
+                if kind == timeline::RELEASE {
+                    if key.code == KeyCode::Enter {
+                        self.push_table(Source::HelmHistory { ns, name });
+                    }
+                    return;
+                }
+                let (group, kind) = timeline::split_kind(&kind);
+                // An event may not say the group of its object.
+                let any = || self.resources.iter().find(|r| group.is_empty() && r.kind == kind).cloned();
+                let Some(res) = self.resource_of(group, kind).or_else(any) else { return };
+                let ns = res.namespaced.then_some(ns);
+                match key.code {
+                    KeyCode::Enter | KeyCode::Char('d') => self.open_describe(res, ns, name),
+                    KeyCode::Char('y') => self.open_yaml(res, ns, name),
+                    KeyCode::Char('!') => match (why::Kind::of_resource(&res.group, &res.kind), ns) {
+                        (Some(kind), Some(ns)) => self.open_why(kind, ns, name),
+                        _ => self.flash(Level::Info, "! does not explain this kind"),
+                    },
                     _ => {}
                 }
             }

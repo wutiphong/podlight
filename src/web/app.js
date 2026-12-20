@@ -15,6 +15,7 @@ const TOOLS = [
   ['pulses', 'Pulses'],
   ['xray', 'Xray'],
   ['gitops', 'GitOps'],
+  ['timeline', 'Timeline'],
   ['events', 'Events'],
   ['doctor', 'Doctor'],
   ['cost', 'Cost'],
@@ -181,7 +182,7 @@ function oneNs() {
 
 const MAX_NAMESPACES = 20;
 // Pages that take one namespace or all, not several (as in the terminal UI).
-const ONE_NS_TOOLS = ['events', 'doctor', 'cost', 'overview', 'pulses', 'xray', 'helm', 'whocan', 'deprecations', 'rightsize'];
+const ONE_NS_TOOLS = ['events', 'doctor', 'cost', 'overview', 'pulses', 'xray', 'timeline', 'helm', 'whocan', 'deprecations', 'rightsize'];
 
 // Several namespaces as typed (`a, b ,a`) made plain (`a,b`); throws on a bad one.
 function nsSet(text) {
@@ -650,6 +651,10 @@ async function load(quiet) {
       const out = await api('/api/cost', { ns: nsParam(), by_namespace: state.extra.byNs, fresh: freshNow });
       table = out.table;
       summary.push(...costSummary(out));
+    } else if (v.tool === 'timeline') {
+      const out = await api('/api/timeline', { ns: nsParam(), window: state.extra.since || '' });
+      table = timelineTable(out, state.extra.what);
+      for (const n of out.notes) summary.push(el('div', { class: 'note', text: n }));
     } else if (v.tool === 'gitops') {
       const out = await api('/api/gitops', { ns: nsParam(), quiet });
       table = out.table;
@@ -864,6 +869,10 @@ function renderExtra() {
     x.append(target, el('button', { class: 'small', text: 'Check', onclick: go }));
     return;
   }
+  if (v.tool === 'timeline') {
+    x.append(...timelineInputs(() => load(false)));
+    return;
+  }
   if (v.tool === 'rightsize') {
     const win = el('input', { type: 'text', placeholder: 'window, e.g. 1d (default 7d; Prometheus)', value: state.extra.window || '', class: 'short' });
     const go = () => { state.extra.window = win.value.trim(); load(false); };
@@ -1008,6 +1017,7 @@ function visibleRows(t) {
 function rowClass(t, r) {
   const v = state.view;
   if (v.type === 'tool' && v.tool === 'forwards') return r.cells[6] && r.cells[6] !== '0' ? 'warn' : '';
+  if (v.type === 'tool' && v.tool === 'timeline') return r.entry.what === 'warning' ? 'bad' : r.entry.what === 'info' ? 'muted' : '';
   if (v.type === 'tool' && v.tool === 'gitops') {
     const cell = (n) => r.cells[t.columns.findIndex((c) => c.name === n)];
     if (['Degraded', 'Missing'].includes(cell('HEALTH')) || (cell('MESSAGE') && cell('HEALTH') !== 'Progressing')) return 'bad';
@@ -1112,6 +1122,8 @@ function openRow(r) {
     openHelm({ ns: r.namespace, name: r.name, revision: Number(cell('REVISION')) });
   } else if (v.tool === 'helmrepos') {
     repoDialog(r.name, cell('URL'));
+  } else if (v.tool === 'timeline') {
+    openEntry(r.entry);
   } else if (v.tool === 'gitops') {
     const kind = cell('KIND');
     openDetail({ res: `${kind.toLowerCase()}s.${GITOPS[kind]}`, ns: r.namespace || nsParam(), name: r.name, tab: 'why' });
@@ -1626,6 +1638,7 @@ function renderTabs(res) {
   if (REVISION_KINDS.includes(res.kind)) tabs.push(['revisions', 'Revisions']);
   if (whyKind(res)) tabs.push(['why', 'Why']);
   if (gitopsKind(res)) tabs.push(['managed', 'Managed']);
+  if (res.kind !== 'Namespace' && res.kind !== 'Event') tabs.push(['timeline', 'Timeline']);
   if (res.kind === 'Pod' && res.group === '') tabs.push(['network', 'Network']);
   if (res.verbs.includes('update') && !state.info.readonly) tabs.push(['edit', 'Edit']);
   $('dtabs').replaceChildren(...tabs.map(([t, label]) => el('button', {
@@ -1685,9 +1698,11 @@ async function showTab() {
     } else if (d.tab === 'files') {
       await filesPane(body, d);
     } else if (d.tab === 'revisions') {
-      await revisionsPane(body, d);
+      await revisionsPane(body, d, ...(d.diffOf || []));
     } else if (d.tab === 'why') {
       await whyPane(body, d);
+    } else if (d.tab === 'timeline') {
+      await timelinePane(body, d);
     } else if (d.tab === 'managed') {
       await managedPane(body, d);
     } else if (d.tab === 'network') {
@@ -1700,6 +1715,58 @@ async function showTab() {
   } catch (e) {
     if (!left(body, d)) body.replaceChildren(el('div', { class: 'err', text: e.message }));
   }
+}
+
+// ---------- timeline ----------
+
+// Each row keeps its entry; `what` keeps only changes or warnings.
+function timelineTable(out, what) {
+  out.table.rows.forEach((r, i) => { r.entry = out.entries[i]; });
+  if (what) out.table.rows = out.table.rows.filter((r) => r.entry.what === what);
+  return out.table;
+}
+
+function timelineInputs(go) {
+  const win = el('input', { type: 'text', placeholder: 'window, e.g. 6h (default 1h)', value: state.extra.since || '', class: 'short' });
+  const read = () => { state.extra.since = win.value.trim(); go(); };
+  win.addEventListener('keydown', (e) => { if (e.key === 'Enter') read(); });
+  const what = el('select', { onchange: (e) => { state.extra.what = e.target.value; read(); } },
+    ...[['', 'everything'], ['change', 'changes'], ['warning', 'warnings']].map(([v, t]) => el('option', { value: v, text: t, selected: (state.extra.what || '') === v })));
+  return [win, what, el('button', { class: 'small', text: 'Read', onclick: read })];
+}
+
+// The row's object, or its Helm release; for a row that made a revision, the diff.
+function openEntry(e) {
+  const [kind, ns, name] = e.object;
+  if (!name) { toast('This row does not say which object it was'); return; }
+  if (kind === 'HelmRelease.helm') { openHelm({ ns, name, revision: e.release }); return; }
+  const res = state.resources.find((r) => r.kind === e.kind && r.group === e.group) || (e.group ? null : resourceOfKind(e.kind));
+  if (res) openDetail({ res: res.name, ns, name, ...(e.revision && REVISION_KINDS.includes(kind) ? { tab: 'revisions', diffOf: e.revision } : {}) });
+}
+
+function timelineParams(d) {
+  return { kind: d.kind, group: (resource(d.res) || {}).group || '', ns: d.ns, name: d.name, window: state.extra.since || '' };
+}
+
+async function timelinePane(body, d) {
+  // The window stays there to be corrected when it is refused.
+  const tools = el('div', { class: 'tools' }, ...timelineInputs(() => showTab()));
+  body.replaceChildren(tools, el('p', { class: 'muted', text: 'Loading…' }));
+  let out;
+  try {
+    out = await api('/api/timeline', timelineParams(d));
+  } catch (e) {
+    if (!left(body, d)) body.replaceChildren(tools, el('div', { class: 'err', text: e.message }));
+    return;
+  }
+  if (left(body, d)) return;
+  const rows = timelineTable(out, state.extra.what).rows.map((r) => el('tr', {
+    class: r.entry.what === 'warning' ? 'bad' : r.entry.what === 'info' ? 'muted' : '', onclick: () => openEntry(r.entry),
+  }, ...r.cells.map((c) => el('td', { text: c }))));
+  body.replaceChildren(tools, ...out.notes.map((n) => el('p', { class: 'note', text: n })),
+    rows.length ? el('div', { class: 'tablewrap' }, el('table', {},
+      el('thead', {}, el('tr', {}, ...out.table.columns.map((c) => el('th', { text: c.name })))),
+      el('tbody', {}, ...rows))) : el('p', { class: 'muted', text: 'Nothing in this window.' }));
 }
 
 // What an Argo CD or Flux object manages; a click opens the object.
@@ -2528,7 +2595,7 @@ function runCommand(input) {
   };
   const tools = {
     overview: 'overview', home: 'overview', o: 'overview', pulses: 'pulses', pulse: 'pulses', xray: 'xray',
-    gitops: 'gitops', events: 'events', event: 'events', ev: 'events', warnings: 'events', warn: 'events',
+    gitops: 'gitops', timeline: 'timeline', events: 'events', event: 'events', ev: 'events', warnings: 'events', warn: 'events',
     doctor: 'doctor', dr: 'doctor', cost: 'cost', costs: 'cost', deprecations: 'deprecations', deprecated: 'deprecations', rightsize: 'rightsize', 'rs-suggest': 'rightsize', history: 'history', hist: 'history', audit: 'history',
     pf: 'forwards', forwards: 'forwards', 'port-forwards': 'forwards', helm: 'helm', releases: 'helm', hr: 'helm',
     repos: 'helmrepos', repo: 'helmrepos',
@@ -2568,6 +2635,13 @@ function runCommand(input) {
       const words = [arg, ...rest].filter(Boolean);
       const w = words.indexOf('-w');
       if (w >= 0) { state.extra.window = words[w + 1] || ''; words.splice(w, 2); }
+      setNs(words[0]);
+    } else if (tool === 'timeline') {
+      // `timeline [ns|all] [-s WINDOW]`, as in the terminal.
+      const words = [arg, ...rest].filter(Boolean);
+      const w = words.indexOf('-s');
+      state.extra.since = w >= 0 ? words[w + 1] || '' : '';
+      if (w >= 0) words.splice(w, 2);
       setNs(words[0]);
     } else if (tool === 'deprecations' && /^v?\d+\.\d+/.test(arg || '')) {
       // `deprecations 1.34 [ns]`, as in the terminal.
@@ -2902,6 +2976,7 @@ function helmHistoryPane(body, d, t) {
   const revs = t.rows.map((r) => Number(r.name));
   if (revs.length) {
     d.latest = Math.max(...revs);
+    d.revision = d.revision || d.latest;
     renderHelmActions();
   }
   const pick = (rev, tab) => { d.revision = rev; d.tab = tab; renderHelmTabs(); showHelmTab(); };
@@ -3600,6 +3675,8 @@ async function explain() {
       : { what: 'helm', view: 'text', ns: d.ns, name: d.name, revision: d.revision, part: d.tab };
   } else if (d && d.tab === 'why') {
     params = { what: 'why', kind: d.kind, ns: d.ns, name: d.name };
+  } else if (d && d.tab === 'timeline') {
+    params = { what: 'timeline', ...timelineParams(d) };
   } else if (d && d.tab === 'network') {
     params = { what: 'netpol', ns: d.ns, name: d.name };
   } else if (d && d.tab === 'revisions') {
@@ -3621,6 +3698,7 @@ async function explain() {
     if (r && r.namespace) params.ns = r.namespace;
   } else {
     params = { what: v.tool, ns: nsParam(), warnings: state.extra.warnings };
+    if (v.tool === 'timeline') params.window = state.extra.since || '';
     if (v.tool === 'rightsize') Object.assign(params, { window: state.extra.window || '', source: state.extra.rsSource || '' });
     if (v.tool === 'whocan') params = { what: 'rbac', view: 'who-can', verb: state.extra.verb, resource: state.extra.resource, ns: nsParam() };
     if (v.tool === 'local') params = { what: 'local', verb: 'apply', path: state.extra.dir };

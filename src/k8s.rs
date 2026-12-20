@@ -298,6 +298,9 @@ impl Kube {
         // (metrics-server answering 503) held a request for many minutes.
         let mut config = config;
         config.default_retry = false;
+        // Names podlight in the managed fields of what it changes (else "unknown").
+        let agent = concat!("podlight/", env!("CARGO_PKG_VERSION"));
+        config.headers.push((http::header::USER_AGENT, http::HeaderValue::from_static(agent)));
         // Run here, once: kube would run the login plugin three times per client.
         let login = crate::login::take(&mut config).await?;
         // Every write request is recorded in the activity history.
@@ -867,6 +870,16 @@ impl Kube {
     pub async fn get_value(&self, path: &str) -> Result<Value, kube::Error> {
         let req = http::Request::get(path)
             .header(http::header::ACCEPT, "application/json")
+            .body(Vec::new())
+            .map_err(kube::Error::HttpError)?;
+        self.client.request(req).await
+    }
+
+    /// GET a list as metadata only (names, labels, owners, managed fields).
+    pub async fn get_meta_list(&self, path: &str) -> Result<Value, kube::Error> {
+        const ACCEPT: &str = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json";
+        let req = http::Request::get(path)
+            .header(http::header::ACCEPT, ACCEPT)
             .body(Vec::new())
             .map_err(kube::Error::HttpError)?;
         self.client.request(req).await

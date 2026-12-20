@@ -141,6 +141,7 @@ impl App {
                         }
                         items
                     }
+                    Source::Timeline(q) => timeline::explain(&c, q),
                     Source::GitopsManaged { kind, ns, name } => gitops::explain_one(&c, *kind, ns, name),
                     Source::Xray { namespace, .. } => explain::xray(&c, namespace.as_deref()),
                     Source::HelmHistory { ns, name } => explain::helm_history(&c, ns, name),

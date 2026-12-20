@@ -31,6 +31,7 @@ mod relations;
 mod revdiff;
 mod rightsize;
 mod theme;
+mod timeline;
 mod traffic;
 mod ui;
 mod update;
