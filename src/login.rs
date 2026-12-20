@@ -33,9 +33,9 @@ const MARGIN: SignedDuration = SignedDuration::from_secs(60);
 /// How long one run may take: long enough to sign in through a browser, but a
 /// plugin stuck on a dead connection must not hold every request for good.
 const LIMIT: Duration = Duration::from_secs(5 * 60);
-/// After a renewal failed, requests get its error for this long instead of
-/// another run each: the ones that waited for it, and the next poll's.
-const FAILED_FOR: Duration = Duration::from_secs(15);
+/// After a renewal that gave no lasting token, the next one waits this long:
+/// requests get its error, or the token there is, instead of a run each.
+const RETRY: Duration = Duration::from_secs(15);
 
 /// What the plugin prints: an `ExecCredential` with its `status`.
 #[derive(Deserialize)]
@@ -82,21 +82,26 @@ pub struct Login {
 
 struct State {
     token: Token,
-    /// The last renewal, when it failed: when, and why.
-    failed: Option<(Instant, String)>,
+    /// The last renewal: when it ended, and why it failed if it did.
+    renewed: Option<(Instant, Option<String>)>,
 }
 
 impl State {
     /// The header, or the error of a renewal that just failed; None when the
     /// plugin has to run. A token about to expire is still good when its
     /// renewal failed, so one failure (a network blip) does not fail requests.
+    /// And a plugin may give the same token until it expires (it caches it), or
+    /// one that looks expired to a clock that is ahead: the API server decides.
     fn answer(&self) -> Option<Result<HeaderValue>> {
         let header = || Some(Ok(self.token.header.clone()));
         if !self.token.expiring() {
             return header();
         }
-        let (_, why) = self.failed.as_ref().filter(|(at, _)| at.elapsed() < FAILED_FOR)?;
-        if self.token.expired() { Some(Err(anyhow!("{why}"))) } else { header() }
+        let (_, failed) = self.renewed.as_ref().filter(|(at, _)| at.elapsed() < RETRY)?;
+        match failed {
+            Some(why) if self.token.expired() => Some(Err(anyhow!("{why}"))),
+            _ => header(),
+        }
     }
 }
 
@@ -119,11 +124,11 @@ impl Login {
             match login.renew().await {
                 Ok(token) => {
                     let header = token.header.clone();
-                    *state = State { token, failed: None };
+                    *state = State { token, renewed: Some((Instant::now(), None)) };
                     Ok(header)
                 }
                 Err(e) => {
-                    state.failed = Some((Instant::now(), e.to_string()));
+                    state.renewed = Some((Instant::now(), Some(e.to_string())));
                     state.answer().unwrap_or(Err(e))
                 }
             }
@@ -163,7 +168,7 @@ pub async fn take(config: &mut Config) -> Result<Option<Arc<Login>>> {
     }
     let Some(token) = s.token else { return Ok(None) };
     let token = Token::new(&token, s.expiration_timestamp)?;
-    Ok(Some(Arc::new(Login { exec, state: Mutex::new(State { token, failed: None }) })))
+    Ok(Some(Arc::new(Login { exec, state: Mutex::new(State { token, renewed: None }) })))
 }
 
 fn name(exec: &ExecConfig) -> &str {
@@ -423,6 +428,24 @@ mod tests {
         }
         assert_eq!(runs(&calls), 2, "the next renewal waits a little");
         let _ = std::fs::remove_file(calls);
+    }
+
+    #[tokio::test]
+    async fn a_plugin_that_gives_an_expiring_token_is_not_run_for_each_request() {
+        // One that caches its token until it expires, and a clock that is ahead.
+        for (test, at) in
+            [("cached", Timestamp::now() + SignedDuration::from_secs(40)), ("skewed", Timestamp::UNIX_EPOCH)]
+        {
+            let script = format!(r#"echo '{{"status":{{"token":"t","expirationTimestamp":"{at}"}}}}'"#);
+            let (mut c, calls) = config(test, &script);
+            let login = take(&mut c).await.unwrap();
+            let all = tokio::join!(sent(&login), sent(&login), sent(&login));
+            for h in [all.0, all.1, all.2, sent(&login).await] {
+                assert_eq!(h.unwrap(), "Bearer t");
+            }
+            assert_eq!(runs(&calls), 2, "{test}: the connection's run and one renewal");
+            let _ = std::fs::remove_file(calls);
+        }
     }
 
     #[tokio::test]
