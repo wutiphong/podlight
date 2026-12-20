@@ -388,8 +388,18 @@ async function manageContexts() {
     return false;
   };
   const head = ['NAME', 'CLUSTER', 'USER', 'NAMESPACE', 'DEFAULT', ...(out.several_files ? ['FILE'] : []), ...(ro ? [] : [''])];
+  // `current` is the server's context: another tab may have switched it since
+  // this page was drawn, so the page's own is the one it shows.
+  const here = (c) => c.name === state.info.context;
+  const server = out.contexts.find((c) => c.current);
+  if (server && !here(server)) switchedElsewhere(server.name, state.info.context);
+  const mark = (c) => {
+    if (here(c)) return el('span', { class: 'badge ok', text: 'this page', title: 'The context this page shows' });
+    if (c.current) return el('span', { class: 'badge', text: 'another tab', title: "Another tab switched podlight's web UI to this context" });
+    return null;
+  };
   const rows = out.contexts.map((c) => el('tr', {},
-    el('td', {}, el('b', { text: c.name }), c.current ? el('span', { class: 'badge ok', text: 'this page', title: 'The context this page is on' }) : null),
+    el('td', {}, el('b', { text: c.name }), mark(c)),
     el('td', { text: c.cluster }),
     el('td', { text: c.user }),
     el('td', { text: c.namespace }),
@@ -397,7 +407,7 @@ async function manageContexts() {
     ...(out.several_files ? [el('td', { class: 'muted', text: c.file_short })] : []),
     ...(ro ? [] : [el('td', { class: 'ctxbtns' },
       el('button', { class: 'ghost small', text: 'Rename', onclick: () => rename(c) }),
-      c.current ? null : el('button', { class: 'ghost small', text: 'Delete', onclick: () => del(c) }),
+      c.current || here(c) ? null : el('button', { class: 'ghost small', text: 'Delete', onclick: () => del(c) }),
       c.default ? null : el('button', { class: 'ghost small', text: 'Set as default', title: 'kubectl config use-context', onclick: () => run('/api/contexts/default', seen(c))() }))]),
   ));
   modal('Contexts', el('div', {},
