@@ -582,8 +582,13 @@ pub fn replace_top_line(text: &str, key: &str, value: &str) -> String {
 /// short in between, which would read as a config without its `mcp:`
 /// section; and a rewrite can land within the same mtime tick as the
 /// truncation, so the watcher would not read it again.
+///
+/// Where no file can be put in its place, it is written in place as before:
+/// a folder only its owner may write to holding a file the user may (no
+/// temporary file can be made there), or a file mounted on its own (a
+/// container's bind mount, which a rename cannot replace).
 pub fn write_file(path: &std::path::Path, text: &str) -> Result<()> {
-    use std::io::Write as _;
+    use std::io::{ErrorKind, Write as _};
     let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -594,17 +599,26 @@ pub fn write_file(path: &std::path::Path, text: &str) -> Result<()> {
         std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
+    // Whether the error means the file cannot be replaced, only rewritten.
+    let mut in_place = false;
     let written = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).inspect_err(|e| {
+            in_place = e.kind() == ErrorKind::PermissionDenied;
+        })?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
         if let Ok(meta) = std::fs::metadata(&target) {
             std::fs::set_permissions(&tmp, meta.permissions())?;
         }
-        std::fs::rename(&tmp, &target)
+        std::fs::rename(&tmp, &target).inspect_err(|e| {
+            in_place = matches!(e.kind(), ErrorKind::ResourceBusy | ErrorKind::CrossesDevices);
+        })
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
+    }
+    if written.is_err() && in_place && target.is_file() {
+        return std::fs::write(&target, text).with_context(|| format!("writing {}", path.display()));
     }
     written.with_context(|| format!("writing {}", path.display()))
 }
@@ -706,6 +720,22 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
             .collect();
         assert!(left.is_empty(), "no temporary file left");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_in_place_where_the_folder_is_not_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("podlight-config-ro-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.yaml");
+        std::fs::write(&file, "theme: terminal\n").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = write_file(&file, "theme: dracula\n");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "theme: dracula\n");
         let _ = std::fs::remove_dir_all(dir);
     }
 
