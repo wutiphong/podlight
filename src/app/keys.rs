@@ -176,7 +176,11 @@ impl App {
             KeyCode::Esc => return,
             KeyCode::Enter => {
                 let expr = buf.trim().to_string();
-                let Some(View::Text(t)) = self.views.last() else { return };
+                // A filter still being tried here gives way to this one (or to off).
+                self.jq_try += 1;
+                let seq = self.jq_try;
+                let Some(View::Text(t)) = self.views.last_mut() else { return };
+                t.jq_try = seq;
                 if expr.is_empty() {
                     let id = t.id;
                     return self.apply_jq(id, expr, None);
@@ -195,7 +199,7 @@ impl App {
                 self.spawn(async move {
                     let result =
                         crate::logjson::summarize(lines, tagged, pretty, Some(expr.clone()), String::new()).await;
-                    Msg::JqChecked { id, expr, result: result.map(|_| ()) }
+                    Msg::JqChecked { id, seq, expr, result: result.map(|_| ()) }
                 });
                 return;
             }

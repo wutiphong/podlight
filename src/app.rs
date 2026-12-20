@@ -120,8 +120,11 @@ pub enum Msg {
     /// A jq filter for the log view `id`, tried on its lines off the UI
     /// thread first: one that does not end (`last(range(1e12))`) is refused
     /// rather than freezing the screen.
+    /// `seq` is the view's `jq_try` when it was sent: a filter given there
+    /// (or the filter turned off) since then wins over this one.
     JqChecked {
         id: u64,
+        seq: u64,
         expr: String,
         result: Result<(), String>,
     },
@@ -1031,6 +1034,9 @@ pub struct TextView {
     /// Logs: JSON lines indented (`J`), and the jq filter (`|`).
     pub pretty: bool,
     pub jq: Option<crate::logjson::Jq>,
+    /// The jq prompt's last `enter` here (an `App::jq_try` number): a filter
+    /// still being tried applies only if it is that one.
+    pub jq_try: u64,
     /// Diffs: what `u` rolls back to (the left-hand revision).
     pub rollback: Option<revdiff::Rollback>,
     /// Why views: what is checked again on ctrl-r.
@@ -1100,6 +1106,7 @@ impl TextView {
             how: Vec::new(),
             pretty: false,
             jq: None,
+            jq_try: 0,
             rollback: None,
             why: None,
             netpol: None,
@@ -1988,6 +1995,8 @@ pub struct App {
     /// filters used this session, oldest first.
     pub log_pretty: bool,
     pub jq_history: Vec<String>,
+    /// Counts the jq prompt's `enter`s, to number them (`TextView::jq_try`).
+    jq_try: u64,
     /// The start command (`start:`, `-c`), waiting for discovery to know its resource.
     /// Dropped when the user acts or switches context first.
     pending_start: Option<String>,
@@ -2082,6 +2091,7 @@ impl App {
             cmd_hist: None,
             log_pretty: false,
             jq_history: Vec::new(),
+            jq_try: 0,
             pending_start: None,
             ns_names: None,
             cmd_cycle: None,
