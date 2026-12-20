@@ -46,6 +46,14 @@ impl App {
                 self.web = Some(running);
             }
             Msg::Web(Err(e)) => self.flash(Level::Error, format!("Web UI failed to start: {e}")),
+            // `:mcp` given again while the first was still starting (on a free
+            // port, `port: 0`): stop the second, or nothing would stop it.
+            Msg::Mcp(Ok(running)) if self.mcp.is_some() => {
+                running.stop();
+                if let Some(m) = &self.mcp {
+                    self.flash(Level::Info, format!("MCP server: {} (:mcp stop to stop it)", m.url));
+                }
+            }
             Msg::Mcp(Ok(running)) => {
                 let ro = if running.readonly() { " read-only" } else { "" };
                 self.flash(Level::Info, format!("MCP server{ro}: {} (i: how to connect, :mcp stop)", running.url));
