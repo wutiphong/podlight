@@ -57,6 +57,15 @@ impl App {
             }
             (Some("stop" | "off"), None) => self.flash(Level::Warn, "The MCP server is not running"),
             (Some("info"), Some(_)) => self.mcp_info(),
+            // Asked for read-only while it runs with writes: say so, as the
+            // running server keeps them until it is started again.
+            (Some("ro" | "readonly"), Some(m)) if !m.readonly() => {
+                self.open_mcp_view();
+                self.flash(
+                    Level::Warn,
+                    "The MCP server is already running with writes allowed: :mcp stop, then :mcp ro to start it read-only",
+                );
+            }
             (None | Some("log" | "calls" | "ro" | "readonly"), Some(_)) => self.open_mcp_view(),
             (None | Some("ro" | "readonly"), None) => {
                 // Read the file again, so a change to its mcp section applies on
