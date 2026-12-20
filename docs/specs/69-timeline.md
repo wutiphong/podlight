@@ -1,6 +1,6 @@
 # 69. Timeline: what changed before it broke
 
-Status: draft · Roadmap: #69 · Branch: `feat/timeline`
+Status: approved · Roadmap: #69 · Branch: `feat/timeline`
 
 ## Goal
 

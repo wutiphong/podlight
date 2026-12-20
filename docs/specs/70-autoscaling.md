@@ -1,6 +1,6 @@
 # 70. Why it does not scale
 
-Status: draft · Roadmap: #70 · Branch: `feat/gateway-and-autoscaling`
+Status: approved · Roadmap: #70 · Branch: `feat/gateway-and-autoscaling`
 
 ## Goal
 

@@ -1,6 +1,6 @@
 # 67. GitOps: Argo CD and Flux
 
-Status: draft · Roadmap: #67 · Branch: `feat/gitops`
+Status: approved · Roadmap: #67 · Branch: `feat/gitops`
 
 ## Goal
 

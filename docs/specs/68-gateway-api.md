@@ -1,6 +1,6 @@
 # 68. Gateway API: the path of a request
 
-Status: draft · Roadmap: #68 · Branch: `feat/gateway-and-autoscaling`
+Status: approved · Roadmap: #68 · Branch: `feat/gateway-and-autoscaling`
 
 ## Goal
 
