@@ -2558,7 +2558,7 @@ fn dump_file(title: &str, ext: &str, body: &str) -> std::io::Result<std::path::P
         .unwrap_or_else(|| std::env::temp_dir().join("podlight"));
     let stem: String =
         title.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
-    let path = dir.join(format!("{stem}-{}.{ext}", jiff::Zoned::now().strftime("%Y%m%d-%H%M%S")));
+    let at = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
     let mut mkdir = std::fs::DirBuilder::new();
     mkdir.recursive(true);
     let mut opts = std::fs::OpenOptions::new();
@@ -2570,8 +2570,23 @@ fn dump_file(title: &str, ext: &str, body: &str) -> std::io::Result<std::path::P
         opts.mode(0o600);
     }
     mkdir.create(&dir)?;
-    std::io::Write::write_all(&mut opts.open(&path)?, body.as_bytes())?;
-    Ok(path)
+    // The name has the second it was saved; a second save within it gets `-2`, `-3`...
+    for n in 1..100 {
+        let name = if n == 1 { format!("{stem}-{at}.{ext}") } else { format!("{stem}-{at}-{n}.{ext}") };
+        let path = dir.join(name);
+        match opts.open(&path) {
+            Ok(mut f) => {
+                std::io::Write::write_all(&mut f, body.as_bytes())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("{stem}-{at}: too many files saved this second"),
+    ))
 }
 
 /// Open a URL in the default browser.
@@ -2592,13 +2607,20 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-/// `podlight-shell-<node>-<n>`, cut to the 63 characters a pod name allows.
+/// `podlight-shell-<node>-<n>`, cut to 63 characters. `kubectl run` names
+/// the container after the pod, and a container name is an RFC 1123 label:
+/// the dots of a node name (`ip-10-0-1-2.ec2.internal`) become dashes.
 fn node_shell_pod_name(node: &str, unique: i64) -> String {
     let suffix = format!("-{}", unique % 1_000_000);
     let prefix = "podlight-shell-";
     let room = 63 - prefix.len() - suffix.len();
-    let node: String = node.to_lowercase().chars().take(room).collect();
-    format!("{prefix}{}{suffix}", node.trim_end_matches(['-', '.']))
+    let node: String = node
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() { c } else { '-' })
+        .take(room)
+        .collect();
+    format!("{prefix}{}{suffix}", node.trim_end_matches('-'))
 }
 
 /// "5m", "1h".
@@ -2874,6 +2896,8 @@ mod tests {
         assert_eq!(fmt_window(300), "5m");
         assert_eq!(fmt_window(3600), "1h");
         assert_eq!(node_shell_pod_name("Worker-1", 1_234_567), "podlight-shell-worker-1-234567");
+        // A container name is a label: no dots.
+        assert_eq!(node_shell_pod_name("ip-10-0-1-2.ec2.internal", 7), "podlight-shell-ip-10-0-1-2-ec2-internal-7");
         let long = node_shell_pod_name(&"n".repeat(100), 42);
         assert!(long.len() <= 63 && long.ends_with("-42"));
     }
