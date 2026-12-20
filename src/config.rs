@@ -455,7 +455,9 @@ pub fn replace_mcp_section(text: &str, mcp: &McpConfig) -> String {
 /// empty, added at the end when there is none); the rest is kept as written.
 fn replace_section(text: &str, key: &str, block: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
-    let top = |l: &str| !l.is_empty() && !l.starts_with([' ', '\t']);
+    // A comment at column 0 is not a key: one may sit inside the block
+    // (`#  tools: [...]` commented out), with more of the block after it.
+    let top = |l: &str| !l.is_empty() && !l.starts_with([' ', '\t', '#']);
     let head = format!("{key}:");
     let start = lines
         .iter()
@@ -463,7 +465,14 @@ fn replace_section(text: &str, key: &str, block: &str) -> String {
     let mut out = String::new();
     match start {
         Some(s) => {
-            let end = lines[s + 1..].iter().position(|l| top(l)).map(|e| s + 1 + e).unwrap_or(lines.len());
+            let next = lines[s + 1..].iter().position(|l| top(l)).map(|e| s + 1 + e).unwrap_or(lines.len());
+            // The block ends after its last indented line; the comments and
+            // blank lines between it and the next key are kept.
+            let end = lines[s + 1..next]
+                .iter()
+                .rposition(|l| l.starts_with([' ', '\t']) && !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+                .map(|e| s + 2 + e)
+                .unwrap_or(s + 1);
             for l in &lines[..s] {
                 out.push_str(l);
                 out.push('\n');
@@ -658,6 +667,12 @@ mod tests {
         );
         // A key that only starts with the name is another key.
         assert_eq!(replace_section("columnsx: 1\n", "columns", ""), "columnsx: 1\n");
+        // A comment at column 0 inside the block does not end it; the ones after it stay.
+        let text = "mcp:\n  readonly: true\n#  tools: [a]\n  disable: [exec]\n\n# next\ntheme: nord\n";
+        assert_eq!(
+            replace_section(text, "mcp", "mcp:\n  readonly: true\n"),
+            "mcp:\n  readonly: true\n\n# next\ntheme: nord\n"
+        );
     }
 
     #[test]
@@ -779,7 +794,7 @@ mod tests {
         let out = replace_mcp_section(text, &c);
         assert_eq!(
             out,
-            "# mine\naliases:\n  dp: deployments\nmcp:\n  readonly: true\n  disable: [delete, helm_uninstall]\n# skin next\nskin:\n  accent: cyan\n"
+            "# mine\naliases:\n  dp: deployments\nmcp:\n  readonly: true\n  disable: [delete, helm_uninstall]\n\n# skin next\nskin:\n  accent: cyan\n"
         );
         assert_eq!(Config::parse(&out).unwrap().aliases["dp"], "deployments");
         // Everything on and nothing else set: the section goes away.
