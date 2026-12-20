@@ -107,7 +107,10 @@ async fn read_response(sock: &mut TcpStream, head_only: bool) -> Result<Vec<u8>>
 fn final_response(mut buf: &[u8]) -> &[u8] {
     loop {
         let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return buf };
-        let status = buf[..end].split(|b| *b == b' ').nth(1).unwrap_or_default();
+        // The status line only: without a reason phrase (`HTTP/1.1 103\r\n`),
+        // splitting the whole head would run the code into the next header.
+        let line = buf[..end].split(|b| *b == b'\n').next().unwrap_or_default();
+        let status = line.split(|b| b.is_ascii_whitespace()).filter(|t| !t.is_empty()).nth(1).unwrap_or_default();
         // 101 Switching Protocols is final: nothing HTTP follows it.
         if status.len() != 3 || status[0] != b'1' || status == b"101" {
             return buf;
@@ -275,6 +278,10 @@ mod tests {
         let full = [&hints[..], b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"].concat();
         assert!(body_complete(&full, false));
         assert!(final_response(&full).starts_with(b"HTTP/1.1 200 OK"));
+        // An interim response without a reason phrase is still interim.
+        let bare = b"HTTP/1.1 103\r\nLink: </app.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert!(final_response(bare).starts_with(b"HTTP/1.1 200 OK"));
+        assert!(!body_complete(b"HTTP/1.1 103\r\nLink: </app.css>\r\n\r\n", false));
     }
 
     #[tokio::test]
