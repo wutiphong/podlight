@@ -281,7 +281,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 
 **Port-forward**
 - Port-forward pods, containers or services. It runs inside podlight, with no kubectl process.
-- For a service it picks a running pod behind it and resolves named target ports.
+- For a service it picks a running pod behind it (a Ready one that is not being deleted, when there is one) and resolves named target ports.
 - The prompt takes several pairs at once: `8080:80, 9090`.
 - Auto-forward: a pod or service annotated with `podlight.io/port-forwards: "8080:80, 9090"` starts those forwards on `F` with no prompt. The ports are pod ports.
 - `:pf` lists active forwards. `enter` opens one in the browser (`http://localhost:PORT`), and `ctrl-d` stops one.
@@ -307,7 +307,7 @@ It reads your kubeconfig (`$KUBECONFIG` or `~/.kube/config`). Browsing and most 
 
 **History from Prometheus**
 - `H` on a pod, workload, namespace or node prompts for a range (`30m`, `1h`, `6h`, `1d`, `7d`). It then charts CPU, memory and network over that range from Prometheus, with now/avg/min/max and the PromQL used.
-- Prometheus is found automatically: a service named like `prometheus-server` or `*-prometheus`, reached through the API server's service proxy, so no port-forward is needed. To point elsewhere, set `PODLIGHT_PROMETHEUS_URL=http://host:port` (plain http, e.g. a port-forward).
+- Prometheus is found automatically: a service named like `prometheus-server` or `*-prometheus`, reached through the API server's service proxy, so no port-forward is needed. To point elsewhere, set `PODLIGHT_PROMETHEUS_URL=http://host:port` (plain http, e.g. a port-forward; an IPv6 address in brackets, `http://[::1]:9090`).
 - The queries use cAdvisor metrics (`container_cpu_usage_seconds_total`, `container_memory_working_set_bytes`, `container_network_*`).
 
 **Pulses**
