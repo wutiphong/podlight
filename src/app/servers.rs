@@ -164,6 +164,12 @@ impl App {
 
     /// Save a changed mcp section, apply it to the running server, and redraw.
     pub(super) fn mcp_save(&mut self, c: crate::config::McpConfig, what: String) {
+        // Refused in read-only mode, as the web UI's Config page refuses it: a
+        // `podlight mcp` server started elsewhere applies the file at once, so
+        // turning write tools or MCP read-only off here would allow writes.
+        if self.denied() {
+            return;
+        }
         let Some(path) = self.config_path.clone() else {
             return self.flash(Level::Error, "No config file path: set PODLIGHT_CONFIG or HOME");
         };
