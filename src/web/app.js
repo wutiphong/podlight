@@ -2496,7 +2496,7 @@ function configKey(e) {
     const res = resource(state.view.res);
     const p = pluginsFor(res).find((x) => keyMatches(x.key, e));
     if (p) {
-      runPlugin(p, res, { ns: row.namespace || '', name: row.name }, row);
+      runPlugin(p, res, { ns: row.namespace || '', name: row.name });
       return true;
     }
   }
@@ -2514,25 +2514,18 @@ function pluginsFor(res) {
   return (state.config.plugins || []).filter((p) => p.scopes.some((s) => s === 'all' || names.includes(s.toLowerCase())));
 }
 
-// The variables a plugin's args use: the row's columns, then the object's names.
-function pluginVars(res, obj, row) {
-  const vars = {};
-  const t = state.table;
-  if (row && t) t.columns.forEach((c, i) => { vars[c.name.replace(/[ -]/g, '_')] = row.cells[i] ?? ''; });
-  Object.assign(vars, {
-    NAME: obj.name, NAMESPACE: obj.ns || (state.ns !== 'all' && !state.ns.includes(',') ? state.ns : ''), KIND: res.kind, RESOURCE: res.plural,
-    POD: obj.name, CONTAINER: '',
-  });
-  return vars;
+// The row a plugin runs on. The server reads its columns itself.
+function pluginRow(res, obj) {
+  return { res: res.name, ns: obj.ns || (state.ns !== 'all' && !state.ns.includes(',') ? state.ns : ''), object: obj.name };
 }
 
-async function runPlugin(p, res, obj, row) {
+async function runPlugin(p, res, obj) {
   if (p.dangerous && state.info.readonly) { toast(`${p.name} changes the cluster: refused in read-only mode`, 'error'); return; }
-  const vars = pluginVars(res, obj, row);
+  const row = pluginRow(res, obj);
   const go = async () => {
     toast(`Running ${p.name}…`);
     try {
-      const out = await post('/api/plugin', { name: p.name, vars });
+      const out = await post('/api/plugin', { name: p.name, ...row });
       const text = [out.stdout, out.stderr].filter((x) => x && x.trim()).join('\n') || '(no output)';
       if (p.background && out.ok) {
         toast(`${p.name}: ${text.split('\n').find((l) => l.trim()) || 'done'}`, 'ok');
@@ -2547,18 +2540,16 @@ async function runPlugin(p, res, obj, row) {
   if (!p.confirm && !p.dangerous) return go();
   let how = [];
   try {
-    const ex = await api('/api/explain', { what: 'plugin', name: p.name, ...Object.fromEntries(Object.entries(vars).map(([k, v]) => [`var.${k}`, v])) });
+    const ex = await api('/api/explain', { what: 'plugin', name: p.name, ...row });
     how = ex.items.filter((i) => i.cmd).map((i) => el('code', { class: 'cmdline', text: i.cmd }));
   } catch { /* only a hint */ }
   modal(`Run ${p.name}?`, el('div', {}, ...how), [{ label: 'Cancel' }, { label: 'Run', class: p.dangerous ? 'danger' : '', primary: true, run: go }]);
 }
 
 function pluginsDialog(res, d) {
-  const row = selectedRow();
-  const same = row && row.name === d.name && (row.namespace || '') === (d.ns || '') ? row : null;
   const list = pluginsFor(res).filter((p) => !(p.dangerous && state.info.readonly));
   modal(`Plugins: ${res.kind} ${d.name}`, el('div', { class: 'more' }, ...list.map((p) => el('div', { class: 'moreitem' },
-    el('button', { class: p.dangerous ? 'danger small' : 'ghost small', text: p.name, onclick: () => { $('modal').close(); runPlugin(p, res, d, same); } }),
+    el('button', { class: p.dangerous ? 'danger small' : 'ghost small', text: p.name, onclick: () => { $('modal').close(); runPlugin(p, res, d); } }),
     el('span', { class: 'muted' }, el('kbd', { text: p.key }), ` ${[p.command, ...p.args].join(' ')}`))),
   el('p', { class: 'muted', text: 'Plugins run on this machine without a terminal; ones that need one belong in the terminal UI.' })));
 }

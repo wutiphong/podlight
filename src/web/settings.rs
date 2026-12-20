@@ -7,17 +7,19 @@
 //! `dangerous` are refused in read-only mode: a saved plugin could change
 //! the cluster.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ApiError, ApiResult, S, act::writable, bad};
+use super::{ApiError, ApiResult, S, act::writable, bad, find_resource};
 use crate::{
     config::{self, Config},
     explain::{Item, note, q},
-    history, theme,
+    history,
+    k8s::{self, Kube, Resource},
+    metrics, theme,
 };
 
 /// How long a plugin may run from the page.
@@ -245,31 +247,93 @@ pub async fn save_mcp(State(srv): S, Json(b): Json<McpBody>) -> ApiResult {
     Ok(Json(describe(srv.settings.path(), &cfg, error)))
 }
 
-#[derive(Deserialize)]
+/// A plugin and the row to run it on. The caller (the page, an MCP client)
+/// only says which object that is: the values of the plugin's variables are read
+/// from the API server, as any text a caller gave could end up in a command.
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct PluginBody {
     pub name: String,
-    /// `$NAME`, `$NAMESPACE`, the row's columns...; `CONTEXT` is always the server's.
-    #[serde(default)]
-    pub vars: HashMap<String, String>,
+    pub res: String,
+    pub ns: String,
+    pub object: String,
+    /// The row is this container of the pod `object` (plugins of `containers`).
+    pub container: String,
 }
 
-pub fn plugin_command(cfg: &Config, b: &PluginBody, context: &str) -> Result<(config::Plugin, Vec<String>), ApiError> {
+pub async fn plugin_command(
+    cfg: &Config,
+    b: &PluginBody,
+    kube: &Kube,
+    resources: &[Resource],
+) -> Result<(config::Plugin, Vec<String>), ApiError> {
     let p = cfg.plugins.iter().find(|p| p.name == b.name).ok_or_else(|| bad(format!("no plugin {:?}", b.name)))?;
-    let mut vars: Vec<(&str, &str)> =
-        b.vars.iter().filter(|(k, _)| k.as_str() != "CONTEXT").map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    vars.push(("CONTEXT", context));
-    // Every documented variable is filled, if only with "", so `$NAMESPACE` is never read as `$NAME`.
-    for k in ["NAME", "NAMESPACE", "KIND", "RESOURCE", "POD", "CONTAINER"] {
-        if !b.vars.contains_key(k) {
-            vars.push((k, ""));
+    let vars = if b.object.is_empty() {
+        if p.uses(&["NAME", "NAMESPACE", "KIND", "RESOURCE", "POD", "CONTAINER"]) {
+            return Err(bad(format!("plugin {} runs on an object: say which resource, namespace and object", p.name)));
         }
-    }
-    let cmd = p.command_line(&vars).map_err(bad)?;
-    Ok((p.clone(), cmd))
+        vec![("CONTEXT".to_string(), kube.context.clone())]
+    } else {
+        object_vars(p, b, kube, resources).await?
+    };
+    let refs: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    Ok((p.clone(), p.command_line(&refs).map_err(bad)?))
 }
 
-pub fn explain(cfg: &Config, name: &str, vars: HashMap<String, String>, context: &str) -> Vec<Item> {
-    match plugin_command(cfg, &PluginBody { name: name.into(), vars }, context) {
+/// The variables of the row that `b` names, as the terminal UI has them.
+async fn object_vars(
+    p: &config::Plugin,
+    b: &PluginBody,
+    kube: &Kube,
+    resources: &[Resource],
+) -> Result<Vec<(String, String)>, ApiError> {
+    let res = find_resource(resources, &b.res).ok_or_else(|| bad(format!("unknown resource {:?}", b.res)))?;
+    let in_container = !b.container.is_empty();
+    let (scope, applies) = if in_container {
+        ("containers", res.kind == "Pod" && p.applies(None, "containers"))
+    } else {
+        (res.plural.as_str(), p.applies(Some(&res), &res.plural))
+    };
+    if !applies {
+        return Err(bad(format!("plugin {} is not for {scope} (its scopes: {})", p.name, p.scopes.join(", "))));
+    }
+    // Beside an object of no namespace it is the one the page shows.
+    if b.ns.starts_with('-') || !b.ns.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return Err(bad(format!("{:?} is not a namespace", b.ns)));
+    }
+    let ns = res.namespaced.then_some(b.ns.as_str());
+    if ns == Some("") {
+        return Err(bad(format!("{} {} needs its namespace", res.kind, b.object)));
+    }
+    let table = if in_container {
+        k8s::container_rows(&kube.get_json(&res, ns, &b.object).await?)
+    } else {
+        let mut table = kube.get_row(&res, ns, &b.object).await?;
+        // podlight's own columns, when the plugin uses them.
+        if matches!(res.kind.as_str(), "Pod" | "Node") && p.uses(&["CPU", "MEM"]) {
+            let scope = ns.map_or(metrics::PodScope::None, |n| metrics::PodScope::Namespace(n.into()));
+            if let Ok(snap) = metrics::fetch(kube, &scope).await {
+                metrics::add_columns(&snap, &res.kind, &mut table);
+            }
+        }
+        table
+    };
+    let name = if in_container { &b.container } else { &b.object };
+    let row = table.rows.iter().find(|r| r.name == *name).ok_or_else(|| bad(format!("no {scope} {name:?}")))?;
+    let own = vec![
+        ("NAME".into(), name.clone()),
+        ("NAMESPACE".into(), b.ns.clone()),
+        ("CONTEXT".into(), kube.context.clone()),
+        ("KIND".into(), if in_container { String::new() } else { res.kind.clone() }),
+        ("RESOURCE".into(), if in_container { String::new() } else { res.plural.clone() }),
+        ("POD".into(), b.object.clone()),
+        ("CONTAINER".into(), b.container.clone()),
+    ];
+    Ok(config::row_vars(&table, row, own))
+}
+
+pub async fn explain(cfg: &Config, b: &PluginBody, kube: &Kube, resources: &[Resource]) -> Vec<Item> {
+    match plugin_command(cfg, b, kube, resources).await {
         Ok((p, cmd)) => vec![
             note(format!("Plugin {:?} from the config file runs on this machine:", p.name)),
             Item::Cmd(cmd.iter().map(|w| q(w)).collect::<Vec<_>>().join(" ")),
@@ -280,12 +344,12 @@ pub fn explain(cfg: &Config, name: &str, vars: HashMap<String, String>, context:
 
 /// POST /api/plugin: run a config plugin without a terminal and return its output.
 pub async fn run(State(srv): S, Json(b): Json<PluginBody>) -> ApiResult {
-    let context = srv.current().await.kube.context;
-    let (p, cmd) = plugin_command(&srv.settings.config(), &b, &context)?;
+    let c = srv.current().await;
+    let (p, cmd) = plugin_command(&srv.settings.config(), &b, &c.kube, &c.resources).await?;
     if p.dangerous {
         writable(srv.readonly)?;
     }
-    Ok(Json(run_plugin(&p, &cmd, &context).await?))
+    Ok(Json(run_plugin(&p, &cmd, &c.kube.context).await?))
 }
 
 /// Run a plugin's command line without a terminal (stdin closed, a minute at
@@ -339,22 +403,37 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    #[test]
-    fn fills_plugin_vars_but_not_context() {
+    #[tokio::test]
+    async fn a_plugin_runs_only_on_an_object_it_is_for() {
         let cfg = Config::parse(
-            "plugins:\n  - name: echo\n    key: ctrl-e\n    scopes: [pods]\n    command: echo\n    args: [$NAMESPACE/$NAME, $CONTEXT]\n",
+            "plugins:\n  - {name: echo, key: f5, scopes: [pods], command: echo, args: [$NAMESPACE/$NAME]}\n  - {name: ctx, key: f6, command: echo, args: [$CONTEXT, $HOME]}\n",
         )
         .unwrap();
-        let vars = HashMap::from([
-            ("NAME".to_string(), "web-1".to_string()),
-            ("NAMESPACE".to_string(), "default".to_string()),
-            ("CONTEXT".to_string(), "evil".to_string()),
-        ]);
-        let (_, cmd) = plugin_command(&cfg, &PluginBody { name: "echo".into(), vars }, "kind-test").ok().unwrap();
-        assert_eq!(cmd, ["echo", "default/web-1", "kind-test"]);
-        let (_, cmd) =
-            plugin_command(&cfg, &PluginBody { name: "echo".into(), vars: HashMap::new() }, "x").ok().unwrap();
-        assert_eq!(cmd, ["echo", "/", "x"], "missing variables are empty");
-        assert!(plugin_command(&cfg, &PluginBody { name: "nope".into(), vars: HashMap::new() }, "x").is_err());
+        let mut kube = Kube::offline().unwrap();
+        kube.context = "kind-test".into();
+        let body = |name: &str, res: &str, ns: &str, object: &str| PluginBody {
+            name: name.into(),
+            res: res.into(),
+            ns: ns.into(),
+            object: object.into(),
+            ..Default::default()
+        };
+        let run = async |b: PluginBody| plugin_command(&cfg, &b, &kube, &k8s::builtin_resources()).await;
+        // One that uses no row needs no object; a name podlight does not know stays.
+        assert_eq!(run(body("ctx", "", "", "")).await.ok().unwrap().1, ["echo", "kind-test", "$HOME"]);
+        for (b, why) in [
+            (body("nope", "", "", ""), "no plugin"),
+            (body("echo", "", "", ""), "say which"),
+            (body("echo", "nodes", "", "n1"), "is not for nodes"),
+            (body("echo", "what", "a", "b"), "unknown resource"),
+            (body("echo", "pods", "", "web"), "needs its namespace"),
+            (body("echo", "pods", "a/b", "web"), "is not a namespace"),
+            (body("echo", "pods", "-A", "web"), "is not a namespace"),
+        ] {
+            let e = run(b).await.err().unwrap().1;
+            assert!(e.contains(why), "{e}");
+        }
+        // The row is read from the API server, never taken from the caller.
+        assert!(run(body("echo", "pods", "shop", "web")).await.is_err());
     }
 }
