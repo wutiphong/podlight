@@ -13,6 +13,7 @@ use std::{
     process::Stdio,
     sync::Arc,
     task::{Context, Poll},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -24,11 +25,17 @@ use kube::{
     config::{ExecConfig, ExecInteractiveMode},
 };
 use serde::Deserialize;
-use tokio::sync::Mutex;
+use tokio::{io::AsyncReadExt as _, sync::Mutex};
 
 /// A token is renewed this long before it expires, so that none expires on its
 /// way to the API server.
 const MARGIN: SignedDuration = SignedDuration::from_secs(60);
+/// How long one run may take: long enough to sign in through a browser, but a
+/// plugin stuck on a dead connection must not hold every request for good.
+const LIMIT: Duration = Duration::from_secs(5 * 60);
+/// After a renewal failed, requests get its error for this long instead of
+/// another run each: the ones that waited for it, and the next poll's.
+const FAILED_FOR: Duration = Duration::from_secs(15);
 
 /// What the plugin prints: an `ExecCredential` with its `status`.
 #[derive(Deserialize)]
@@ -66,36 +73,62 @@ impl Token {
 /// The plugin's token, shared by a connection's clients.
 pub struct Login {
     exec: ExecConfig,
-    token: Mutex<Token>,
+    state: Mutex<State>,
+}
+
+struct State {
+    token: Token,
+    /// The last renewal, when it failed: when, and why.
+    failed: Option<(Instant, String)>,
+}
+
+impl State {
+    /// The header while the token lasts, or the error of a renewal that just
+    /// failed; None when the plugin has to run.
+    fn answer(&self) -> Option<Result<HeaderValue>> {
+        if !self.token.expiring() {
+            return Some(Ok(self.token.header.clone()));
+        }
+        let (at, why) = self.failed.as_ref()?;
+        (at.elapsed() < FAILED_FOR).then(|| Err(anyhow!("{why}")))
+    }
 }
 
 impl Login {
     /// The `Authorization` header, from a new run of the plugin when the token
     /// is about to expire. Requests that come meanwhile wait for that one run.
-    ///
-    /// The run is a task of its own: the request that started it may be dropped
-    /// (its view closed, a time limit), and a plugin stopped half way may have
-    /// used up its refresh token without saving the new one.
     async fn header(self: &Arc<Self>) -> Result<HeaderValue> {
-        {
-            let token = self.token.lock().await;
-            if !token.expiring() {
-                return Ok(token.header.clone());
-            }
+        if let Some(answer) = self.state.lock().await.answer() {
+            return answer;
         }
+        // A task of its own, so that the token is kept even when the request
+        // that started the run is dropped (its view closed, a time limit).
         let login = self.clone();
         tokio::spawn(async move {
-            let mut token = login.token.lock().await;
-            // Another request's run may have renewed it since.
-            if token.expiring() {
-                let s = run(&login.exec).await?;
-                let new =
-                    s.token.ok_or_else(|| anyhow!("login plugin {} gave no token this time", name(&login.exec)))?;
-                *token = Token::new(&new, s.expiration_timestamp)?;
+            let mut state = login.state.lock().await;
+            // Another request's run may have ended since.
+            if let Some(answer) = state.answer() {
+                return answer;
             }
-            Ok(token.header.clone())
+            match login.renew().await {
+                Ok(token) => {
+                    let header = token.header.clone();
+                    *state = State { token, failed: None };
+                    Ok(header)
+                }
+                Err(e) => {
+                    state.failed = Some((Instant::now(), e.to_string()));
+                    Err(e)
+                }
+            }
         })
         .await?
+    }
+
+    async fn renew(&self) -> Result<Token> {
+        let s = run(&self.exec, LIMIT).await?;
+        let token = s.token.ok_or_else(|| anyhow!("login plugin {} gave no token this time", name(&self.exec)))?;
+        Token::new(&token, s.expiration_timestamp)
     }
 }
 
@@ -112,7 +145,7 @@ pub async fn take(config: &mut Config) -> Result<Option<Arc<Login>>> {
         return Ok(None);
     }
     let Some(exec) = auth.exec.take() else { return Ok(None) };
-    let s = run(&exec).await?;
+    let s = run(&exec, LIMIT).await?;
     let pair = s.client_certificate_data.zip(s.client_key_data);
     if pair.is_none() && s.token.is_none() {
         bail!("login plugin {} gave neither a token nor a certificate and its key", name(&exec));
@@ -123,8 +156,8 @@ pub async fn take(config: &mut Config) -> Result<Option<Arc<Login>>> {
         auth.client_key_data = Some(b64(key).into());
     }
     let Some(token) = s.token else { return Ok(None) };
-    let token = Mutex::new(Token::new(&token, s.expiration_timestamp)?);
-    Ok(Some(Arc::new(Login { exec, token })))
+    let token = Token::new(&token, s.expiration_timestamp)?;
+    Ok(Some(Arc::new(Login { exec, state: Mutex::new(State { token, failed: None }) })))
 }
 
 fn name(exec: &ExecConfig) -> &str {
@@ -132,9 +165,12 @@ fn name(exec: &ExecConfig) -> &str {
 }
 
 /// One run of the plugin, as kubectl runs it: what it may ask and what it is
-/// told (`KUBERNETES_EXEC_INFO`) follow the kubeconfig. Dropping this does not
-/// stop the plugin (see [`Login::header`]).
-async fn run(exec: &ExecConfig) -> Result<Status> {
+/// told (`KUBERNETES_EXEC_INFO`) follow the kubeconfig.
+///
+/// It runs in a task of its own, so dropping this does not stop it or close its
+/// output: a plugin stopped half way may have used up its refresh token without
+/// saving the new one. Only `limit` stops it.
+async fn run(exec: &ExecConfig, limit: Duration) -> Result<Status> {
     let command = exec.command.as_deref().ok_or_else(|| anyhow!("the kubeconfig's login plugin has no command"))?;
     let interactive = exec.interactive_mode != Some(ExecInteractiveMode::Never);
     let mut spec = serde_json::json!({ "interactive": interactive });
@@ -159,25 +195,49 @@ async fn run(exec: &ExecConfig) -> Result<Status> {
     } else {
         cmd.stdin(Stdio::null()).stderr(Stdio::piped());
     }
-    let out = cmd.stdout(Stdio::piped()).spawn();
-    let out = match out {
-        Ok(child) => child.wait_with_output().await,
-        Err(e) => Err(e),
-    };
     // One message with the cause in it: a context switch shows only the outermost.
-    let out = out.map_err(|e| {
+    let mut child = cmd.stdout(Stdio::piped()).spawn().map_err(|e| {
         let hint = exec.install_hint.as_deref().map(|h| format!(" ({})", h.trim())).unwrap_or_default();
         anyhow!("running login plugin {command}: {e}{hint}")
     })?;
-    if !out.status.success() {
-        let said = String::from_utf8_lossy(&out.stderr);
+    let ended = tokio::spawn(async move {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
+        let read = async {
+            let out = async {
+                match &mut stdout {
+                    Some(r) => r.read_to_end(&mut out).await,
+                    None => Ok(0),
+                }
+            };
+            let err = async {
+                match &mut stderr {
+                    Some(r) => r.read_to_end(&mut err).await,
+                    None => Ok(0),
+                }
+            };
+            tokio::try_join!(out, err)?;
+            child.wait().await
+        };
+        let status = tokio::time::timeout(limit, read).await;
+        if status.is_err() {
+            let _ = child.kill().await;
+        }
+        (status, out, err)
+    });
+    let (status, stdout, stderr) = ended.await?;
+    let status = status
+        .map_err(|_| anyhow!("login plugin {command} did not finish within {}s", limit.as_secs()))?
+        .map_err(|e| anyhow!("running login plugin {command}: {e}"))?;
+    if !status.success() {
+        let said = String::from_utf8_lossy(&stderr);
         let said = said.trim();
-        bail!("login plugin {command} failed ({}){}{said}", out.status, if said.is_empty() { "" } else { ": " });
+        bail!("login plugin {command} failed ({status}){}{said}", if said.is_empty() { "" } else { ": " });
     }
     // JSON, or YAML, which client-go reads too. What it printed may hold the
     // token, so an error does not quote it.
     let credential: Option<Credential> =
-        serde_json::from_slice(&out.stdout).ok().or_else(|| serde_yaml::from_slice(&out.stdout).ok());
+        serde_json::from_slice(&stdout).ok().or_else(|| serde_yaml::from_slice(&stdout).ok());
     credential
         .ok_or_else(|| anyhow!("login plugin {command} did not print an ExecCredential"))?
         .status
@@ -318,10 +378,40 @@ mod tests {
                echo "{\"status\":{\"token\":\"t$n\",\"expirationTimestamp\":\"$y-01-01T00:00:00Z\"}}""#,
         );
         let login = take(&mut c).await.unwrap();
-        let cut = tokio::time::timeout(std::time::Duration::from_millis(100), sent(&login)).await;
+        let cut = tokio::time::timeout(Duration::from_millis(100), sent(&login)).await;
         assert!(cut.is_err(), "the view closed while the plugin ran");
         assert_eq!(sent(&login).await.unwrap(), "Bearer t2", "that run's token");
         assert_eq!(runs(&calls), 2);
+        let _ = std::fs::remove_file(calls);
+    }
+
+    #[tokio::test]
+    async fn a_failed_renewal_is_not_run_again_for_each_request() {
+        let (mut c, calls) = config(
+            "failing",
+            r#"[ "$(wc -c < "$0" | tr -d ' ')" = 1 ] || { echo 'sign in again' >&2; exit 1; }
+               echo '{"status":{"token":"t","expirationTimestamp":"2001-01-01T00:00:00Z"}}'"#,
+        );
+        let login = take(&mut c).await.unwrap().unwrap();
+        let all = tokio::join!(login.header(), login.header(), login.header());
+        for r in [all.0, all.1, all.2, login.header().await] {
+            assert!(r.unwrap_err().to_string().contains("sign in again"));
+        }
+        assert_eq!(runs(&calls), 2);
+        let _ = std::fs::remove_file(calls);
+    }
+
+    #[tokio::test]
+    async fn a_stuck_plugin_is_stopped_and_a_dropped_one_is_not() {
+        let (c, calls) = config("stuck", r#"sleep 0.4; printf y >> "$0""#);
+        let exec = c.auth_info.exec.unwrap();
+        let e = run(&exec, Duration::from_millis(100)).await.err().unwrap().to_string();
+        assert!(e.contains("did not finish"), "{e}");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(runs(&calls), 1, "stopped before its second write");
+        assert!(tokio::time::timeout(Duration::from_millis(100), run(&exec, LIMIT)).await.is_err());
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(runs(&calls), 3, "ran to its end though nobody waits");
         let _ = std::fs::remove_file(calls);
     }
 
