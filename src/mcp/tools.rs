@@ -1337,7 +1337,8 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 Some(w) => crate::rightsize::parse_window(&w).map_err(|err| format!("window: {err}"))?,
                 None => crate::rightsize::DEFAULT_WINDOW,
             };
-            let r = crate::rightsize::run(k, ns.as_deref(), window, &srv.rightsize, &srv.prices).await;
+            let r =
+                crate::rightsize::run(k, ns.as_deref(), window, &srv.rightsize.of(k, ns.as_deref()), &srv.prices).await;
             let json = serde_json::to_string_pretty(&r).map_err(e)?;
             Ok(format!("{}\n\nJSON:\n{json}", r.render_text()))
         }

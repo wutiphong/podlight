@@ -38,6 +38,11 @@ pub const SAMPLE_EVERY: Duration = Duration::from_secs(15);
 pub const MIN_SAMPLED: SignedDuration = SignedDuration::from_mins(2);
 /// Sampling stops when nobody asked for this long.
 const IDLE: Duration = Duration::from_secs(10 * 60);
+/// Samples that nobody asked for for this long are not the usage now any more.
+const KEPT: Duration = Duration::from_secs(60 * 60);
+/// Samples further apart than this had none between them (the sampling had
+/// stopped): that time does not count as sampled.
+const GAP: SignedDuration = SignedDuration::from_mins(5);
 /// The most samples kept per container (a day at one per 15 s).
 const MAX_SAMPLES: usize = 5760;
 
@@ -920,11 +925,14 @@ struct Sampling {
     /// Bumped when the scope changes; a sampling task of another one stops.
     generation: u64,
     running: bool,
+    /// The connection last asked with: one made since (a new login) takes over.
+    kube: Option<Kube>,
     asked: Option<Instant>,
     /// The last poll, failed or not, to pace the next.
     tried: Option<Instant>,
-    first: Option<Timestamp>,
     last: Option<Timestamp>,
+    /// How long was sampled, without the gaps.
+    span: SignedDuration,
     samples: usize,
     series: HashMap<Key, Series>,
     error: Option<String>,
@@ -941,8 +949,8 @@ impl Sampling {
             }
         };
         self.error = None;
-        self.first.get_or_insert(at);
-        self.last = Some(at);
+        let since = self.last.replace(at).map(|last| at.duration_since(last));
+        self.span += since.filter(|d| (SignedDuration::ZERO..=GAP).contains(d)).unwrap_or_default();
         self.samples += 1;
         for (key, u) in snap.containers {
             let s = self.series.entry(key).or_default();
@@ -987,12 +995,12 @@ impl Sampler {
         let Ok(mut s) = self.0.lock() else { return };
         let scope = Self::scope(&mut s, kube, ns);
         s.asked = Some(Instant::now());
+        s.kube = Some(kube.clone());
         if s.running {
             return;
         }
         s.running = true;
-        let (weak, generation, kube) = (Arc::downgrade(&self.0), s.generation, kube.clone());
-        tokio::spawn(sample_loop(weak, generation, kube, scope.1));
+        tokio::spawn(sample_loop(Arc::downgrade(&self.0), s.generation, scope.1));
     }
 
     /// Start over when the context or namespace changed; the scope.
@@ -1031,8 +1039,12 @@ impl Sampler {
             .iter()
             .filter_map(|(k, v)| Some((k.clone(), Used::both(p95(v.cpu.iter().copied())?, v.mem_max))))
             .collect();
-        let span = s.first.zip(s.last).map(|(a, b)| b.duration_since(a)).unwrap_or_default();
-        Sampled { usage, span, samples: s.samples, error: s.error.clone() }
+        Sampled { usage, span: s.span, samples: s.samples, error: s.error.clone() }
+    }
+
+    /// Whether nobody asked for its samples for [`KEPT`].
+    fn old(&self) -> bool {
+        self.0.lock().is_ok_and(|s| s.asked.is_some_and(|a| a.elapsed() > KEPT))
     }
 
     /// Samples taken so far, to know when to rebuild.
@@ -1041,14 +1053,55 @@ impl Sampler {
     }
 }
 
+/// The samplers of the web and MCP servers, whose clients may ask for several
+/// namespaces in turn: one for each context and namespace, as a [`Sampler`]
+/// starts over when the namespace changes and none would get its 2 minutes.
+#[derive(Default)]
+pub struct Samplers(Mutex<Vec<(Scope, Sampler)>>);
+
+/// A context and a namespace (None = all).
+type Scope = (String, Option<String>);
+
+/// How many are kept; each asks metrics-server every 15 s until nobody asked
+/// for it for 10 minutes. Past it, the one asked for longest ago goes.
+const MAX_SAMPLERS: usize = 32;
+
+impl Samplers {
+    /// The sampler of `ns` in `kube`'s context; a new one when its samples are
+    /// [too old](KEPT).
+    pub fn of(&self, kube: &Kube, ns: Option<&str>) -> Sampler {
+        let scope = (kube.context.clone(), ns.map(str::to_string));
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Kept in the order they were last asked for.
+        let sampler = match all.iter().position(|(s, _)| *s == scope) {
+            Some(at) => Some(all.remove(at).1).filter(|s| !s.old()).unwrap_or_default(),
+            None => Sampler::default(),
+        };
+        if all.len() >= MAX_SAMPLERS {
+            all.remove(0);
+        }
+        all.push((scope, sampler.clone()));
+        sampler
+    }
+
+    /// The server moves from one connection to another. When that is another
+    /// context, cluster or user, they all stop: the old one is not to be asked
+    /// (or logged in to) any more. Picking the same context again keeps them.
+    pub fn moved(&self, from: &Kube, to: &Kube) {
+        if (&from.context, &from.cluster, &from.user) != (&to.context, &to.cluster, &to.user) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+}
+
 fn pod_scope(ns: Option<&str>) -> PodScope {
     ns.map_or(PodScope::All, |n| PodScope::Namespace(n.to_string()))
 }
 
-async fn sample_loop(weak: Weak<Mutex<Sampling>>, generation: u64, kube: Kube, ns: Option<String>) {
+async fn sample_loop(weak: Weak<Mutex<Sampling>>, generation: u64, ns: Option<String>) {
     let scope = pod_scope(ns.as_deref());
     loop {
-        // How long until the next poll is due, or None to stop.
+        // How long until the next poll is due and the connection for it, or None to stop.
         let due = |weak: &Weak<Mutex<Sampling>>| {
             let arc = weak.upgrade()?;
             let mut s = arc.lock().ok()?;
@@ -1059,16 +1112,17 @@ async fn sample_loop(weak: Weak<Mutex<Sampling>>, generation: u64, kube: Kube, n
                 s.running = false;
                 return None;
             }
-            Some(s.tried.map_or(Duration::ZERO, |t| SAMPLE_EVERY.saturating_sub(t.elapsed())))
+            let wait = s.tried.map_or(Duration::ZERO, |t| SAMPLE_EVERY.saturating_sub(t.elapsed()));
+            Some((wait, s.kube.clone()?))
         };
-        match due(&weak) {
+        let kube = match due(&weak) {
             None => return,
-            Some(wait) if !wait.is_zero() => {
+            Some((wait, _)) if !wait.is_zero() => {
                 tokio::time::sleep(wait).await;
                 continue;
             }
-            Some(_) => {}
-        }
+            Some((_, kube)) => kube,
+        };
         let snap = metrics::fetch(&kube, &scope).await.map_err(|e| e.to_string());
         {
             let Some(arc) = weak.upgrade() else { return };
@@ -1379,6 +1433,61 @@ mod tests {
         let r = sampler.read();
         assert_eq!((r.samples, r.span, r.error), (2, MIN_SAMPLED, None));
         assert_eq!(r.usage[&key("p")], Used::both(9.0, 9.0 * MIB));
+        // Asked for again after its sampling had stopped: the time between does not count.
+        sampler.0.lock().unwrap().ingest(t0 + SignedDuration::from_mins(17), snap(9.0));
+        sampler.0.lock().unwrap().ingest(t0 + SignedDuration::from_mins(18), snap(9.0));
+        assert_eq!((sampler.read().samples, sampler.read().span), (4, SignedDuration::from_mins(3)));
+        // Nor does a clock that is set back take any away.
+        sampler.0.lock().unwrap().ingest(t0 - SignedDuration::from_mins(60), snap(9.0));
+        assert_eq!(sampler.read().span, SignedDuration::from_mins(3));
+    }
+
+    #[tokio::test]
+    async fn clients_that_ask_for_different_namespaces_both_get_their_samples() {
+        let mut kube = Kube::offline().unwrap();
+        kube.context = "one".into();
+        let all = Samplers::default();
+        let t0 = Timestamp::now();
+        for minute in 0..3 {
+            for ns in [Some("shop"), Some("pay"), None] {
+                let sampler = all.of(&kube, ns);
+                // As `run` does: the sampler starts over only for another scope.
+                Sampler::scope(&mut sampler.0.lock().unwrap(), &kube, ns);
+                let at = t0 + SignedDuration::from_secs(60 * minute);
+                sampler.0.lock().unwrap().ingest(at, Ok(Snapshot::default()));
+            }
+        }
+        for ns in [Some("shop"), Some("pay"), None] {
+            let r = all.of(&kube, ns).read();
+            assert_eq!((r.samples, r.span), (3, MIN_SAMPLED), "{ns:?}");
+        }
+        // One that nobody asked for for long starts over.
+        let asked = |ago: Duration| Instant::now().checked_sub(ago);
+        if let Some(long_ago) = asked(KEPT + Duration::from_secs(1)) {
+            all.of(&kube, None).0.lock().unwrap().asked = Some(long_ago);
+            assert_eq!(all.of(&kube, None).read().samples, 0);
+        }
+        all.of(&kube, Some("pay")).0.lock().unwrap().asked = asked(IDLE * 2);
+        assert_eq!(all.of(&kube, Some("pay")).read().samples, 3);
+        // Another context's namespace of the same name is another one.
+        kube.context = "two".into();
+        assert_eq!(all.of(&kube, Some("shop")).read().samples, 0);
+        // The ones asked for lately stay when there are too many.
+        kube.context = "one".into();
+        for n in 0..MAX_SAMPLERS - 1 {
+            all.of(&kube, Some("shop"));
+            all.of(&kube, Some(&format!("ns-{n}")));
+        }
+        assert_eq!(all.0.lock().unwrap().len(), MAX_SAMPLERS);
+        assert_eq!((all.of(&kube, Some("shop")).read().samples, all.of(&kube, Some("pay")).read().samples), (3, 0));
+        // Their tasks hold them weakly, so clearing stops the sampling.
+        let weak = Arc::downgrade(&all.of(&kube, Some("shop")).0);
+        all.moved(&kube, &kube);
+        assert!(weak.upgrade().is_some(), "the same context picked again");
+        let mut other = kube.clone();
+        other.context = "two".into();
+        all.moved(&kube, &other);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
