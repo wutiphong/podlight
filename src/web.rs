@@ -19,6 +19,7 @@ pub(crate) mod act;
 mod contexts;
 pub(crate) mod files;
 pub(crate) mod forward;
+mod gitops;
 mod helm;
 mod listwatch;
 mod live;
@@ -347,6 +348,10 @@ fn router(srv: Arc<Srv>) -> Router {
         .route("/api/relations", get(relate::relations))
         .route("/api/diff", get(revisions::diff))
         .route("/api/why", get(why::why))
+        .route("/api/gitops", get(gitops::list))
+        .route("/api/gitops/managed", get(gitops::managed))
+        .route("/api/gitops/ask", get(gitops::ask))
+        .route("/api/manager", get(gitops::manager))
         .route("/api/drain", get(act::drain_check))
         .route("/api/netpol", get(netpol::netpol))
         .route("/api/reach", get(netpol::reach))
@@ -1172,6 +1177,7 @@ async fn explain_view(
             (title, crate::netpol::explain_reach(&cmds, (&from.0, &from.1), (&to.0, &to.1)))
         }
         "doctor" => ("doctor".into(), explain::scans(&cmds, ns.as_deref(), "Doctor")),
+        "gitops" => ("gitops".into(), crate::gitops::explain_list(&cmds, ns.as_deref())),
         "deprecations" => ("deprecated APIs".into(), crate::deprecations::explain(&cmds, ns.as_deref())),
         "rightsize" => {
             let window = rightsize_window(&raw)?;

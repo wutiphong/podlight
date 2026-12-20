@@ -253,7 +253,7 @@ fn draw_resources(f: &mut Frame, form: &crate::app::ResForm) {
     const W: usize = 13;
     let name_w = form.rows.iter().map(|r| r.name.chars().count()).max().unwrap_or(0).clamp(9, 24);
     let width = (name_w + 2 + 4 * (W + 1) + 4) as u16;
-    let height = form.rows.len() as u16 + 11 + 2 * form.whole.is_some() as u16;
+    let height = form.rows.len() as u16 + 11 + 2 * form.whole.is_some() as u16 + 2 * form.managed.is_some() as u16;
     let r = centered(f.area(), width.max(84), height);
     clear(f, r);
     let block = Block::new()
@@ -264,6 +264,13 @@ fn draw_resources(f: &mut Frame, form: &crate::app::ResForm) {
 
     let pad = |s: &str, w: usize| format!("{s:<w$}");
     let mut lines: Vec<Line> = Vec::new();
+    if let Some(m) = &form.managed {
+        // Two rows: who manages it, then what becomes of the change.
+        let (who, then) = m.split_once(": ").unwrap_or((m, ""));
+        let style = Style::new().fg(pal().warn);
+        lines.push(Line::styled(who.to_string(), style));
+        lines.push(Line::styled(format!("  {then}"), style));
+    }
     if let Some(w) = &form.whole {
         let style = Style::new().fg(pal().warn);
         lines.push(Line::styled(format!("The whole pod sets {w} (request/limit)."), style));
@@ -532,6 +539,19 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 h.extend([("s", "scale/suspend"), ("t", "run cronjob"), ("X", "xray"), ("ctrl-d", "delete")]);
                 h.extend([("esc", "back")]);
             }
+            Source::Gitops { .. } => {
+                h.extend([
+                    ("enter", "managed"),
+                    ("!", "why"),
+                    ("s", "sync"),
+                    ("r", "refresh"),
+                    ("z", "suspend/resume"),
+                ]);
+                h.extend([("d", "describe"), ("y", "yaml"), ("esc", "back")]);
+            }
+            Source::GitopsManaged { .. } => {
+                h.extend([("enter", "pods/yaml"), ("d", "describe"), ("y", "yaml"), ("!", "why"), ("esc", "back")])
+            }
             Source::Deprecations { .. } => {
                 h.extend([("enter", "release/yaml"), ("d", "describe"), ("ctrl-r", "check again"), ("esc", "back")])
             }
@@ -635,6 +655,17 @@ fn status_color(cols: &[usize], t: &TableView, row: &crate::k8s::Row) -> Color {
     }
     if col("TYPE").is_some_and(|t| t == "Warning") {
         return pal().warn;
+    }
+    // Argo CD and Flux objects, and what they manage.
+    if let (Some(sync), Some(health)) = (col("SYNC"), col("HEALTH")) {
+        let message = col("MESSAGE").is_some_and(|m| !m.is_empty());
+        return match health.as_str() {
+            "Degraded" | "Missing" => pal().error,
+            "Progressing" => pal().warn,
+            _ if message => pal().error,
+            _ if sync == "OutOfSync" || health == "Unknown" => pal().warn,
+            _ => pal().healthy,
+        };
     }
     let status = col("STATUS").or_else(|| col("STATE")).map(String::as_str).unwrap_or("");
     let (bad, pending) = (crate::app::BAD_STATUS, crate::app::PENDING_STATUS);
@@ -1217,6 +1248,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
                 (":helm [ns|all]", "helm releases: history, values, manifest, rollback, uninstall"),
                 (":charts [term]", "charts in the added helm repositories; enter installs one"),
                 (":repos", "helm chart repositories: a add, u update, ctrl-d remove"),
+                (":gitops [ns|all]", "Argo CD and Flux: sync, health, why one fails; s sync, z suspend/resume"),
                 (":workloads [ns|all]", "deployments, statefulsets, daemonsets, jobs and cronjobs in one table"),
                 (
                     ":xray [kind] [ns|all]",

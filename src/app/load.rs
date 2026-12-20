@@ -256,6 +256,36 @@ impl App {
                     }
                 });
             }
+            Source::Gitops { namespace } => {
+                t.inflight = true;
+                // Numbered like a list, so an answer for the namespace before a switch is dropped.
+                t.load_seq += 1;
+                t.load_started = Some(Instant::now());
+                let (seq, ns) = (t.load_seq, namespace.clone());
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let set = ns.as_deref().is_none_or(|n| n.contains(','));
+                    let (result, failed) = match gitops::entries(&kube, ns.as_deref()).await {
+                        Ok((e, failed)) => (Ok(gitops::table(e, set, jiff::Timestamp::now())), Some(failed)),
+                        Err(e) => (Err(format!("{e:#}")), None),
+                    };
+                    let _ = tx.send(Msg::Table { id, seq, result });
+                    if let Some(failed) = failed {
+                        let _ = tx.send(Msg::LeftOut { id, seq, failed });
+                    }
+                });
+            }
+            Source::GitopsManaged { kind, ns, name } => {
+                t.inflight = true;
+                let (kind, ns, name) = (*kind, ns.clone(), name.clone());
+                self.spawn(async move {
+                    let result = gitops::get(&kube, kind, &ns, &name)
+                        .await
+                        .map(|o| gitops::managed_table(&gitops::managed(kind, &o)))
+                        .map_err(|e| format!("{e:#}"));
+                    Msg::Table { id, seq: 0, result }
+                });
+            }
             Source::Dir(path) => {
                 t.inflight = true;
                 let path = path.clone();

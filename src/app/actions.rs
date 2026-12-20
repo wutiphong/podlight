@@ -399,11 +399,15 @@ impl App {
         let k = self.kube.clone();
         self.spawn(async move {
             match k.get_json(&res, ns.as_deref(), &name).await {
-                Ok(obj) => Msg::Prompt {
-                    prompt: format!("Scale {} {name} to replicas", res.kind),
-                    initial: obj["spec"]["replicas"].as_i64().unwrap_or(1).to_string(),
-                    action: Action::Scale { res, ns, name },
-                },
+                Ok(obj) => {
+                    let managed = gitops::object_note(&k, &res, &obj).await;
+                    Msg::ManagedPrompt {
+                        managed,
+                        prompt: format!("Scale {} {name} to replicas", res.kind),
+                        initial: obj["spec"]["replicas"].as_i64().unwrap_or(1).to_string(),
+                        action: Action::Scale { res, ns, name },
+                    }
+                }
                 Err(e) => Msg::Flash(Level::Error, e.to_string()),
             }
         });
@@ -456,6 +460,7 @@ impl App {
             match k.get_json(&res, ns.as_deref(), &name).await {
                 Ok(obj) => {
                     let names = containers::container_names(&obj, &res.kind);
+                    let managed = gitops::object_note(&k, &res, &obj).await;
                     if !image {
                         let orig = containers::resource_rows(&obj, &res.kind);
                         let mut rows = orig.clone();
@@ -482,6 +487,7 @@ impl App {
                         return Msg::Resources(Box::new(ResForm {
                             target,
                             kind,
+                            managed,
                             whole: containers::whole_pod(&obj, &res_kind),
                             orig,
                             rows,
@@ -493,7 +499,8 @@ impl App {
                     }
                     let prompt = format!("Image for {} {name} (container=image, ...)", res.kind);
                     let initial = containers::images_text(&obj, &res.kind);
-                    Msg::Prompt { prompt, initial, action: Action::EditContainers { res, ns, name, names, image } }
+                    let action = Action::EditContainers { res, ns, name, names, image };
+                    Msg::ManagedPrompt { managed, prompt, initial, action }
                 }
                 Err(e) => Msg::Flash(Level::Error, e.to_string()),
             }
@@ -780,6 +787,15 @@ impl App {
                 self.bulk("Restarting", kind, targets, move |k, ns, name| {
                     let res = res.clone();
                     async move { k.restart(&res, ns.as_deref(), &name).await }
+                });
+            }
+            Action::Gitops { kind, ns, name, verb } => {
+                let k = self.kube.clone();
+                self.spawn(async move {
+                    match gitops::act(&k, kind, &ns, &name, verb).await {
+                        Ok(m) => Msg::Flash(Level::Info, m),
+                        Err(e) => Msg::Flash(Level::Error, format!("{e:#}")),
+                    }
                 });
             }
             Action::Drain { node } => {

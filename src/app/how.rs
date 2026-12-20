@@ -120,6 +120,8 @@ impl App {
                         }
                         items
                     }
+                    Source::Gitops { namespace } => gitops::explain_list(&c, namespace.as_deref()),
+                    Source::GitopsManaged { kind, ns, name } => gitops::explain_one(&c, *kind, ns, name),
                     Source::Xray { namespace, .. } => explain::xray(&c, namespace.as_deref()),
                     Source::HelmHistory { ns, name } => explain::helm_history(&c, ns, name),
                     Source::Charts { term } => {

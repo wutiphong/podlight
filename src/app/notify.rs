@@ -50,7 +50,9 @@ impl App {
         if let Some(View::Table(t)) = self.views.iter().rev().find(|v| !matches!(v, View::Help)) {
             match &t.source {
                 Source::List(q) if q.resource.namespaced => return q.namespace.clone(),
-                Source::Workloads { namespace } | Source::Xray { namespace, .. } => return namespace.clone(),
+                Source::Workloads { namespace } | Source::Gitops { namespace } | Source::Xray { namespace, .. } => {
+                    return namespace.clone();
+                }
                 Source::Events(q) => return q.namespace.clone(),
                 _ => {}
             }

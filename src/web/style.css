@@ -383,6 +383,7 @@ pre.text.xray { flex: none; border-radius: 6px; max-height: none; }
 td.acts { white-space: nowrap; }
 td.acts button { margin-right: 4px; }
 #dbody > .pane > .note { padding: 8px 14px 0; }
+.note.warn { color: var(--warn); padding: 0; }
 .note.jqerr { color: var(--bad); }
 .note.jqerr:empty { display: none; }
 

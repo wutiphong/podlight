@@ -826,7 +826,7 @@ impl App {
                     q.namespace = ns.clone();
                     self.load(i);
                 }
-                Source::Workloads { namespace } => {
+                Source::Workloads { namespace } | Source::Gitops { namespace } => {
                     *namespace = ns.clone();
                     self.load(i);
                 }
@@ -910,7 +910,7 @@ impl App {
                 match key.code {
                     KeyCode::Enter | KeyCode::Char('d') => self.open_describe(res, ns, row.name),
                     KeyCode::Char('y') => self.open_yaml(res, ns, row.name),
-                    KeyCode::Char('!') => match (why::Kind::of(&res.kind), ns) {
+                    KeyCode::Char('!') => match (why::Kind::of_resource(&res.group, &res.kind), ns) {
                         (Some(kind), Some(ns)) => self.open_why(kind, ns, row.name),
                         _ => self.flash(Level::Info, "! explains pods and workloads"),
                     },
@@ -1101,6 +1101,47 @@ impl App {
                     _ => {}
                 }
             }
+            Source::Gitops { .. } => {
+                let kind = t.data.columns.iter().position(|c| c.name == "KIND").and_then(|i| row.cells.get(i));
+                let Some(kind) = kind.and_then(|k| gitops::Kind::parse(k)) else { return };
+                let (ns, name) = (row.namespace.clone().unwrap_or_default(), row.name.clone());
+                match key.code {
+                    KeyCode::Enter => self.push_table(Source::GitopsManaged { kind, ns, name }),
+                    KeyCode::Char('v') if kind == gitops::Kind::HelmRelease => self.open_flux_release(ns, name),
+                    KeyCode::Char('!') => self.open_why(why::Kind::Gitops(kind), ns, name),
+                    KeyCode::Char('s') => self.begin_gitops(kind, ns, name, Some(gitops::Verb::Sync)),
+                    KeyCode::Char('r') => self.begin_gitops(kind, ns, name, Some(gitops::Verb::Refresh)),
+                    KeyCode::Char('z') => self.begin_gitops(kind, ns, name, None),
+                    KeyCode::Char('d' | 'y') => {
+                        let Some(res) = self.resource_of(kind.group(), kind.name()) else { return };
+                        if key.code == KeyCode::Char('y') {
+                            self.open_yaml(res, Some(ns), name);
+                        } else {
+                            self.open_describe(res, Some(ns), name);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Source::GitopsManaged { .. } => {
+                // KIND is `Deployment.apps`.
+                let cell = row.cells.first().cloned().unwrap_or_default();
+                let (kind, group) = cell.split_once('.').unwrap_or((&cell, ""));
+                let Some(res) = self.resource_of(group, kind) else {
+                    return self.flash(Level::Warn, format!("{cell} is not served by this cluster"));
+                };
+                let ns = row.namespace.clone().filter(|_| res.namespaced);
+                match key.code {
+                    KeyCode::Enter if k8s::has_pod_selector(kind) => self.drill(res, ns, row.name),
+                    KeyCode::Enter | KeyCode::Char('y') => self.open_yaml(res, ns, row.name),
+                    KeyCode::Char('d') => self.open_describe(res, ns, row.name),
+                    KeyCode::Char('!') => match (why::Kind::of_resource(&res.group, &res.kind), ns) {
+                        (Some(kind), Some(ns)) => self.open_why(kind, ns, row.name),
+                        _ => self.flash(Level::Info, "! explains pods, workloads and GitOps objects"),
+                    },
+                    _ => {}
+                }
+            }
             Source::UsedBy { ns, .. } => {
                 let (ns, pod) = (ns.clone(), row.name.clone());
                 let pods = self.pods();
@@ -1267,7 +1308,7 @@ impl App {
                     "= compares revisions of Deployments, StatefulSets, DaemonSets, ReplicaSets and Helm releases",
                 ),
             },
-            KeyCode::Char('!') => match why::Kind::of(&res.kind) {
+            KeyCode::Char('!') => match why::Kind::of_resource(&res.group, &res.kind) {
                 Some(kind) => self.open_why(kind, ns.unwrap_or_default(), name),
                 None => self.flash(
                     Level::Info,
@@ -1391,12 +1432,12 @@ impl App {
                 }
                 let mut cmd = self.kube.kubectl_base();
                 cmd.extend(["edit".into(), res.kubectl_name()]);
-                if let (Some(ns), true) = (ns, res.namespaced) {
+                if let (Some(ns), true) = (ns.clone(), res.namespaced) {
                     cmd.extend(["-n".into(), ns]);
                 }
                 // `--` ends the flags: an RBAC object may be named like `--context=prod`.
-                cmd.extend(["--".into(), name]);
-                self.external = Some(cmd);
+                cmd.extend(["--".into(), name.clone()]);
+                self.edit_unless_managed(res, ns, name, cmd);
             }
             KeyCode::Char(c @ ('l' | 'p' | 'a')) if is_pod => self.open_logs(LogSpec {
                 ns: ns.unwrap_or_default(),

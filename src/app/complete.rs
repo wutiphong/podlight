@@ -37,7 +37,8 @@ const VERBS: [&str; 10] =
     ["get", "list", "watch", "create", "update", "patch", "delete", "deletecollection", "impersonate", "*"];
 
 /// Commands whose first argument is a namespace (or `all`).
-const NS_COMMANDS: [&str; 21] = [
+const NS_COMMANDS: [&str; 22] = [
+    "gitops",
     "events",
     "event",
     "ev",

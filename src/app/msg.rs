@@ -283,6 +283,18 @@ impl App {
                     self.mode = Mode::Resources(form);
                 }
             }
+            Msg::ManagedPrompt { managed, prompt, initial, action } => {
+                self.on_msg(Msg::Prompt { prompt, initial, action });
+                if let Some(note) = managed.filter(|_| matches!(self.mode, Mode::Input { .. })) {
+                    // As long as someone may look at the prompt.
+                    self.flash = Some(Flash {
+                        text: note,
+                        level: Level::Warn,
+                        at: Instant::now(),
+                        ttl: std::time::Duration::from_secs(60),
+                    });
+                }
+            }
             Msg::Prompt { prompt, initial, action } => {
                 // Don't clobber something the user is typing or confirming.
                 if matches!(
@@ -479,6 +491,19 @@ impl App {
                     self.flash(Level::Error, why);
                 } else if matches!(self.mode, Mode::Normal) && !self.editing() {
                     self.confirm(message, *action);
+                }
+            }
+            Msg::OpenRelease { ns, name } => {
+                if matches!(self.mode, Mode::Normal) {
+                    self.push_table(Source::HelmHistory { ns, name });
+                }
+            }
+            Msg::ManagedNote { since: asked, note } => {
+                if let Mode::Confirm { message, since, .. } = &mut self.mode
+                    && *since == asked
+                {
+                    message.push('\n');
+                    message.push_str(&note);
                 }
             }
             Msg::ConfirmExternal { message, cmd } => {
