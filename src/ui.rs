@@ -267,7 +267,7 @@ fn draw_resources(f: &mut Frame, form: &crate::app::ResForm) {
     if let Some(w) = &form.whole {
         let style = Style::new().fg(pal().warn);
         lines.push(Line::styled(format!("The whole pod sets {w} (request/limit)."), style));
-        lines.push(Line::styled("That counts instead of these values; change it in YAML (e).", style));
+        lines.push(Line::styled("Its requests replace these, its limits cap them all; change it in YAML (e).", style));
     }
     lines.push(Line::from(vec![
         Span::styled(pad("CONTAINER", name_w + 2), Style::new().fg(label_color()).bold()),
@@ -1400,10 +1400,6 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: &mut u16) {
 fn draw_confirm(f: &mut Frame, message: &str) {
     // A second line, if any, is the command it runs; long lines wrap.
     let width = (message.lines().map(|l| l.chars().count()).max().unwrap_or(0) as u16 + 8).max(30).min(f.area().width);
-    let inner = width.saturating_sub(2).max(1) as usize;
-    let rows: usize = message.lines().map(|l| l.chars().count().max(1).div_ceil(inner)).sum();
-    let r = centered(f.area(), width, rows.max(1) as u16 + 4);
-    clear(f, r);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
@@ -1421,7 +1417,12 @@ fn draw_confirm(f: &mut Frame, message: &str) {
         ])
         .alignment(Alignment::Center),
     ]);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), r);
+    // Counted as it wraps (at words), so the yes/no line always fits.
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let rows = text.line_count(width.saturating_sub(2).max(1)) as u16;
+    let r = centered(f.area(), width, rows + 2);
+    clear(f, r);
+    f.render_widget(text.block(block), r);
 }
 
 fn usage_color(p: f64) -> Color {
@@ -2197,6 +2198,18 @@ fn draw_details(f: &mut Frame, d: Option<&mut DetailsPane>, m: &Metrics, report:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrapped_confirm_keeps_its_answers() {
+        let drain = "Drain node worker-2? It is cordoned, then every pod except DaemonSet and static pods is evicted. \
+                     As checked: 2 pods will be refused, 1 pod is lost for good.";
+        for width in 40..=200 {
+            let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+            t.draw(|f| draw_confirm(f, drain)).unwrap();
+            let text: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            assert!(text.contains("<y> yes    <n> no"), "{width} columns");
+        }
+    }
 
     #[test]
     fn highlight_crosses_spans() {

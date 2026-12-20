@@ -446,7 +446,8 @@ pub fn check(node: &str, input: &Input) -> Report {
     let mut ready: BTreeMap<Workload, (usize, usize)> = BTreeMap::new();
     for p in input.pods.iter().filter(|p| why::pod_ready(p) && p.metadata.deletion_timestamp.is_none() && !finished(p))
     {
-        let Some(w) = workload(p).filter(|w| w.1 != "Job" && w.1 != "DaemonSet") else { continue };
+        // Static pods are controlled by their node, and stay.
+        let Some(w) = workload(p).filter(|w| w.1 != "Job" && stays(p).is_none()) else { continue };
         let n = ready.entry(w).or_default();
         if on(p) == Some(node) { n.0 += 1 } else { n.1 += 1 }
     }
@@ -691,7 +692,8 @@ mod tests {
         let bare =
             |name: &str| set(with(pod(name), "/metadata/ownerReferences", json!([])), "/metadata", "name", json!(name));
         let ds = with(pod("agent"), "/metadata/ownerReferences/0/kind", json!("DaemonSet"));
-        let mirror = set(bare("etcd"), "/metadata", "annotations", json!({ "kubernetes.io/config.mirror": "x" }));
+        let mirror = with(pod("etcd"), "/metadata/ownerReferences/0/kind", json!("Node"));
+        let mirror = set(mirror, "/metadata", "annotations", json!({ "kubernetes.io/config.mirror": "x" }));
         let done = with(bare("done"), "/status/phase", json!("Succeeded"));
         let job = with(pod("batch"), "/metadata/ownerReferences/0/kind", json!("Job"));
         let cache = set(pod("cache"), "/spec", "volumes", json!([{ "name": "tmp", "emptyDir": {} }]));

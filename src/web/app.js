@@ -1485,7 +1485,7 @@ function resourcesDialog(d, what, out, prefill) {
       ? 'The pod is resized in place, without a restart where the runtime allows it.'
       : 'The pods are replaced with the new values, as a rolling update.')
       + ' Leave a field empty to unset it. ↑ and ↓ in a field step through the common values.' }),
-    out.whole ? el('p', { class: 'note', text: `The whole pod sets ${out.whole}, which counts instead; change it in YAML (Edit tab).` }) : null,
+    out.whole ? el('p', { class: 'note', text: `The whole pod sets ${out.whole} (request/limit): its requests replace the sum of these, and its limits cap them all, under which each container's own limit still applies. Change it in YAML (Edit tab).` }) : null,
     ...cards,
     el('div', { class: 'res-foot' }, summary, reset),
     cmd), [

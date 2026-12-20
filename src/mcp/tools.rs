@@ -479,7 +479,7 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "set_resources",
-            "Change container requests/limits; a pod is resized in place. Format: \"app cpu=100m/500m mem=64Mi/128Mi; sidecar cpu=-/-\" (request/limit, - removes; without /LIM the limit stays as it is). What a pod sets for all its containers together (spec.resources) counts instead of these; change that with replace_object. Suggested requests from measured usage come from the rightsize tool.",
+            "Change container requests/limits; a pod is resized in place. Format: \"app cpu=100m/500m mem=64Mi/128Mi; sidecar cpu=-/-\" (request/limit, - removes; without /LIM the limit stays as it is). What a pod sets for all its containers together (spec.resources) is changed with replace_object: its requests replace the sum of the containers', and its limits cap them all, while each container's own limit still applies. Suggested requests from measured usage come from the rightsize tool.",
             object(json!({ "resources": str_p("name cpu=REQ/LIM mem=REQ/LIM; ...") })),
             &["resource", "name", "resources"],
             true,
