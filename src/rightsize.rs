@@ -1130,7 +1130,8 @@ pub fn explain(
                         out.push(c.raw(&prom::query_path(&ep, &cpu)));
                     }
                     Endpoint::Url { host, port, .. } => {
-                        out.push(Item::Cmd(format!("curl -s 'http://{host}:{port}{}'", prom::query_path(&ep, &cpu))));
+                        let at = prom::host_port(host, *port);
+                        out.push(Item::Cmd(format!("curl -s 'http://{at}{}'", prom::query_path(&ep, &cpu))));
                     }
                 }
             }

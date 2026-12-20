@@ -20,10 +20,15 @@ pub enum Endpoint {
 impl Endpoint {
     pub fn describe(&self) -> String {
         match self {
-            Endpoint::Url { host, port, base } => format!("http://{host}:{port}{base}"),
+            Endpoint::Url { host, port, base } => format!("http://{}{base}", host_port(host, *port)),
             Endpoint::Service { ns, name, port } => format!("service {ns}/{name}:{port}"),
         }
     }
+}
+
+/// `host:port`, with an IPv6 address in brackets (`[::1]:9090`).
+pub fn host_port(host: &str, port: u16) -> String {
+    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
 }
 
 pub fn parse_url(url: &str) -> Result<Endpoint> {
@@ -35,9 +40,21 @@ pub fn parse_url(url: &str) -> Result<Endpoint> {
         None => bail!("PODLIGHT_PROMETHEUS_URL must start with http://"),
     };
     let (hostport, base) = rest.split_once('/').map(|(h, b)| (h, format!("/{b}"))).unwrap_or((rest, String::new()));
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().map_err(|_| anyhow!("bad port in {url}"))?),
-        None => (hostport.to_string(), 80),
+    // An IPv6 address is in brackets (`[::1]:9090`); its colons are not the port's.
+    let (host, port) = match hostport.strip_prefix('[') {
+        Some(v6) => {
+            let (h, rest) = v6.split_once(']').ok_or_else(|| anyhow!("bad address in {url}"))?;
+            let port = match rest.strip_prefix(':') {
+                Some(p) => p.parse().map_err(|_| anyhow!("bad port in {url}"))?,
+                None if rest.is_empty() => 80,
+                None => bail!("bad address in {url}"),
+            };
+            (h.to_string(), port)
+        }
+        None => match hostport.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse().map_err(|_| anyhow!("bad port in {url}"))?),
+            None => (hostport.to_string(), 80),
+        },
     };
     Ok(Endpoint::Url { host, port, base: base.trim_end_matches('/').to_string() })
 }
@@ -95,16 +112,18 @@ const URL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// or MCP request) for good.
 async fn http_get(host: &str, port: u16, path: &str) -> Result<String> {
     let buf = tokio::time::timeout(URL_TIMEOUT, async {
-        let mut sock = tokio::net::TcpStream::connect((host, port)).await.with_context(|| format!("{host}:{port}"))?;
-        let req =
-            format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
+        let mut sock = tokio::net::TcpStream::connect((host, port)).await.with_context(|| host_port(host, port))?;
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            host_port(host, port)
+        );
         sock.write_all(req.as_bytes()).await?;
         let mut buf = Vec::new();
         sock.read_to_end(&mut buf).await?;
         anyhow::Ok(buf)
     })
     .await
-    .map_err(|_| anyhow!("{host}:{port} did not answer within {}s", URL_TIMEOUT.as_secs()))??;
+    .map_err(|_| anyhow!("{} did not answer within {}s", host_port(host, port), URL_TIMEOUT.as_secs()))??;
     // Split and join the chunks as bytes, and decode text only then: a chunk
     // may end inside a multi-byte character.
     let end = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| anyhow!("bad HTTP response"))?;
@@ -446,6 +465,11 @@ mod tests {
             Endpoint::Url { host: "localhost".into(), port: 9090, base: "/prom".into() }
         );
         assert!(parse_url("https://prom.example.com").is_err());
+        let v6 = parse_url("http://[::1]:9090").unwrap();
+        assert_eq!(v6, Endpoint::Url { host: "::1".into(), port: 9090, base: String::new() });
+        assert_eq!(parse_url(&v6.describe()).unwrap(), v6);
+        assert_eq!(parse_url("http://[fd00::1]/prom").unwrap().describe(), "http://[fd00::1]:80/prom");
+        assert!(parse_url("http://[::1:9090").is_err());
     }
 
     #[test]
