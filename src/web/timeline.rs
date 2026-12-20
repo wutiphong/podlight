@@ -32,10 +32,11 @@ pub fn query(raw: &HashMap<String, String>) -> Result<timeline::Query, ApiError>
 }
 
 pub async fn get(State(srv): S, Query(raw): Query<HashMap<String, String>>) -> ApiResult {
-    let kube = srv.current().await.kube;
+    let c = srv.current().await;
+    let kube = c.kube;
     let q = query(&raw)?;
     note_read(&kube.context, "timeline", &timeline::explain(&Cmds { context: &kube.context }, &q));
-    let r = timeline::run(&kube, &q).await?;
+    let r = timeline::run(&kube, &c.resources, &q).await?;
     // The page finds the row's resource by its group and Kind.
     let entries: Vec<_> = r
         .entries

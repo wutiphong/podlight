@@ -652,7 +652,7 @@ async function load(quiet) {
       table = out.table;
       summary.push(...costSummary(out));
     } else if (v.tool === 'timeline') {
-      const out = await api('/api/timeline', { ns: nsParam(), window: state.extra.window || '' });
+      const out = await api('/api/timeline', { ns: nsParam(), window: state.extra.since || '' });
       table = timelineTable(out, state.extra.what);
       for (const n of out.notes) summary.push(el('div', { class: 'note', text: n }));
     } else if (v.tool === 'gitops') {
@@ -1698,7 +1698,7 @@ async function showTab() {
     } else if (d.tab === 'files') {
       await filesPane(body, d);
     } else if (d.tab === 'revisions') {
-      await revisionsPane(body, d);
+      await revisionsPane(body, d, ...(d.diffOf || []));
     } else if (d.tab === 'why') {
       await whyPane(body, d);
     } else if (d.tab === 'timeline') {
@@ -1727,8 +1727,8 @@ function timelineTable(out, what) {
 }
 
 function timelineInputs(go) {
-  const win = el('input', { type: 'text', placeholder: 'window, e.g. 6h (default 1h)', value: state.extra.window || '', class: 'short' });
-  const read = () => { state.extra.window = win.value.trim(); go(); };
+  const win = el('input', { type: 'text', placeholder: 'window, e.g. 6h (default 1h)', value: state.extra.since || '', class: 'short' });
+  const read = () => { state.extra.since = win.value.trim(); go(); };
   win.addEventListener('keydown', (e) => { if (e.key === 'Enter') read(); });
   const what = el('select', { onchange: (e) => { state.extra.what = e.target.value; read(); } },
     ...[['', 'everything'], ['change', 'changes'], ['warning', 'warnings']].map(([v, t]) => el('option', { value: v, text: t, selected: (state.extra.what || '') === v })));
@@ -1738,23 +1738,32 @@ function timelineInputs(go) {
 // The row's object, or its Helm release; for a row that made a revision, the diff.
 function openEntry(e) {
   const [kind, ns, name] = e.object;
+  if (!name) { toast('This row does not say which object it was'); return; }
   if (kind === 'HelmRelease.helm') { openHelm({ ns, name, revision: e.release }); return; }
   const res = state.resources.find((r) => r.kind === e.kind && r.group === e.group) || (e.group ? null : resourceOfKind(e.kind));
-  if (res) openDetail({ res: res.name, ns, name, ...(e.revision && REVISION_KINDS.includes(kind) ? { tab: 'revisions' } : {}) });
+  if (res) openDetail({ res: res.name, ns, name, ...(e.revision && REVISION_KINDS.includes(kind) ? { tab: 'revisions', diffOf: e.revision } : {}) });
 }
 
 function timelineParams(d) {
-  return { kind: d.kind, group: (resource(d.res) || {}).group || '', ns: d.ns, name: d.name, window: state.extra.window || '' };
+  return { kind: d.kind, group: (resource(d.res) || {}).group || '', ns: d.ns, name: d.name, window: state.extra.since || '' };
 }
 
 async function timelinePane(body, d) {
-  const out = await api('/api/timeline', timelineParams(d));
+  // The window stays there to be corrected when it is refused.
+  const tools = el('div', { class: 'tools' }, ...timelineInputs(() => showTab()));
+  body.replaceChildren(tools, el('p', { class: 'muted', text: 'Loading…' }));
+  let out;
+  try {
+    out = await api('/api/timeline', timelineParams(d));
+  } catch (e) {
+    if (!left(body, d)) body.replaceChildren(tools, el('div', { class: 'err', text: e.message }));
+    return;
+  }
   if (left(body, d)) return;
   const rows = timelineTable(out, state.extra.what).rows.map((r) => el('tr', {
     class: r.entry.what === 'warning' ? 'bad' : r.entry.what === 'info' ? 'muted' : '', onclick: () => openEntry(r.entry),
   }, ...r.cells.map((c) => el('td', { text: c }))));
-  body.replaceChildren(el('div', { class: 'tools' }, ...timelineInputs(() => showTab())),
-    ...out.notes.map((n) => el('p', { class: 'note', text: n })),
+  body.replaceChildren(tools, ...out.notes.map((n) => el('p', { class: 'note', text: n })),
     rows.length ? el('div', { class: 'tablewrap' }, el('table', {},
       el('thead', {}, el('tr', {}, ...out.table.columns.map((c) => el('th', { text: c.name })))),
       el('tbody', {}, ...rows))) : el('p', { class: 'muted', text: 'Nothing in this window.' }));
@@ -2631,7 +2640,7 @@ function runCommand(input) {
       // `timeline [ns|all] [-s WINDOW]`, as in the terminal.
       const words = [arg, ...rest].filter(Boolean);
       const w = words.indexOf('-s');
-      state.extra.window = w >= 0 ? words[w + 1] || '' : '';
+      state.extra.since = w >= 0 ? words[w + 1] || '' : '';
       if (w >= 0) words.splice(w, 2);
       setNs(words[0]);
     } else if (tool === 'deprecations' && /^v?\d+\.\d+/.test(arg || '')) {
@@ -3689,7 +3698,7 @@ async function explain() {
     if (r && r.namespace) params.ns = r.namespace;
   } else {
     params = { what: v.tool, ns: nsParam(), warnings: state.extra.warnings };
-    if (v.tool === 'timeline') params.window = state.extra.window || '';
+    if (v.tool === 'timeline') params.window = state.extra.since || '';
     if (v.tool === 'rightsize') Object.assign(params, { window: state.extra.window || '', source: state.extra.rsSource || '' });
     if (v.tool === 'whocan') params = { what: 'rbac', view: 'who-can', verb: state.extra.verb, resource: state.extra.resource, ns: nsParam() };
     if (v.tool === 'local') params = { what: 'local', verb: 'apply', path: state.extra.dir };

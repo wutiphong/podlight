@@ -1421,7 +1421,7 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 Some("warning") => Some(What::Warning),
                 Some(o) => return Err(format!("only must be change or warning, not {o:?}")),
             };
-            let r = run(k, &q).await.map_err(e)?;
+            let r = run(k, &srv.resources.read().await.clone(), &q).await.map_err(e)?;
             let notes: Vec<String> = r.notes.iter().map(|n| format!("- {n}")).collect();
             Ok(format!("{}\n{}\n\n{}", r.title, notes.join("\n"), r.to_lines(only, 300)))
         }

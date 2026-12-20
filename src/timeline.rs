@@ -17,7 +17,7 @@ use crate::{
     events::{event_count, event_time},
     explain::{Cmds, Item, note, q},
     gitops, helm, history,
-    k8s::{Column, Kube, Row, TableData, encode, short_error},
+    k8s::{Column, Kube, Resource, Row, TableData, encode, short_error},
     relations, revdiff,
 };
 
@@ -413,23 +413,35 @@ pub fn from_gitops(kind: gitops::Kind, o: &Value) -> Vec<Entry> {
             .filter_map(|h| {
                 let user = s(&h["initiatedBy"]["username"]);
                 let by = if user.is_empty() { by.to_string() } else { format!("{by} ({user})") };
-                let text = format!("synced to {}", gitops::short_revision(s(&h["revision"])));
+                let text = format!("synced to {}", gitops::revision_of(h));
                 Some(Entry::new(time(&h["deployedAt"])?, What::Change, target.clone(), text, by))
             })
             .collect(),
-        gitops::Kind::Kustomization => history
-            .filter_map(|h| {
-                let ok = s(&h["lastReconciledStatus"]) == "ReconciliationSucceeded";
-                let revision = gitops::short_revision(s(&h["metadata"]["revision"]));
-                let text = if ok {
-                    format!("applied {revision}")
-                } else {
-                    format!("{} {revision}", s(&h["lastReconciledStatus"]))
+        gitops::Kind::Kustomization => {
+            // One entry for each digest, changed at every reconcile: `firstReconciled`
+            // is when it was applied, the status is of the last time.
+            let revision = |h: &Value| gitops::short_revision(s(&h["metadata"]["revision"]));
+            let mut out = Vec::new();
+            for h in list(&o["status"]["history"]) {
+                let (first, last) = (time(&h["firstReconciled"]), time(&h["lastReconciled"]));
+                let status = s(&h["lastReconciledStatus"]);
+                let mut add = |at: Option<Timestamp>, what, text| {
+                    out.extend(at.map(|at| Entry::new(at, what, target.clone(), text, by)));
                 };
-                let what = if ok { What::Change } else { What::Warning };
-                Some(Entry::new(time(&h["firstReconciled"])?, what, target.clone(), text, by))
-            })
-            .collect(),
+                if status == "ReconciliationSucceeded" {
+                    add(first, What::Change, format!("applied {}", revision(h)));
+                } else {
+                    add(last.or(first), What::Warning, format!("{status} {}", revision(h)));
+                }
+                // Used again after a later one: it came back when that one was last seen.
+                let later = list(&o["status"]["history"])
+                    .filter(|x| time(&x["firstReconciled"]) > first && time(&x["lastReconciled"]) < last)
+                    .filter_map(|x| time(&x["lastReconciled"]))
+                    .max();
+                add(later, What::Change, format!("back to {}, about this time", revision(h)));
+            }
+            out
+        }
         gitops::Kind::HelmRelease => history
             .filter_map(|h| {
                 let bad = s(&h["status"]) == "failed";
@@ -480,16 +492,31 @@ pub fn from_release(r: &helm::Release) -> Option<Entry> {
 /// The Kind shown for a Helm release, which is not an object of its own.
 pub const RELEASE: &str = "HelmRelease.helm";
 
+/// A name as it was before [`encode`] put it in a path.
+fn decoded(name: &str) -> String {
+    let mut parts = name.split('%');
+    let mut out = parts.next().unwrap_or_default().as_bytes().to_vec();
+    for p in parts {
+        match p.get(..2).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(b) => {
+                out.push(b);
+                out.extend(&p.as_bytes()[2..]);
+            }
+            None => {
+                out.push(b'%');
+                out.extend(p.as_bytes());
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Changes made from podlight in this context, from its own history: its API
 /// requests (`deployments shop/web`, with the path in the detail), `kubectl edit`
 /// and what Helm did to a release. Other commands name their objects in too many
 /// ways; what they changed shows by its managed fields. `kinds` gives the Kind of
 /// a (group, plural).
-pub fn from_history(
-    entries: &[history::Entry],
-    context: &str,
-    kinds: &HashMap<(&str, &str), &'static str>,
-) -> Vec<Entry> {
+pub fn from_history(entries: &[history::Entry], context: &str, kinds: &HashMap<(&str, &str), &str>) -> Vec<Entry> {
     let named = |group: &str, plural: &str| kind_in(group, kinds.get(&(group, plural)).copied().unwrap_or(plural));
     entries
         .iter()
@@ -497,15 +524,19 @@ pub fn from_history(
         .filter_map(|e| {
             let (resource, name) = e.target.split_once(' ')?;
             let words: Vec<&str> = e.detail.split_whitespace().collect();
-            let o = if let Some((_, path)) = e.detail.split_once(" /") {
-                let group = path.strip_prefix("apis/").and_then(|p| p.split('/').next()).unwrap_or_default();
+            let request = words.get(1).filter(|p| {
+                matches!(words[0], "PATCH" | "POST" | "PUT" | "DELETE")
+                    && (p.starts_with("/api/") || p.starts_with("/apis/"))
+            });
+            let o = if let Some(path) = request {
+                let group = path.strip_prefix("/apis/").and_then(|p| p.split('/').next()).unwrap_or_default();
                 let (ns, name) = match name.split_once('/') {
                     Some(x) => x,
                     // A create names only the namespace.
                     None if e.verb.starts_with("create") && resource != "namespaces" => (name, ""),
                     None => ("", name),
                 };
-                object(&named(group, resource), ns, name)
+                object(&named(group, resource), &decoded(ns), &decoded(name))
             } else {
                 let ns = words.iter().position(|w| matches!(*w, "-n" | "--namespace")).and_then(|i| words.get(i + 1));
                 let ns = ns.copied().unwrap_or_default();
@@ -551,6 +582,35 @@ pub struct Scope {
 /// newest first: (rows, how many older ones were left out).
 pub fn assemble(mut all: Vec<Entry>, only: Option<&Scope>, since: Timestamp, now: Timestamp) -> (Vec<Entry>, usize) {
     all.retain(|e| e.at >= since && e.at <= now + SignedDuration::from_mins(5));
+    // A change made from podlight is in its history too, with what was done:
+    // one row, with the fields. The request of a create has no name: it gets the
+    // one of the object made then.
+    let mine: Vec<usize> = (0..all.len()).filter(|&i| all[i].by.starts_with("podlight (you)")).collect();
+    let mut gone = BTreeSet::new();
+    for i in mine {
+        let same = |j: &usize| {
+            let e = &all[*j];
+            let (kind, ns, name) = &all[i].object;
+            let made = name.is_empty() && e.object.0 == *kind && e.object.1 == *ns && e.text.starts_with("created");
+            *j != i
+                && !gone.contains(j)
+                && (e.object == all[i].object || made)
+                && e.by.starts_with("podlight")
+                && !e.by.starts_with("podlight (you)")
+                && e.at.duration_since(all[i].at).as_secs().abs() <= 2
+        };
+        if let Some(j) = (0..all.len()).find(same) {
+            gone.insert(j);
+            all[i].object = all[j].object.clone();
+            let fields = all[j].text.split_once("; ").map(|(_, f)| format!("; {f}")).unwrap_or_default();
+            all[i].text.push_str(&fields);
+        }
+    }
+    let mut i = 0;
+    all.retain(|_| {
+        i += 1;
+        !gone.contains(&(i - 1))
+    });
     if let Some(only) = only {
         all.retain(|e| {
             let (kind, ns, name) = &e.object;
@@ -563,31 +623,6 @@ pub fn assemble(mut all: Vec<Entry>, only: Option<&Scope>, since: Timestamp, now
                     }))
         });
     }
-    // A change made from podlight is in its history too, with what was done:
-    // one row, with the fields.
-    let mine: Vec<usize> = (0..all.len()).filter(|&i| all[i].by.starts_with("podlight (you)")).collect();
-    let mut gone = BTreeSet::new();
-    for i in mine {
-        let same = |j: &usize| {
-            let e = &all[*j];
-            *j != i
-                && e.object == all[i].object
-                && e.by.starts_with("podlight")
-                && !e.by.starts_with("podlight (you)")
-                && e.at.duration_since(all[i].at).as_secs().abs() <= 2
-        };
-        if let Some(j) = (0..all.len()).find(same)
-            && gone.insert(j)
-        {
-            let fields = all[j].text.split_once("; ").map(|(_, f)| format!("; {f}")).unwrap_or_default();
-            all[i].text.push_str(&fields);
-        }
-    }
-    let mut i = 0;
-    all.retain(|_| {
-        i += 1;
-        !gone.contains(&(i - 1))
-    });
     all.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.object.cmp(&b.object)).then_with(|| a.text.cmp(&b.text)));
     all.dedup();
     let left_out = all.len().saturating_sub(MAX_ROWS);
@@ -821,7 +856,8 @@ async fn pod_spec(kube: &Kube, target: &Object) -> Option<Result<Vec<Value>, Str
 }
 
 /// Read every source and put it together.
-pub async fn run(kube: &Kube, q: &Query) -> Result<Report> {
+/// `resources` are the discovered ones, for the Kinds of the changes made from podlight.
+pub async fn run(kube: &Kube, resources: &[Resource], q: &Query) -> Result<Report> {
     let now = Timestamp::now();
     let since = now - q.window;
     // An object is looked for in its own namespace; a node in all.
@@ -983,17 +1019,16 @@ pub async fn run(kube: &Kube, q: &Query) -> Result<Report> {
     let lost = read.iter().filter(|r| r.is_err()).count();
     all.extend(read.iter().flatten().filter_map(from_release));
     for (k, list) in &git {
-        let here = |o: &&Value| {
-            ns.is_none_or(|n| s(&o["metadata"]["namespace"]) == n) || only.is_some() || deploys_to(*k, o, ns)
-        };
-        all.extend(list.iter().filter(here).flat_map(|o| from_gitops(*k, o)));
+        for o in list {
+            let here = ns.is_none_or(|n| s(&o["metadata"]["namespace"]) == n) || only.is_some();
+            // A namespace of this name may be in another cluster.
+            if here || deploys_to(*k, o, ns) && gitops::elsewhere(kube, *k, o).await.is_none() {
+                all.extend(from_gitops(*k, o));
+                all.extend(from_managed_fields(k.name(), o));
+            }
+        }
     }
-    let kinds: HashMap<(&str, &str), &'static str> = KINDS
-        .iter()
-        .map(|k| ((k.0, k.2), k.3))
-        .chain([(("", "pods"), "Pod"), (("", "nodes"), "Node"), (("apps", "replicasets"), "ReplicaSet")])
-        .chain(gitops::KINDS.map(|k| ((k.group(), k.plural()), k.name())))
-        .collect();
+    let kinds = resources.iter().map(|r| ((r.group.as_str(), r.plural.as_str()), r.kind.as_str())).collect();
     let mine = from_history(&history::entries(Some(history::Kind::Write)), &kube.context, &kinds);
     all.extend(mine.into_iter().filter(|e| {
         ns.is_none_or(|n| e.object.1 == n || (e.object.0 == "Node" && used.contains(e.object.2.as_str())))
@@ -1224,6 +1259,21 @@ mod tests {
         let e = from_gitops(gitops::Kind::Application, &o);
         assert_eq!(texts(&e), ["synced to 8088f4c", "sync failed: no"]);
         assert_eq!((e[0].by.as_str(), e[1].what), ("Argo CD (ann)", What::Warning));
+        let several = json!({ "status": { "history": [{ "deployedAt": t(1), "revision": "", "revisions": ["1.2.3", "main"] }] } });
+        assert_eq!(texts(&from_gitops(gitops::Kind::Application, &several)), ["synced to 1.2.3 +1"]);
+        let applied = |revision: &str, first: i64, last: i64, status: &str| json!({ "firstReconciled": t(first), "lastReconciled": t(last), "lastReconciledStatus": status, "metadata": { "revision": revision } });
+        let flux = |history: Vec<Value>| {
+            let o = json!({ "status": { "history": history } });
+            from_gitops(gitops::Kind::Kustomization, &o).into_iter().map(|e| (e.at, e.text)).collect::<Vec<_>>()
+        };
+        // Failing now, though it was applied long ago.
+        assert_eq!(flux(vec![applied("1", 0, 50, "HealthCheckFailed")]), [(at(50), "HealthCheckFailed 1".into())]);
+        let back =
+            flux(vec![applied("1", 0, 50, "ReconciliationSucceeded"), applied("2", 10, 30, "ReconciliationSucceeded")]);
+        assert_eq!(
+            back,
+            [(at(0), "applied 1".into()), (at(30), "back to 1, about this time".into()), (at(10), "applied 2".into())]
+        );
     }
 
     fn entry(minutes: i64, what: What, o: Object, text: &str, by: &str) -> Entry {
@@ -1244,6 +1294,15 @@ mod tests {
         let (e, left) = assemble(all, None, at(2), at(30));
         assert_eq!(texts(&e), ["failed", "patch; its fields: spec.replicas", "changed; its fields: spec.x"]);
         assert_eq!(left, 0);
+        // The request that made a Job has no name; the Job has.
+        let job = object("Job", "shop", "nightly-1");
+        let made = vec![
+            entry(10, What::Change, object("Job", "shop", ""), "create", "podlight (you)"),
+            entry(10, What::Change, job.clone(), "created; its fields: spec.template", "podlight"),
+        ];
+        let scope = Scope { all: BTreeSet::from([job.clone()]), below: BTreeSet::new() };
+        let (e, _) = assemble(made, Some(&scope), at(2), at(30));
+        assert_eq!((texts(&e), &e[0].object), (vec!["create; its fields: spec.template"], &job));
         let many = (0..MAX_ROWS as i64 + 5).map(|i| entry(i, What::Info, web(), "x", "")).collect();
         let (e, left) = assemble(many, None, at(0), at(MAX_ROWS as i64 + 5));
         assert_eq!((e.len(), left, e[0].at), (MAX_ROWS, 5, at(MAX_ROWS as i64 + 4)));
@@ -1324,6 +1383,11 @@ mod tests {
         assert_eq!(ran("helm --kube-context prod rollback web 3 -n shop"), release);
         let release = Some(object(RELEASE, "shop", "web"));
         assert_eq!(ran("helm --kube-context prod upgrade -n shop --version 1 -f v.yaml -- web a/b"), release);
+        assert_eq!(ran("helm upgrade -n shop -- web /home/me/chart"), Some(object(RELEASE, "shop", "web")));
+        let mut role = h("roles shop/system%3Areader", "prod", history::Kind::Write);
+        role.detail = "DELETE /apis/rbac.authorization.k8s.io/v1/namespaces/shop/roles/system%3Areader".into();
+        assert_eq!(from_history(&[role], "prod", &HashMap::new())[0].object.2, "system:reader");
+        assert_eq!((decoded("a%"), decoded("a%zz"), decoded("%C3%A9")), ("a%".into(), "a%zz".into(), "é".into()));
         assert_eq!(ran("kubectl exec -it -n shop web-1 -- sh"), None);
     }
 

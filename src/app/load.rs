@@ -277,9 +277,9 @@ impl App {
             }
             Source::Timeline(q) => {
                 t.inflight = true;
-                let q = q.clone();
+                let (q, resources) = (q.clone(), self.resources.clone());
                 self.spawn(async move {
-                    let result = timeline::run(&kube, &q).await.map(Box::new).map_err(|e| format!("{e:#}"));
+                    let result = timeline::run(&kube, &resources, &q).await.map(Box::new).map_err(|e| format!("{e:#}"));
                     Msg::Timeline { id, result }
                 });
             }

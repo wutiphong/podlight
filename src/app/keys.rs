@@ -1140,6 +1140,10 @@ impl App {
                     };
                 }
                 let (kind, ns, name) = e.object;
+                // A create whose object is gone has no name.
+                if name.is_empty() {
+                    return self.flash(Level::Info, "This row does not say which object it was");
+                }
                 if kind == timeline::RELEASE {
                     if key.code == KeyCode::Enter {
                         self.push_table(Source::HelmHistory { ns, name });
