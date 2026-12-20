@@ -191,7 +191,7 @@ pub(crate) struct Srv {
     scans: std::sync::Mutex<Scans>,
     live: live::Live,
     /// metrics-server samples for the Right-size page, while it asks.
-    rightsize: crate::rightsize::Sampler,
+    rightsize: crate::rightsize::Samplers,
     /// The config file: aliases, hotkeys, plugins, skin and columns.
     settings: settings::Settings,
     /// A newer podlight release, if the update check found one.
@@ -713,6 +713,7 @@ pub(crate) async fn connect_to(srv: &Srv, name: &str) -> anyhow::Result<()> {
         server_version: version.unwrap_or_else(|_| "n/a".into()),
     };
     srv.live.reset(&c.kube.context);
+    srv.rightsize.clear();
     *srv.scans.lock().unwrap() = Scans::default();
     Ok(())
 }
@@ -1086,7 +1087,8 @@ async fn rightsize_report(
     let kube = srv.current().await.kube;
     let ns = ns_param(&t.ns);
     let window = rightsize_window(&raw)?;
-    let r = crate::rightsize::run(&kube, ns.as_deref(), window, &srv.rightsize, &srv.prices).await;
+    let r =
+        crate::rightsize::run(&kube, ns.as_deref(), window, &srv.rightsize.of(&kube, ns.as_deref()), &srv.prices).await;
     let cmds = explain::Cmds { context: &kube.context };
     note_read(
         &kube.context,

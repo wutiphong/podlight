@@ -1041,6 +1041,44 @@ impl Sampler {
     }
 }
 
+/// The samplers of the web and MCP servers, whose clients may ask for several
+/// namespaces in turn: one for each context and namespace, as a [`Sampler`]
+/// starts over when the namespace changes and none would get its 2 minutes.
+#[derive(Default)]
+pub struct Samplers(Mutex<Vec<(Scope, Sampler)>>);
+
+/// A context and a namespace (None = all).
+type Scope = (String, Option<String>);
+
+/// How many are kept, with their samples; each asks metrics-server every 15 s
+/// until nobody asked for it for 10 minutes. Past it, the one asked for longest
+/// ago goes.
+const MAX_SAMPLERS: usize = 32;
+
+impl Samplers {
+    /// The sampler of `ns` in `kube`'s context.
+    pub fn of(&self, kube: &Kube, ns: Option<&str>) -> Sampler {
+        let scope = (kube.context.clone(), ns.map(str::to_string));
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Kept in the order they were last asked for.
+        let sampler = match all.iter().position(|(s, _)| *s == scope) {
+            Some(at) => all.remove(at).1,
+            None => Sampler::default(),
+        };
+        if all.len() >= MAX_SAMPLERS {
+            all.remove(0);
+        }
+        all.push((scope, sampler.clone()));
+        sampler
+    }
+
+    /// Stop them all: the server moved to another context, and the old one's
+    /// cluster is not to be asked (or logged in to) any more.
+    pub fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 fn pod_scope(ns: Option<&str>) -> PodScope {
     ns.map_or(PodScope::All, |n| PodScope::Namespace(n.to_string()))
 }
@@ -1379,6 +1417,42 @@ mod tests {
         let r = sampler.read();
         assert_eq!((r.samples, r.span, r.error), (2, MIN_SAMPLED, None));
         assert_eq!(r.usage[&key("p")], Used::both(9.0, 9.0 * MIB));
+    }
+
+    #[tokio::test]
+    async fn clients_that_ask_for_different_namespaces_both_get_their_samples() {
+        let mut kube = Kube::offline().unwrap();
+        kube.context = "one".into();
+        let all = Samplers::default();
+        let t0 = Timestamp::now();
+        for minute in 0..3 {
+            for ns in [Some("shop"), Some("pay"), None] {
+                let sampler = all.of(&kube, ns);
+                // As `run` does: the sampler starts over only for another scope.
+                Sampler::scope(&mut sampler.0.lock().unwrap(), &kube, ns);
+                let at = t0 + SignedDuration::from_secs(60 * minute);
+                sampler.0.lock().unwrap().ingest(at, Ok(Snapshot::default()));
+            }
+        }
+        for ns in [Some("shop"), Some("pay"), None] {
+            let r = all.of(&kube, ns).read();
+            assert_eq!((r.samples, r.span), (3, MIN_SAMPLED), "{ns:?}");
+        }
+        // Another context's namespace of the same name is another one.
+        kube.context = "two".into();
+        assert_eq!(all.of(&kube, Some("shop")).read().samples, 0);
+        // The ones asked for lately stay when there are too many.
+        kube.context = "one".into();
+        for n in 0..MAX_SAMPLERS - 1 {
+            all.of(&kube, Some("shop"));
+            all.of(&kube, Some(&format!("ns-{n}")));
+        }
+        assert_eq!(all.0.lock().unwrap().len(), MAX_SAMPLERS);
+        assert_eq!((all.of(&kube, Some("shop")).read().samples, all.of(&kube, Some("pay")).read().samples), (3, 0));
+        // Their tasks hold them weakly, so clearing stops the sampling.
+        let weak = Arc::downgrade(&all.of(&kube, Some("shop")).0);
+        all.clear();
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

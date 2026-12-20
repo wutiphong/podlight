@@ -128,7 +128,7 @@ pub(crate) struct Srv {
     pub config_path: Option<PathBuf>,
     pub forwards: web::forward::Forwards,
     /// metrics-server samples for the `rightsize` tool, while agents ask.
-    pub rightsize: crate::rightsize::Sampler,
+    pub rightsize: crate::rightsize::Samplers,
     /// Session id → client name, from `initialize`.
     sessions: Mutex<HashMap<String, String>>,
     /// Bumped when the tools a client sees change, for `tools/list_changed`.
@@ -176,6 +176,7 @@ impl Srv {
             return false;
         }
         (*k, *r, *ns) = (kube, resources, None);
+        self.rightsize.clear();
         true
     }
 
