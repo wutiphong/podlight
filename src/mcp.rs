@@ -175,8 +175,8 @@ impl Srv {
         if self.switches.load(std::sync::atomic::Ordering::SeqCst) != ticket {
             return false;
         }
+        self.rightsize.moved(&k, &kube);
         (*k, *r, *ns) = (kube, resources, None);
-        self.rightsize.clear();
         true
     }
 

@@ -707,13 +707,13 @@ pub(crate) async fn connect_to(srv: &Srv, name: &str) -> anyhow::Result<()> {
     if srv.switches.load(Ordering::SeqCst) != ticket {
         anyhow::bail!("not switched to {name}: a context picked after it came first");
     }
+    srv.rightsize.moved(&c.kube, &kube);
     *c = Conn {
         kube,
         resources: Arc::new(resources.unwrap_or_else(|_| k8s::builtin_resources())),
         server_version: version.unwrap_or_else(|_| "n/a".into()),
     };
     srv.live.reset(&c.kube.context);
-    srv.rightsize.clear();
     *srv.scans.lock().unwrap() = Scans::default();
     Ok(())
 }

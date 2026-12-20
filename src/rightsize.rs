@@ -1035,6 +1035,11 @@ impl Sampler {
         Sampled { usage, span, samples: s.samples, error: s.error.clone() }
     }
 
+    /// Whether nobody asked for it for so long that its sampling stops.
+    fn idle(&self) -> bool {
+        self.0.lock().is_ok_and(|s| s.asked.is_some_and(|a| a.elapsed() > IDLE))
+    }
+
     /// Samples taken so far, to know when to rebuild.
     pub fn count(&self) -> usize {
         self.0.lock().map(|s| s.samples + usize::from(s.error.is_some())).unwrap_or(0)
@@ -1050,19 +1055,20 @@ pub struct Samplers(Mutex<Vec<(Scope, Sampler)>>);
 /// A context and a namespace (None = all).
 type Scope = (String, Option<String>);
 
-/// How many are kept, with their samples; each asks metrics-server every 15 s
-/// until nobody asked for it for 10 minutes. Past it, the one asked for longest
-/// ago goes.
+/// How many are kept; each asks metrics-server every 15 s until nobody asked
+/// for it for 10 minutes. Past it, the one asked for longest ago goes.
 const MAX_SAMPLERS: usize = 32;
 
 impl Samplers {
-    /// The sampler of `ns` in `kube`'s context.
+    /// The sampler of `ns` in `kube`'s context; a new one when its sampling
+    /// stopped, as old samples would pass for the usage now and the time
+    /// between for time sampled.
     pub fn of(&self, kube: &Kube, ns: Option<&str>) -> Sampler {
         let scope = (kube.context.clone(), ns.map(str::to_string));
         let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
         // Kept in the order they were last asked for.
         let sampler = match all.iter().position(|(s, _)| *s == scope) {
-            Some(at) => all.remove(at).1,
+            Some(at) => Some(all.remove(at).1).filter(|s| !s.idle()).unwrap_or_default(),
             None => Sampler::default(),
         };
         if all.len() >= MAX_SAMPLERS {
@@ -1072,10 +1078,13 @@ impl Samplers {
         sampler
     }
 
-    /// Stop them all: the server moved to another context, and the old one's
-    /// cluster is not to be asked (or logged in to) any more.
-    pub fn clear(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    /// The server moves from one connection to another. When that is another
+    /// context, cluster or user, they all stop: the old one is not to be asked
+    /// (or logged in to) any more. Picking the same context again keeps them.
+    pub fn moved(&self, from: &Kube, to: &Kube) {
+        if (&from.context, &from.cluster, &from.user) != (&to.context, &to.cluster, &to.user) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
     }
 }
 
@@ -1438,6 +1447,14 @@ mod tests {
             let r = all.of(&kube, ns).read();
             assert_eq!((r.samples, r.span), (3, MIN_SAMPLED), "{ns:?}");
         }
+        // One that nobody asked for for long starts over.
+        let asked = |ago: Duration| Instant::now().checked_sub(ago);
+        if let Some(long_ago) = asked(IDLE + Duration::from_secs(1)) {
+            all.of(&kube, None).0.lock().unwrap().asked = Some(long_ago);
+            assert_eq!(all.of(&kube, None).read().samples, 0);
+        }
+        all.of(&kube, Some("pay")).0.lock().unwrap().asked = asked(IDLE / 2);
+        assert_eq!(all.of(&kube, Some("pay")).read().samples, 3);
         // Another context's namespace of the same name is another one.
         kube.context = "two".into();
         assert_eq!(all.of(&kube, Some("shop")).read().samples, 0);
@@ -1451,7 +1468,11 @@ mod tests {
         assert_eq!((all.of(&kube, Some("shop")).read().samples, all.of(&kube, Some("pay")).read().samples), (3, 0));
         // Their tasks hold them weakly, so clearing stops the sampling.
         let weak = Arc::downgrade(&all.of(&kube, Some("shop")).0);
-        all.clear();
+        all.moved(&kube, &kube);
+        assert!(weak.upgrade().is_some(), "the same context picked again");
+        let mut other = kube.clone();
+        other.context = "two".into();
+        all.moved(&kube, &other);
         assert!(weak.upgrade().is_none());
     }
 
