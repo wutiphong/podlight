@@ -49,7 +49,8 @@ Many services log one JSON object per line. Read raw, a line like
 ### Limits
 
 - The jq language is the one the `jaq` crates implement: paths, `select`, `map`, `keys`, `has`, `test`/regex, `tostring`, arithmetic, `if`, `reduce`, object and array construction, string interpolation, `@base64`, `@sh`, `@json`, and so on. `@csv` and `@tsv`, which jaq keeps in its command line tool, are defined by podlight as jq has them.
-- `def` is refused (`jq: def is not supported`): a filter that calls itself without end overflows the stack and would end podlight instead of failing.
+- `def` is refused (`jq: def is not supported`), inside a string interpolation too: a filter that calls itself without end overflows the stack and would end podlight instead of failing.
+- A filter is at most 1000 bytes, with `(`, `[`, `{` and interpolations nested at most 64 deep: jaq parses and runs a filter by recursion, so a longer or deeper one could overflow the stack of the thread it runs on.
 - JSON nested more than 128 levels deep is not parsed: such a line is text, `fromjson` fails on it, and a jq output nested deeper counts as an error. The parser and the layout recurse once per level, so a line of 200,000 `[` would otherwise overflow the stack.
 - `env` and `$ENV` are not defined, so a filter cannot read podlight's environment (the MCP server runs filters from agents). `stderr` gives nothing instead of writing over the terminal UI, and `halt`/`halt_error` fail like any other error instead of ending podlight.
 - Functions that need more than one line, `input`/`inputs` and `--slurp`, aren't supported. The view stays line by line.

@@ -10,6 +10,9 @@ use std::rc::Rc;
 
 /// A line longer than this is never parsed as JSON.
 const MAX_JSON: usize = 1 << 20;
+/// The longest jq filter compiled, and how deeply its brackets may nest.
+const MAX_EXPR: usize = 1000;
+const MAX_NESTING: usize = 64;
 /// A line giving more outputs than this counts as an error, so `repeat(1)` ends.
 const MAX_OUTPUTS: usize = 1000;
 /// Filters left out: `env` reads podlight's environment (`$ENV` is not
@@ -122,28 +125,76 @@ fn dismantle(v: Val) {
     }
 }
 
-/// Whether a jq expression defines its own filters: `def` is refused, as a
-/// filter that calls itself without end overflows the stack instead of failing.
-fn defines(expr: &str) -> bool {
-    // String contents taken out, so `"def"` and `"\(...)"` text do not count.
+/// The code of a jq expression with string text and comments blanked out,
+/// so `"def"` and `# def` are not taken for code; the code of an
+/// interpolation (`"\(...)"`) is kept, and a `"` in a comment starts no
+/// string. Also how deeply `(`, `[`, `{` and interpolations nest.
+fn code_of(expr: &str) -> (String, usize) {
     let mut code = String::new();
-    let (mut in_str, mut esc) = (false, false);
+    let (mut in_str, mut esc, mut comment) = (false, false, false);
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    // For each interpolation open around this point, the `(` open inside it.
+    let mut interp: Vec<usize> = Vec::new();
     for c in expr.chars() {
+        if comment {
+            // jaq may continue a comment past a newline, never end it sooner.
+            comment = c != '\n';
+            code.push(' ');
+            continue;
+        }
         if in_str {
             match c {
+                '(' if esc => {
+                    esc = false;
+                    in_str = false;
+                    interp.push(0);
+                    depth += 1;
+                }
                 _ if esc => esc = false,
                 '\\' => esc = true,
                 '"' => in_str = false,
                 _ => {}
             }
+            deepest = deepest.max(depth);
             code.push(' ');
             continue;
         }
-        if c == '"' {
-            in_str = true;
+        match c {
+            '"' => in_str = true,
+            '#' => comment = true,
+            '(' | '[' | '{' => {
+                depth += 1;
+                if c == '('
+                    && let Some(open) = interp.last_mut()
+                {
+                    *open += 1;
+                }
+            }
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                if c == ')' {
+                    match interp.last_mut() {
+                        Some(0) => {
+                            // The end of the interpolation: back in its string.
+                            interp.pop();
+                            in_str = true;
+                        }
+                        Some(open) => *open -= 1,
+                        None => {}
+                    }
+                }
+            }
+            _ => {}
         }
-        code.push(c);
+        deepest = deepest.max(depth);
+        code.push(if comment { ' ' } else { c });
     }
+    (code, deepest)
+}
+
+/// Whether a jq expression defines its own filters: `def` is refused, as a
+/// filter that calls itself without end overflows the stack instead of failing.
+fn defines(code: &str) -> bool {
     code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).any(|w| w == "def")
 }
 
@@ -284,7 +335,17 @@ pub struct Jq {
 
 impl Jq {
     pub fn compile(expr: &str) -> Result<Jq, String> {
-        if defines(expr) {
+        // jaq parses, compiles and runs a filter by recursion, once per level
+        // of nesting or pipe: a long or deep one would overflow the stack of
+        // the thread it is compiled on (an async worker's is 2 MiB).
+        if expr.len() > MAX_EXPR {
+            return Err(format!("the filter is {} bytes; the limit is {MAX_EXPR}", expr.len()));
+        }
+        let (code, nesting) = code_of(expr);
+        if nesting > MAX_NESTING {
+            return Err(format!("the filter nests more than {MAX_NESTING} deep"));
+        }
+        if defines(&code) {
             return Err("def is not supported".into());
         }
         let extra = jaq_core::load::parse(EXTRA_DEFS, |p| p.defs()).expect("the extra definitions parse");
@@ -643,6 +704,17 @@ mod tests {
         assert_eq!(Jq::compile("def f: [f]; f").err().unwrap(), "def is not supported");
         assert!(Jq::compile(r#""def \(.a)""#).is_ok());
         assert!(Jq::compile(".define").is_ok());
+        // The code of an interpolation is code, a comment is not.
+        assert_eq!(Jq::compile(r#""\(def f: [f]; f)""#).err().unwrap(), "def is not supported");
+        assert_eq!(Jq::compile(r#""a\("b\(def f: [f]; f)")""#).err().unwrap(), "def is not supported");
+        assert!(Jq::compile(r#""\((.a)) def""#).is_ok());
+        assert_eq!(Jq::compile("# \"\ndef f: [f]; f").err().unwrap(), "def is not supported");
+        assert!(Jq::compile(".a # def").is_ok());
+        // Long or deep filters are refused before jaq recurses through them.
+        assert!(Jq::compile(&format!(".{}", "|.".repeat(600))).err().unwrap().contains("the limit is 1000"));
+        let deep = format!("{}.{}", "(".repeat(65), ")".repeat(65));
+        assert_eq!(Jq::compile(&deep).err().unwrap(), "the filter nests more than 64 deep");
+        assert!(Jq::compile(&format!("{}.{}", "(".repeat(64), ")".repeat(64))).is_ok());
     }
 
     #[test]
