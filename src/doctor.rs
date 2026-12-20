@@ -589,10 +589,13 @@ pub async fn run(kube: &Kube, namespace: Option<&str>) -> Report {
         scan.record("Ingress", ns.clone(), name, check_ingress(ing, ns, svcs.as_deref(), secrets.as_deref()));
     }
     if let Ok(classes) = &classes {
-        for (class, n) in nginx_classes(classes, ings.as_deref().unwrap_or_default()) {
-            let used =
-                format!("{n} Ingress{} {} it", if n == 1 { "" } else { "es" }, if n == 1 { "uses" } else { "use" });
-            let message = format!("{}; {used}", traffic::NGINX_NOTE);
+        for (class, n) in nginx_classes(classes, ings.as_deref()) {
+            let used = match n {
+                Some(1) => "; 1 Ingress uses it".to_string(),
+                Some(n) => format!("; {n} Ingresses use it"),
+                None => String::new(),
+            };
+            let message = format!("{}{used}", traffic::NGINX_NOTE);
             scan.record("IngressClass", None, class, vec![(Severity::Warn, "ingress-nginx", message)]);
         }
     }
@@ -840,15 +843,17 @@ fn check_service(s: &Service, ns: Option<&str>, pods: Option<&[Pod]>) -> Issues 
     i
 }
 
-/// The IngressClasses of ingress-nginx, with how many of `ings` use each.
-fn nginx_classes(classes: &[serde_json::Value], ings: &[Ingress]) -> Vec<(String, usize)> {
-    let ings: Vec<_> = ings.iter().filter_map(|i| serde_json::to_value(i).ok()).collect();
+/// The IngressClasses of ingress-nginx, with how many of `ings` use each
+/// (`None`: the Ingresses could not be listed).
+fn nginx_classes(classes: &[serde_json::Value], ings: Option<&[Ingress]>) -> Vec<(String, Option<usize>)> {
+    let known = ings.is_some();
+    let ings: Vec<_> = ings.unwrap_or_default().iter().filter_map(|i| serde_json::to_value(i).ok()).collect();
     let nginx = classes.iter().filter(|c| c["spec"]["controller"] == crate::traffic::NGINX);
     nginx
         .filter_map(|c| c["metadata"]["name"].as_str())
         .map(|name| {
             let uses = |i: &&serde_json::Value| crate::traffic::ingress_class(i, classes).as_deref() == Some(name);
-            (name.to_string(), ings.iter().filter(uses).count())
+            (name.to_string(), known.then(|| ings.iter().filter(uses).count()))
         })
         .collect()
 }

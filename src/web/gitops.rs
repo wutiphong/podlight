@@ -92,7 +92,7 @@ pub async fn manager(State(srv): S, Query(a): Query<Ask>) -> ApiResult {
             let (scaler, managed) =
                 tokio::join!(crate::autoscale::scale_note(&c.kube, &res.kind, &space, &a.name), managed);
             match (scaler, managed) {
-                (Some(a), Some(b)) => Some(format!("{a} {b}")),
+                (Some(a), Some(b)) => Some(format!("{b} {a}")),
                 (a, b) => a.or(b),
             }
         } else {

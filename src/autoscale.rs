@@ -99,6 +99,8 @@ pub struct World {
     pub autoscalers: Vec<Value>,
     /// Why an API its metrics need does not answer: (API, error).
     pub apis: Vec<(&'static str, String)>,
+    /// What could not be read, with why.
+    pub unread: Vec<String>,
 }
 
 // ----- numbers -----
@@ -411,8 +413,10 @@ pub fn check(hpa: &Value, w: &World) -> Vec<Finding> {
         ));
     }
     if let Ok(pods) = &w.pods {
-        let waiting: Vec<&Value> =
-            pods.iter().filter(|p| !ready(p) && s(&p["status"]["phase"]) != "Succeeded").collect();
+        // Evicted and finished pods stay around; the controller does not count them either.
+        let pods: Vec<&Value> =
+            pods.iter().filter(|p| !matches!(s(&p["status"]["phase"]), "Succeeded" | "Failed")).collect();
+        let waiting: Vec<&&Value> = pods.iter().filter(|p| !ready(p)).collect();
         if !waiting.is_empty() {
             let mut ev: Vec<String> = waiting
                 .iter()
@@ -427,6 +431,14 @@ pub fn check(hpa: &Value, w: &World) -> Vec<Finding> {
             f.next = next("`!` on the workload says why", "the Why tab of the workload", "why on the workload");
             out.push(f);
         }
+    }
+    if !w.unread.is_empty() {
+        out.push(finding(
+            "unread",
+            Severity::Info,
+            "not everything could be read, so not every check was made".into(),
+            w.unread.clone(),
+        ));
     }
     if is(condition(hpa, "ScaledToZero"), "True") {
         out.push(finding(
@@ -537,7 +549,9 @@ pub fn check_scaled_object(so: &Value, missing: &[String]) -> Vec<Finding> {
         }
     }
     let active = condition(so, "Active");
-    if is(active, "False") && out.iter().all(|f| f.severity < Severity::Error) {
+    // Paused, it has the size it was paused at. An idle size comes before the minimum.
+    let min = spec["idleReplicaCount"].as_i64().unwrap_or(min);
+    if is(active, "False") && out.iter().all(|f| f.severity < Severity::Error && f.check != "paused") {
         out.push(finding(
             "active",
             Severity::Info,
@@ -566,18 +580,18 @@ pub fn check_scaled_object(so: &Value, missing: &[String]) -> Vec<Finding> {
 /// A line for a workload's own findings, when its autoscaler holds it at its
 /// maximum or cannot work.
 pub fn on_workload(kind: &str, name: &str, autoscalers: &[Value]) -> Option<(Severity, String, Vec<String>)> {
-    let hpa = autoscalers.iter().find(|h| targets(h, kind, name))?;
-    let label = format!("HorizontalPodAutoscaler {}", s(&hpa["metadata"]["name"]));
-    let active = condition(hpa, "ScalingActive");
-    if is(active, "False") && active.is_some_and(|c| c["reason"] != "ScalingDisabled") {
-        let m = active.map(|c| s(&c["message"]).to_string()).into_iter().collect();
-        return Some((Severity::Warn, format!("{label} cannot work"), m));
+    let mut held = None;
+    for hpa in autoscalers.iter().filter(|h| targets(h, kind, name)) {
+        let label = format!("HorizontalPodAutoscaler {}", s(&hpa["metadata"]["name"]));
+        if let Some(why) = doctor(hpa) {
+            return Some((Severity::Warn, format!("{label} cannot work"), vec![why]));
+        }
+        let limited = condition(hpa, "ScalingLimited");
+        if is(limited, "True") && limited.is_some_and(|c| c["reason"] == "TooManyReplicas") {
+            held = Some((Severity::Warn, format!("{label} holds it at its maximum of {}", range(hpa).1), vec![]));
+        }
     }
-    let limited = condition(hpa, "ScalingLimited");
-    if is(limited, "True") && limited.is_some_and(|c| c["reason"] == "TooManyReplicas") {
-        return Some((Severity::Warn, format!("{label} holds it at its maximum of {}", range(hpa).1), vec![]));
-    }
-    None
+    held
 }
 
 fn targets(hpa: &Value, kind: &str, name: &str) -> bool {
@@ -594,10 +608,7 @@ pub fn hand_note(kind: &str, name: &str, autoscalers: &[Value]) -> Option<String
     if let Some(so) = keda_owner(hpa) {
         return Some(format!("KEDA ScaledObject {so} (at most {max}) will change this."));
     }
-    Some(format!(
-        "HorizontalPodAutoscaler {} ({min} to {max}) will change this; 0 turns it off.",
-        s(&hpa["metadata"]["name"])
-    ))
+    Some(format!("Autoscaler {} ({min} to {max}) will change this; 0 turns it off.", s(&hpa["metadata"]["name"])))
 }
 
 /// The doctor's finding for an autoscaler that cannot work.
@@ -699,7 +710,17 @@ async fn world(kube: &Kube, hpa: &Value, ns: &str) -> World {
         }
     }));
     let ((target, pods), autoscalers, apis) = futures::join!(target, list_autoscalers(kube, Some(ns)), apis);
-    World { target, pods, autoscalers: autoscalers.unwrap_or_default(), apis: apis.into_iter().flatten().collect() }
+    let mut unread = Vec::new();
+    if let Lookup::Error(e) = &target {
+        unread.push(format!("its target: {e}"));
+    } else if let Err(e) = &pods {
+        unread.push(format!("its pods: {e}"));
+    }
+    if let Err(e) = &autoscalers {
+        unread.push(format!("the other autoscalers: {e}"));
+    }
+    let apis = apis.into_iter().flatten().collect();
+    World { target, pods, autoscalers: autoscalers.unwrap_or_default(), apis, unread }
 }
 
 async fn hpa_findings(kube: &Kube, ns: &str, name: &str) -> Result<Vec<Finding>> {
@@ -752,10 +773,18 @@ pub async fn run(kube: &Kube, kind: Kind, ns: &str, name: &str) -> Result<Vec<Fi
     let missing = missing_auths(kube, &v, &so, ns).await;
     let mut out = check_scaled_object(&so, &missing);
     let hpa = s(&so["status"]["hpaName"]);
-    if !hpa.is_empty()
-        && let Ok(more) = hpa_findings(kube, ns, hpa).await
-    {
-        out.extend(more.into_iter().filter(|f| f.check != "keda"));
+    if !hpa.is_empty() {
+        match hpa_findings(kube, ns, hpa).await {
+            Ok(more) => out.extend(more.into_iter().filter(|f| f.check != "keda")),
+            Err(e) => out.push(Finding {
+                object: format!("horizontalpodautoscaler/{hpa}"),
+                check: "unread",
+                severity: Severity::Info,
+                title: "the autoscaler KEDA made was not checked".into(),
+                evidence: vec![e.to_string()],
+                next: None,
+            }),
+        }
     }
     Ok(out)
 }
@@ -815,6 +844,7 @@ mod tests {
             pods: Ok(vec![pod("a", json!({ "cpu": "1" }), "True")]),
             autoscalers: vec![],
             apis: vec![],
+            unread: vec![],
         }
     }
 
@@ -906,6 +936,12 @@ mod tests {
             ..world()
         };
         assert_eq!(checks(&check(&hpa(2, Some(50), vec![]), &w)), (Severity::Warn, vec!["pods"]));
+        let mut evicted = pod("old", json!({ "cpu": "1" }), "False");
+        evicted["status"]["phase"] = json!("Failed");
+        let w = World { pods: Ok(vec![evicted, pod("b", json!({ "cpu": "1" }), "True")]), ..world() };
+        assert_eq!(checks(&check(&hpa(1, Some(50), vec![]), &w)), (Severity::Ok, vec![]));
+        let w = World { unread: vec!["its pods: forbidden".into()], ..world() };
+        assert_eq!(checks(&check(&hpa(1, Some(50), vec![]), &w)), (Severity::Ok, vec!["unread"]));
         // At zero: by hand, by itself, or by KEDA.
         let zero = || vec![cond("ScalingActive", "False", "ScalingDisabled")];
         assert_eq!(checks(&check(&hpa(0, None, zero()), &world())), (Severity::Warn, vec!["zero"]));
@@ -958,6 +994,13 @@ mod tests {
         );
         let idle = vec![cond("Ready", "True", ""), cond("Active", "False", "")];
         assert_eq!(checks(&check_scaled_object(&so(Value::Null, idle), &[])), (Severity::Ok, vec!["active"]));
+        let idle = || vec![cond("Ready", "True", ""), cond("Active", "False", "")];
+        let paused = json!({ "autoscaling.keda.sh/paused-replicas": "5" });
+        assert_eq!(checks(&check_scaled_object(&so(paused, idle()), &[])).1, ["paused"]);
+        let mut low = so(Value::Null, idle());
+        low["spec"]["minReplicaCount"] = json!(2);
+        low["spec"]["idleReplicaCount"] = json!(0);
+        assert!(check_scaled_object(&low, &[])[1].title.ends_with("stays at 0"));
         let mut sick = so(Value::Null, ready());
         sick["status"]["health"] =
             json!({ "s0-redis": { "status": "Failing", "numberOfFailures": 4 }, "s1": { "status": "Happy" } });
@@ -971,6 +1014,8 @@ mod tests {
         assert!(on_workload("StatefulSet", "web", &[max]).is_none());
         let broken = hpa(1, None, vec![cond("ScalingActive", "False", "FailedGetResourceMetric")]);
         assert!(doctor(&broken).is_some() && on_workload("Deployment", "web", &[broken]).is_some());
+        let stuck = hpa(1, None, vec![cond("AbleToScale", "False", "FailedUpdateScale")]);
+        assert!(on_workload("Deployment", "web", &[hpa(1, None, vec![]), stuck]).unwrap().1.contains("cannot work"));
         let off = hpa(0, None, vec![cond("ScalingActive", "False", "ScalingDisabled")]);
         assert!(doctor(&off).is_none() && on_workload("Deployment", "web", std::slice::from_ref(&off)).is_none());
         assert!(hand_note("Deployment", "web", &[off]).unwrap().contains("(1 to 10)"));

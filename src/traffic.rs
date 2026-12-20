@@ -145,6 +145,8 @@ pub struct World {
     pub secrets: HashMap<Key, Lookup<Tls>>,
     /// Routes that may attach to the Gateway asked about, as (kind, route).
     pub routes: Vec<(Kind, Value)>,
+    /// The kinds of route that could not be listed everywhere, with why.
+    pub unread: Vec<String>,
 }
 
 // ----- steps -----
@@ -199,6 +201,8 @@ fn said<'a>(conditions: &'a Value, kind: &str, generation: &Value) -> Said<'a> {
     }
 }
 
+/// Ends the text of a backend that gets nothing.
+const NO_WEIGHT: &str = " (weight 0: gets no requests)";
 const STALE: &str = "its status is about an older version: the controller has not looked at the last change yet";
 const NOBODY: &str = "no controller has picked it up";
 
@@ -243,10 +247,16 @@ fn gateway_step(gw: &Value, label: &str) -> Step {
     const WHAT: &str = "Gateway";
     let (st, generation) = (&gw["status"], &gw["metadata"]["generation"]);
     let addresses = words(list(&st["addresses"]).map(|a| s(&a["value"])), "");
-    for (kind, must) in [("Accepted", true), ("Programmed", true)] {
-        if let Some(step) = expect(&st["conditions"], kind, generation, WHAT, label, must) {
-            return step;
-        }
+    if let Some(step) = expect(&st["conditions"], "Accepted", generation, WHAT, label, true) {
+        return step;
+    }
+    if let Some(step) = expect(&st["conditions"], "Programmed", generation, WHAT, label, false) {
+        return step;
+    }
+    if let Said::Nothing = said(&st["conditions"], "Programmed", generation) {
+        let c = list(&st["conditions"]).find(|c| c["type"] == "Programmed").unwrap_or(&Value::Null);
+        return Step::new(Severity::Warn, WHAT, label, "accepted, but not set up yet")
+            .with(vec![s(&c["message"]).into()]);
     }
     if addresses.is_empty() {
         return Step::new(Severity::Warn, WHAT, label, "has no address yet");
@@ -409,21 +419,7 @@ fn service_step(w: &World, ns: &str, name: &str, port: &Value, label: String) ->
         Some(Lookup::Error(e)) => return Step::new(Severity::Info, WHAT, label, format!("Service not readable ({e})")),
         None => return Step::new(Severity::Info, WHAT, label, "not read"),
     };
-    let has = list(&svc["spec"]["ports"]).any(|p| match port {
-        Value::String(n) => p["name"] == n.as_str(),
-        Value::Null => true,
-        n => p["port"] == *n,
-    });
-    if !has {
-        let ports = list(&svc["spec"]["ports"]).map(|p| match s(&p["name"]) {
-            "" => p["port"].to_string(),
-            n => format!("{} ({n})", p["port"]),
-        });
-        let have = ports.collect::<Vec<_>>().join(", ");
-        let port = port.as_str().map_or_else(|| port.to_string(), str::to_string);
-        return Step::new(Severity::Error, WHAT, label, format!("Service {name} has no port {port}"))
-            .with(vec![format!("it has: {}", if have.is_empty() { "none" } else { &have })]);
-    }
+    // It may list no ports.
     if svc["spec"]["type"] == "ExternalName" {
         return Step::new(
             Severity::Ok,
@@ -432,6 +428,21 @@ fn service_step(w: &World, ns: &str, name: &str, port: &Value, label: String) ->
             format!("outside the cluster: {}", s(&svc["spec"]["externalName"])),
         );
     }
+    let chosen = list(&svc["spec"]["ports"]).find(|p| match port {
+        Value::String(n) => p["name"] == n.as_str(),
+        Value::Null => true,
+        n => p["port"] == *n,
+    });
+    let Some(chosen) = chosen else {
+        let ports = list(&svc["spec"]["ports"]).map(|p| match s(&p["name"]) {
+            "" => p["port"].to_string(),
+            n => format!("{} ({n})", p["port"]),
+        });
+        let have = ports.collect::<Vec<_>>().join(", ");
+        let port = port.as_str().map_or_else(|| port.to_string(), str::to_string);
+        return Step::new(Severity::Error, WHAT, label, format!("Service {name} has no port {port}"))
+            .with(vec![format!("it has: {}", if have.is_empty() { "none" } else { &have })]);
+    };
     let slices = match w.slices.get(&key(ns, name)) {
         Some(Ok(v)) => v,
         Some(Err(e)) => return Step::new(Severity::Info, WHAT, label, format!("endpoints not readable ({e})")),
@@ -455,6 +466,25 @@ fn service_step(w: &World, ns: &str, name: &str, port: &Value, label: String) ->
             });
         }
         return Step::new(Severity::Error, WHAT, label, format!("Service {name} has no ready pod")).with(ev);
+    }
+    // Pods without the target port are ready endpoints of a slice that lacks it.
+    let serves = |x: &&Value| list(&x["ports"]).any(|p| s(&p["name"]) == s(&chosen["name"]));
+    let ready = slices
+        .iter()
+        .filter(serves)
+        .flat_map(|x| list(&x["endpoints"]))
+        .filter(|e| e["conditions"]["ready"] != false)
+        .count();
+    if ready == 0 {
+        let target = &chosen["targetPort"];
+        let target = target.as_str().map_or_else(|| target.to_string(), str::to_string);
+        return Step::new(
+            Severity::Error,
+            WHAT,
+            label,
+            format!("no ready pod has the target port {target} of Service {name}"),
+        )
+        .with(vec!["a targetPort by name must be the name of a container port".into()]);
     }
     Step::new(Severity::Ok, WHAT, label, format!("{ready} ready {}", if ready == 1 { "pod" } else { "pods" }))
 }
@@ -512,7 +542,7 @@ fn backend_steps(w: &World, kind: Kind, route: &Value) -> Vec<Step> {
             let mut step = service_step(w, target_ns, name, &r["port"], label);
             if r["weight"] == 0 {
                 step.severity = step.severity.min(Severity::Info);
-                step.text.push_str(" (weight 0: gets no requests)");
+                step.text.push_str(NO_WEIGHT);
             }
             out.push(step);
         }
@@ -570,12 +600,22 @@ pub fn check_route(kind: Kind, route: &Value, w: &World, now: Timestamp) -> Vec<
     for p in list(&route["spec"]["parentRefs"]) {
         let (pkind, gw_ns, gw_name) = parent_of(p, ns);
         let label = format!("{gw_ns}/{gw_name}");
+        if pkind == "Service" {
+            steps.push(Step::new(Severity::Info, "Parent", label, "a Service (service mesh): not followed"));
+            continue;
+        }
         if pkind != "Gateway" {
-            steps.push(Step::new(Severity::Info, "Parent", label, format!("a {pkind} (service mesh): not followed")));
+            // A ListenerSet, or a controller's own kind: only what the route's status says.
+            parents += 1;
+            let mut step = attach_step(route, p, None);
+            step.name = format!("{pkind} {}", step.name);
+            dead += usize::from(step.severity == Severity::Error);
+            steps.push(step);
             continue;
         }
         parents += 1;
         let from = steps.len();
+        let (mut listeners, mut broken_listeners) = (0, 0);
         match w.gateways.get(&key(&gw_ns, &gw_name)) {
             Some(Lookup::Found(gw)) => {
                 steps.push(class_step(w, s(&gw["spec"]["gatewayClassName"])));
@@ -587,7 +627,10 @@ pub fn check_route(kind: Kind, route: &Value, w: &World, now: Timestamp) -> Vec<
                         .filter(|l| if section.is_empty() { takes(l, route) } else { l["name"] == section })
                         .filter(|l| p["port"].is_null() || p["port"] == l["port"]);
                     for l in on {
-                        steps.extend(listener_steps(w, gw, l, now));
+                        let found = listener_steps(w, gw, l, now);
+                        listeners += 1;
+                        broken_listeners += usize::from(found.iter().any(|s| s.severity == Severity::Error));
+                        steps.extend(found);
                     }
                 }
                 steps.push(attached);
@@ -599,11 +642,10 @@ pub fn check_route(kind: Kind, route: &Value, w: &World, now: Timestamp) -> Vec<
             }
             None => steps.push(attach_step(route, p, None)),
         }
-        // Of a Gateway's listeners one that works is enough.
+        // Of a Gateway's listeners one that is not known to be broken is enough.
         let own = &steps[from..];
         let gate = own.iter().any(|s| s.severity == Severity::Error && !matches!(s.what, "Listener" | "TLS Secret"));
-        let listeners: Vec<&Step> = own.iter().filter(|s| matches!(s.what, "Listener" | "TLS Secret")).collect();
-        let no_listener = !listeners.is_empty() && !listeners.iter().any(|s| s.severity == Severity::Ok);
+        let no_listener = listeners > 0 && broken_listeners == listeners;
         dead += usize::from(gate || no_listener);
     }
     if parents == 0 && steps.is_empty() {
@@ -612,7 +654,10 @@ pub fn check_route(kind: Kind, route: &Value, w: &World, now: Timestamp) -> Vec<
     }
     let backends = backend_steps(w, kind, route);
     let bad = backends.iter().filter(|s| s.severity == Severity::Error).count();
-    let good = backends.iter().filter(|s| matches!(s.severity, Severity::Ok | Severity::Info)).count();
+    let good = backends
+        .iter()
+        .filter(|s| matches!(s.severity, Severity::Ok | Severity::Info) && !s.text.ends_with(NO_WEIGHT))
+        .count();
     // What the controller says of the backends, when the checks above found nothing.
     let refs = list(&route["status"]["parents"]).find_map(|p| {
         match said(&p["conditions"], "ResolvedRefs", &route["metadata"]["generation"]) {
@@ -628,7 +673,7 @@ pub fn check_route(kind: Kind, route: &Value, w: &World, now: Timestamp) -> Vec<
             .push(Step::new(Severity::Error, "References", "-", format!("not resolved: {reason}")).with(vec![message]));
     }
     let broken = (dead > 0 && dead >= parents) || (bad > 0 && good == 0);
-    let partly = dead > 0 || bad > 0 || unresolved;
+    let partly = unresolved || steps.iter().any(|s| s.severity == Severity::Error);
     let warned = steps.iter().any(|s| s.severity == Severity::Warn);
     findings(&target, verdict(&what, broken, partly, warned), steps)
 }
@@ -699,7 +744,17 @@ pub fn check_gateway(gw: &Value, w: &World, now: Timestamp) -> Vec<Finding> {
     if !lines.is_empty() {
         let severity = if refused { Severity::Warn } else { Severity::Ok };
         let title = format!("{} {} it", lines.len(), if lines.len() == 1 { "route names" } else { "routes name" });
-        out.push(Finding { object: target, check: "routes", severity, title, evidence: lines, next: None });
+        out.push(Finding { object: target.clone(), check: "routes", severity, title, evidence: lines, next: None });
+    }
+    if !w.unread.is_empty() {
+        out.push(Finding {
+            object: target,
+            check: "unread",
+            severity: Severity::Info,
+            title: format!("not every route could be read: only those in namespace {ns}, if any"),
+            evidence: w.unread.clone(),
+            next: None,
+        });
     }
     out
 }
@@ -721,8 +776,13 @@ pub fn check_ingress(ing: &Value, w: &World, now: Timestamp) -> Vec<Finding> {
     let mut steps = Vec::new();
     let mut nginx = false;
     let mut dead = false;
+    let taken = list(&ing["status"]["loadBalancer"]["ingress"]).next().is_some();
     match &w.classes {
         Some(Ok(classes)) => match ingress_class(ing, classes) {
+            // Some controllers take an Ingress without any class: one with an address is taken.
+            None if taken => {
+                steps.push(Step::new(Severity::Info, CLASS, "-", "none is named; a controller took it anyway"));
+            }
             None => {
                 dead = true;
                 steps.push(Step::new(
@@ -1002,10 +1062,18 @@ pub async fn run(kube: &Kube, kind: Kind, ns: &str, name: &str) -> Result<Vec<Fi
     let secrets = join_all(secrets.iter().map(|k| async move { (k.clone(), secret(kube, k).await) }));
     let routes = async {
         if kind != Kind::Gateway {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
-        let all = join_all(ROUTES.map(|k| async move { (k, list_kind(kube, k, None).await) })).await;
-        all.into_iter().flat_map(|(k, r)| r.unwrap_or_default().into_iter().map(move |v| (k, v))).collect()
+        let all = join_all(ROUTES.map(|k| async move {
+            match list_kind(kube, k, None).await {
+                // Perhaps the Gateway's own namespace may be read.
+                Err(e) => (k, list_kind(kube, k, Some(ns)).await.unwrap_or_default(), Some(e)),
+                Ok(v) => (k, v, None),
+            }
+        }))
+        .await;
+        let unread = all.iter().filter_map(|(k, _, e)| e.as_ref().map(|e| format!("{}: {e}", k.plural()))).collect();
+        (all.into_iter().flat_map(|(k, v, _)| v.into_iter().map(move |v| (k, v))).collect(), unread)
     };
     let (classes, found, grants, secrets, routes) = futures::join!(classes, found, grants, secrets, routes);
     w.classes = classes;
@@ -1015,7 +1083,7 @@ pub async fn run(kube: &Kube, kind: Kind, ns: &str, name: &str) -> Result<Vec<Fi
     }
     w.grants = grants.into_iter().collect();
     w.secrets = secrets.into_iter().collect();
-    w.routes = routes;
+    (w.routes, w.unread) = routes;
     Ok(match kind {
         Kind::Gateway => check_gateway(&o, &w, now),
         Kind::Ingress => check_ingress(&o, &w, now),
@@ -1090,7 +1158,7 @@ mod tests {
     }
 
     fn slice(ready: bool) -> Value {
-        json!({ "endpoints": [{ "conditions": { "ready": ready }, "targetRef": { "name": "web-1" } }] })
+        json!({ "ports": [{ "name": "http", "port": 8080 }], "endpoints": [{ "conditions": { "ready": ready }, "targetRef": { "name": "web-1" } }] })
     }
 
     fn world() -> World {
@@ -1236,6 +1304,67 @@ mod tests {
     }
 
     #[test]
+    fn what_is_not_known_to_be_broken() {
+        let with = |f: &dyn Fn(&mut Value)| {
+            let mut gw = gateway();
+            f(&mut gw);
+            let mut w = world();
+            w.gateways.insert(key("infra", "public"), Lookup::Found(gw));
+            w
+        };
+        // Listener statuses that are old, or not written at all.
+        let w = with(&|gw| at(gw, "/status/listeners/0/conditions/0/observedGeneration", json!(0)));
+        assert!(route_of(&route(), &w).0.contains("may not reach"), "{}", route_of(&route(), &w).0);
+        let w = with(&|gw| at(gw, "/status/listeners", json!([])));
+        assert!(route_of(&route(), &w).0.contains("requests reach a ready pod"));
+        // One listener of two is broken: HTTPS fails, HTTP works.
+        let mut both = route();
+        both["spec"]["parentRefs"][0].as_object_mut().unwrap().remove("sectionName");
+        both["status"]["parents"][0]["parentRef"].as_object_mut().unwrap().remove("sectionName");
+        let mut w = world();
+        w.secrets.insert(key("infra", "cert"), Lookup::Missing);
+        assert!(route_of(&both, &w).0.contains("some requests do not"), "{}", route_of(&both, &w).0);
+        // Accepted, and still being set up.
+        let w = with(&|gw| at(gw, "/status/conditions/1", cond("Programmed", "Unknown", "Pending")));
+        assert!(route_of(&route(), &w).1[0].contains("not set up yet"));
+        // A parent of another kind still has a status.
+        let mut other = route();
+        at(&mut other, "/spec/parentRefs", json!([{ "kind": "ListenerSet", "name": "set" }]));
+        at(
+            &mut other,
+            "/status/parents",
+            json!([{ "parentRef": { "kind": "ListenerSet", "name": "set" }, "conditions": [cond("Accepted", "False", "NotAllowedByListeners")] }]),
+        );
+        assert!(route_of(&other, &world()).0.contains("do not reach a pod"));
+        // Every request of the rule goes to the missing one.
+        let mut r = route();
+        at(
+            &mut r,
+            "/spec/rules",
+            json!([{ "backendRefs": [{ "name": "web", "port": 80, "weight": 0 }, { "name": "cart", "port": 80 }] }]),
+        );
+        let mut w = world();
+        w.services.insert(key("shop", "cart"), Lookup::Missing);
+        assert!(route_of(&r, &w).0.contains("requests do not reach a pod"));
+    }
+
+    #[test]
+    fn services_behind_a_route() {
+        let mut w = world();
+        w.slices.insert(
+            key("shop", "web"),
+            Ok(vec![json!({ "ports": null, "endpoints": [{ "conditions": { "ready": true } }] })]),
+        );
+        assert!(route_of(&route(), &w).1[0].contains("target port"), "{:?}", route_of(&route(), &w).1);
+        let mut w = world();
+        w.services.insert(
+            key("shop", "web"),
+            Lookup::Found(json!({ "spec": { "type": "ExternalName", "externalName": "x.example.com" } })),
+        );
+        assert!(route_of(&route(), &w).1.is_empty(), "it may list no ports");
+    }
+
+    #[test]
     fn reference_grants() {
         let grant = |from_ns: &str, kind: &str, to: Value| json!({ "spec": { "from": [{ "group": GATEWAY, "kind": kind, "namespace": from_ns }], "to": [to] } });
         let any = || json!({ "group": "", "kind": "Service" });
@@ -1310,7 +1439,10 @@ mod tests {
         assert!(run(&ing(json!("other"), "web"), &w).1.is_empty());
         assert!(run(&ing(json!("other"), "cart"), &w).1[0].contains("does not exist"));
         assert!(run(&ing(json!("gone"), "web"), &w).0.contains("do not reach a pod"));
-        assert!(run(&ing(Value::Null, "web"), &w).1[0].contains("no default one"));
+        assert!(run(&ing(Value::Null, "web"), &w).1.is_empty(), "a controller took it without a class");
+        let mut idle = ing(Value::Null, "web");
+        idle["status"] = json!({});
+        assert!(run(&idle, &w).1[0].contains("no default one"));
         w.classes = Some(Ok(vec![class("nginx", NGINX, "true")]));
         assert_eq!(run(&ing(Value::Null, "web"), &w).1, [NGINX_NOTE]);
         let mut old = ing(Value::Null, "web");

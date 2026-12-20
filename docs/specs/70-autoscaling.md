@@ -28,7 +28,7 @@ For a ScaledObject: the Ready, Active, Fallback and Paused conditions, the pause
 
 ### Scaling by hand
 
-`s` on a workload an autoscaler controls says so in the prompt: `HorizontalPodAutoscaler web (2 to 10) will change this`. When the new count is 0 it says that this turns the autoscaler off.
+`s` on a workload an autoscaler controls says so in the prompt: `Autoscaler web (2 to 10) will change this`. When the new count is 0 it says that this turns the autoscaler off.
 
 ### Doctor
 
