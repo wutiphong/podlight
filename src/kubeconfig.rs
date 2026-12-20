@@ -499,42 +499,29 @@ fn relative_path(doc: &Value) -> Option<String> {
     None
 }
 
-/// File paths in an added kubeconfig, relative to it, made absolute.
+/// File paths in an added kubeconfig, relative to it, made absolute. Fields
+/// are looked up without indexing, which would add the missing ones (as
+/// nulls, or a `user:` key on every cluster) to what is written.
 fn absolute_paths(doc: &mut Value, base: &Path) {
-    let fix = |v: &mut Value| {
+    fn at<'a>(v: &'a mut Value, path: &[&str]) -> Option<&'a mut Value> {
+        path.iter().try_fold(v, |v, k| v.as_mapping_mut()?.get_mut(*k))
+    }
+    let fix = |v: Option<&mut Value>| {
+        let Some(v) = v else { return };
         if let Some(p) = v.as_str().filter(|p| !p.is_empty() && Path::new(p).is_relative()) {
             *v = Value::String(base.join(p).display().to_string());
         }
     };
-    if let Some(list) = doc["clusters"].as_sequence_mut() {
-        for c in list {
-            fix(&mut c["cluster"]["certificate-authority"]);
-        }
+    for c in at(doc, &["clusters"]).and_then(Value::as_sequence_mut).into_iter().flatten() {
+        fix(at(c, &["cluster", "certificate-authority"]));
     }
-    if let Some(list) = doc["users"].as_sequence_mut() {
-        for u in list {
-            for f in ["client-certificate", "client-key", "tokenFile"] {
-                fix(&mut u["user"][f]);
-            }
-            // A command given as a relative path (`./bin/token`), not a name on PATH.
-            if u["user"]["exec"]["command"].as_str().is_some_and(|c| c.contains('/')) {
-                fix(&mut u["user"]["exec"]["command"]);
-            }
+    for u in at(doc, &["users"]).and_then(Value::as_sequence_mut).into_iter().flatten() {
+        for f in ["client-certificate", "client-key", "tokenFile"] {
+            fix(at(u, &["user", f]));
         }
-    }
-    // Indexing a mapping with a missing key added nulls; drop them again.
-    for sec in ["clusters", "users"] {
-        if let Some(list) = doc[sec].as_sequence_mut() {
-            for item in list {
-                for inner in ["cluster", "user"] {
-                    if let Some(m) = item[inner].as_mapping_mut() {
-                        m.retain(|_, v| !v.is_null());
-                        if let Some(exec) = m.get_mut("exec").and_then(Value::as_mapping_mut) {
-                            exec.retain(|_, v| !v.is_null());
-                        }
-                    }
-                }
-            }
+        // A command given as a relative path (`./bin/token`), not a name on PATH.
+        if let Some(cmd) = at(u, &["user", "exec", "command"]).filter(|c| c.as_str().is_some_and(|c| c.contains('/'))) {
+            fix(Some(cmd));
         }
     }
 }
@@ -808,6 +795,8 @@ users:
         assert_eq!(u["exec"]["command"], Value::String("/home/me/dl/./bin/tok".into()));
         assert_eq!(d["users"][1]["user"]["exec"]["command"], Value::String("aws".into()));
         assert!(d["users"][1]["user"].as_mapping().unwrap().get("client-key").is_none(), "no null fields added");
+        assert!(d["users"][0].as_mapping().unwrap().get("cluster").is_none(), "no cluster key on a user");
+        assert!(d["clusters"][0].as_mapping().unwrap().get("user").is_none(), "no user key on a cluster");
     }
 
     #[test]
