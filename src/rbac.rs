@@ -4,7 +4,7 @@
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 
-use crate::k8s::{Column, Kube, Row, TableData, url_escape};
+use crate::k8s::{Column, Kube, Resource, Row, TableData, url_escape};
 
 const RBAC: &str = "/apis/rbac.authorization.k8s.io/v1";
 
@@ -163,6 +163,26 @@ pub fn group_for(plural: &str, served: &[(String, String)]) -> Option<String> {
         [one] => Some(one.to_string()),
         _ => None,
     }
+}
+
+/// A bare resource name as (plural, group) among the resources the cluster
+/// serves: a plural stays as it is; a short name, kind or singular (`deploy`,
+/// `Pod`, `pod`) becomes the plural of the resource that has it (the core
+/// group's first), as kubectl reads it. The group is [`group_for`]'s.
+pub fn resolve_bare(name: &str, served: &[Resource]) -> (String, Option<String>) {
+    let lower = name.to_lowercase();
+    let plural = if served.iter().any(|r| r.plural == lower) {
+        lower
+    } else {
+        served
+            .iter()
+            .filter(|r| r.matches(&lower))
+            .min_by_key(|r| !r.group.is_empty())
+            .map_or(lower, |r| r.plural.clone())
+    };
+    let pairs: Vec<(String, String)> = served.iter().map(|r| (r.plural.clone(), r.group.clone())).collect();
+    let group = group_for(&plural, &pairs);
+    (plural, group)
 }
 
 /// Does `rule` allow `verb` on `resource` (`pods`, `pods/log`, `deployments.apps`)?
@@ -328,20 +348,22 @@ async fn who_can(kube: &Kube, verb: &str, resource: &str, ns: Option<&str>) -> R
     let (plural, group, subresource) = parse_resource(resource);
     // A bare name is the resource the cluster serves under it, as kubectl
     // reads it: `pods` is the core group's, so a rule for metrics.k8s.io's
-    // `pods` or custom.metrics.k8s.io's `*` does not grant it. Without
-    // discovery (or when a slow aggregated API holds it up), any group.
+    // `pods` or custom.metrics.k8s.io's `*` does not grant it; and a short
+    // name, kind or singular (`deploy`, `Pod`) is that resource's plural,
+    // which is what rules name. Without discovery (or when a slow aggregated
+    // API holds it up), the name as given, in any group.
     let resolved = match group {
         Some(_) => None,
         None => tokio::time::timeout(std::time::Duration::from_secs(10), kube.discover())
             .await
             .ok()
             .and_then(|r| r.ok())
-            .and_then(|served| {
-                let pairs: Vec<(String, String)> = served.into_iter().map(|r| (r.plural, r.group)).collect();
-                group_for(plural, &pairs)
-            }),
+            .map(|served| resolve_bare(plural, &served)),
     };
-    let group = group.or(resolved.as_deref());
+    let (plural, group) = match &resolved {
+        Some((p, g)) => (p.as_str(), g.as_deref()),
+        None => (plural, group),
+    };
     let (all, skipped) = bindings_with_rules(kube, ns, None).await?;
     let mut rows = Vec::new();
     for (b, rules) in &all {
@@ -453,6 +475,29 @@ mod tests {
             assert_eq!(allows_in(rule, "list", "pods", Some(""), None), want, "{rule}");
         }
         assert!(!allows_in(&core, "list", "pods", Some(""), Some("log")));
+    }
+
+    #[test]
+    fn short_names_and_kinds_mean_the_plural() {
+        let served = vec![
+            Resource::new("pods", "Pod", "", "v1", true, &["po"]),
+            Resource::new("pods", "PodMetrics", "metrics.k8s.io", "v1beta1", true, &[]),
+            Resource::new("deployments", "Deployment", "apps", "v1", true, &["deploy"]),
+            Resource::new("events", "Event", "", "v1", true, &["ev"]),
+            Resource::new("events", "Event", "events.k8s.io", "v1", true, &["ev"]),
+        ];
+        let r = |n: &str| resolve_bare(n, &served);
+        assert_eq!(r("pods"), ("pods".into(), Some(String::new())));
+        assert_eq!(r("po"), ("pods".into(), Some(String::new())));
+        assert_eq!(r("Pod"), ("pods".into(), Some(String::new())));
+        assert_eq!(r("deploy"), ("deployments".into(), Some("apps".into())));
+        assert_eq!(r("Deployment"), ("deployments".into(), Some("apps".into())));
+        assert_eq!(r("ev"), ("events".into(), Some(String::new())));
+        // Not served: the name as given, any group.
+        assert_eq!(r("widgets"), ("widgets".into(), None));
+        let rule = json!({"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["delete"]});
+        let (plural, group) = r("deploy");
+        assert!(allows_in(&rule, "delete", &plural, group.as_deref(), None));
     }
 
     #[test]
