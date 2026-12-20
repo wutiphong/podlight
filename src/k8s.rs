@@ -1554,17 +1554,12 @@ impl Details {
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|e| {
-                let t = ["lastTimestamp", "eventTime", "firstTimestamp"]
-                    .iter()
-                    .find_map(|k| e[*k].as_str().and_then(parse_time))
-                    .or_else(|| e["metadata"]["creationTimestamp"].as_str().and_then(parse_time))?;
-                Some((t, e))
-            })
+            .filter_map(|e| Some((crate::events::event_time(e)?, e)))
             .collect();
         evs.sort_by_key(|e| std::cmp::Reverse(e.0));
         for (t, e) in evs.into_iter().take(8) {
-            let count = e["count"].as_i64().filter(|c| *c > 1).map(|c| format!(" (x{c})")).unwrap_or_default();
+            let count =
+                Some(crate::events::event_count(e)).filter(|c| *c > 1).map(|c| format!(" (x{c})")).unwrap_or_default();
             d.events.push((
                 age_string(t),
                 s(&e["type"]),

@@ -455,7 +455,7 @@ pub fn render(obj: &Value, events: &[Value]) -> String {
             .into_iter()
             .map(|e| {
                 let t: Option<Timestamp> = crate::events::event_time(e);
-                let count = e["count"].as_i64().unwrap_or(1);
+                let count = crate::events::event_count(e);
                 let age = t.map(age_string).unwrap_or_default();
                 let age = if count > 1 { format!("{age} (x{count})") } else { age };
                 let from = e["source"]["component"].as_str().or(e["reportingComponent"].as_str()).unwrap_or("");

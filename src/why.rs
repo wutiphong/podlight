@@ -268,7 +268,7 @@ pub struct Ev {
 impl Ev {
     pub fn from_value(e: &Value) -> Self {
         let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
-        let count = e["count"].as_i64().or_else(|| e["series"]["count"].as_i64()).unwrap_or(1).max(1);
+        let count = crate::events::event_count(e);
         Ev {
             kind: s(&e["involvedObject"]["kind"]),
             name: s(&e["involvedObject"]["name"]),
@@ -653,11 +653,15 @@ fn affinity_ok(spec: &PodSpec, node: &Node) -> bool {
 pub fn node_misfits(spec: &PodSpec, node: &Node, used: Option<&Used>) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     let nspec = node.spec.as_ref();
-    if nspec.and_then(|s| s.unschedulable) == Some(true) {
+    // A cordoned node also carries this taint; a pod that tolerates it (a
+    // DaemonSet's) may still go there, as the scheduler allows. The taint is
+    // said as "cordoned", not a second time as a taint.
+    const UNSCHEDULABLE: &str = "node.kubernetes.io/unschedulable";
+    if nspec.and_then(|s| s.unschedulable) == Some(true) && !tolerates(spec, UNSCHEDULABLE, "", "NoSchedule") {
         out.push(("cordoned", "cordoned".to_string()));
     }
     for t in nspec.and_then(|s| s.taints.as_ref()).into_iter().flatten() {
-        if !matches!(t.effect.as_str(), "NoSchedule" | "NoExecute") {
+        if !matches!(t.effect.as_str(), "NoSchedule" | "NoExecute") || t.key == UNSCHEDULABLE {
             continue;
         }
         let value = t.value.as_deref().unwrap_or_default();
@@ -2244,6 +2248,22 @@ mod tests {
         assert_eq!(m[0].1, "taint dedicated=db:NoExecute not tolerated");
         let cordoned = node("n", "4", "8Gi", json!({ "spec": { "unschedulable": true } }));
         assert_eq!(node_misfits(spec, &cordoned, None)[0].0, "cordoned");
+        // A cordoned node as the node controller leaves it: said once, as cordoned.
+        let cordoned = node(
+            "n",
+            "4",
+            "8Gi",
+            json!({ "spec": { "unschedulable": true, "taints": [
+                { "key": "node.kubernetes.io/unschedulable", "effect": "NoSchedule" }
+            ] } }),
+        );
+        let m: Vec<&str> = node_misfits(spec, &cordoned, None).iter().map(|m| m.0).collect();
+        assert_eq!(m, ["cordoned"]);
+        // A DaemonSet's pod tolerates it, and the scheduler lets it go there.
+        let ds = pod(json!({ "spec": { "tolerations": [
+            { "key": "node.kubernetes.io/unschedulable", "operator": "Exists", "effect": "NoSchedule" }
+        ] } }));
+        assert!(node_misfits(ds.spec.as_ref().unwrap(), &cordoned, None).is_empty());
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 
-use crate::k8s::{Kube, parse_time};
+use crate::k8s::Kube;
 
 /// Samples kept for the trend lines (5 s apart: 10 minutes).
 pub const HISTORY: usize = 120;
@@ -60,10 +60,7 @@ pub fn healthy(kind: &str, o: &Value, now: Timestamp) -> bool {
             st["conditions"].as_array().into_iter().flatten().any(|c| c["type"] == "Ready" && c["status"] == "True")
         }
         "Events" => {
-            let recent = ["lastTimestamp", "eventTime", "firstTimestamp"]
-                .iter()
-                .find_map(|k| o[*k].as_str().and_then(parse_time))
-                .is_some_and(|t| t > now - SignedDuration::from_mins(5));
+            let recent = crate::events::event_time(o).is_some_and(|t| t > now - SignedDuration::from_mins(5));
             !(o["type"] == "Warning" && recent)
         }
         _ => true,
