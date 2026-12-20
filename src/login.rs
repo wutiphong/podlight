@@ -72,14 +72,30 @@ pub struct Login {
 impl Login {
     /// The `Authorization` header, from a new run of the plugin when the token
     /// is about to expire. Requests that come meanwhile wait for that one run.
-    async fn header(&self) -> Result<HeaderValue> {
-        let mut token = self.token.lock().await;
-        if token.expiring() {
-            let s = run(&self.exec).await?;
-            let new = s.token.ok_or_else(|| anyhow!("login plugin {} gave no token this time", name(&self.exec)))?;
-            *token = Token::new(&new, s.expiration_timestamp)?;
+    ///
+    /// The run is a task of its own: the request that started it may be dropped
+    /// (its view closed, a time limit), and a plugin stopped half way may have
+    /// used up its refresh token without saving the new one.
+    async fn header(self: &Arc<Self>) -> Result<HeaderValue> {
+        {
+            let token = self.token.lock().await;
+            if !token.expiring() {
+                return Ok(token.header.clone());
+            }
         }
-        Ok(token.header.clone())
+        let login = self.clone();
+        tokio::spawn(async move {
+            let mut token = login.token.lock().await;
+            // Another request's run may have renewed it since.
+            if token.expiring() {
+                let s = run(&login.exec).await?;
+                let new =
+                    s.token.ok_or_else(|| anyhow!("login plugin {} gave no token this time", name(&login.exec)))?;
+                *token = Token::new(&new, s.expiration_timestamp)?;
+            }
+            Ok(token.header.clone())
+        })
+        .await?
     }
 }
 
@@ -116,7 +132,8 @@ fn name(exec: &ExecConfig) -> &str {
 }
 
 /// One run of the plugin, as kubectl runs it: what it may ask and what it is
-/// told (`KUBERNETES_EXEC_INFO`) follow the kubeconfig.
+/// told (`KUBERNETES_EXEC_INFO`) follow the kubeconfig. Dropping this does not
+/// stop the plugin (see [`Login::header`]).
 async fn run(exec: &ExecConfig) -> Result<Status> {
     let command = exec.command.as_deref().ok_or_else(|| anyhow!("the kubeconfig's login plugin has no command"))?;
     let interactive = exec.interactive_mode != Some(ExecInteractiveMode::Never);
@@ -142,7 +159,7 @@ async fn run(exec: &ExecConfig) -> Result<Status> {
     } else {
         cmd.stdin(Stdio::null()).stderr(Stdio::piped());
     }
-    let out = cmd.stdout(Stdio::piped()).kill_on_drop(true).spawn();
+    let out = cmd.stdout(Stdio::piped()).spawn();
     let out = match out {
         Ok(child) => child.wait_with_output().await,
         Err(e) => Err(e),
@@ -290,6 +307,21 @@ mod tests {
         let (a, b) = tokio::join!(sent(&login), sent(&login));
         assert_eq!((a.unwrap(), b.unwrap()), ("Bearer t2".parse().unwrap(), "Bearer t2".parse().unwrap()));
         assert_eq!(runs(&calls), 2, "both requests share one renewal");
+        let _ = std::fs::remove_file(calls);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_request_does_not_stop_the_renewal() {
+        let (mut c, calls) = config(
+            "drop",
+            r#"n=$(wc -c < "$0" | tr -d ' '); [ "$n" = 1 ] && y=2001 || { y=2999; sleep 0.3; }
+               echo "{\"status\":{\"token\":\"t$n\",\"expirationTimestamp\":\"$y-01-01T00:00:00Z\"}}""#,
+        );
+        let login = take(&mut c).await.unwrap();
+        let cut = tokio::time::timeout(std::time::Duration::from_millis(100), sent(&login)).await;
+        assert!(cut.is_err(), "the view closed while the plugin ran");
+        assert_eq!(sent(&login).await.unwrap(), "Bearer t2", "that run's token");
+        assert_eq!(runs(&calls), 2);
         let _ = std::fs::remove_file(calls);
     }
 
