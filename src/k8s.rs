@@ -266,6 +266,8 @@ pub struct Kube {
     pub(crate) metrics_api: crate::metrics::VersionCache,
     /// The versions of API groups that may not be installed ([`crate::gitops::served`]).
     pub(crate) groups: crate::gitops::GroupCache,
+    /// Argo CD's names for other clusters ([`crate::gitops::elsewhere`]).
+    pub(crate) clusters: crate::gitops::GroupCache,
     /// Warning counts for pod lists ([`crate::events::pod_warnings`]).
     pub(crate) pod_warnings: crate::events::WarnCache,
     /// TLS Secrets' expiry for Secret lists ([`crate::doctor::tls_expiry`]).
@@ -327,6 +329,7 @@ impl Kube {
             node_alloc: Default::default(),
             metrics_api: Default::default(),
             groups: Default::default(),
+            clusters: Default::default(),
             pod_warnings: Default::default(),
             tls_expiry: Default::default(),
         })
@@ -347,6 +350,7 @@ impl Kube {
             node_alloc: Default::default(),
             metrics_api: Default::default(),
             groups: Default::default(),
+            clusters: Default::default(),
             pod_warnings: Default::default(),
             tls_expiry: Default::default(),
         })

@@ -629,13 +629,24 @@ pub async fn elsewhere(kube: &Kube, kind: Kind, o: &Value) -> Option<String> {
         "" => s(&o["metadata"]["namespace"]),
         n => n,
     };
+    // The view reads again every few seconds; the answer does not change that fast.
+    let key = format!("{ns}/{at}");
+    let known = kube.clusters.lock().unwrap().get(&key).filter(|(t, _)| t.elapsed() < VERSION_TTL).cloned();
+    if let Some((_, answer)) = known {
+        return answer;
+    }
     let path =
         format!("/api/v1/namespaces/{}/secrets?labelSelector=argocd.argoproj.io%2Fsecret-type%3Dcluster", encode(ns));
-    match kube.get_value(&path).await.ok().and_then(|v| server_of(&v, &at)) {
-        Some(server) if server.trim_end_matches('/') == HERE => None,
-        Some(server) => Some(format!("{at} ({server})")),
-        None => Some(format!("{at} (not found in Argo CD's cluster Secrets)")),
-    }
+    let answer = match kube.get_value(&path).await {
+        Ok(v) => match server_of(&v, &at) {
+            Some(server) if server.trim_end_matches('/') == HERE => None,
+            Some(server) => Some(format!("{at} ({server})")),
+            None => Some(format!("{at} (not found in Argo CD's cluster Secrets)")),
+        },
+        Err(e) => Some(format!("{at}, perhaps: Argo CD's cluster Secrets could not be read ({})", short_error(e))),
+    };
+    kube.clusters.lock().unwrap().insert(key, (Instant::now(), answer.clone()));
+    answer
 }
 
 /// What becomes of a change made by hand, from the manager's own object
