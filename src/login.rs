@@ -55,6 +55,8 @@ struct Status {
 struct Token {
     header: HeaderValue,
     expires: Option<Timestamp>,
+    /// Expired by this machine's clock when the plugin gave it.
+    late: bool,
 }
 
 impl Token {
@@ -62,7 +64,7 @@ impl Token {
         let mut header = HeaderValue::try_from(format!("Bearer {token}"))
             .map_err(|_| anyhow!("the login plugin gave a token that is not valid in a header"))?;
         header.set_sensitive(true);
-        Ok(Token { header, expires })
+        Ok(Token { header, expires, late: expires.is_some_and(|at| Timestamp::now() >= at) })
     }
 
     fn expiring(&self) -> bool {
@@ -90,8 +92,9 @@ impl State {
     /// The header, or the error of a renewal that just failed; None when the
     /// plugin has to run. A token about to expire is still good when its
     /// renewal failed, so one failure (a network blip) does not fail requests.
-    /// And a plugin may give the same token until it expires (it caches it), or
-    /// one that looks expired to a clock that is ahead: the API server decides.
+    /// A plugin that caches its token gives the same one until it expires, so it
+    /// is used until then. One already expired when given means that this clock
+    /// is ahead: the API server decides.
     fn answer(&self) -> Option<Result<HeaderValue>> {
         let header = || Some(Ok(self.token.header.clone()));
         if !self.token.expiring() {
@@ -100,6 +103,7 @@ impl State {
         let (_, failed) = self.renewed.as_ref().filter(|(at, _)| at.elapsed() < RETRY)?;
         match failed {
             Some(why) if self.token.expired() => Some(Err(anyhow!("{why}"))),
+            None if self.token.expired() && !self.token.late => None,
             _ => header(),
         }
     }
@@ -446,6 +450,26 @@ mod tests {
             assert_eq!(runs(&calls), 2, "{test}: the connection's run and one renewal");
             let _ = std::fs::remove_file(calls);
         }
+    }
+
+    #[tokio::test]
+    async fn a_cached_token_is_renewed_once_it_expires() {
+        // The second run gives the first one's token again; the third a new one.
+        let soon = Timestamp::now() + SignedDuration::from_millis(1500);
+        let (mut c, calls) = config(
+            "expires",
+            &format!(
+                r#"n=$(wc -c < "$0" | tr -d ' '); [ "$n" = 3 ] && at=2999-01-01T00:00:00Z || at={soon}
+                   echo "{{\"status\":{{\"token\":\"t$n\",\"expirationTimestamp\":\"$at\"}}}}""#
+            ),
+        );
+        let login = take(&mut c).await.unwrap();
+        assert_eq!(sent(&login).await.unwrap(), "Bearer t2");
+        assert_eq!(sent(&login).await.unwrap(), "Bearer t2");
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert_eq!(sent(&login).await.unwrap(), "Bearer t3", "not the expired one for the rest of the wait");
+        assert_eq!(runs(&calls), 3);
+        let _ = std::fs::remove_file(calls);
     }
 
     #[tokio::test]
