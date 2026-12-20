@@ -17,7 +17,7 @@ use super::{ApiError, ApiResult, S, act::writable, bad, find_resource};
 use crate::{
     config::{self, Config},
     doctor, events,
-    explain::{Item, note, q},
+    explain::q,
     history,
     k8s::{self, Kube, Resource},
     metrics, theme,
@@ -33,17 +33,51 @@ pub struct Settings {
     /// The file: `--config` or the default, as the terminal UI reads.
     path: Option<PathBuf>,
     state: std::sync::Mutex<(Arc<Config>, Option<String>)>,
+    /// Plugin commands shown for a confirm, newest last.
+    planned: std::sync::Mutex<Vec<Planned>>,
 }
+
+/// A plugin's command as a confirm showed it. The one confirmed is the one that
+/// runs: its object may have changed since (a pod moved to another node).
+#[derive(Clone)]
+struct Planned {
+    id: String,
+    context: String,
+    plugin: config::Plugin,
+    cmd: Vec<String>,
+}
+
+/// How many confirms are remembered at once.
+const MAX_PLANNED: usize = 32;
 
 impl Settings {
     pub fn new(path: Option<PathBuf>) -> Self {
-        let s = Settings { path, state: std::sync::Mutex::new((Arc::default(), None)) };
+        let s = Settings { path, state: std::sync::Mutex::new((Arc::default(), None)), planned: Default::default() };
         s.reload();
         s
     }
 
     pub fn path(&self) -> Option<PathBuf> {
         self.path.clone()
+    }
+
+    /// Remember a command that a confirm is about to show; its id runs it.
+    fn plan(&self, context: &str, plugin: config::Plugin, cmd: Vec<String>) -> anyhow::Result<String> {
+        let id = super::new_token()?;
+        let mut planned = self.planned.lock().unwrap_or_else(|e| e.into_inner());
+        if planned.len() >= MAX_PLANNED {
+            planned.remove(0);
+        }
+        planned.push(Planned { id: id.clone(), context: context.into(), plugin, cmd });
+        Ok(id)
+    }
+
+    /// The command shown under `id`, once, and only for the context it was for.
+    fn take_planned(&self, id: &str, context: &str) -> Option<(config::Plugin, Vec<String>)> {
+        let mut planned = self.planned.lock().unwrap_or_else(|e| e.into_inner());
+        let at = planned.iter().position(|p| p.id == id && p.context == context)?;
+        let p = planned.remove(at);
+        Some((p.plugin, p.cmd))
     }
 
     /// Read the file again; a broken file keeps the empty config and reports why.
@@ -260,6 +294,10 @@ pub struct PluginBody {
     pub object: String,
     /// The row is this container of the pod `object` (plugins of `containers`).
     pub container: String,
+    /// The page's confirm: `plan` gives the command and an id instead of running
+    /// it, and `planned` is that id, to run what was shown.
+    pub plan: bool,
+    pub planned: String,
 }
 
 pub async fn plugin_command(
@@ -288,7 +326,12 @@ async fn object_vars(
     kube: &Kube,
     resources: &[Resource],
 ) -> Result<Vec<(String, String)>, ApiError> {
-    let res = find_resource(resources, &b.res).ok_or_else(|| bad(format!("unknown resource {:?}", b.res)))?;
+    let res = find_resource(resources, &b.res).ok_or_else(|| {
+        bad(format!(
+            "unknown resource {:?} (a plugin for one of podlight's own views, such as helm, runs in the terminal UI only)",
+            b.res
+        ))
+    })?;
     let in_container = !b.container.is_empty();
     let (scope, applies) = if in_container {
         ("containers", res.kind == "Pod" && p.applies(None, "containers"))
@@ -340,24 +383,30 @@ async fn object_vars(
     Ok(config::row_vars(&table, row, own))
 }
 
-pub async fn explain(cfg: &Config, b: &PluginBody, kube: &Kube, resources: &[Resource]) -> Vec<Item> {
-    match plugin_command(cfg, b, kube, resources).await {
-        Ok((p, cmd)) => vec![
-            note(format!("Plugin {:?} from the config file runs on this machine:", p.name)),
-            Item::Cmd(cmd.iter().map(|w| q(w)).collect::<Vec<_>>().join(" ")),
-        ],
-        Err(e) => vec![note(e.1)],
-    }
+fn command_text(cmd: &[String]) -> String {
+    cmd.iter().map(|w| q(w)).collect::<Vec<_>>().join(" ")
 }
 
-/// POST /api/plugin: run a config plugin without a terminal and return its output.
+/// POST /api/plugin: run a config plugin without a terminal and return its
+/// output, or only say what would run (`plan`).
 pub async fn run(State(srv): S, Json(b): Json<PluginBody>) -> ApiResult {
     let c = srv.current().await;
-    let (p, cmd) = plugin_command(&srv.settings.config(), &b, &c.kube, &c.resources).await?;
+    let context = &c.kube.context;
+    let (p, cmd) = if b.planned.is_empty() {
+        plugin_command(&srv.settings.config(), &b, &c.kube, &c.resources).await?
+    } else {
+        srv.settings
+            .take_planned(&b.planned, context)
+            .ok_or_else(|| bad("this confirm is no longer known: run the plugin again"))?
+    };
     if p.dangerous {
         writable(srv.readonly)?;
     }
-    Ok(Json(run_plugin(&p, &cmd, &c.kube.context).await?))
+    if b.plan {
+        let command = command_text(&cmd);
+        return Ok(Json(json!({ "command": command, "id": srv.settings.plan(context, p, cmd)? })));
+    }
+    Ok(Json(run_plugin(&p, &cmd, context).await?))
 }
 
 /// Run a plugin's command line without a terminal (stdin closed, a minute at
@@ -365,7 +414,7 @@ pub async fn run(State(srv): S, Json(b): Json<PluginBody>) -> ApiResult {
 pub async fn run_plugin(p: &config::Plugin, cmd: &[String], context: &str) -> Result<Value, ApiError> {
     let context = context.to_string();
     let child = crate::k8s::output_capped(cmd);
-    let line = cmd.iter().map(|w| q(w)).collect::<Vec<_>>().join(" ");
+    let line = command_text(cmd);
     let out = match tokio::time::timeout(PLUGIN_TIMEOUT, child).await {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => return Err(ApiError(StatusCode::BAD_GATEWAY, format!("{}: {e}", cmd[0]))),
@@ -409,6 +458,20 @@ mod tests {
         assert!(err.0 == StatusCode::CONFLICT && err.1.contains("changed since"), "{}", err.1);
         assert!(unchanged(&path, "").is_err(), "created meanwhile");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_confirmed_command_runs_once_as_shown() {
+        let s = Settings::new(None);
+        let p: config::Plugin = serde_yaml::from_str("{name: drain, key: x, command: echo}").unwrap();
+        let cmd = |n: usize| vec!["echo".to_string(), n.to_string()];
+        let id = s.plan("one", p.clone(), cmd(0)).unwrap();
+        assert!(s.take_planned(&id, "two").is_none(), "another context");
+        assert_eq!(s.take_planned(&id, "one").unwrap().1, cmd(0));
+        assert!(s.take_planned(&id, "one").is_none() && s.take_planned("", "one").is_none());
+        // Old confirms make room for new ones.
+        let ids: Vec<String> = (0..=MAX_PLANNED).map(|n| s.plan("one", p.clone(), cmd(n)).unwrap()).collect();
+        assert!(s.take_planned(&ids[0], "one").is_none() && s.take_planned(&ids[1], "one").is_some());
     }
 
     #[tokio::test]

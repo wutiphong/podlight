@@ -1518,17 +1518,23 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             if cfg.plugins.is_empty() {
                 return Ok("No plugins in the config file.".into());
             }
+            let resources = srv.resources.read().await;
+            let runs_here = |p: &config::Plugin| {
+                let known = |s: &String| s == "all" || s == "containers" || resources.iter().any(|r| r.matches(s));
+                !p.needs_row() || p.scopes.iter().any(known)
+            };
             Ok(cfg
                 .plugins
                 .iter()
                 .map(|p| {
                     format!(
-                        "{}  scopes={}  command={} {}{}",
+                        "{}  scopes={}  command={} {}{}{}",
                         p.name,
                         p.scopes.join(","),
                         p.command,
                         p.args.join(" "),
-                        if p.dangerous { "  (dangerous)" } else { "" }
+                        if p.dangerous { "  (dangerous)" } else { "" },
+                        if runs_here(p) { "" } else { "  (terminal UI only)" }
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1537,12 +1543,18 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
         "run_plugin" => {
             let cfg = config::Config::read(srv.config_path.as_deref()).map_err(e)?;
             let opt = |k: &str| a.opt(k).unwrap_or_default();
+            // A namespace only for an object that is in one, as for the other tools.
+            let cluster_wide = match opt("object").as_str() {
+                "" => true,
+                _ => resource(srv, &opt("resource")).await.is_ok_and(|r| !r.namespaced),
+            };
             let body = settings::PluginBody {
                 name: a.req("name")?,
                 res: opt("resource"),
-                ns: ns_one(home, a)?,
+                ns: if cluster_wide { String::new() } else { ns_one(home, a)? },
                 object: opt("object"),
                 container: opt("container"),
+                ..Default::default()
             };
             let resources = srv.resources.read().await.clone();
             let (p, cmd) = settings::plugin_command(&cfg, &body, k, &resources).await.map_err(api_err)?;

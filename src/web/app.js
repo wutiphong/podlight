@@ -2522,10 +2522,11 @@ function pluginRow(res, obj) {
 async function runPlugin(p, res, obj) {
   if (p.dangerous && state.info.readonly) { toast(`${p.name} changes the cluster: refused in read-only mode`, 'error'); return; }
   const row = pluginRow(res, obj);
-  const go = async () => {
+  // `planned`: the id of the command a confirm showed, so that one runs.
+  const go = async (planned = '') => {
     toast(`Running ${p.name}…`);
     try {
-      const out = await post('/api/plugin', { name: p.name, ...row });
+      const out = await post('/api/plugin', { name: p.name, ...row, planned });
       const text = [out.stdout, out.stderr].filter((x) => x && x.trim()).join('\n') || '(no output)';
       if (p.background && out.ok) {
         toast(`${p.name}: ${text.split('\n').find((l) => l.trim()) || 'done'}`, 'ok');
@@ -2538,12 +2539,14 @@ async function runPlugin(p, res, obj) {
     }
   };
   if (!p.confirm && !p.dangerous) return go();
-  let how = [];
+  let plan;
   try {
-    const ex = await api('/api/explain', { what: 'plugin', name: p.name, ...row });
-    how = ex.items.filter((i) => i.cmd).map((i) => el('code', { class: 'cmdline', text: i.cmd }));
-  } catch { /* only a hint */ }
-  modal(`Run ${p.name}?`, el('div', {}, ...how), [{ label: 'Cancel' }, { label: 'Run', class: p.dangerous ? 'danger' : '', primary: true, run: go }]);
+    plan = await post('/api/plugin', { name: p.name, ...row, plan: true });
+  } catch (e) {
+    toast(`${p.name}: ${e.message}`, 'error');
+    return;
+  }
+  modal(`Run ${p.name}?`, el('code', { class: 'cmdline', text: plan.command }), [{ label: 'Cancel' }, { label: 'Run', class: p.dangerous ? 'danger' : '', primary: true, run: () => go(plan.id) }]);
 }
 
 function pluginsDialog(res, d) {

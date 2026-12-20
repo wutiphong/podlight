@@ -1262,12 +1262,6 @@ async fn explain_view(
                 scan::explain(&crate::containers::images(&obj, &res.kind)),
             )
         }
-        "plugin" => {
-            let b: settings::PluginBody =
-                serde_json::from_value(json!(raw)).map_err(|e| bad(format!("bad plugin query: {e}")))?;
-            let items = settings::explain(&srv.settings.config(), &b, &c.kube, &c.resources).await;
-            (format!("plugin {}", b.name), items)
-        }
         "config" => (
             "config file".into(),
             vec![
