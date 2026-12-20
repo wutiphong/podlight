@@ -658,7 +658,8 @@ fn status_color(cols: &[usize], t: &TableView, row: &crate::k8s::Row) -> Color {
     }
     // Argo CD and Flux objects, and what they manage.
     if let (Some(sync), Some(health)) = (col("SYNC"), col("HEALTH")) {
-        let message = col("MESSAGE").is_some_and(|m| !m.is_empty());
+        // What one manages may have a message while healthy.
+        let message = col("TOOL").is_some() && col("MESSAGE").is_some_and(|m| !m.is_empty());
         return match health.as_str() {
             "Degraded" | "Missing" => pal().error,
             "Progressing" => pal().warn,

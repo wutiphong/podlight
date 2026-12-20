@@ -789,7 +789,7 @@ impl App {
                     async move { k.restart(&res, ns.as_deref(), &name).await }
                 });
             }
-            Action::Gitops { kind, ns, name, verb } => {
+            Action::Gitops { kind, ns, name, verb, .. } => {
                 let k = self.kube.clone();
                 self.spawn(async move {
                     match gitops::act(&k, kind, &ns, &name, verb).await {

@@ -1230,9 +1230,9 @@ async function verbCommands(d, verb) {
 // Who manages the object about to be changed (Argo CD or Flux) and what becomes
 // of the change: filled in when the answer comes, absent when nobody does.
 // Without `res`, a Helm release.
-function managedNote(d) {
+function managedNote(d, verb = '') {
   const p = el('p', { class: 'note warn', hidden: true });
-  api('/api/manager', { res: d.helm ? '' : d.res, ns: d.ns, name: d.name, quiet: true })
+  api('/api/manager', { res: d.helm ? '' : d.res, ns: d.ns, name: d.name, verb, quiet: true })
     .then((out) => { if (out.note) { p.textContent = out.note; p.hidden = false; } }).catch(() => {});
   return p;
 }
@@ -1250,7 +1250,7 @@ async function gitopsVerb(d, verb, label) {
 // Confirm an action, showing the kubectl command that does the same, then run it.
 async function confirmVerb(d, verb, message, label, body = {}, after) {
   const how = await verbCommands(d, verb);
-  modal('Confirm', el('div', {}, el('p', { text: message }), managedNote(d), ...(how.length ? [el('p', { class: 'muted', text: 'Same as:' }), ...how] : [])), [
+  modal('Confirm', el('div', {}, el('p', { text: message }), managedNote(d, verb), ...(how.length ? [el('p', { class: 'muted', text: 'Same as:' }), ...how] : [])), [
     { label: 'Cancel' },
     { label, class: 'danger', run: async () => { const out = await act(d, { verb, ...body }); if (out && after) after(out); } },
   ]);
@@ -1706,12 +1706,13 @@ async function managedPane(body, d) {
   const release = out.release && el('div', { class: 'tools' }, 'It installs the Helm release ',
     el('button', { class: 'ghost small', text: `${out.release.ns}/${out.release.name}`, onclick: () => openHelm(out.release) }));
   const rows = out.items.map((m) => {
-    const res = (state.resources || []).find((r) => r.kind === m.kind && r.group === m.group);
+    const res = !out.remote && state.resources.find((r) => r.kind === m.kind && r.group === m.group);
     const bad = ['Degraded', 'Missing'].includes(m.health);
     return el('tr', { class: bad ? 'bad' : '', onclick: res ? () => openDetail({ res: res.name, ns: m.namespace, name: m.name }) : false },
       ...[m.kind, m.namespace, m.name, m.sync || '-', m.health || '-', m.message].map((t) => el('td', { text: t })));
   });
-  body.replaceChildren(release || '', rows.length ? el('div', { class: 'tablewrap' }, el('table', {},
+  const remote = out.remote && el('p', { class: 'note warn', text: `These are in another cluster: ${out.remote}` });
+  body.replaceChildren(release || '', remote || '', rows.length ? el('div', { class: 'tablewrap' }, el('table', {},
     el('thead', {}, el('tr', {}, ...['KIND', 'NAMESPACE', 'NAME', 'SYNC', 'HEALTH', 'MESSAGE'].map((t) => el('th', { text: t })))),
     el('tbody', {}, ...rows))) : el('p', { class: 'muted', text: 'It manages nothing yet.' }));
 }

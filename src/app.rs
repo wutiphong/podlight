@@ -770,6 +770,11 @@ impl TableView {
             let every = (self.load_took * POLL_LOAD_FACTOR).max(tree::XRAY_EVERY);
             return self.load_started.is_none_or(|at| at.elapsed() >= every);
         }
+        if matches!(self.source, Source::Gitops { .. }) {
+            return self
+                .load_started
+                .is_none_or(|at| at.elapsed() >= (self.load_took * POLL_LOAD_FACTOR).max(POLL_MIN));
+        }
         let (Source::List(_) | Source::Workloads { .. }) = self.source else { return true };
         match self.live {
             Live::Watching => return false,
@@ -1590,6 +1595,8 @@ pub enum Action {
         ns: String,
         name: String,
         verb: gitops::Verb,
+        /// The cluster the question was about.
+        context: String,
     },
     TriggerCronJob {
         ns: String,
@@ -1735,6 +1742,9 @@ impl Action {
                 "Not applied: kustomization {} was built for context {context}, now on {current}",
                 dir.display()
             )),
+            Action::Gitops { context, .. } if context != current => {
+                Some(format!("Not done: the question was about context {context}, now on {current}"))
+            }
             _ => None,
         }
     }
@@ -2103,7 +2113,7 @@ pub fn is_fault(columns: &[Column], row: &Row) -> bool {
     if let (Some(sync), Some(health)) = (col("SYNC"), col("HEALTH")) {
         return matches!(health.as_str(), "Degraded" | "Missing" | "Progressing" | "Unknown")
             || sync == "OutOfSync"
-            || col("MESSAGE").is_some_and(|m| !m.is_empty());
+            || (col("TOOL").is_some() && col("MESSAGE").is_some_and(|m| !m.is_empty()));
     }
     if let Some(level) = col("LEVEL") {
         return level != "INFO";

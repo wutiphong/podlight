@@ -1907,7 +1907,12 @@ fn with_note(out: String, managed: Option<String>) -> String {
 async fn action(k: &Kube, res: &Resource, body: &act::ActionBody) -> Out {
     // Before the change: a deleted object cannot be asked.
     let ns = body.ns.clone().filter(|n| !n.is_empty() && res.namespaced);
-    let managed = gitops::managed_note(k, res, &[(ns, body.name.clone())]).await;
+    let managed = match &ns {
+        Some(ns) if body.verb == "rollback" && res.kind == "ReplicaSet" => {
+            gitops::rollback_note(k, res, ns, &body.name).await
+        }
+        _ => gitops::managed_note(k, res, &[(ns, body.name.clone())]).await,
+    };
     let out = act::run(k, res, body).await.map_err(api_err)?;
     let msg = with_note(out["message"].as_str().unwrap_or("done").to_string(), managed);
     Ok(if out["warn"] == true { format!("warning: {msg}") } else { msg })

@@ -52,11 +52,12 @@ pub async fn managed(State(srv): S, Query(a): Query<Ask>) -> ApiResult {
     let kube = srv.current().await.kube;
     let (kind, ns) = a.target()?;
     let o = gitops::get(&kube, kind, &ns, &a.name).await?;
-    let release = (kind == gitops::Kind::HelmRelease).then(|| {
+    let remote = gitops::remote(kind, &o);
+    let release = (kind == gitops::Kind::HelmRelease && remote.is_none()).then(|| {
         let (ns, name) = gitops::release_of(&o);
         json!({ "ns": ns, "name": name, "revision": o["status"]["history"][0]["version"] })
     });
-    Ok(Json(json!({ "items": gitops::managed(kind, &o), "release": release })))
+    Ok(Json(json!({ "items": gitops::managed(kind, &o), "release": release, "remote": remote })))
 }
 
 /// What an action will do, for its confirm; an error when it does not apply now.
@@ -79,6 +80,10 @@ pub async fn manager(State(srv): S, Query(a): Query<Ask>) -> ApiResult {
     } else {
         let res = find_resource(&c.resources, &a.res).ok_or_else(|| bad(format!("unknown resource {:?}", a.res)))?;
         let ns = ns.filter(|_| res.namespaced);
+        if a.verb == "rollback" && res.kind == "ReplicaSet" {
+            let note = gitops::rollback_note(&c.kube, &res, ns.as_deref().unwrap_or_default(), &a.name).await;
+            return Ok(Json(json!({ "note": note })));
+        }
         gitops::managed_note(&c.kube, &res, &[(ns, a.name.clone())]).await
     };
     Ok(Json(json!({ "note": note })))

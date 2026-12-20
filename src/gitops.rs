@@ -313,6 +313,20 @@ impl Managed {
     }
 }
 
+/// The other cluster an object deploys to, if it is not this one.
+pub fn remote(kind: Kind, o: &Value) -> Option<String> {
+    let spec = &o["spec"];
+    if kind != Kind::Application {
+        return (!spec["kubeConfig"].is_null()).then(|| "another cluster (spec.kubeConfig)".into());
+    }
+    let (server, name) = (s(&spec["destination"]["server"]), s(&spec["destination"]["name"]));
+    let local = match (server, name) {
+        ("", n) => matches!(n, "" | "in-cluster"),
+        (srv, _) => srv.trim_end_matches('/') == "https://kubernetes.default.svc",
+    };
+    (!local).then(|| if server.is_empty() { name } else { server }.to_string())
+}
+
 /// The resources one manages, from its status (an older Flux does not say it
 /// for a HelmRelease).
 pub fn managed(kind: Kind, o: &Value) -> Vec<Managed> {
@@ -350,8 +364,11 @@ pub fn managed(kind: Kind, o: &Value) -> Vec<Managed> {
     }
 }
 
-pub fn managed_table(items: &[Managed]) -> TableData {
-    let names = ["KIND", "NAMESPACE", "NAME", "SYNC", "HEALTH", "MESSAGE"];
+/// `remote`: the other cluster they are in, as a CLUSTER column; their rows
+/// must not open objects of this one.
+pub fn managed_table(items: &[Managed], remote: Option<&str>) -> TableData {
+    let mut names = vec!["KIND", "NAMESPACE", "NAME", "SYNC", "HEALTH", "MESSAGE"];
+    names.extend(remote.map(|_| "CLUSTER"));
     let dash = |v: &str| if v.is_empty() { "-".to_string() } else { v.to_string() };
     let rows = items
         .iter()
@@ -365,11 +382,14 @@ pub fn managed_table(items: &[Managed]) -> TableData {
                 dash(&m.sync),
                 dash(&m.health),
                 m.message.clone(),
-            ],
+            ]
+            .into_iter()
+            .chain(remote.map(str::to_string))
+            .collect(),
             ..Default::default()
         })
         .collect();
-    TableData { columns: names.map(|n| Column { name: n.into(), priority: 0 }).to_vec(), rows }
+    TableData { columns: names.into_iter().map(|n| Column { name: n.into(), priority: 0 }).collect(), rows }
 }
 
 /// The Helm release a HelmRelease installs, as (storage namespace, name).
@@ -464,6 +484,14 @@ pub fn check(kind: Kind, o: &Value, blocked: &[NotReady]) -> Vec<Finding> {
             let bad = all.iter().any(|m| matches!(m.health.as_str(), "Degraded" | "Missing"));
             let sev = if bad { Severity::Error } else { Severity::Warn };
             push("health", sev, format!("{} not healthy", count(sick.len(), "resource")), named(sick));
+        } else if !matches!(e.health.as_str(), "Healthy" | "Suspended") {
+            // Argo CD 3 keeps the health of each resource elsewhere by default.
+            let sev = match e.health.as_str() {
+                "Degraded" => Severity::Error,
+                "Progressing" => Severity::Info,
+                _ => Severity::Warn,
+            };
+            push("health", sev, format!("its health is {}", e.health), vec![s(&st["health"]["message"]).to_string()]);
         }
         let off: Vec<String> = all.iter().filter(|m| m.sync == "OutOfSync").map(Managed::label).collect();
         if !off.is_empty() {
@@ -550,7 +578,11 @@ pub fn manager(group: &str, o: &Value) -> Option<Manager> {
     let (ann, labels) = (&meta["annotations"], &meta["labels"]);
     if let Some(id) = ann[ARGO_SYNC].as_str()
         && let Some((app, rest)) = id.split_once(':')
-        && rest == format!("{group}/{}:{}/{}", s(&o["kind"]), s(&meta["namespace"]), s(&meta["name"]))
+        && let Some((object, at)) = rest.rsplit_once('/').and_then(|(r, n)| Some((r.split_once(':')?, n)))
+        && object.0 == format!("{group}/{}", s(&o["kind"]))
+        && at == s(&meta["name"])
+        // For an object without a namespace, the Application's own is written.
+        && (meta["namespace"].is_null() || object.1 == s(&meta["namespace"]))
     {
         // `namespace_name` for an Application outside Argo CD's own namespace.
         let (namespace, name) = match app.split_once('_') {
@@ -596,22 +628,38 @@ pub fn warning(m: &Manager, o: Option<&Value>) -> String {
 
 // ----- fetching -----
 
-/// The preferred version of API groups, kept for a minute, shared by the
-/// clones of one [`Kube`]; `None`: the group is not served.
+/// The version of each `group/plural` asked about, kept for a minute, shared by
+/// the clones of one [`Kube`]; `None`: the cluster does not serve it.
 pub type GroupCache = Arc<Mutex<HashMap<String, (Instant, Option<String>)>>>;
 
-/// The version of `group` the cluster prefers, or `None` when it has no such group.
-pub async fn served(kube: &Kube, group: &str) -> Result<Option<String>> {
-    let known = kube.groups.lock().unwrap().get(group).filter(|(at, _)| at.elapsed() < VERSION_TTL).cloned();
+/// The version the cluster serves a resource in (the group's preferred one, when
+/// it has the resource: a group's kinds do not all reach `v1` together), or
+/// `None` when it does not serve it.
+pub async fn served(kube: &Kube, group: &str, plural: &str) -> Result<Option<String>> {
+    let key = format!("{group}/{plural}");
+    let known = kube.groups.lock().unwrap().get(&key).filter(|(at, _)| at.elapsed() < VERSION_TTL).cloned();
     if let Some((_, v)) = known {
         return Ok(v);
     }
-    let version = match kube.get_value(&format!("/apis/{group}")).await {
-        Ok(v) => v["preferredVersion"]["version"].as_str().map(str::to_string),
-        Err(kube::Error::Api(st)) if st.code == 404 => None,
+    let versions = match kube.get_value(&format!("/apis/{group}")).await {
+        Ok(v) => {
+            let preferred = s(&v["preferredVersion"]["version"]).to_string();
+            let mut all: Vec<String> = list(&v["versions"]).map(|v| s(&v["version"]).to_string()).collect();
+            all.sort_by_key(|v| *v != preferred);
+            all
+        }
+        Err(kube::Error::Api(st)) if st.code == 404 => Vec::new(),
         Err(e) => bail!(short_error(e)),
     };
-    kube.groups.lock().unwrap().insert(group.into(), (Instant::now(), version.clone()));
+    let mut version = None;
+    for v in versions {
+        let found = kube.get_value(&format!("/apis/{group}/{v}")).await.map_err(|e| anyhow!(short_error(e)))?;
+        if list(&found["resources"]).any(|r| r["name"] == plural) {
+            version = Some(v);
+            break;
+        }
+    }
+    kube.groups.lock().unwrap().insert(key, (Instant::now(), version.clone()));
     Ok(version)
 }
 
@@ -624,7 +672,7 @@ fn path(group: &str, version: &str, plural: &str, ns: Option<&str>, name: Option
 /// Every Application, Kustomization and HelmRelease of `ns` (`None`: all; a
 /// set `a,b`), and what could not be listed.
 pub async fn entries(kube: &Kube, ns: Option<&str>) -> Result<(Vec<Entry>, Vec<String>)> {
-    let versions = join_all(KINDS.map(|k| served(kube, k.group()))).await;
+    let versions = join_all(KINDS.map(|k| served(kube, k.group(), k.plural()))).await;
     let mut wanted = Vec::new();
     let mut failed = Vec::new();
     for (kind, v) in KINDS.into_iter().zip(versions) {
@@ -668,7 +716,7 @@ async fn object_path(kube: &Kube, kind: Kind, ns: &str, name: &str) -> Result<St
     if name.trim().is_empty() || ns.trim().is_empty() {
         bail!("a namespace and a name are needed");
     }
-    let Some(v) = served(kube, kind.group()).await? else {
+    let Some(v) = served(kube, kind.group(), kind.plural()).await? else {
         bail!("{} is not installed in this cluster", kind.tool());
     };
     Ok(path(kind.group(), &v, kind.plural(), Some(ns), Some(name)))
@@ -716,12 +764,12 @@ async fn blocked(kube: &Kube, kind: Kind, o: &Value) -> Vec<NotReady> {
     }
     let own = s(&o["metadata"]["namespace"]);
     let mut wanted: Vec<(String, Result<String, String>)> = Vec::new();
-    let version = served(kube, SOURCE).await.ok().flatten();
     // The chart Flux makes from a HelmRelease's repository: a wrong chart name fails there.
     let chart = s(&o["status"]["helmChart"]).split_once('/').map(|(ns, n)| ("HelmChart".into(), ns.into(), n.into()));
     for (k, ns, name) in sources(kind, o).into_iter().chain(chart) {
-        let Some((version, plural)) = version.as_deref().zip(source_plural(&k)) else { continue };
-        wanted.push((format!("{k} {ns}/{name}"), Ok(path(SOURCE, version, plural, Some(&ns), Some(&name)))));
+        let Some(plural) = source_plural(&k) else { continue };
+        let Ok(Some(version)) = served(kube, SOURCE, plural).await else { continue };
+        wanted.push((format!("{k} {ns}/{name}"), Ok(path(SOURCE, &version, plural, Some(&ns), Some(&name)))));
     }
     for d in list(&o["spec"]["dependsOn"]) {
         let ns = Some(s(&d["namespace"])).filter(|n| !n.is_empty()).unwrap_or(own);
@@ -737,6 +785,8 @@ async fn blocked(kube: &Kube, kind: Kind, o: &Value) -> Vec<NotReady> {
             Ok(o) => match condition(&o, "Ready") {
                 Some(c) if c["status"] == "True" => None,
                 Some(c) => Some((what, s(&c["message"]).to_string())),
+                // An OCI repository has no status: there is nothing to fetch ahead.
+                None if o["spec"]["type"] == "oci" => None,
                 None => Some((what, "it has not run yet".into())),
             },
             Err(kube::Error::Api(st)) if st.code == 404 => Some((what, "it does not exist".into())),
@@ -772,6 +822,18 @@ pub async fn managed_note(kube: &Kube, res: &Resource, targets: &[(Option<String
     tokio::time::timeout(LOOKUP, find).await.ok().flatten()
 }
 
+/// [`managed_note`] for a rollback to a ReplicaSet, which changes the
+/// Deployment that owns it.
+pub async fn rollback_note(kube: &Kube, replicasets: &Resource, ns: &str, rs: &str) -> Option<String> {
+    let find = async {
+        let o = kube.get_json(replicasets, Some(ns), rs).await.ok()?;
+        let owner = list(&o["metadata"]["ownerReferences"]).find(|r| r["kind"] == "Deployment")?;
+        let deployments = Resource { plural: "deployments".into(), kind: "Deployment".into(), ..replicasets.clone() };
+        managed_note(kube, &deployments, &[(Some(ns.to_string()), s(&owner["name"]).to_string())]).await
+    };
+    tokio::time::timeout(LOOKUP, find).await.ok().flatten()
+}
+
 /// [`managed_note`] for one object already read.
 pub async fn object_note(kube: &Kube, res: &Resource, o: &Value) -> Option<String> {
     let m = manager(&res.group, o)?;
@@ -782,7 +844,7 @@ async fn describe(kube: &Kube, m: &Manager) -> String {
     let o = match &m.namespace {
         Some(ns) => get(kube, m.kind, ns, &m.name).await.ok(),
         // Only the name is known: look for it everywhere.
-        None => match served(kube, m.kind.group()).await {
+        None => match served(kube, m.kind.group(), m.kind.plural()).await {
             Ok(Some(v)) => {
                 let p = path(m.kind.group(), &v, m.kind.plural(), None, None);
                 let found = kube.get_value(&format!("{p}?fieldSelector=metadata.name%3D{}", encode(&m.name))).await;
@@ -797,9 +859,10 @@ async fn describe(kube: &Kube, m: &Manager) -> String {
 /// [`managed_note`] for a Helm release: the HelmRelease that installs it.
 pub async fn release_note(kube: &Kube, ns: &str, name: &str) -> Option<String> {
     let find = async {
-        let v = served(kube, HELM).await.ok().flatten()?;
+        let v = served(kube, HELM, "helmreleases").await.ok().flatten()?;
         let all = kube.get_value(&path(HELM, &v, "helmreleases", None, None)).await.ok()?;
-        let o = list(&all["items"]).find(|o| release_of(o) == (ns.to_string(), name.to_string()))?;
+        let here = |o: &&Value| remote(Kind::HelmRelease, o).is_none();
+        let o = list(&all["items"]).filter(here).find(|o| release_of(o) == (ns.to_string(), name.to_string()))?;
         let namespace = Some(s(&o["metadata"]["namespace"]).to_string());
         let m = Manager { kind: Kind::HelmRelease, namespace, name: s(&o["metadata"]["name"]).into() };
         Some(warning(&m, Some(o)))
@@ -870,7 +933,10 @@ pub fn question(kind: Kind, o: &Value, verb: Verb) -> String {
     let mut out = match verb {
         Verb::Sync if kind == Kind::Application => format!("Sync {what}? What Git says is applied."),
         Verb::Sync => format!("Reconcile {what} now? Its source is fetched, then what it says is applied."),
-        Verb::Refresh => format!("Compare {what} with Git again? Automated sync is on: a difference is then applied."),
+        Verb::Refresh if e.suspended == Suspended::No => {
+            format!("Compare {what} with Git again? Automated sync is on: a difference is then applied.")
+        }
+        Verb::Refresh => format!("Compare {what} with Git again? Nothing is applied."),
         Verb::Suspend => format!("Suspend {what}? Changes in Git are not applied until it is resumed."),
         Verb::Resume => format!("Resume {what}? What Git says now is applied."),
     };
@@ -901,13 +967,16 @@ pub async fn act(kube: &Kube, kind: Kind, ns: &str, name: &str, verb: Verb) -> R
     let o = get(kube, kind, ns, name).await?;
     let now = Timestamp::now();
     let body = patch(kind, &o, verb, now)?;
+    let mut not_fetched = String::new();
     if verb == Verb::Sync && kind != Kind::Application {
-        // The source first. Its failure is told by the source's own status.
-        if let Some(v) = served(kube, SOURCE).await? {
-            for (k, sns, sname) in sources(kind, &o) {
-                let Some(plural) = source_plural(&k) else { continue };
-                let p = path(SOURCE, &v, plural, Some(&sns), Some(&sname));
-                kube.patch_value(&p, &body).await.map_err(|e| anyhow!("{k} {sns}/{sname}: {}", short_error(e)))?;
+        // The source first. One that may not be touched (a shared repository)
+        // does not keep the object itself from being reconciled.
+        for (k, sns, sname) in sources(kind, &o) {
+            let Some(plural) = source_plural(&k) else { continue };
+            let Ok(Some(v)) = served(kube, SOURCE, plural).await else { continue };
+            let p = path(SOURCE, &v, plural, Some(&sns), Some(&sname));
+            if let Err(e) = kube.patch_value(&p, &body).await {
+                not_fetched = format!("; {k} {sns}/{sname} was not fetched again: {}", short_error(e));
             }
         }
     }
@@ -916,7 +985,7 @@ pub async fn act(kube: &Kube, kind: Kind, ns: &str, name: &str, verb: Verb) -> R
     let what = format!("{} {ns}/{name}", kind.name());
     Ok(match verb {
         Verb::Sync if kind == Kind::Application => format!("Sync of {what} started"),
-        Verb::Sync => format!("Reconcile of {what} asked for"),
+        Verb::Sync => format!("Reconcile of {what} asked for{not_fetched}"),
         Verb::Refresh => format!("{what} is compared with Git again"),
         Verb::Suspend | Verb::Resume => {
             if kind == Kind::Application && (automated(&after) == Suspended::Yes) != (verb == Verb::Suspend) {
@@ -1107,6 +1176,12 @@ mod tests {
         assert_eq!(f[1].evidence, ["Deployment shop/ui"]);
         let good = app(json!({ "sync": { "status": "Synced" }, "health": { "status": "Healthy" } }), json!({}));
         assert_eq!(checks(&check(Kind::Application, &good, &[])), [("ok", Severity::Ok)]);
+        // Argo CD 3 says only the Application's own health.
+        let sick = app(
+            json!({ "sync": { "status": "Synced" }, "health": { "status": "Degraded", "message": "m" } }),
+            json!({}),
+        );
+        assert_eq!(checks(&check(Kind::Application, &sick, &[])), [("health", Severity::Error)]);
         let paused = app(
             json!({ "sync": { "status": "OutOfSync" }, "health": { "status": "Healthy" } }),
             json!({ "enabled": false }),
@@ -1156,6 +1231,14 @@ mod tests {
         assert_eq!(by("team_shop:apps/Deployment:shop/web").as_deref(), Some("Argo CD Application team/shop"));
         assert_eq!(by("shop:apps/Deployment:shop/other"), None, "copied from another object");
         assert_eq!(by("shop:/Service:shop/web"), None);
+        // Cluster-scoped: the Application's namespace is written, the object has none.
+        let role = |id: &str| {
+            let o =
+                json!({ "kind": "ClusterRole", "metadata": { "name": "reader", "annotations": { ARGO_SYNC: id } } });
+            manager("rbac.authorization.k8s.io", &o).map(|m| m.name)
+        };
+        assert_eq!(role("shop:rbac.authorization.k8s.io/ClusterRole:shop/reader").as_deref(), Some("shop"));
+        assert_eq!(role("shop:rbac.authorization.k8s.io/ClusterRole:shop/other"), None);
         let chart = json!({ "app.kubernetes.io/instance": "shop" });
         assert_eq!(manager("apps", &deploy(Value::Null, chart)), None, "charts set it too");
         let flux =
@@ -1207,6 +1290,23 @@ mod tests {
         a["metadata"]["ownerReferences"] = json!([{ "kind": "ApplicationSet", "name": "all", "controller": true }]);
         assert!(question(Kind::Application, &a, Verb::Suspend).contains("ApplicationSet all"));
         assert!(question(Kind::Application, &a, Verb::Sync).contains("1 no longer in Git stay"));
+        assert!(question(Kind::Application, &a, Verb::Refresh).contains("is then applied"));
+        assert!(
+            question(Kind::Application, &app(json!({}), Value::Null), Verb::Refresh).contains("Nothing is applied")
+        );
+    }
+
+    #[test]
+    fn objects_for_another_cluster() {
+        let at = |d: Value| remote(Kind::Application, &json!({ "spec": { "destination": d } }));
+        assert_eq!(at(json!({ "server": "https://kubernetes.default.svc" })), None);
+        assert_eq!(at(json!({ "name": "in-cluster" })), None);
+        assert_eq!(at(json!({ "server": "https://prod-eu" })).as_deref(), Some("https://prod-eu"));
+        assert_eq!(at(json!({ "name": "prod" })).as_deref(), Some("prod"));
+        assert_eq!(remote(Kind::HelmRelease, &json!({ "spec": {} })), None);
+        assert!(remote(Kind::HelmRelease, &json!({ "spec": { "kubeConfig": { "secretRef": {} } } })).is_some());
+        let t = managed_table(&managed(Kind::Application, &refused()), Some("prod"));
+        assert_eq!((t.columns.len(), t.rows[0].cells.last().unwrap().as_str()), (7, "prod"));
     }
 
     #[test]

@@ -35,7 +35,10 @@ impl App {
                 };
             }
             let message = gitops::question(kind, &o, verb);
-            Msg::Confirm { message, action: Box::new(Action::Gitops { kind, ns, name, verb }) }
+            Msg::Confirm {
+                message,
+                action: Box::new(Action::Gitops { kind, ns, name, verb, context: k.context.clone() }),
+            }
         });
     }
 
@@ -44,6 +47,9 @@ impl App {
         let k = self.kube.clone();
         self.spawn(async move {
             match gitops::get(&k, gitops::Kind::HelmRelease, &ns, &name).await {
+                Ok(o) if gitops::remote(gitops::Kind::HelmRelease, &o).is_some() => {
+                    Msg::Flash(Level::Warn, format!("{name} installs its release in another cluster"))
+                }
                 Ok(o) => {
                     let (ns, name) = gitops::release_of(&o);
                     Msg::OpenRelease { ns, name }
@@ -63,7 +69,16 @@ impl App {
         let about = match action {
             Action::Delete { res, targets } | Action::Restart { res, targets } => objects(res, targets),
             Action::RolloutUndo { ns, deploy: Some(d), .. } => named(self, "deployments", ns, d),
-            Action::RolloutUndo { ns, rs: Some(rs), .. } => named(self, "replicasets", ns, rs),
+            Action::RolloutUndo { ns, rs: Some(rs), .. } => {
+                let Some(res) = self.find_resource("replicasets") else { return };
+                let (tx, ns, rs) = (self.tx.clone(), ns.clone(), rs.clone());
+                tokio::spawn(async move {
+                    if let Some(note) = gitops::rollback_note(&k, &res, &ns, &rs).await {
+                        let _ = tx.send(Msg::ManagedNote { since, note });
+                    }
+                });
+                return;
+            }
             Action::SuspendCronJob { ns, name, .. } => named(self, "cronjobs", ns, name),
             Action::EditData { data, .. } => {
                 named(self, if data.secret { "secrets" } else { "configmaps" }, &data.ns, &data.name)

@@ -1124,6 +1124,11 @@ impl App {
                 }
             }
             Source::GitopsManaged { .. } => {
+                let at =
+                    t.data.columns.iter().position(|c| c.name == "CLUSTER").and_then(|i| row.cells.get(i)).cloned();
+                if let Some(at) = at {
+                    return self.flash(Level::Warn, format!("{} is in another cluster: {at}", row.name));
+                }
                 // KIND is `Deployment.apps`.
                 let cell = row.cells.first().cloned().unwrap_or_default();
                 let (kind, group) = cell.split_once('.').unwrap_or((&cell, ""));
