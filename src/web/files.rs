@@ -131,8 +131,12 @@ pub async fn read_file(kube: &Kube, f: &FileQuery) -> Result<Vec<u8>> {
 /// short (a dropped connection, a timeout) leaves the old file as it was.
 /// `cat >` keeps the target's owner, mode and inode (a mounted file cannot be
 /// renamed over). Where no file can be made beside it, it is written in place.
+/// The file beside it is made new (noclobber, so a link someone put at that
+/// name in a shared directory such as /tmp is not followed) and private to its
+/// owner, as the bytes may be a key or a password.
 const UPLOAD_SCRIPT: &str = r#"tmp="$1.podlight-upload"
-if (: > "$tmp") 2>/dev/null; then
+rm -f "$tmp" 2>/dev/null
+if (umask 077; set -C; : > "$tmp") 2>/dev/null; then
   head -c "$2" > "$tmp" && [ "$(wc -c < "$tmp")" -eq "$2" ] && cat "$tmp" > "$1"
   rc=$?
   rm -f "$tmp"
