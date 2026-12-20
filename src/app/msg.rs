@@ -160,11 +160,13 @@ impl App {
                     Err(e) => t.error = Some(e),
                 }
             }
+            Msg::JqShaped { id, entered: None, key, lines, result } => self.on_jq_lines(id, key, lines, result),
             // Another filter was given in that view (or the filter turned off) since: it wins.
-            Msg::JqChecked { id, seq, .. } if self.find_text(id).is_none_or(|t| t.jq_try != seq) => {}
-            Msg::JqChecked { id, expr, result, .. } => {
-                match result.and_then(|()| crate::logjson::Jq::compile(&expr).map_err(|e| format!("jq: {e}"))) {
-                    Ok(jq) => self.apply_jq(id, expr, Some(jq)),
+            Msg::JqShaped { id, entered, .. } if self.find_text(id).is_none_or(|t| Some(t.jq_try) != entered) => {}
+            Msg::JqShaped { id, key, lines, result, .. } => {
+                let expr = key.jq.clone().unwrap_or_default();
+                match result {
+                    Ok(shapes) => self.apply_jq(id, expr, Some((key, lines, shapes))),
                     Err(e) => {
                         self.flash(Level::Error, e);
                         // Still on that view: the prompt comes back with the filter, to fix it.

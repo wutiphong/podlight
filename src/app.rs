@@ -127,16 +127,16 @@ pub enum Msg {
         id: u64,
         result: Result<String, String>,
     },
-    /// A jq filter for the log view `id`, tried on its lines off the UI
-    /// thread first: one that does not end (`last(range(1e12))`) is refused
-    /// rather than freezing the screen.
-    /// `seq` is the view's `jq_try` when it was sent: a filter given there
-    /// (or the filter turned off) since then wins over this one.
-    JqChecked {
+    /// The log view `id`'s lines run through a jq filter, in a process of its
+    /// own: for a filter just entered (`entered`: the view's `jq_try` then; one
+    /// entered there since, or the filter turned off, wins over it), or for
+    /// lines that came after it.
+    JqShaped {
         id: u64,
-        seq: u64,
-        expr: String,
-        result: Result<(), String>,
+        entered: Option<u64>,
+        key: LineKey,
+        lines: Vec<String>,
+        result: Result<Vec<crate::logjson::Shape>, String>,
     },
     /// A diff between two revisions, for the text view `id`.
     Diff {
@@ -1043,10 +1043,15 @@ pub struct TextView {
     pub how: Vec<Item>,
     /// Logs: JSON lines indented (`J`), and the jq filter (`|`).
     pub pretty: bool,
-    pub jq: Option<crate::logjson::Jq>,
+    pub jq: Option<String>,
     /// The jq prompt's last `enter` here (an `App::jq_try` number): a filter
     /// still being tried applies only if it is that one.
     pub jq_try: u64,
+    /// Lines of this view are being run through jq, since when.
+    jq_busy: bool,
+    jq_at: Option<Instant>,
+    /// The line to have on top once the filter has run on the lines.
+    jq_anchor: Option<usize>,
     /// Diffs: what `u` rolls back to (the left-hand revision).
     pub rollback: Option<revdiff::Rollback>,
     /// Why views: what is checked again on ctrl-r.
@@ -1074,8 +1079,8 @@ struct ShapeKey {
 }
 
 /// What shapes a line in the JSON view, besides its text.
-#[derive(PartialEq, Default)]
-struct LineKey {
+#[derive(PartialEq, Default, Clone)]
+pub struct LineKey {
     tagged: bool,
     pretty: bool,
     jq: Option<String>,
@@ -1086,6 +1091,8 @@ pub struct JsonRows {
     pub shaped: crate::logjson::Shaped,
     /// (entry, row in it) for each row on screen.
     pub flat: Vec<(usize, usize)>,
+    /// Lines the jq filter has not run on yet.
+    pub waiting: usize,
 }
 
 impl JsonRows {
@@ -1117,6 +1124,9 @@ impl TextView {
             pretty: false,
             jq: None,
             jq_try: 0,
+            jq_busy: false,
+            jq_at: None,
+            jq_anchor: None,
             rollback: None,
             why: None,
             netpol: None,
@@ -1131,13 +1141,47 @@ impl TextView {
         self.kind == TextKind::Logs && (self.pretty || self.jq.is_some())
     }
 
+    /// What shapes this view's lines now.
+    fn line_key(&self) -> LineKey {
+        LineKey { tagged: self.log.as_ref().is_some_and(|l| l.tagged()), pretty: self.pretty, jq: self.jq.clone() }
+    }
+
+    /// The lines, as shown, that the jq filter has not run on.
+    fn unshaped(&self) -> Vec<String> {
+        if self.jq.is_none() || !self.json_mode() || self.json_rows().waiting == 0 {
+            return Vec::new();
+        }
+        let cache = self.line_shapes.borrow();
+        let mut seen = std::collections::HashSet::new();
+        let new = |l: &&str| !cache.1.contains_key(*l) && seen.insert(l.to_string());
+        self.lines.iter().map(|l| self.display(l)).filter(new).map(str::to_string).collect()
+    }
+
+    /// Keep what jq gave for `lines`, if they are still shaped that way.
+    fn take_shapes(&mut self, key: LineKey, lines: Vec<String>, shapes: Vec<crate::logjson::Shape>) {
+        if key != self.line_key() {
+            return;
+        }
+        let cache = self.line_shapes.get_mut();
+        if cache.0 != key {
+            *cache = (key, std::collections::HashMap::new());
+        }
+        cache.1.extend(lines.into_iter().zip(shapes.into_iter().map(std::rc::Rc::new)));
+        *self.shaped.get_mut() = None;
+        if self.json_rows().waiting == 0
+            && let Some(anchor) = self.jq_anchor.take()
+        {
+            self.restore(Some(anchor));
+        }
+    }
+
     /// The JSON view's rows, built again only when what they come from changed.
     pub fn json_rows(&self) -> std::rc::Rc<JsonRows> {
         let key = ShapeKey {
             version: self.version,
             len: self.lines.len(),
             pretty: self.pretty,
-            jq: self.jq.as_ref().map(|j| j.expr.clone()),
+            jq: self.jq.clone(),
             timestamps: self.timestamps,
             search: self.search.clone(),
         };
@@ -1147,11 +1191,11 @@ impl TextView {
             return rows.clone();
         }
         let filter = self.line_filter();
-        let tagged = self.log.as_ref().is_some_and(|l| l.tagged());
-        let lkey = LineKey { tagged, pretty: self.pretty, jq: self.jq.as_ref().map(|j| j.expr.clone()) };
+        let lkey = self.line_key();
         let mut cache = self.line_shapes.borrow_mut();
         let old = if cache.0 == lkey { std::mem::take(&mut cache.1) } else { std::collections::HashMap::new() };
         let mut now = std::collections::HashMap::with_capacity(self.lines.len());
+        let mut waiting = 0;
         let shapes: Vec<_> = self
             .lines
             .iter()
@@ -1159,7 +1203,12 @@ impl TextView {
                 let l = self.display(l);
                 let shape = match now.get(l).or_else(|| old.get(l)) {
                     Some(s) => std::rc::Rc::clone(s),
-                    None => std::rc::Rc::new(crate::logjson::shape_line(l, tagged, self.pretty, self.jq.as_ref())),
+                    // jq runs elsewhere (`App::sync_jq`), and gives them to `take_shapes`.
+                    None if lkey.jq.is_some() => {
+                        waiting += 1;
+                        return (l, std::rc::Rc::new(crate::logjson::Shape::Waiting));
+                    }
+                    None => std::rc::Rc::new(crate::logjson::shape_line(l, lkey.tagged, lkey.pretty, None)),
                 };
                 now.insert(l.to_string(), shape.clone());
                 (l, shape)
@@ -1169,7 +1218,7 @@ impl TextView {
         let shaped = crate::logjson::assemble(shapes, |l| filter.as_ref().is_none_or(|f| f.hit(l)));
         let flat =
             shaped.entries.iter().enumerate().flat_map(|(e, en)| (0..en.rows.len()).map(move |r| (e, r))).collect();
-        let rows = std::rc::Rc::new(JsonRows { shaped, flat });
+        let rows = std::rc::Rc::new(JsonRows { shaped, flat, waiting });
         *self.shaped.borrow_mut() = Some((key, rows.clone()));
         rows
     }
@@ -1178,16 +1227,25 @@ impl TextView {
     /// lines the filter keeps (and the JSON view's rows); `raw` keeps their timestamps.
     pub fn shown_text(&self, raw: bool) -> String {
         if self.json_mode() && raw && !self.timestamps {
-            // Shaped again with the timestamps, the filter still reading the lines without them.
+            // With the timestamps in front, the filter still reading the lines without them.
             let filter = self.line_filter();
+            let keep = |l: &str| filter.as_ref().is_none_or(|f| f.hit(k8s::strip_timestamp(l)));
+            if self.jq.is_some() {
+                self.json_rows();
+                let cache = self.line_shapes.borrow();
+                let mut out = Vec::new();
+                for l in &self.lines {
+                    let shown = self.display(l);
+                    let Some(crate::logjson::Shape::Outs(outs)) = cache.1.get(shown).map(|s| &**s) else { continue };
+                    for (_, rows) in outs.iter().filter(|(flat, _)| keep(flat)) {
+                        let text = rows.iter().map(crate::logjson::row_text).collect::<Vec<_>>().join("\n");
+                        out.push(format!("{}{text}", &l[..l.len() - shown.len()]));
+                    }
+                }
+                return out.join("\n");
+            }
             let tagged = self.log.as_ref().is_some_and(|l| l.tagged());
-            let shaped = crate::logjson::shape(
-                self.lines.iter().map(String::as_str),
-                tagged,
-                self.pretty,
-                self.jq.as_ref(),
-                |l| filter.as_ref().is_none_or(|f| f.hit(k8s::strip_timestamp(l))),
-            );
+            let shaped = crate::logjson::shape(self.lines.iter().map(String::as_str), tagged, self.pretty, None, keep);
             return shaped.text();
         }
         if self.json_mode() {
@@ -1246,6 +1304,10 @@ impl TextView {
     /// or what it matches changed. Without one (the filter matched nothing),
     /// the line on top when `/` was pressed.
     pub fn restore(&mut self, anchor: Option<usize>) {
+        // Its rows are not there yet: once jq has run on the lines.
+        if self.json_mode() && self.json_rows().waiting > 0 {
+            self.jq_anchor = anchor.or(self.jq_anchor);
+        }
         if let Some(a) = anchor.or(self.filter_anchor) {
             self.scroll = self.shown().partition_point(|&i| i < a);
         }
@@ -3092,13 +3154,40 @@ mod tests {
         t.version += 1;
         assert_eq!(t.shown().len(), 14);
         // jq: text lines are skipped, `/` picks among the outputs.
-        t.jq = Some(crate::logjson::Jq::compile(r#"select(.level=="error") | .msg"#).unwrap());
+        // Until it has run (elsewhere), its lines wait.
+        let run = |t: &mut TextView| {
+            let (key, lines) = (t.line_key(), t.unshaped());
+            let jq = crate::logjson::Jq::compile(key.jq.as_deref().unwrap()).unwrap();
+            let shapes =
+                lines.iter().map(|l| crate::logjson::shape_line(l, key.tagged, key.pretty, Some(&jq))).collect();
+            t.take_shapes(key, lines, shapes);
+        };
+        t.jq = Some(r#"select(.level=="error") | .msg"#.into());
+        assert_eq!((t.shown_text(false).as_str(), t.json_rows().waiting), ("", 5));
+        run(&mut t);
+        assert_eq!(t.json_rows().waiting, 0);
         assert_eq!(t.shown_text(false), "boom\nlater");
         assert_eq!(t.json_rows().shaped.not_json, 2);
         t.search = "lat".into();
         assert_eq!(t.shown(), [4]);
-        t.timestamps = true;
         t.search.clear();
+        assert_eq!(t.shown_text(true), "2026-12-11T10:00:01.000000000Z boom\nlater", "a copy has the timestamps");
+        // New lines wait for it, and the ones before stay.
+        t.lines.push(r#"{"level":"error","msg":"new"}"#.into());
+        t.version += 1;
+        assert_eq!((t.shown_text(false).as_str(), t.unshaped().len()), ("boom\nlater", 1));
+        // Laid out another way meanwhile: what it gave for the old one is not taken.
+        let (key, lines) = (t.line_key(), t.unshaped());
+        t.pretty = false;
+        t.take_shapes(key, lines, vec![crate::logjson::Shape::Failed]);
+        assert_eq!(t.unshaped().len(), 6);
+        t.lines.pop();
+        t.version += 1;
+        t.timestamps = true;
+        // The place comes back once it has run.
+        t.restore(Some(4));
+        run(&mut t);
+        assert_eq!(t.shown()[t.scroll], 4);
         assert_eq!(t.shown_text(false).lines().next(), Some("2026-12-11T10:00:01.000000000Z boom"));
         assert_eq!(t.shown_text(true).lines().nth(1), Some("later"));
     }

@@ -951,7 +951,7 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
     let shown = t.shown();
     let json = t.json_mode().then(|| t.json_rows());
     if let Some(jq) = &t.jq {
-        title.push(Span::styled(format!("jq: {} ", jq.expr), Style::new().fg(label_color())));
+        title.push(Span::styled(format!("jq: {jq} "), Style::new().fg(label_color())));
     }
     if !t.search.is_empty() {
         title.push(Span::styled(format!("</{}> ", t.search), Style::new().fg(label_color())));
@@ -969,6 +969,9 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
             }
             if j.shaped.errors > 0 {
                 count.push_str(&format!(" · {} errors", j.shaped.errors));
+            }
+            if j.waiting > 0 {
+                count.push_str(&format!(" · {} running", j.waiting));
             }
         }
         title.push(Span::styled(format!("{count} "), Style::new().fg(pal().muted)));
@@ -1009,7 +1012,9 @@ fn draw_text(f: &mut Frame, t: &mut TextView, area: Rect) {
             .collect(),
     };
     if t.kind == TextKind::Logs && shown.is_empty() && !t.lines.is_empty() {
-        if filter.is_some() {
+        if json.as_ref().is_some_and(|j| j.waiting > 0) {
+            lines.push(Line::styled("Running the jq filter...", Style::new().fg(pal().dim)));
+        } else if filter.is_some() {
             lines.push(Line::styled("No line matches the filter (esc clears it)", Style::new().fg(pal().dim)));
         } else if t.jq.is_some() {
             let msg = "No line gives output for the jq filter (esc clears it)";

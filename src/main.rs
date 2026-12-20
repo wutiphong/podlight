@@ -249,8 +249,16 @@ fn parse_args() -> Result<Args> {
     Ok(a)
 }
 
+fn main() -> Result<()> {
+    // podlight's own jq process (see `logjson`): no runtime, no arguments to read.
+    if std::env::args_os().nth(1).is_some_and(|a| a == logjson::WORKER) {
+        logjson::worker();
+    }
+    podlight()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn podlight() -> Result<()> {
     let args = parse_args()?;
     // Needs no cluster.
     if args.mcp && args.list {
@@ -506,6 +514,7 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, rx: &mut mpsc::Unbou
             app.sync_metrics_scope();
             app.sync_notify();
             app.sync_details();
+            app.sync_jq();
         }
         drop(events);
 
