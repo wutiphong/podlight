@@ -539,10 +539,7 @@ pub fn save_columns(path: &std::path::Path, key: &str, cols: Option<&[String]>) 
     };
     let new = replace_section(&text, "columns", &columns_yaml(&cfg.columns));
     let cfg = Config::parse(&new).with_context(|| format!("not saved: {} would not read", path.display()))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    std::fs::write(path, new).with_context(|| format!("writing {}", path.display()))?;
+    write_file(path, &new)?;
     Ok(cfg)
 }
 
@@ -578,6 +575,40 @@ pub fn replace_top_line(text: &str, key: &str, value: &str) -> String {
     out.join(eol) + eol
 }
 
+/// Write the config file whole: a temporary file beside it, renamed over it
+/// (through a symlink, to where it points, keeping the link and the file's
+/// mode). Readers that poll it (the MCP server's watcher every 2 s, the web
+/// UI, the update switch) see the old text or the new one, never a file cut
+/// short in between, which would read as a config without its `mcp:`
+/// section; and a rewrite can land within the same mtime tick as the
+/// truncation, so the watcher would not read it again.
+pub fn write_file(path: &std::path::Path, text: &str) -> Result<()> {
+    use std::io::Write as _;
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        ".{}.podlight-{}-{}",
+        target.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        if let Ok(meta) = std::fs::metadata(&target) {
+            std::fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        std::fs::rename(&tmp, &target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("writing {}", path.display()))
+}
+
 /// Write `notify: MODE` into the config file at `path`, after checking the
 /// whole file still reads. Returns the config as now written.
 pub fn save_notify(path: &std::path::Path, mode: crate::notify::Mode) -> Result<Config> {
@@ -588,10 +619,7 @@ pub fn save_notify(path: &std::path::Path, mode: crate::notify::Mode) -> Result<
     };
     let new = replace_top_line(&text, "notify", mode.name());
     let cfg = Config::parse(&new).with_context(|| format!("not saved: {} would not read", path.display()))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    std::fs::write(path, new).with_context(|| format!("writing {}", path.display()))?;
+    write_file(path, &new)?;
     Ok(cfg)
 }
 
@@ -608,10 +636,7 @@ pub fn save_theme(path: &std::path::Path, name: &str) -> Result<Config> {
     }
     let new = replace_theme_line(&text, name);
     let cfg = Config::parse(&new).with_context(|| format!("not saved: {} would not read", path.display()))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    std::fs::write(path, new).with_context(|| format!("writing {}", path.display()))?;
+    write_file(path, &new)?;
     Ok(cfg)
 }
 
@@ -625,10 +650,7 @@ pub fn save_mcp(path: &std::path::Path, mcp: &McpConfig) -> Result<Config> {
     };
     let new = replace_mcp_section(&text, mcp);
     let cfg = Config::parse(&new).with_context(|| format!("not saved: {} would not read", path.display()))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    std::fs::write(path, new).with_context(|| format!("writing {}", path.display()))?;
+    write_file(path, &new)?;
     Ok(cfg)
 }
 
@@ -658,6 +680,34 @@ fn check_shape(text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_whole_through_a_link() {
+        let dir = std::env::temp_dir().join(format!("podlight-config-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.yaml");
+        std::fs::write(&real, "theme: terminal\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+            let link = dir.join("config.yaml");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            write_file(&link, "theme: dracula\n").unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays");
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "theme: dracula\n");
+            assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
+        }
+        write_file(&dir.join("new/config.yaml"), "a: 1\n").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("new/config.yaml")).unwrap(), "a: 1\n");
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(left.is_empty(), "no temporary file left");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn rewrites_only_the_columns_block() {

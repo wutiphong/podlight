@@ -158,10 +158,7 @@ pub async fn save(State(srv): S, Json(b): Json<SaveBody>) -> ApiResult {
     Config::parse(&b.text).map_err(|e| bad(format!("not saved: {e:#}")))?;
     let path = srv.settings.path().ok_or_else(|| bad("no config path: set PODLIGHT_CONFIG or HOME"))?;
     unchanged(&path, &b.base)?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| bad(format!("{}: {e}", dir.display())))?;
-    }
-    std::fs::write(&path, &b.text).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+    config::write_file(&path, &b.text).map_err(|e| bad(format!("{e:#}")))?;
     let (cfg, error) = srv.settings.reload();
     Ok(Json(describe(srv.settings.path(), &cfg, error)))
 }
