@@ -1051,6 +1051,9 @@ impl App {
                             let why = match l.state {
                                 crate::rightsize::State::Waiting => "no suggestion before 2 minutes of samples",
                                 crate::rightsize::State::NoData => "no usage measured for it",
+                                crate::rightsize::State::WholePod => {
+                                    "its pod sets them for all containers (y, e: YAML)"
+                                }
                                 _ => "its requests are within 20% of the suggestion",
                             };
                             self.flash(Level::Info, format!("Nothing suggested for {}: {why}", l.container));

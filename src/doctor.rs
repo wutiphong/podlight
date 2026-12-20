@@ -16,7 +16,7 @@ use k8s_openapi::{
     api::{
         apps::v1::{DaemonSet, Deployment, StatefulSet},
         batch::v1::{CronJob, Job},
-        core::v1::{ConfigMap, Container, Node, PersistentVolumeClaim, Pod, Secret, Service},
+        core::v1::{ConfigMap, Container, Node, PersistentVolumeClaim, Pod, ResourceRequirements, Secret, Service},
         networking::v1::Ingress,
     },
     apimachinery::pkg::util::intstr::IntOrString,
@@ -672,7 +672,7 @@ fn check_pod(p: &Pod, now: Timestamp) -> Issues {
 
     let Some(spec) = &p.spec else { return i };
     for c in &spec.containers {
-        check_container(c, batch, &mut i);
+        check_container(c, spec.resources.as_ref(), batch, &mut i);
     }
     if [spec.host_network, spec.host_pid, spec.host_ipc].contains(&Some(true)) {
         i.push((Severity::Warn, "host-namespace", "uses the host network, PID or IPC namespace".into()));
@@ -689,7 +689,8 @@ fn check_pod(p: &Pod, now: Timestamp) -> Issues {
     i
 }
 
-fn check_container(c: &Container, batch: bool, i: &mut Issues) {
+/// `whole` is what the pod sets for all its containers together.
+fn check_container(c: &Container, whole: Option<&ResourceRequirements>, batch: bool, i: &mut Issues) {
     let n = &c.name;
     let image = c.image.as_deref().unwrap_or_default();
     // The tag is after the last ':' that comes after the last '/' (a registry may have a port).
@@ -703,10 +704,11 @@ fn check_container(c: &Container, batch: bool, i: &mut Issues) {
     };
     let req = res.and_then(|r| r.requests.as_ref());
     let lim = res.and_then(|r| r.limits.as_ref());
-    if !has(req, "cpu") || !has(req, "memory") {
+    let (pod_req, pod_lim) = (whole.and_then(|r| r.requests.as_ref()), whole.and_then(|r| r.limits.as_ref()));
+    if ["cpu", "memory"].iter().any(|k| !has(req, k) && !has(pod_req, k)) {
         i.push((Severity::Warn, "no-requests", format!("container {n} has no CPU/memory requests")));
     }
-    if !has(lim, "memory") {
+    if !has(lim, "memory") && !has(pod_lim, "memory") {
         i.push((Severity::Warn, "no-memory-limit", format!("container {n} has no memory limit")));
     }
     if !batch {
@@ -1435,11 +1437,30 @@ mod tests {
     }
 
     #[test]
+    fn resources_of_the_whole_pod_cover_its_containers() {
+        let issues = |whole: serde_json::Value| {
+            let whole: ResourceRequirements = serde_json::from_value(whole).unwrap();
+            let c = Container { name: "c".into(), image: Some("a:1".into()), ..Default::default() };
+            let mut i = Issues::new();
+            check_container(&c, Some(&whole), true, &mut i);
+            i.iter().map(|x| x.1).collect::<Vec<_>>()
+        };
+        let both = serde_json::json!({ "cpu": "1", "memory": "1Gi" });
+        assert_eq!(issues(serde_json::json!({ "requests": both, "limits": both })), Vec::<&str>::new());
+        assert_eq!(issues(serde_json::json!({ "requests": both })), ["no-memory-limit"]);
+        assert_eq!(
+            issues(serde_json::json!({ "requests": { "cpu": "1" }, "limits": { "memory": "1Gi" } })),
+            ["no-requests"],
+            "memory is not covered"
+        );
+    }
+
+    #[test]
     fn image_tags() {
         let issues = |image: &str| {
             let c = Container { name: "c".into(), image: Some(image.into()), ..Default::default() };
             let mut i = Issues::new();
-            check_container(&c, true, &mut i);
+            check_container(&c, None, true, &mut i);
             i.iter().any(|x| x.1 == "image-latest")
         };
         assert!(issues("nginx"));

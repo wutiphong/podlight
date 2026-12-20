@@ -26,8 +26,8 @@ For CPU and memory separately, a request set in `spec.resources` takes the place
 | Doctor | `no-requests` and `no-memory-limit` are not reported for a container when the pod sets that resource |
 | Why, OOMKilled | when the container has no memory limit and the pod has one, names the pod's limit |
 | Metrics view | the request and limit lines are the pod's |
-| Right-sizing | a workload that sets them shows `set for the whole pod` and gets no suggestion for that resource; the total says how many were left out |
-| CPU/memory form (`R`, web, MCP) | still edits the containers; a line above says what the pod sets and that YAML (`e`) changes it |
+| Right-sizing | a workload that sets a request or limit for the whole pod shows `pod` and a note instead of a suggestion for that resource; the summary says how many were left out |
+| CPU/memory form (`R`, web) | still edits the containers; a line above says what the pod sets and that YAML (`e`) changes it. The MCP tool's description says the same |
 
 ### Deprecated APIs
 

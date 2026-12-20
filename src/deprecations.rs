@@ -24,7 +24,7 @@ use crate::{
 
 /// The newest Kubernetes minor whose deprecation guide the table was checked
 /// against. Removals announced after it are not known.
-pub const CHECKED_THROUGH: Minor = Minor(1, 37);
+pub const CHECKED_THROUGH: Minor = Minor(1, 38);
 
 /// A Kubernetes version, major and minor (`"1.34"` in JSON).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -935,7 +935,7 @@ apiserver_request_total{code="200",component="apiserver",dry_run="",group="flowc
             checks: vec![Check { name: "requests", ran: false, detail: "no permission".into() }],
         };
         let s = report.summary();
-        assert!(s[0].starts_with("removals after 1.37 are not known"), "{s:?}");
+        assert!(s[0].starts_with("removals after 1.38 are not known"), "{s:?}");
         assert_eq!(s[1], "nothing found that 1.40 removes");
         assert_eq!(s[2], "requests: not checked, no permission");
         let table = Report { findings, ..report }.to_table();

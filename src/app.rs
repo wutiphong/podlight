@@ -1822,6 +1822,8 @@ pub struct ResForm {
     /// `Deployment default/web`.
     pub target: String,
     pub kind: String,
+    /// What the pod sets for all its containers together ([`containers::whole_pod`]).
+    pub whole: Option<String>,
     pub rows: Vec<containers::ResRow>,
     /// The values as loaded, to show what changed and to reset.
     pub orig: Vec<containers::ResRow>,

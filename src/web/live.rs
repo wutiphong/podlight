@@ -214,15 +214,13 @@ impl ChartQuery {
 }
 
 /// The metrics-server request and kubectl top for a chart.
-pub fn explain_metrics(c: &Cmds, key: &MetricKey) -> Vec<Item> {
+pub fn explain_metrics(c: &Cmds, api: &str, key: &MetricKey) -> Vec<Item> {
     let (cmd, path) = match key {
-        MetricKey::Cluster => ("top nodes".to_string(), "/apis/metrics.k8s.io/v1beta1/nodes".to_string()),
-        MetricKey::Node(n) => {
-            (format!("top node {}", explain::q(n)), format!("/apis/metrics.k8s.io/v1beta1/nodes/{n}"))
-        }
+        MetricKey::Cluster => ("top nodes".to_string(), format!("{api}/nodes")),
+        MetricKey::Node(n) => (format!("top node {}", explain::q(n)), format!("{api}/nodes/{n}")),
         MetricKey::Pod(ns, p) => (
             format!("top pod {} -n {} --containers", explain::q(p), explain::q(ns)),
-            format!("/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods/{p}"),
+            format!("{api}/namespaces/{ns}/pods/{p}"),
         ),
     };
     vec![
@@ -248,7 +246,7 @@ pub async fn chart(State(srv): S, Query(q): Query<ChartQuery>) -> ApiResult {
         srv.live.ingest(&kube.context, PodScope::None, result);
     }
     if !q.quiet.unwrap_or(false) {
-        let items = explain_metrics(&Cmds { context: &kube.context }, &key);
+        let items = explain_metrics(&Cmds { context: &kube.context }, metrics::api_path(&kube), &key);
         note_read(&kube.context, "metrics", &items);
     }
     // Lines to compare with: allocatable for nodes and the cluster, requests and limits for pods.

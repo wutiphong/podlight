@@ -1452,6 +1452,7 @@ function resourcesDialog(d, what, out, prefill) {
       ? 'The pod is resized in place, without a restart where the runtime allows it.'
       : 'The pods are replaced with the new values, as a rolling update.')
       + ' Leave a field empty to unset it. ↑ and ↓ in a field step through the common values.' }),
+    out.whole ? el('p', { class: 'note', text: `The whole pod sets ${out.whole}, which counts instead; change it in YAML (Edit tab).` }) : null,
     ...cards,
     el('div', { class: 'res-foot' }, summary, reset),
     cmd), [
@@ -1482,14 +1483,15 @@ function rightsizeDialog(l) {
   const s = l.suggestion; const c = l.current;
   const row = (label, now, used, next) => el('tr', {}, el('td', { text: label }), el('td', { text: now }), el('td', { text: used }), el('td', { text: next }));
   // `ok` only for a resource that was measured.
-  const ok = (used) => (used != null && (l.state === 'change' || l.state === 'ok') ? 'ok' : '-');
+  const ok = (used, pod) => (pod ? 'set by the pod' : used != null && (l.state === 'change' || l.state === 'ok') ? 'ok' : '-');
   const u = l.used || {};
   const table = el('table', { class: 'rs-table' },
     el('tr', {}, el('th', { text: '' }), el('th', { text: 'Now' }), el('th', { text: 'Used' }), el('th', { text: 'Suggested' })),
-    row('CPU request', cpu(c.cpu_request), `${cpu(u.cpu)} p95`, s.cpu_request != null ? cpu(s.cpu_request) : ok(u.cpu)),
-    row('Memory request', mem(c.mem_request), `${mem(u.mem)} max`, s.mem_request != null ? mem(s.mem_request) : ok(u.mem)),
+    row('CPU request', cpu(c.cpu_request), `${cpu(u.cpu)} p95`, s.cpu_request != null ? cpu(s.cpu_request) : ok(u.cpu, c.pod_cpu)),
+    row('Memory request', mem(c.mem_request), `${mem(u.mem)} max`, s.mem_request != null ? mem(s.mem_request) : ok(u.mem, c.pod_mem)),
     row('Memory limit', mem(c.mem_limit), '', s.mem_limit != null ? mem(s.mem_limit) : (c.mem_limit != null ? 'kept' : '-')));
   const why = { waiting: 'No suggestion before 2 minutes of metrics-server samples.', 'no-data': 'No usage was measured for it.',
+    'whole-pod': 'Its pod sets CPU and memory for all its containers together: change it in YAML.',
     ok: 'Its requests are within 20% of the suggestion.' }[l.state];
   const notes = [why, ...l.notes, `Window: ${l.window}. Saving is per month for ${l.pods} pod${l.pods === 1 ? '' : 's'}.`].filter(Boolean);
   const values = { cpu_req: s.cpu_request != null ? cpu(s.cpu_request) : '',

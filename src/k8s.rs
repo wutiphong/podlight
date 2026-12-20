@@ -262,6 +262,8 @@ pub struct Kube {
     /// Node allocatable, which changes rarely, kept between metrics polls
     /// ([`crate::metrics::fetch`]) so they need not list full Node objects.
     pub(crate) node_alloc: crate::metrics::AllocCache,
+    /// The metrics API version the cluster serves ([`crate::metrics::api`]).
+    pub(crate) metrics_api: crate::metrics::VersionCache,
     /// Warning counts for pod lists ([`crate::events::pod_warnings`]).
     pub(crate) pod_warnings: crate::events::WarnCache,
     /// TLS Secrets' expiry for Secret lists ([`crate::doctor::tls_expiry`]).
@@ -321,6 +323,7 @@ impl Kube {
             default_ns,
             kubeconfig: Arc::new(kc),
             node_alloc: Default::default(),
+            metrics_api: Default::default(),
             pod_warnings: Default::default(),
             tls_expiry: Default::default(),
         })
@@ -339,6 +342,7 @@ impl Kube {
             default_ns: "default".into(),
             kubeconfig: Arc::new(Kubeconfig::default()),
             node_alloc: Default::default(),
+            metrics_api: Default::default(),
             pod_warnings: Default::default(),
             tls_expiry: Default::default(),
         })

@@ -69,8 +69,9 @@ pub struct Sample {
     pub usage: Usage,
 }
 
-/// Requests and limits summed over a pod's containers. A limit is `None`
-/// when any container leaves it unset (the pod is then unbounded).
+/// A pod's requests and limits: what it sets for the whole pod, else summed
+/// over its containers. A limit is `None` when any container leaves it unset
+/// (the pod is then unbounded).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Bounds {
     pub cpu_req: Option<f64>,
@@ -259,17 +260,54 @@ fn meta(v: &Value, key: &str) -> String {
     v["metadata"][key].as_str().unwrap_or_default().to_string()
 }
 
+/// The metrics API version a cluster serves, once found, shared by the clones
+/// of one [`Kube`].
+pub type VersionCache = std::sync::Arc<std::sync::Mutex<Option<&'static str>>>;
+
+const V1: &str = "/apis/metrics.k8s.io/v1";
+const V1BETA1: &str = "/apis/metrics.k8s.io/v1beta1";
+
+/// The newest metrics API podlight reads that an API group document
+/// (`GET /apis/metrics.k8s.io`) lists; both versions have the same fields.
+fn newest(group: &Value) -> Option<&'static str> {
+    let has = |v: &str| group["versions"].as_array().into_iter().flatten().any(|x| x["version"] == v);
+    if has("v1") {
+        Some(V1)
+    } else if has("v1beta1") {
+        Some(V1BETA1)
+    } else {
+        None
+    }
+}
+
+/// The metrics API's path as last found (`v1beta1` until then), for `ctrl-k`.
+pub fn api_path(kube: &Kube) -> &'static str {
+    kube.metrics_api.lock().unwrap().unwrap_or(V1BETA1)
+}
+
+/// The metrics API's path in this cluster, asked once. Not kept when it could
+/// not be found: metrics-server may be installed later.
+pub async fn api(kube: &Kube) -> &'static str {
+    let known = *kube.metrics_api.lock().unwrap();
+    if let Some(p) = known {
+        return p;
+    }
+    let found = get(kube, "/apis/metrics.k8s.io").await.ok().as_ref().and_then(newest);
+    *kube.metrics_api.lock().unwrap() = found;
+    found.unwrap_or(V1BETA1)
+}
+
 pub async fn fetch(kube: &Kube, scope: &PodScope) -> Result<Snapshot> {
+    let api = api(kube).await;
     let pods = async {
         let paths: Vec<String> = match scope {
             PodScope::None => return Ok(Value::Null),
             // Several namespaces (`a,b`): one request each, so a user who may
             // read only these gets them, and the items merged.
-            PodScope::Namespace(ns) => crate::k8s::namespaces(Some(ns))
-                .iter()
-                .map(|n| format!("/apis/metrics.k8s.io/v1beta1/namespaces/{n}/pods"))
-                .collect(),
-            PodScope::All => vec!["/apis/metrics.k8s.io/v1beta1/pods".to_string()],
+            PodScope::Namespace(ns) => {
+                crate::k8s::namespaces(Some(ns)).iter().map(|n| format!("{api}/namespaces/{n}/pods")).collect()
+            }
+            PodScope::All => vec![format!("{api}/pods")],
         };
         let mut lists = futures::future::join_all(paths.iter().map(|p| get(kube, p))).await;
         if lists.len() <= 1 || lists.iter().all(|l| l.is_err()) {
@@ -278,10 +316,13 @@ pub async fn fetch(kube: &Kube, scope: &PodScope) -> Result<Snapshot> {
         let items: Vec<Value> = lists.iter().flatten().flat_map(|v| items(v).cloned()).collect();
         Ok(serde_json::json!({ "items": items }))
     };
-    let (nodes, pods, alloc) = tokio::join!(get(kube, "/apis/metrics.k8s.io/v1beta1/nodes"), pods, node_alloc(kube));
+    let nodes = format!("{api}/nodes");
+    let (nodes, pods, alloc) = tokio::join!(get(kube, &nodes), pods, node_alloc(kube));
     let nodes = nodes.map_err(|e| {
         let e = e.to_string();
         if e.contains("404") {
+            // Gone, or another version since an upgrade: look again next time.
+            *kube.metrics_api.lock().unwrap() = None;
             anyhow!("metrics-server is not installed (metrics.k8s.io API not found)")
         } else {
             anyhow!("metrics-server unavailable: {e}")
@@ -376,20 +417,21 @@ pub fn add_columns(snap: &Snapshot, kind: &str, data: &mut TableData) {
 
 /// Requests/limits of a pod, for the reference lines in its chart.
 pub async fn pod_bounds(kube: &Kube, ns: &str, name: &str) -> Result<Bounds> {
-    let pod = get(kube, &format!("/api/v1/namespaces/{ns}/pods/{name}")).await?;
+    Ok(bounds_of(&get(kube, &format!("/api/v1/namespaces/{ns}/pods/{name}")).await?))
+}
+
+fn bounds_of(pod: &Value) -> Bounds {
     let containers: Vec<&Value> = items_of(&pod["spec"]["containers"]).collect();
     let total = |section: &str, key: &str, scale: f64| -> Option<f64> {
-        containers
-            .iter()
-            .map(|c| c["resources"][section][key].as_str().and_then(parse_quantity).map(|v| v * scale))
-            .sum::<Option<f64>>()
+        let of = |v: &Value| v["resources"][section][key].as_str().and_then(parse_quantity).map(|v| v * scale);
+        of(&pod["spec"]).or_else(|| containers.iter().map(|c| of(c)).sum::<Option<f64>>())
     };
-    Ok(Bounds {
+    Bounds {
         cpu_req: total("requests", "cpu", 1000.0),
         cpu_lim: total("limits", "cpu", 1000.0),
         mem_req: total("requests", "memory", 1.0),
         mem_lim: total("limits", "memory", 1.0),
-    })
+    }
 }
 
 pub fn fmt_cpu(m: f64) -> String {
@@ -411,6 +453,38 @@ pub fn pct(used: f64, total: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_newest_metrics_version_served() {
+        let group = |v: &[&str]| {
+            let versions: Vec<_> = v.iter().map(|v| serde_json::json!({ "version": v })).collect();
+            serde_json::json!({ "kind": "APIGroup", "versions": versions })
+        };
+        assert_eq!(newest(&group(&["v1beta1", "v1"])), Some(V1));
+        assert_eq!(newest(&group(&["v1"])), Some(V1));
+        assert_eq!(newest(&group(&["v1beta1"])), Some(V1BETA1));
+        assert_eq!(newest(&group(&["v1alpha1"])), None);
+        assert_eq!(newest(&group(&[])), None);
+    }
+
+    #[test]
+    fn bounds_of_the_whole_pod_come_first() {
+        let mut pod = serde_json::json!({ "spec": { "containers": [
+            { "resources": { "requests": { "cpu": "100m", "memory": "64Mi" }, "limits": { "memory": "128Mi" } } },
+            { "resources": { "requests": { "cpu": "200m" } } },
+        ] } });
+        let b = bounds_of(&pod);
+        assert_eq!((b.cpu_req, b.mem_req, b.cpu_lim, b.mem_lim), (Some(300.0), None, None, None));
+        pod["spec"]["resources"] =
+            serde_json::json!({ "requests": { "memory": "1Gi" }, "limits": { "cpu": "2", "memory": "2Gi" } });
+        let b = bounds_of(&pod);
+        let gi = 1024f64.powi(3);
+        assert_eq!(
+            (b.cpu_req, b.mem_req, b.cpu_lim, b.mem_lim),
+            (Some(300.0), Some(gi), Some(2000.0), Some(2.0 * gi)),
+            "each resource on its own"
+        );
+    }
 
     #[test]
     fn metric_columns_go_before_age() {

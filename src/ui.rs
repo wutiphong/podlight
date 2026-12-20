@@ -253,7 +253,7 @@ fn draw_resources(f: &mut Frame, form: &crate::app::ResForm) {
     const W: usize = 13;
     let name_w = form.rows.iter().map(|r| r.name.chars().count()).max().unwrap_or(0).clamp(9, 24);
     let width = (name_w + 2 + 4 * (W + 1) + 4) as u16;
-    let height = form.rows.len() as u16 + 11;
+    let height = form.rows.len() as u16 + 11 + form.whole.is_some() as u16;
     let r = centered(f.area(), width.max(84), height);
     clear(f, r);
     let block = Block::new()
@@ -263,13 +263,20 @@ fn draw_resources(f: &mut Frame, form: &crate::app::ResForm) {
         .title(Line::from(format!(" CPU and memory: {} ", form.target)).alignment(Alignment::Center).bold());
 
     let pad = |s: &str, w: usize| format!("{s:<w$}");
-    let mut lines = vec![Line::from(vec![
+    let mut lines: Vec<Line> = Vec::new();
+    if let Some(w) = &form.whole {
+        lines.push(Line::styled(
+            format!("The whole pod sets {w}, which counts instead; change it in YAML (e)."),
+            Style::new().fg(pal().warn),
+        ));
+    }
+    lines.push(Line::from(vec![
         Span::styled(pad("CONTAINER", name_w + 2), Style::new().fg(label_color()).bold()),
         Span::styled(pad("CPU REQUEST", W + 1), Style::new().fg(label_color()).bold()),
         Span::styled(pad("CPU LIMIT", W + 1), Style::new().fg(label_color()).bold()),
         Span::styled(pad("MEM REQUEST", W + 1), Style::new().fg(label_color()).bold()),
         Span::styled(pad("MEM LIMIT", W), Style::new().fg(label_color()).bold()),
-    ])];
+    ]));
     for (i, row) in form.rows.iter().enumerate() {
         let orig = form.orig.get(i);
         let mut spans = vec![Span::raw(pad(&row.name.chars().take(name_w).collect::<String>(), name_w + 2))];

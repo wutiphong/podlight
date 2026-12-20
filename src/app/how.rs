@@ -91,7 +91,8 @@ impl App {
                     Source::Rightsize { namespace, window } => {
                         let report = t.rightsize.as_ref().and_then(|l| l.report.as_ref());
                         let line = report.zip(row).and_then(|(r, row)| r.line(row));
-                        crate::rightsize::explain(&c, namespace.as_deref(), *window, report.map(|r| &r.basis), line)
+                        let api = crate::metrics::api_path(&self.kube);
+                        crate::rightsize::explain(&c, api, namespace.as_deref(), *window, report.map(|r| &r.basis), line)
                     }
                     Source::Helm { namespace } => {
                         let mut items = explain::helm_list(&c, namespace.as_deref());
@@ -218,14 +219,13 @@ impl App {
                 )],
             ),
             Some(View::Metrics(m)) => {
+                let api = crate::metrics::api_path(&self.kube);
                 let (cmd, path) = match &m.key {
-                    MetricKey::Cluster => ("top nodes".to_string(), "/apis/metrics.k8s.io/v1beta1/nodes".to_string()),
-                    MetricKey::Node(n) => {
-                        (format!("top node {}", explain::q(n)), format!("/apis/metrics.k8s.io/v1beta1/nodes/{n}"))
-                    }
+                    MetricKey::Cluster => ("top nodes".to_string(), format!("{api}/nodes")),
+                    MetricKey::Node(n) => (format!("top node {}", explain::q(n)), format!("{api}/nodes/{n}")),
                     MetricKey::Pod(ns, p) => (
                         format!("top pod {} -n {} --containers", explain::q(p), explain::q(ns)),
-                        format!("/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods/{p}"),
+                        format!("{api}/namespaces/{ns}/pods/{p}"),
                     ),
                 };
                 let items = vec![

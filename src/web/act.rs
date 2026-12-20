@@ -280,6 +280,7 @@ pub async fn containers_text(State(srv): S, axum::extract::Query(b): axum::extra
     Ok(Json(json!({
         "text": containers::resources_text(&obj, &res.kind),
         "rows": containers::resource_rows(&obj, &res.kind),
+        "whole": containers::whole_pod(&obj, &res.kind),
         "steps": { "cpu": containers::CPU_STEPS, "mem": containers::MEM_STEPS },
     })))
 }
