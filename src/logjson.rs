@@ -1,12 +1,19 @@
 //! JSON log lines: laid out as indented JSON, and run through a jq filter
 //! (the `jaq` engine, so no `jq` binary is needed). The terminal UI, the web
 //! UI (`/api/jq`) and the MCP `logs` tool all shape lines here.
+//!
+//! A jq filter runs in a process of its own ([`shapes`] starts podlight again
+//! as [`WORKER`]), as nothing inside a process can stop one that never ends:
+//! past [`TIMEOUT`] or [`MAX_MEMORY`] the process is ended, and one that
+//! overflows its stack ends only itself.
 
 use jaq_core::data::JustLut;
 use jaq_core::load::{Arena, File, Loader};
 use jaq_core::{Ctx, Vars, unwrap_valr};
 use jaq_json::Val;
-use std::rc::Rc;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// A line longer than this is never parsed as JSON.
 const MAX_JSON: usize = 1 << 20;
@@ -272,19 +279,8 @@ fn write(v: &Val, level: usize, pretty: bool, out: &mut Vec<Row>) {
     }
 }
 
-/// A jq output as rows: a string as it is (as `jq -r`), anything else as JSON.
-fn output_rows(v: &Val, pretty: bool) -> Vec<Row> {
-    match v {
-        Val::TStr(s) | Val::BStr(s) => {
-            String::from_utf8_lossy(s).split('\n').map(|l| vec![(l.to_string(), Tok::Plain)]).collect()
-        }
-        v => rows(v, pretty),
-    }
-}
-
 /// A compiled jq filter.
 pub struct Jq {
-    pub expr: String,
     filter: jaq_core::Filter<D>,
 }
 
@@ -337,7 +333,7 @@ impl Jq {
                 .collect::<Vec<_>>()
                 .join("; ")
         })?;
-        Ok(Jq { expr: expr.to_string(), filter })
+        Ok(Jq { filter })
     }
 
     /// The outputs for one input, or the first error.
@@ -363,7 +359,7 @@ impl Jq {
 /// One line's place on screen: rows from the log line at `line`.
 pub struct Entry {
     pub line: usize,
-    pub rows: Rc<Vec<Row>>,
+    pub rows: Arc<Vec<Row>>,
 }
 
 #[derive(Default)]
@@ -386,42 +382,86 @@ pub enum Shape {
     /// Shown as it is.
     Text,
     /// A JSON line, indented.
-    Pretty(Rc<Vec<Row>>),
+    Pretty(Arc<Vec<Row>>),
     /// With a jq filter: not JSON, or the filter failed on it.
     NotJson,
     Failed,
     /// With a jq filter: each output as one line of text (for the `/`
     /// filter) and as rows.
-    Outs(Vec<(String, Rc<Vec<Row>>)>),
+    Outs(Vec<(String, Arc<Vec<Row>>)>),
+    /// With a jq filter: not run on it yet.
+    Waiting,
 }
 
 /// Shape one line (as shown). `tagged`: the log's lines start with a
 /// `[container]` tag, which then stays in front of the JSON.
 pub fn shape_line(line: &str, tagged: bool, pretty: bool, jq: Option<&Jq>) -> Shape {
-    let (prefix, body) = if tagged { split(line) } else { line.split_at(line.len() - strip_ts(line).len()) };
-    let with = |mut rows: Vec<Row>| {
-        if !prefix.is_empty() {
-            rows[0].insert(0, (prefix.to_string(), Tok::Plain));
-        }
-        Rc::new(rows)
+    if let Some(jq) = jq {
+        return lay_out(line, tagged, pretty, run_line(line, tagged, jq));
+    }
+    let (prefix, body) = parts(line, tagged);
+    match parse(body).filter(|_| pretty) {
+        Some(v) => Shape::Pretty(after(prefix, rows(&v, true))),
+        None => Shape::Text,
+    }
+}
+
+/// What stays in front of a line's JSON, and the rest.
+fn parts(line: &str, tagged: bool) -> (&str, &str) {
+    if tagged { split(line) } else { line.split_at(line.len() - strip_ts(line).len()) }
+}
+
+fn after(prefix: &str, mut rows: Vec<Row>) -> Arc<Vec<Row>> {
+    if !prefix.is_empty() {
+        rows[0].insert(0, (prefix.to_string(), Tok::Plain));
+    }
+    Arc::new(rows)
+}
+
+/// What a jq filter gives for a line, as short as it can be said: the jq
+/// process sends these, and podlight lays them out.
+#[derive(Serialize, Deserialize)]
+enum Outcome {
+    NotJson,
+    Failed,
+    Outs(Vec<Output>),
+}
+
+#[derive(Serialize, Deserialize)]
+enum Output {
+    /// A string, shown as it is.
+    Str(String),
+    /// Anything else, as JSON on one line.
+    Json(String),
+}
+
+fn run_line(line: &str, tagged: bool, jq: &Jq) -> Outcome {
+    let Some(v) = parse(parts(line, tagged).1) else { return Outcome::NotJson };
+    let output = |o: Val| match &o {
+        Val::TStr(s) | Val::BStr(s) => Output::Str(String::from_utf8_lossy(s).into_owned()),
+        v => Output::Json(rows(v, false).iter().map(row_text).collect()),
     };
-    let Some(jq) = jq else {
-        return match parse(body).filter(|_| pretty) {
-            Some(v) => Shape::Pretty(with(rows(&v, true))),
-            None => Shape::Text,
-        };
-    };
-    let Some(v) = parse(body) else { return Shape::NotJson };
     match jq.run(v) {
-        Err(_) => Shape::Failed,
-        Ok(outs) => Shape::Outs(
-            outs.iter()
-                .map(|o| {
-                    let flat = output_rows(o, false).iter().map(row_text).collect::<Vec<_>>().join(" ");
-                    (format!("{prefix}{flat}"), with(output_rows(o, pretty)))
-                })
-                .collect(),
-        ),
+        Err(_) => Outcome::Failed,
+        Ok(outs) => Outcome::Outs(outs.into_iter().map(output).collect()),
+    }
+}
+
+/// An [`Outcome`] on screen.
+fn lay_out(line: &str, tagged: bool, pretty: bool, outcome: Outcome) -> Shape {
+    let prefix = parts(line, tagged).0;
+    let plain = |s: &str| s.split('\n').map(|l| vec![(l.to_string(), Tok::Plain)]).collect();
+    let output = |o: Output| match o {
+        Output::Str(s) => (format!("{prefix}{}", s.replace('\n', " ")), after(prefix, plain(&s))),
+        Output::Json(s) => {
+            let v = depth_ok(s.as_bytes()).then(|| jaq_json::read::parse_single(s.as_bytes()).ok()).flatten();
+            (format!("{prefix}{s}"), after(prefix, v.map_or_else(|| plain(&s), |v| rows(&v, pretty))))
+        }
+    };
+    match outcome {
+        Outcome::NotJson => Shape::NotJson,
+        Outcome::Failed => Shape::Failed,
+        Outcome::Outs(outs) => Shape::Outs(outs.into_iter().map(output).collect()),
     }
 }
 
@@ -440,10 +480,10 @@ pub fn assemble<'a, S: std::ops::Deref<Target = Shape>>(
     for (i, (line, shape)) in lines.into_iter().enumerate() {
         match &*shape {
             Shape::Text if keep(line) => {
-                s.entries.push(Entry { line: i, rows: Rc::new(vec![vec![(line.to_string(), Tok::Plain)]]) })
+                s.entries.push(Entry { line: i, rows: Arc::new(vec![vec![(line.to_string(), Tok::Plain)]]) })
             }
             Shape::Pretty(rows) if keep(line) => s.entries.push(Entry { line: i, rows: rows.clone() }),
-            Shape::Text | Shape::Pretty(_) => {}
+            Shape::Text | Shape::Pretty(_) | Shape::Waiting => {}
             Shape::NotJson => s.not_json += 1,
             Shape::Failed => s.errors += 1,
             Shape::Outs(outs) => {
@@ -478,27 +518,166 @@ pub struct Summary {
     pub errors: usize,
 }
 
-/// How long the web UI and MCP wait for a jq filter.
-pub const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-/// Shaping jobs of the web UI and MCP at once. A job past its timeout keeps
-/// its place until it ends, so an endless filter holds at most these threads.
-const MAX_JOBS: usize = 2;
-static JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How long a jq filter may take over the lines it is given.
+pub const TIMEOUT: Duration = Duration::from_secs(10);
+/// The memory its process may use.
+const MAX_MEMORY: u64 = 1 << 30;
+/// The most it may give back.
+const MAX_OUTPUT: u64 = 128 << 20;
+/// Filters of the web UI and MCP that run at once; more are refused.
+static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
-/// Frees a job's place when its thread ends, however it ends.
-struct JobSlot;
+/// The refusal, which says nothing about the filter itself.
+pub const BUSY: &str = "jq: other filters are running; try again in a moment";
 
-impl Drop for JobSlot {
-    fn drop(&mut self) {
-        JOBS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+/// podlight's first argument when it is the jq process.
+pub const WORKER: &str = "__jq";
+/// How that process ends when it stops itself.
+const TOOK_TOO_LONG: i32 = 124;
+const USED_TOO_MUCH: i32 = 125;
+
+/// What the jq process is given on stdin, as JSON. It answers on stdout with
+/// `Result<Vec<Outcome>, String>`.
+#[derive(Serialize, Deserialize)]
+struct Job {
+    /// The program may have been replaced (an upgrade) while podlight runs.
+    version: String,
+    lines: Vec<String>,
+    tagged: bool,
+    expr: String,
+}
+
+impl Job {
+    fn run(&self) -> Result<Vec<Outcome>, String> {
+        let jq = Jq::compile(&self.expr).map_err(|e| format!("jq: {e}"))?;
+        Ok(self.lines.iter().map(|l| run_line(l, self.tagged, &jq)).collect())
     }
 }
 
-/// [`shape`] on its own thread (with a large stack, for deep values), so a
-/// costly jq filter does not hold an async worker, giving up after
-/// [`TIMEOUT`]. The thread then runs to its end; at most [`MAX_JOBS`] run at
-/// once, and more are refused. `filter` is the line filter (`/`), picking
-/// among outputs.
+/// The jq process: one [`Job`], on a thread with a large stack (for deep
+/// values), while this one watches the time and the memory. It stops by itself,
+/// so it does not outlive a podlight that was killed.
+pub fn worker() -> ! {
+    use std::io::{Read as _, Write as _};
+    let job = std::thread::Builder::new().stack_size(256 << 20).spawn(|| {
+        let mut input = Vec::new();
+        std::io::stdin().read_to_end(&mut input).ok()?;
+        let job: Result<Job, _> = serde_json::from_slice(&input);
+        let answer = match job {
+            Ok(job) if job.version == env!("CARGO_PKG_VERSION") => job.run(),
+            _ => Err("jq: podlight was updated since it started: start it again".into()),
+        };
+        std::io::stdout().write_all(&serde_json::to_vec(&answer).ok()?).ok()
+    });
+    let Ok(job) = job else { std::process::exit(1) };
+    let started = std::time::Instant::now();
+    while !job.is_finished() {
+        std::thread::sleep(Duration::from_millis(if started.elapsed() < Duration::from_millis(100) { 1 } else { 100 }));
+        // A little later than podlight gives up.
+        if started.elapsed() > TIMEOUT + Duration::from_secs(2) {
+            std::process::exit(TOOK_TOO_LONG);
+        }
+        if started.elapsed() > Duration::from_millis(100) && memory_used().is_some_and(|m| m > MAX_MEMORY) {
+            std::process::exit(USED_TOO_MUCH);
+        }
+    }
+    std::process::exit(if matches!(job.join(), Ok(Some(()))) { 0 } else { 1 });
+}
+
+/// This process's resident memory in bytes, when it can be told.
+fn memory_used() -> Option<u64> {
+    let kib = if cfg!(target_os = "linux") {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
+        line.split_whitespace().next()?.parse::<u64>().ok()?
+    } else {
+        let pid = std::process::id().to_string();
+        let ps = std::process::Command::new("/bin/ps").args(["-o", "rss=", "-p", &pid]).output().ok()?;
+        String::from_utf8_lossy(&ps.stdout).trim().parse::<u64>().ok()?
+    };
+    Some(kib * 1024)
+}
+
+/// Each line shaped with a jq filter, in a process of its own. Dropping this
+/// ends the process.
+pub async fn shapes(lines: Vec<String>, tagged: bool, pretty: bool, expr: String) -> Result<Vec<Shape>, String> {
+    let job = Job { version: env!("CARGO_PKG_VERSION").into(), lines, tagged, expr };
+    // The tests' program is not podlight.
+    let outcomes = if cfg!(test) { job.run()? } else { run_apart(&job).await? };
+    if outcomes.len() != job.lines.len() {
+        return Err("jq: the filter stopped".into());
+    }
+    let shape = move || job.lines.iter().zip(outcomes).map(|(l, o)| lay_out(l, tagged, pretty, o)).collect();
+    tokio::task::spawn_blocking(shape).await.map_err(|e| format!("jq: {e}"))
+}
+
+async fn run_apart(job: &Job) -> Result<Vec<Outcome>, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("jq: {e}"))?;
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.arg(WORKER).env_clear();
+    // What the local time is, for `localtime` and `strflocaltime`.
+    cmd.envs(["TZ", "TZDIR"].into_iter().filter_map(|k| Some((k, std::env::var_os(k)?))));
+    let input = serde_json::to_vec(job).map_err(|e| format!("jq: {e}"))?;
+    let out = run_limited(cmd, input, TIMEOUT, MAX_OUTPUT).await?;
+    serde_json::from_slice(&out).map_err(|e| format!("jq: {e}"))?
+}
+
+/// Run `cmd` with `input` on stdin and give its stdout, within a time and an
+/// amount of output; past either it is killed.
+async fn run_limited(
+    mut cmd: tokio::process::Command,
+    input: Vec<u8>,
+    limit: Duration,
+    max_output: u64,
+) -> Result<Vec<u8>, String> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let spawned = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn();
+    let mut child = spawned.map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "jq: podlight's program is gone (updated?): start podlight again".to_string(),
+        _ => format!("jq: {e}"),
+    })?;
+    let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+    let run = async {
+        let write = async {
+            if let Some(mut w) = stdin {
+                // One that ended early closed it: its exit says why.
+                let _ = w.write_all(&input).await;
+            }
+        };
+        let read = async {
+            let mut out = Vec::new();
+            if let Some(r) = stdout {
+                r.take(max_output + 1).read_to_end(&mut out).await?;
+            }
+            std::io::Result::Ok(out)
+        };
+        let (out, ()) = tokio::join!(read, write);
+        let out = out?;
+        if out.len() as u64 > max_output {
+            return Ok((out, None));
+        }
+        Ok::<_, std::io::Error>((out, Some(child.wait().await?)))
+    };
+    let too_long = || format!("jq: the filter took longer than {}s", limit.as_secs());
+    let (out, status) = match tokio::time::timeout(limit, run).await {
+        Ok(r) => r.map_err(|e| format!("jq: {e}"))?,
+        Err(_) => return Err(too_long()),
+    };
+    match status {
+        None => Err(format!("jq: the filter gives more than {} MiB", max_output >> 20)),
+        Some(s) if s.success() => Ok(out),
+        Some(s) => Err(match s.code() {
+            Some(TOOK_TOO_LONG) => too_long(),
+            Some(USED_TOO_MUCH) => format!("jq: the filter used more than {} MiB of memory", MAX_MEMORY >> 20),
+            // A signal: its stack overflowed, or the system was out of memory.
+            _ => "jq: the filter stopped".into(),
+        }),
+    }
+}
+
+/// [`shape`] for the web UI and MCP: with a jq filter in its own process
+/// ([`shapes`]). `filter` is the line filter (`/`), picking among outputs.
 pub async fn summarize(
     lines: Vec<String>,
     tagged: bool,
@@ -506,33 +685,24 @@ pub async fn summarize(
     expr: Option<String>,
     filter: String,
 ) -> Result<Summary, String> {
-    use std::sync::atomic::Ordering;
-    if JOBS.fetch_add(1, Ordering::SeqCst) >= MAX_JOBS {
-        JOBS.fetch_sub(1, Ordering::SeqCst);
-        return Err("jq: earlier filters are still running; try again later".into());
-    }
-    let slot = JobSlot;
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let spawned = std::thread::Builder::new().name("jq".into()).stack_size(256 << 20).spawn(move || {
-        let _slot = slot;
-        let run = || {
-            let jq = expr.as_deref().map(Jq::compile).transpose().map_err(|e| format!("jq: {e}"))?;
-            let f = crate::app::LineFilter::parse(&filter);
-            let s = shape(lines.iter().map(String::as_str), tagged, pretty, jq.as_ref(), |l| {
-                f.as_ref().is_none_or(|f| f.hit(l))
-            });
-            Ok(Summary { text: s.text(), entries: s.entries.len(), not_json: s.not_json, errors: s.errors })
+    let shapes = match expr {
+        Some(expr) => {
+            let _job = JOBS.try_acquire().map_err(|_| BUSY)?;
+            Some(shapes(lines.clone(), tagged, pretty, expr).await?)
+        }
+        None => None,
+    };
+    let done = tokio::task::spawn_blocking(move || {
+        let f = crate::app::LineFilter::parse(&filter);
+        let keep = |l: &str| f.as_ref().is_none_or(|f| f.hit(l));
+        let all = lines.iter().map(String::as_str);
+        let s = match &shapes {
+            Some(shapes) => assemble(all.zip(shapes), keep),
+            None => shape(all, tagged, pretty, None, keep),
         };
-        let _ = tx.send(run());
+        Summary { text: s.text(), entries: s.entries.len(), not_json: s.not_json, errors: s.errors }
     });
-    if let Err(e) = spawned {
-        return Err(format!("jq: {e}"));
-    }
-    match tokio::time::timeout(TIMEOUT, rx).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(_)) => Err("jq: the filter stopped".into()),
-        Err(_) => Err(format!("jq: the filter took longer than {}s", TIMEOUT.as_secs())),
-    }
+    done.await.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -545,6 +715,62 @@ mod tests {
 
     fn lines(s: &Shaped) -> Vec<String> {
         s.entries.iter().flat_map(|e| text(&e.rows)).collect()
+    }
+
+    #[tokio::test]
+    async fn a_process_that_does_not_end_is_stopped() {
+        let sh = |script: &str| {
+            let mut c = tokio::process::Command::new("sh");
+            c.args(["-c", script]);
+            c
+        };
+        let (short, long) = (Duration::from_millis(300), Duration::from_secs(20));
+        // More input than a pipe holds, given and read at once.
+        let input = vec![b'x'; 1 << 20];
+        assert_eq!(run_limited(sh("cat"), input.clone(), long, 2 << 20).await.unwrap(), input);
+        let started = std::time::Instant::now();
+        assert!(run_limited(sh("exec sleep 30"), vec![], short, 10).await.unwrap_err().contains("took longer"));
+        assert!(run_limited(sh("exec yes"), vec![], long, 1 << 20).await.unwrap_err().contains("more than 1 MiB"));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // One that stops itself says why, also when it did not read its input.
+        let end =
+            async |code: i32| run_limited(sh(&format!("exit {code}")), input.clone(), long, 10).await.unwrap_err();
+        assert!(end(TOOK_TOO_LONG).await.contains("took longer"));
+        assert!(end(USED_TOO_MUCH).await.contains("1024 MiB of memory"));
+        assert!(end(1).await.contains("the filter stopped"));
+        let gone = run_limited(tokio::process::Command::new("/nonexistent/podlight"), vec![], long, 10).await;
+        assert!(gone.unwrap_err().contains("start podlight again"));
+        assert!(memory_used().is_some_and(|m| m > 1 << 20));
+    }
+
+    #[tokio::test]
+    async fn summaries() {
+        let lines = || vec![r#"{"a":1}"#.to_string(), "plain".into(), r#"{"a":2}"#.into()];
+        let s = summarize(lines(), false, false, Some(".a".into()), "2".into()).await.unwrap();
+        assert_eq!((s.text.as_str(), s.entries, s.not_json), ("2", 1, 1));
+        let s = summarize(lines(), false, true, None, "!plain".into()).await.unwrap();
+        assert_eq!((s.entries, s.text.lines().count()), (2, 6));
+        assert!(summarize(lines(), false, false, Some("nosuchfn".into()), String::new()).await.is_err());
+        // The process's answer reads back as it was.
+        let jq = r#"., {a: [1.50, "x\ny", null, {}]}, "two\nrows", nan, 123456789012345678901234567890"#;
+        let job = Job { version: String::new(), lines: lines(), tagged: false, expr: jq.into() };
+        let answer = serde_json::to_vec(&job.run()).unwrap();
+        let back: Result<Vec<Outcome>, String> = serde_json::from_slice(&answer).unwrap();
+        let jq = Jq::compile(jq).unwrap();
+        for pretty in [true, false] {
+            for (line, outcome) in
+                job.lines.iter().zip(serde_json::from_slice::<Result<Vec<Outcome>, String>>(&answer).unwrap().unwrap())
+            {
+                let (a, b) = (lay_out(line, false, pretty, outcome), shape_line(line, false, pretty, Some(&jq)));
+                let text = |s: Shape| assemble([("", Box::new(s))], |_| true).text();
+                assert_eq!(text(a), text(b));
+            }
+        }
+        let s = assemble(
+            job.lines.iter().zip(back.unwrap()).map(|(l, o)| (l.as_str(), Box::new(lay_out(l, false, true, o)))),
+            |l| l.contains("rows") || l.contains("1234"),
+        );
+        assert_eq!(s.text().lines().take(3).collect::<Vec<_>>(), ["two", "rows", "123456789012345678901234567890"]);
     }
 
     #[test]

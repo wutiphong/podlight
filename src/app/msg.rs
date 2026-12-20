@@ -160,11 +160,13 @@ impl App {
                     Err(e) => t.error = Some(e),
                 }
             }
+            Msg::JqShaped { id, entered: None, key, lines, result } => self.on_jq_lines(id, key, lines, result),
             // Another filter was given in that view (or the filter turned off) since: it wins.
-            Msg::JqChecked { id, seq, .. } if self.find_text(id).is_none_or(|t| t.jq_try != seq) => {}
-            Msg::JqChecked { id, expr, result, .. } => {
-                match result.and_then(|()| crate::logjson::Jq::compile(&expr).map_err(|e| format!("jq: {e}"))) {
-                    Ok(jq) => self.apply_jq(id, expr, Some(jq)),
+            Msg::JqShaped { id, entered, .. } if self.find_text(id).is_none_or(|t| Some(t.jq_try) != entered) => {}
+            Msg::JqShaped { id, key, lines, result, .. } => {
+                let expr = key.jq.clone().unwrap_or_default();
+                match result {
+                    Ok(shapes) => self.apply_jq(id, expr, Some((key, lines, shapes))),
                     Err(e) => {
                         self.flash(Level::Error, e);
                         // Still on that view: the prompt comes back with the filter, to fix it.
@@ -233,32 +235,7 @@ impl App {
             Msg::LogLines { id, lines } => {
                 if let Some(t) = self.find_text(id) {
                     t.loading = false;
-                    // Lines from another pod may land above the top: keep the place.
-                    // In the JSON view the top line may span rows: keep the row within it too.
-                    let anchor = (!t.follow).then(|| t.anchor()).flatten().map(|a| {
-                        let first = t.shown().partition_point(|&i| i < a);
-                        (a, t.lines[a].clone(), t.scroll.saturating_sub(first))
-                    });
-                    let before = t.lines.len();
-                    k8s::merge_log_lines(&mut t.lines, lines);
-                    t.version += 1;
-                    if let Some((a, top, within)) = anchor {
-                        // The top line moved down by at most the number of lines added.
-                        let added = t.lines.len() - before;
-                        let now = (a..=a + added).find(|&i| t.lines.get(i) == Some(&top)).unwrap_or(a);
-                        t.restore(Some(now));
-                        let shown = t.shown();
-                        let rows = shown[t.scroll.min(shown.len())..].iter().take_while(|&&i| i == now).count();
-                        t.scroll += within.min(rows.saturating_sub(1));
-                    }
-                    if t.lines.len() > MAX_LOG_LINES {
-                        let drop = t.lines.len() - MAX_LOG_LINES;
-                        // `scroll` counts the rows shown: move it up by those of the dropped lines.
-                        let gone = t.shown().partition_point(|&i| i < drop);
-                        t.lines.drain(..drop);
-                        t.version += 1;
-                        t.scroll = t.scroll.saturating_sub(gone);
-                    }
+                    t.add_log_lines(lines);
                 }
             }
             Msg::LogEnd { id, error } => {

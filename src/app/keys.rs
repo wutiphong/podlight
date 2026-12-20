@@ -1,6 +1,7 @@
 //! Key handling for every mode and view.
 
 use super::*;
+use crate::logjson::Shape;
 
 impl App {
     // ------------------------------------------------------------------ keys
@@ -185,27 +186,17 @@ impl App {
                     let id = t.id;
                     return self.apply_jq(id, expr, None);
                 }
-                if let Err(e) = crate::logjson::Jq::compile(&expr) {
-                    self.flash(Level::Error, format!("jq: {e}"));
-                    self.mode = Mode::Jq { buf, hist };
-                    return;
-                }
-                // Tried on the lines on its own thread, with a time limit: the
-                // view runs it on the UI thread, where a filter that does not
-                // end would freeze podlight (ctrl-c included).
-                // An empty object too: a view with no JSON lines yet (a quiet
-                // pod, plain-text logs) would otherwise try nothing, and the
-                // first JSON line would run a filter like `last(range(1e12))`
-                // on the UI thread.
-                let (id, mut lines, pretty) = (t.id, t.lines.clone(), t.pretty);
+                // On all the lines, in a process of its own; it applies when done.
+                let key = LineKey { jq: Some(expr.clone()), ..t.line_key() };
+                let mut lines: Vec<String> = t.lines.iter().map(|l| t.display(l).to_string()).collect();
+                lines.sort_unstable();
+                lines.dedup();
+                // An empty object too, so that a view with no JSON lines yet (a
+                // quiet pod, plain-text logs) still finds out a filter that never ends.
                 lines.push("{}".into());
-                let tagged = t.log.as_ref().is_some_and(|l| l.tagged());
+                let id = t.id;
                 self.flash(Level::Info, format!("jq: trying {expr}…"));
-                self.spawn(async move {
-                    let result =
-                        crate::logjson::summarize(lines, tagged, pretty, Some(expr.clone()), String::new()).await;
-                    Msg::JqChecked { id, seq, expr, result: result.map(|_| ()) }
-                });
+                self.run_jq(id, Some(seq), key, lines, None);
                 return;
             }
             KeyCode::Up | KeyCode::Down if !self.jq_history.is_empty() => {
@@ -228,8 +219,63 @@ impl App {
         self.mode = Mode::Jq { buf, hist };
     }
 
+    /// Run lines of the log view `id` through jq, once `wait` is over.
+    fn run_jq(&self, id: u64, entered: Option<u64>, key: LineKey, lines: Vec<String>, wait: Option<Duration>) {
+        self.spawn(async move {
+            tokio::time::sleep(wait.unwrap_or_default()).await;
+            let expr = key.jq.clone().unwrap_or_default();
+            let result = crate::logjson::shapes(lines.clone(), key.tagged, key.pretty, expr).await;
+            Msg::JqShaped { id, entered, key, lines, result }
+        });
+    }
+
+    /// Run the jq filter of the log on screen over the lines it has not seen:
+    /// new ones, or all when they are laid out another way. One run at a time,
+    /// and at most 5 a second, as each starts a process.
+    pub fn sync_jq(&mut self) {
+        const EVERY: Duration = Duration::from_millis(200);
+        let Some(View::Text(t)) = self.views.last_mut() else { return };
+        if t.jq.is_none() || t.jq_busy {
+            return;
+        }
+        let lines = t.unshaped();
+        if lines.is_empty() {
+            return;
+        }
+        t.jq_busy = true;
+        let wait = t.jq_at.map(|at| EVERY.saturating_sub(at.elapsed()));
+        t.jq_at = Some(Instant::now());
+        let (id, key) = (t.id, t.line_key());
+        self.run_jq(id, None, key, lines, wait);
+    }
+
+    /// What jq gave for lines that came after the filter.
+    pub(super) fn on_jq_lines(
+        &mut self,
+        id: u64,
+        key: LineKey,
+        lines: Vec<String>,
+        result: Result<Vec<Shape>, String>,
+    ) {
+        let Some(t) = self.find_text(id) else { return };
+        t.jq_busy = false;
+        match result {
+            Ok(shapes) => t.take_shapes(key, lines, shapes),
+            // Again for each new line would be no use.
+            Err(e) if t.jq == key.jq => {
+                let anchor = t.top();
+                t.jq = None;
+                if anchor.is_some() {
+                    t.restore(anchor);
+                }
+                self.flash(Level::Error, format!("{e}; the filter is off"));
+            }
+            Err(_) => {}
+        }
+    }
+
     /// Use `jq` (None: off) in the log view `id`, kept in the prompt's history.
-    pub(super) fn apply_jq(&mut self, id: u64, expr: String, jq: Option<crate::logjson::Jq>) {
+    pub(super) fn apply_jq(&mut self, id: u64, expr: String, jq: Option<(LineKey, Vec<String>, Vec<Shape>)>) {
         if !expr.is_empty() {
             self.jq_history.retain(|h| *h != expr);
             self.jq_history.push(expr.clone());
@@ -240,9 +286,12 @@ impl App {
         let Some(View::Text(t)) = self.views.iter_mut().find(|v| matches!(v, View::Text(t) if t.id == id)) else {
             return;
         };
-        let anchor = t.anchor();
+        let anchor = t.top();
         let on = jq.is_some();
-        t.jq = jq;
+        t.jq = on.then(|| expr.clone());
+        if let Some((key, lines, shapes)) = jq {
+            t.take_shapes(key, lines, shapes);
+        }
         // Nothing was on screen (the old filter gave nothing): stay where the view is.
         if anchor.is_some() {
             t.restore(anchor);
@@ -458,11 +507,11 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 if !t.search.is_empty() && key.code == KeyCode::Esc {
-                    let anchor = t.anchor();
+                    let anchor = t.top();
                     t.search.clear();
                     t.restore(anchor);
                 } else if t.jq.is_some() && key.code == KeyCode::Esc {
-                    let anchor = t.anchor();
+                    let anchor = t.top();
                     t.jq = None;
                     if anchor.is_some() {
                         t.restore(anchor);
@@ -474,8 +523,11 @@ impl App {
             }
             KeyCode::Char('Y') => {
                 // As shown: a filtered log copies only the lines it shows.
+                let Ok(left_out) = t.left_out() else {
+                    return self.flash(Level::Warn, "The jq filter is still running; copy again in a moment");
+                };
                 let text = t.shown_text(false);
-                self.copy(text);
+                self.copy_noting(text, &left_out);
             }
             KeyCode::Down | KeyCode::Char('j') => t.scroll_by(1),
             KeyCode::Up | KeyCode::Char('k') => t.scroll_by(-1),
@@ -485,14 +537,18 @@ impl App {
             KeyCode::Char('b') if ctrl => t.scroll_by(-page),
             KeyCode::Home | KeyCode::Char('g') => {
                 t.follow = false;
-                t.scroll = 0;
+                t.go_to(0, 0);
             }
             KeyCode::End | KeyCode::Char('G') => {
                 t.scroll = t.max_scroll();
                 t.follow = t.kind == TextKind::Logs;
             }
             KeyCode::Char('f') if t.kind == TextKind::Logs => {
-                t.follow = !t.follow;
+                if t.follow {
+                    t.pause();
+                } else {
+                    t.follow = true;
+                }
             }
             KeyCode::Char('s') if ctrl => self.save_text(),
             KeyCode::Char('r') if ctrl && t.kind == TextKind::Why => {
@@ -519,7 +575,7 @@ impl App {
             },
             KeyCode::Char('t') if t.kind == TextKind::Logs => {
                 // The filter sees timestamps when they are shown, so the lines shown may change.
-                let anchor = t.anchor();
+                let anchor = t.top();
                 t.timestamps = !t.timestamps;
                 t.restore(anchor);
             }
@@ -538,7 +594,7 @@ impl App {
             }
             KeyCode::Char('w') => t.wrap = !t.wrap,
             KeyCode::Char('J') if t.kind == TextKind::Logs => {
-                let anchor = t.anchor();
+                let anchor = t.top();
                 t.pretty = !t.pretty;
                 if anchor.is_some() {
                     t.restore(anchor);
@@ -548,11 +604,11 @@ impl App {
                 self.flash(Level::Info, if on { "Pretty JSON on" } else { "Pretty JSON off" });
             }
             KeyCode::Char('|') if t.kind == TextKind::Logs => {
-                let buf = t.jq.as_ref().map(|j| j.expr.clone()).unwrap_or_default();
+                let buf = t.jq.clone().unwrap_or_default();
                 self.mode = Mode::Jq { buf, hist: None };
             }
             KeyCode::Char('/') => {
-                t.filter_anchor = t.anchor();
+                t.filter_anchor = t.top();
                 self.mode = Mode::Filter;
             }
             KeyCode::Char('n' | 'N') if t.kind == TextKind::Logs => {

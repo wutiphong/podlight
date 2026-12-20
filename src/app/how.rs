@@ -207,7 +207,7 @@ impl App {
             Some(View::Text(t)) if !t.how.is_empty() => {
                 let mut how = t.how.clone();
                 if t.kind == TextKind::Logs {
-                    how.extend(explain::log_json(t.jq.as_ref().map(|j| j.expr.as_str()), t.pretty));
+                    how.extend(explain::log_json(t.jq.as_deref(), t.pretty));
                 }
                 (t.title.clone(), how)
             }

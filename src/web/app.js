@@ -108,7 +108,7 @@ async function answer(r, shown) {
     return body;
   }
   if (r.status === 409 && body.context) switchedElsewhere(body.context, shown);
-  throw new Error(body.error || r.statusText);
+  throw Object.assign(new Error(body.error || r.statusText), { status: r.status });
 }
 
 async function api(path, params = {}) {
@@ -3058,7 +3058,9 @@ async function logsPane(body, d) {
       if (state.logs !== logs || asked !== settings()) return;
       jqErr.textContent = e.message;
       // The server refused the expression (wrong, or too slow): show the lines without it.
-      if (jq && e.message.startsWith('jq:') && !e.message.includes('still running')) { opts.badJq = jq; again = true; }
+      // 429: it is only busy with others, so the same one is tried again.
+      if (e.status === 429) again = true;
+      else if (jq && e.message.startsWith('jq:')) { opts.badJq = jq; again = true; }
     } finally {
       await new Promise((r) => setTimeout(r, 250));
       shaping = false;
