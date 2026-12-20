@@ -550,12 +550,12 @@ pub fn check_scaled_object(so: &Value, missing: &[String]) -> Vec<Finding> {
     }
     let active = condition(so, "Active");
     // Paused, it has the size it was paused at. An idle size comes before the minimum.
-    let min = spec["idleReplicaCount"].as_i64().unwrap_or(min);
+    let idle = spec["idleReplicaCount"].as_i64().unwrap_or(min);
     if is(active, "False") && out.iter().all(|f| f.severity < Severity::Error && f.check != "paused") {
         out.push(finding(
             "active",
             Severity::Info,
-            format!("no trigger is active: it stays at {min}"),
+            format!("no trigger is active: it stays at {idle}"),
             active.map(message).unwrap_or_default(),
         ));
     }
@@ -723,9 +723,9 @@ async fn world(kube: &Kube, hpa: &Value, ns: &str) -> World {
     World { target, pods, autoscalers: autoscalers.unwrap_or_default(), apis, unread }
 }
 
-async fn hpa_findings(kube: &Kube, ns: &str, name: &str) -> Result<Vec<Finding>> {
+async fn hpa_findings(kube: &Kube, ns: &str, name: &str) -> Result<Vec<Finding>, kube::Error> {
     let path = format!("{}/{}", ns_path("/apis/autoscaling/v2", ns, "horizontalpodautoscalers"), encode(name));
-    let hpa = kube.get_value(&path).await.map_err(|e| anyhow!(short_error(e)))?;
+    let hpa = kube.get_value(&path).await?;
     let w = world(kube, &hpa, ns).await;
     Ok(check(&hpa, &w))
 }
@@ -765,7 +765,7 @@ pub async fn run(kube: &Kube, kind: Kind, ns: &str, name: &str) -> Result<Vec<Fi
         bail!("a namespace and a name are needed");
     }
     if kind == Kind::HorizontalPodAutoscaler {
-        return hpa_findings(kube, ns, name).await;
+        return hpa_findings(kube, ns, name).await.map_err(|e| anyhow!(short_error(e)));
     }
     let Some(v) = served(kube, KEDA, "scaledobjects").await? else { bail!("KEDA is not installed in this cluster") };
     let path = format!("{}/{}", ns_path(&format!("/apis/{KEDA}/{v}"), ns, "scaledobjects"), encode(name));
@@ -776,12 +776,22 @@ pub async fn run(kube: &Kube, kind: Kind, ns: &str, name: &str) -> Result<Vec<Fi
     if !hpa.is_empty() {
         match hpa_findings(kube, ns, hpa).await {
             Ok(more) => out.extend(more.into_iter().filter(|f| f.check != "keda")),
+            // Paused, KEDA deletes it and keeps its name.
+            Err(kube::Error::Api(st)) if st.code == 404 && out.iter().any(|f| f.check == "paused") => {}
+            Err(kube::Error::Api(st)) if st.code == 404 => out.push(Finding {
+                object: format!("horizontalpodautoscaler/{hpa}"),
+                check: "gone",
+                severity: Severity::Error,
+                title: "the autoscaler KEDA made does not exist".into(),
+                evidence: vec!["KEDA makes it again when its operator runs".into()],
+                next: None,
+            }),
             Err(e) => out.push(Finding {
                 object: format!("horizontalpodautoscaler/{hpa}"),
                 check: "unread",
                 severity: Severity::Info,
                 title: "the autoscaler KEDA made was not checked".into(),
-                evidence: vec![e.to_string()],
+                evidence: vec![short_error(e)],
                 next: None,
             }),
         }
@@ -1000,7 +1010,8 @@ mod tests {
         let mut low = so(Value::Null, idle());
         low["spec"]["minReplicaCount"] = json!(2);
         low["spec"]["idleReplicaCount"] = json!(0);
-        assert!(check_scaled_object(&low, &[])[1].title.ends_with("stays at 0"));
+        let f = check_scaled_object(&low, &[]);
+        assert!(f[1].title.ends_with("stays at 0") && f[0].title.contains("2 to 3 replicas"), "{}", f[0].title);
         let mut sick = so(Value::Null, ready());
         sick["status"]["health"] =
             json!({ "s0-redis": { "status": "Failing", "numberOfFailures": 4 }, "s1": { "status": "Happy" } });

@@ -380,6 +380,7 @@ fn attach_step(route: &Value, parent: &Value, gw: Option<&Value>) -> Step {
             );
             ("no listener has one of its hostnames".into(), ev)
         }
+        "NoMatchingParent" if gw.is_none() => ("the parent has no listener of that name or port".into(), vec![]),
         "NoMatchingParent" => {
             let have = gw.into_iter().flat_map(|g| list(&g["spec"]["listeners"])).map(listener_label);
             (
@@ -409,7 +410,7 @@ pub fn granted(grants: &[Value], kind: &str, from_ns: &str, service: &str) -> bo
 }
 
 /// A Service as a backend: it exists, has the port, and has a ready endpoint.
-fn service_step(w: &World, ns: &str, name: &str, port: &Value, label: String) -> Step {
+fn service_step(w: &World, ns: &str, name: &str, port: &Value, udp: bool, label: String) -> Step {
     const WHAT: &str = "Backend";
     let svc = match w.services.get(&key(ns, name)) {
         Some(Lookup::Found(v)) => v,
@@ -431,7 +432,8 @@ fn service_step(w: &World, ns: &str, name: &str, port: &Value, label: String) ->
     let chosen = list(&svc["spec"]["ports"]).find(|p| match port {
         Value::String(n) => p["name"] == n.as_str(),
         Value::Null => true,
-        n => p["port"] == *n,
+        // One number may be there for TCP and for UDP.
+        n => p["port"] == *n && (p["protocol"] == "UDP") == udp,
     });
     let Some(chosen) = chosen else {
         let ports = list(&svc["spec"]["ports"]).map(|p| match s(&p["name"]) {
@@ -539,7 +541,7 @@ fn backend_steps(w: &World, kind: Kind, route: &Value) -> Vec<Step> {
                     _ => {}
                 }
             }
-            let mut step = service_step(w, target_ns, name, &r["port"], label);
+            let mut step = service_step(w, target_ns, name, &r["port"], kind == Kind::UDPRoute, label);
             if r["weight"] == 0 {
                 step.severity = step.severity.min(Severity::Info);
                 step.text.push_str(NO_WEIGHT);
@@ -609,6 +611,10 @@ pub fn check_route(kind: Kind, route: &Value, w: &World, now: Timestamp) -> Vec<
             parents += 1;
             let mut step = attach_step(route, p, None);
             step.name = format!("{pkind} {}", step.name);
+            if step.severity == Severity::Ok {
+                step.severity = Severity::Info;
+                step.text.push_str("; what is behind it is not looked at");
+            }
             dead += usize::from(step.severity == Severity::Error);
             steps.push(step);
             continue;
@@ -781,7 +787,13 @@ pub fn check_ingress(ing: &Value, w: &World, now: Timestamp) -> Vec<Finding> {
         Some(Ok(classes)) => match ingress_class(ing, classes) {
             // Some controllers take an Ingress without any class: one with an address is taken.
             None if taken => {
-                steps.push(Step::new(Severity::Info, CLASS, "-", "none is named; a controller took it anyway"));
+                // With classes around, the address may be from before it lost its own.
+                let (severity, text) = if classes.is_empty() {
+                    (Severity::Info, "none is named, and the cluster has none; a controller took it anyway")
+                } else {
+                    (Severity::Warn, "none is named, and none is the default; its address may be an old one")
+                };
+                steps.push(Step::new(severity, CLASS, "-", text));
             }
             None => {
                 dead = true;
@@ -845,7 +857,7 @@ pub fn check_ingress(ing: &Value, w: &World, now: Timestamp) -> Vec<Finding> {
             let port = if svc["port"]["name"].is_string() { &svc["port"]["name"] } else { &svc["port"]["number"] };
             let p = port.as_str().map_or_else(|| port.to_string(), str::to_string);
             let label = format!("{label} → {}:{p}", s(&svc["name"]));
-            service_step(w, ns, s(&svc["name"]), port, label)
+            service_step(w, ns, s(&svc["name"]), port, false, label)
         });
     };
     for r in list(&ing["spec"]["rules"]) {
@@ -1336,6 +1348,9 @@ mod tests {
             json!([{ "parentRef": { "kind": "ListenerSet", "name": "set" }, "conditions": [cond("Accepted", "False", "NotAllowedByListeners")] }]),
         );
         assert!(route_of(&other, &world()).0.contains("do not reach a pod"));
+        at(&mut other, "/status/parents/0/conditions/0", cond("Accepted", "True", ""));
+        let f = check_route(Kind::HTTPRoute, &other, &world(), Timestamp::now());
+        assert!(f[0].evidence[0].contains("is not looked at"), "{:?}", f[0].evidence);
         // Every request of the rule goes to the missing one.
         let mut r = route();
         at(
@@ -1362,6 +1377,9 @@ mod tests {
             Lookup::Found(json!({ "spec": { "type": "ExternalName", "externalName": "x.example.com" } })),
         );
         assert!(route_of(&route(), &w).1.is_empty(), "it may list no ports");
+        let both = json!({ "spec": { "ports": [{ "name": "udp", "port": 80, "protocol": "UDP" }, { "name": "http", "port": 80, "protocol": "TCP" }] } });
+        w.services.insert(key("shop", "web"), Lookup::Found(both));
+        assert!(route_of(&route(), &w).1.is_empty(), "the TCP port of that number");
     }
 
     #[test]
@@ -1439,7 +1457,9 @@ mod tests {
         assert!(run(&ing(json!("other"), "web"), &w).1.is_empty());
         assert!(run(&ing(json!("other"), "cart"), &w).1[0].contains("does not exist"));
         assert!(run(&ing(json!("gone"), "web"), &w).0.contains("do not reach a pod"));
-        assert!(run(&ing(Value::Null, "web"), &w).1.is_empty(), "a controller took it without a class");
+        assert!(run(&ing(Value::Null, "web"), &w).0.contains("may not reach"), "its address may be an old one");
+        let none = World { classes: Some(Ok(vec![])), ..world() };
+        assert!(run(&ing(Value::Null, "web"), &none).1.is_empty(), "a controller that needs no class");
         let mut idle = ing(Value::Null, "web");
         idle["status"] = json!({});
         assert!(run(&idle, &w).1[0].contains("no default one"));
