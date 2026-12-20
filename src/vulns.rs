@@ -108,18 +108,27 @@ pub fn parse_grype(json: &str) -> Result<Vec<Vuln>> {
 /// of an image (`grype dir:/home/me`). The image name comes from the cluster,
 /// where anyone who can create a pod chooses it and the API server does not
 /// check its form.
-const LOCAL_SCHEMES: [&str; 7] = ["dir", "file", "sbom", "docker-archive", "oci-archive", "oci-dir", "singularity"];
+const LOCAL_SCHEMES: [&str; 8] =
+    ["dir", "file", "sbom", "purl", "docker-archive", "oci-archive", "oci-dir", "singularity"];
 
-/// Whether an image name would be read as a local source (see [`LOCAL_SCHEMES`]).
+/// Whether an image name would be read as a local source: a scheme of
+/// [`LOCAL_SCHEMES`], or a path (`/home/me`, `./x`, `~/x`), which grype scans
+/// as a directory or file when given no scheme.
 fn local_source(image: &str) -> bool {
-    image
-        .split_once(':')
-        .is_some_and(|(scheme, _)| LOCAL_SCHEMES.contains(&scheme.trim().to_ascii_lowercase().as_str()))
+    let image = image.trim();
+    image.starts_with(['/', '.', '~', '\\'])
+        || image
+            .split_once(':')
+            .is_some_and(|(scheme, _)| LOCAL_SCHEMES.contains(&scheme.trim().to_ascii_lowercase().as_str()))
 }
 
 /// Scan one image; slow (the scanner may pull the image and its database).
 pub async fn scan(scanner: Scanner, image: &str) -> Result<Vec<Vuln>> {
-    if local_source(image) {
+    // Given no scheme, grype looks on this machine first: a name that is
+    // also a file or directory here (relative to where podlight runs) would
+    // be scanned as that.
+    let on_disk = scanner == Scanner::Grype && std::path::Path::new(image).exists();
+    if local_source(image) || on_disk {
         bail!("not scanned: {} would read {image:?} as local files, not an image", scanner.name());
     }
     let out = tokio::process::Command::new(scanner.name())
@@ -204,7 +213,18 @@ mod tests {
 
     #[test]
     fn local_sources_are_not_images() {
-        for image in ["dir:/home/me", "file:/etc/passwd", "sbom:./x.json", "Docker-Archive:/tmp/a.tar", "oci-dir:/x"] {
+        for image in [
+            "dir:/home/me",
+            "file:/etc/passwd",
+            "sbom:./x.json",
+            "purl:./purls.txt",
+            "Docker-Archive:/tmp/a.tar",
+            "oci-dir:/x",
+            "/home/me",
+            "./secrets",
+            "../x",
+            "~/.ssh",
+        ] {
             assert!(local_source(image), "{image}");
         }
         for image in ["nginx:1.27", "localhost:5000/app:1", "docker:24-dind", "registry.k8s.io/pause:3.9", "alpine"] {
