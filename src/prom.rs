@@ -93,24 +93,30 @@ async fn http_get(host: &str, port: u16, path: &str) -> Result<String> {
     sock.write_all(req.as_bytes()).await?;
     let mut buf = Vec::new();
     sock.read_to_end(&mut buf).await?;
-    let text = String::from_utf8_lossy(&buf);
-    let (head, body) = text.split_once("\r\n\r\n").ok_or_else(|| anyhow!("bad HTTP response"))?;
-    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        return Ok(dechunk(body));
-    }
-    Ok(body.to_string())
+    // Split and join the chunks as bytes, and decode text only then: a chunk
+    // may end inside a multi-byte character.
+    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| anyhow!("bad HTTP response"))?;
+    let (head, body) = (String::from_utf8_lossy(&buf[..end]), &buf[end + 4..]);
+    let body =
+        if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { dechunk(body) } else { body.to_vec() };
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-fn dechunk(body: &str) -> String {
-    let mut out = String::new();
+/// A chunked body's data. A chunk's size line may carry extensions
+/// (`1a;name=value`), which are ignored.
+fn dechunk(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
     let mut rest = body;
-    while let Some((size, after)) = rest.split_once("\r\n") {
-        let Ok(n) = usize::from_str_radix(size.trim(), 16) else { break };
+    while let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") {
+        let line = String::from_utf8_lossy(&rest[..eol]);
+        let size = line.split(';').next().unwrap_or_default().trim();
+        let after = &rest[eol + 2..];
+        let Ok(n) = usize::from_str_radix(size, 16) else { break };
         if n == 0 || after.len() < n {
             break;
         }
-        out.push_str(&after[..n]);
-        rest = after[n..].trim_start_matches("\r\n");
+        out.extend_from_slice(&after[..n]);
+        rest = after[n..].strip_prefix(b"\r\n").unwrap_or(&after[n..]);
     }
     out
 }
@@ -228,13 +234,16 @@ pub fn parse_range(s: &str) -> Result<SignedDuration> {
     let s = s.trim();
     let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
     let n: i64 = n.parse().map_err(|_| anyhow!("expected a range like 30m, 1h, 6h, 1d, 7d"))?;
+    let hours = |per: i64| n.checked_mul(per).and_then(SignedDuration::try_from_hours);
+    // A number too large for a duration is out of range, not a panic.
     let d = match unit {
-        "m" => SignedDuration::from_mins(n),
-        "h" | "" => SignedDuration::from_hours(n),
-        "d" => SignedDuration::from_hours(24 * n),
-        "w" => SignedDuration::from_hours(24 * 7 * n),
+        "m" => SignedDuration::try_from_mins(n),
+        "h" | "" => hours(1),
+        "d" => hours(24),
+        "w" => hours(24 * 7),
         _ => bail!("unknown unit {unit:?}: use m, h, d or w"),
     };
+    let d = d.unwrap_or(SignedDuration::MAX);
     if d < SignedDuration::from_mins(5) || d > SignedDuration::from_hours(24 * 90) {
         bail!("range must be between 5m and 90d");
     }
@@ -438,7 +447,14 @@ mod tests {
         assert_eq!(parse_matrix(body).unwrap(), [(100, 1.5), (160, 2.0)]);
         let err = r#"{"status":"error","errorType":"bad_data","error":"parse error"}"#;
         assert_eq!(parse_matrix(err).unwrap_err().to_string(), "bad_data: parse error");
-        assert_eq!(dechunk("4\r\nabcd\r\n2\r\nef\r\n0\r\n\r\n"), "abcdef");
+        assert_eq!(dechunk(b"4\r\nabcd\r\n2\r\nef\r\n0\r\n\r\n"), b"abcdef");
+        // A chunk that ends inside a character, and a size line with an extension.
+        let split = [b"2\r\na\xc3\r\n3;x=y\r\n\xa9bc\r\n0\r\n\r\n".as_slice()].concat();
+        assert_eq!(String::from_utf8(dechunk(&split)).unwrap(), "a\u{e9}bc");
+        // A number too large for a duration is refused, not a panic.
+        for big in ["9223372036854775807h", "99999999999999999d", "9223372036854775807m", "999999999999999999w"] {
+            assert!(parse_range(big).is_err(), "{big}");
+        }
         assert_eq!(fmt(0.25, Unit::Cores), "250m");
         assert_eq!(fmt(64.0 * 1024.0 * 1024.0, Unit::Bytes), "64Mi");
     }
