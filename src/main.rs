@@ -11,6 +11,7 @@ mod doctor;
 mod drain;
 mod events;
 mod explain;
+mod gitops;
 mod helm;
 mod history;
 mod k8s;

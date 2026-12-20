@@ -82,6 +82,8 @@ impl App {
             cmd("Deprecated APIs in all namespaces", "deprecations all"),
             cmd("Workloads: deployments, statefulsets, daemonsets, jobs, cronjobs", "workloads"),
             cmd("Workloads in all namespaces", "workloads all"),
+            cmd("GitOps: Argo CD and Flux objects of this namespace, with sync and health", "gitops"),
+            cmd("GitOps: Argo CD and Flux in all namespaces", "gitops all"),
             cmd("Xray: every workload of this namespace as a tree, by health", "xray"),
             cmd("Xray: every workload in all namespaces", "xray all"),
             cmd("Helm releases in this namespace", "helm"),
@@ -309,6 +311,22 @@ impl App {
                         }
                     }
                     Source::Xray { .. } => a.extend(self.xray_actions()),
+                    Source::Gitops { .. } if !sel.is_empty() => {
+                        a.push((KeyCode::Enter, none, "enter", format!("What {sel} manages")));
+                        a.push(k('!', "!", "Why does it not sync"));
+                        a.push(k('v', "v", "Helm release of a HelmRelease: its history"));
+                        a.push(k('s', "s", "Sync (Argo CD) or reconcile (Flux) now"));
+                        a.push(k('r', "r", "Compare with Git again (Argo CD)"));
+                        a.push(k('z', "z", "Suspend or resume"));
+                        a.push(k('d', "d", &format!("Describe {sel}")));
+                        a.push(k('y', "y", &format!("YAML of {sel}")));
+                    }
+                    Source::GitopsManaged { .. } if !sel.is_empty() => {
+                        a.push((KeyCode::Enter, none, "enter", format!("Open {sel}")));
+                        a.push(k('d', "d", &format!("Describe {sel}")));
+                        a.push(k('y', "y", &format!("YAML of {sel}")));
+                        a.push(k('!', "!", "Why is it not running"));
+                    }
                     Source::Workloads { .. } => {
                         let kind = t
                             .data
@@ -897,6 +915,11 @@ impl App {
                 self.views.truncate(1);
                 self.push_table(Source::Workloads { namespace });
             }
+            "gitops" => {
+                let Some(namespace) = self.ns_arg(arg, true) else { return false };
+                self.views.truncate(1);
+                self.push_table(Source::Gitops { namespace });
+            }
             // A cluster resource of that name keeps the command, as for :workloads.
             "charts" | "chart" if self.find_resource(cmd).is_none() => {
                 self.views.truncate(1);
@@ -1288,6 +1311,7 @@ pub(super) const BUILTIN_COMMANDS: &[&str] = &[
     "repos",
     "mouse",
     "xray",
+    "gitops",
     "diff",
     "notify",
     "reach",

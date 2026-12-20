@@ -15,7 +15,7 @@ use super::Srv;
 use crate::{
     bench, config, containers, cost, doctor,
     events::{self, EventQuery},
-    helm, history,
+    gitops, helm, history,
     k8s::{self, Kube, ListQuery, LogSpec, LogTarget, Resource, TableData},
     manifests, metrics, netpol, prom, pulses, rbac, relations, revdiff, vulns,
     web::{act, files, local, settings},
@@ -207,12 +207,19 @@ fn all() -> Vec<Tool> {
         ),
         t(
             "why",
-            "Call this first when a pod or workload is unhealthy (Pending, CrashLoopBackOff, not Ready, stuck terminating, failed, a rollout that does not finish): why it is not running, as findings ordered by what blocks it first, each with its evidence (the scheduler's message and each node's free CPU and memory, missing ConfigMaps, Secrets or keys, image pull errors and pull secrets, the last exit code and its meaning, OOMKilled with the limit, the previous container's last 20 log lines, failing probes, finalizers, FailedCreate events such as a full ResourceQuota) and the tool to call next. A workload's own state comes first, then each pod that is not ready (at most 5). Secret values are never read out; only whether a Secret and key exist.",
+            "Call this first when a pod or workload is unhealthy (Pending, CrashLoopBackOff, not Ready, stuck terminating, failed, a rollout that does not finish): why it is not running, as findings ordered by what blocks it first, each with its evidence (the scheduler's message and each node's free CPU and memory, missing ConfigMaps, Secrets or keys, image pull errors and pull secrets, the last exit code and its meaning, OOMKilled with the limit, the previous container's last 20 log lines, failing probes, finalizers, FailedCreate events such as a full ResourceQuota) and the tool to call next. A workload's own state comes first, then each pod that is not ready (at most 5). Secret values are never read out; only whether a Secret and key exist. For an Argo CD Application or a Flux Kustomization or HelmRelease: why it does not sync (the failed sync and each refused resource, conditions, resources out of sync or unhealthy, a source or dependency that is not ready).",
             json!({
-                "kind": enum_p("What to explain", &["pod", "deployment", "statefulset", "daemonset", "replicaset", "job"]),
-                "namespace": str_p(NS_ONE), "name": str_p("Pod or workload name"),
+                "kind": enum_p("What to explain", &["pod", "deployment", "statefulset", "daemonset", "replicaset", "job", "application", "kustomization", "helmrelease"]),
+                "namespace": str_p(NS_ONE), "name": str_p("Object name"),
             }),
             &["kind", "name"],
+            false,
+        ),
+        t(
+            "gitops",
+            "Argo CD Applications and Flux Kustomizations and HelmReleases, failing ones first: sync, health, revision, whether suspended (manual: Argo CD without automated sync) and the error message. For one that fails call why with its kind. Read from the cluster; neither tool's server is used.",
+            json!({ "namespace": str_p(NS_ANY) }),
+            &[],
             false,
         ),
         t(
@@ -495,6 +502,17 @@ fn all() -> Vec<Tool> {
                 "remove": str_p("Keys to remove, comma-separated"),
             }),
             &["kind", "name"],
+            true,
+        ),
+        t(
+            "gitops_action",
+            "On an Argo CD Application or a Flux Kustomization or HelmRelease: sync (Flux: reconcile, its source first) what Git says now, refresh (Argo CD: compare with Git again), suspend or resume applying changes. Never prunes in Argo CD; a Flux Kustomization with spec.prune deletes what left Git.",
+            json!({
+                "action": enum_p("What to do", &["sync", "refresh", "suspend", "resume"]),
+                "kind": enum_p("Which kind", &["application", "kustomization", "helmrelease"]),
+                "namespace": str_p(NS_ONE), "name": str_p("Object name"),
+            }),
+            &["action", "kind", "name"],
             true,
         ),
         t(
@@ -1364,6 +1382,16 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
             let s = why::Surface::Mcp;
             Ok(format!("{}\n\n{}\n\nJSON:\n{}", r.title(), r.render(s), r.to_json(s)))
         }
+        "gitops" => {
+            let ns = a.ns_any()?;
+            let (entries, failed) = gitops::entries(k, ns.as_deref()).await.map_err(e)?;
+            let all = ns.as_deref().is_none_or(|n| n.contains(','));
+            let mut out = table_text(&gitops::table(entries, all, jiff::Timestamp::now()), usize::MAX);
+            for f in failed {
+                out.push_str(&format!("\nnot listed: {f}"));
+            }
+            Ok(out)
+        }
         "drain_check" => {
             let r = crate::drain::run(k, &a.req("name")?).await.map_err(e)?;
             let json = serde_json::to_string_pretty(&r).map_err(e)?;
@@ -1665,7 +1693,9 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 }
             }
             new.extend(set);
-            crate::data::apply(k, &d, &new).await.map_err(e)
+            let res = resource(srv, if secret { "secrets" } else { "configmaps" }).await?;
+            let managed = gitops::managed_note(k, &res, &[(Some(ns), name)]).await;
+            crate::data::apply(k, &d, &new).await.map(|out| with_note(out, managed)).map_err(e)
         }
         "kill_pod" => {
             let res = resource(srv, "pods").await?;
@@ -1677,6 +1707,15 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 ..Default::default()
             };
             action(k, &res, &body).await
+        }
+        "gitops_action" => {
+            let kind = a.req("kind")?;
+            let kind = gitops::Kind::parse(&kind)
+                .ok_or_else(|| format!("kind must be application, kustomization or helmrelease, not {kind:?}"))?;
+            let verb = a.req("action")?;
+            let verb = gitops::Verb::parse(&verb)
+                .ok_or_else(|| format!("action must be sync, refresh, suspend or resume, not {verb:?}"))?;
+            gitops::act(k, kind, &ns_one(home, a)?, &a.req("name")?, verb).await.map_err(e)
         }
         "node" => {
             let res = resource(srv, "nodes").await?;
@@ -1785,7 +1824,8 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                     values: values.unwrap_or_else(|| rel.values_yaml()),
                 }
             };
-            change.run(k).await.map_err(e)
+            let managed = if change.install { None } else { gitops::release_note(k, &change.ns, &change.name).await };
+            change.run(k).await.map(|out| with_note(out, managed)).map_err(e)
         }
         "helm_rollback" | "helm_uninstall" => {
             let ns = ns_one(home, a)?;
@@ -1794,17 +1834,19 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
                 return Err(format!("{release:?} is not a Helm release name"));
             }
             let mut argv = if name == "helm_rollback" {
-                vec!["rollback".to_string(), "-n".into(), ns, "--".into(), release.clone()]
+                vec!["rollback".to_string(), "-n".into(), ns.clone(), "--".into(), release.clone()]
             } else {
-                vec!["uninstall".to_string(), "-n".into(), ns, "--".into(), release.clone()]
+                vec!["uninstall".to_string(), "-n".into(), ns.clone(), "--".into(), release.clone()]
             };
             if name == "helm_rollback"
                 && let Some(r) = a.int("revision")
             {
                 argv.push(r.to_string());
             }
+            let managed = gitops::release_note(k, &ns, &release).await;
             let out = helm::cli(k, &argv).await.map_err(e)?;
-            Ok(if out.trim().is_empty() { format!("{name} {release}: done") } else { out })
+            let out = if out.trim().is_empty() { format!("{name} {release}: done") } else { out };
+            Ok(with_note(out, managed))
         }
         "exec" => {
             let ns = ns_one(home, a)?;
@@ -1853,9 +1895,26 @@ async fn run(srv: &Srv, name: &str, a: &Args<'_>) -> Out {
     }
 }
 
+/// An answer, and who manages the object changed when a GitOps tool does.
+fn with_note(out: String, managed: Option<String>) -> String {
+    match managed {
+        Some(note) => format!("{}\n{note}", out.trim_end()),
+        None => out,
+    }
+}
+
+/// Ends with who manages the object, when a GitOps tool does: it may undo this.
 async fn action(k: &Kube, res: &Resource, body: &act::ActionBody) -> Out {
+    // Before the change: a deleted object cannot be asked.
+    let ns = body.ns.clone().filter(|n| !n.is_empty() && res.namespaced);
+    let managed = match &ns {
+        Some(ns) if body.verb == "rollback" && res.kind == "ReplicaSet" => {
+            gitops::rollback_note(k, res, ns, &body.name).await
+        }
+        _ => gitops::managed_note(k, res, &[(ns, body.name.clone())]).await,
+    };
     let out = act::run(k, res, body).await.map_err(api_err)?;
-    let msg = out["message"].as_str().unwrap_or("done").to_string();
+    let msg = with_note(out["message"].as_str().unwrap_or("done").to_string(), managed);
     Ok(if out["warn"] == true { format!("warning: {msg}") } else { msg })
 }
 

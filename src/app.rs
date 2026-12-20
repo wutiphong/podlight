@@ -8,6 +8,7 @@ mod charts;
 mod commands;
 mod contexts;
 mod edit;
+mod gitops_actions;
 pub use contexts::CtxOp;
 pub use mouse::TableHit;
 pub use tree::{XLine, XrayState};
@@ -48,7 +49,7 @@ use crate::{
     doctor::{self, Report, Severity},
     events::{self, EventQuery},
     explain::{self, Item, note},
-    helm, history,
+    gitops, helm, history,
     k8s::{self, Column, Kube, ListQuery, LogSpec, LogTarget, Resource, Row, TableData},
     manifests,
     metrics::{self, Bounds, MetricKey, Metrics, PodScope, Snapshot},
@@ -186,6 +187,13 @@ pub enum Msg {
         initial: String,
         action: Action,
     },
+    /// [`Msg::Prompt`], and who manages the object it changes.
+    ManagedPrompt {
+        managed: Option<String>,
+        prompt: String,
+        initial: String,
+        action: Action,
+    },
     /// A context switch's connection, with the connection generation it was
     /// started as: only the latest switch's is used.
     Connected(u64, Result<Kube, String>),
@@ -282,6 +290,16 @@ pub enum Msg {
         message: String,
         action: Box<Action>,
     },
+    /// Open a Helm release's history (the one a HelmRelease installs).
+    OpenRelease {
+        ns: String,
+        name: String,
+    },
+    /// Who manages what the open confirm (the one opened `since`) is about.
+    ManagedNote {
+        since: Instant,
+        note: String,
+    },
     /// Ask before running an interactive command (resolved in the background).
     ConfirmExternal {
         message: String,
@@ -312,6 +330,9 @@ impl Msg {
             self,
             Msg::Connected(..)
                 | Msg::Prompt { .. }
+                | Msg::ManagedPrompt { .. }
+                | Msg::ManagedNote { .. }
+                | Msg::OpenRelease { .. }
                 | Msg::Resources(_)
                 | Msg::ConfirmExternal { .. }
                 | Msg::HelmEdit(_)
@@ -397,6 +418,16 @@ pub enum Source {
     /// (`None` = all namespaces).
     Workloads {
         namespace: Option<String>,
+    },
+    /// Argo CD's and Flux's objects (`None` = all namespaces).
+    Gitops {
+        namespace: Option<String>,
+    },
+    /// The resources one of them manages.
+    GitopsManaged {
+        kind: gitops::Kind,
+        ns: String,
+        name: String,
     },
     /// The xray tree: every workload (`kind` `None`), every object of a
     /// kind, or one object (`name`), in a namespace (`None` = all).
@@ -613,7 +644,7 @@ impl TableView {
     pub fn follows_namespace(&self) -> bool {
         match &self.source {
             Source::List(q) => q.resource.namespaced,
-            Source::Workloads { .. } => true,
+            Source::Workloads { .. } | Source::Gitops { .. } => true,
             Source::Xray { name, .. } => name.is_none(),
             _ => false,
         }
@@ -739,6 +770,11 @@ impl TableView {
             let every = (self.load_took * POLL_LOAD_FACTOR).max(tree::XRAY_EVERY);
             return self.load_started.is_none_or(|at| at.elapsed() >= every);
         }
+        if matches!(self.source, Source::Gitops { .. }) {
+            return self
+                .load_started
+                .is_none_or(|at| at.elapsed() >= (self.load_took * POLL_LOAD_FACTOR).max(POLL_MIN));
+        }
         let (Source::List(_) | Source::Workloads { .. }) = self.source else { return true };
         match self.live {
             Live::Watching => return false,
@@ -778,6 +814,8 @@ impl TableView {
             }
             Source::Helm { namespace } => format!("Helm({})", namespace.as_deref().unwrap_or("all")),
             Source::Workloads { namespace } => format!("Workloads({})", namespace.as_deref().unwrap_or("all")),
+            Source::Gitops { namespace } => format!("GitOps({})", namespace.as_deref().unwrap_or("all")),
+            Source::GitopsManaged { kind, ns, name } => format!("Managed by {} {ns}/{name}", kind.name()),
             Source::Xray { kind, namespace, name } => {
                 let ns = namespace.as_deref().unwrap_or("all");
                 let what = match (kind, name) {
@@ -849,6 +887,8 @@ impl TableView {
             Source::Cost { .. } => "cost".into(),
             Source::Helm { .. } => "helm".into(),
             Source::Workloads { .. } => "workloads".into(),
+            Source::Gitops { .. } => "gitops".into(),
+            Source::GitopsManaged { .. } => "managed".into(),
             Source::Xray { .. } => "xray".into(),
             Source::HelmHistory { .. } => "history".into(),
             Source::Charts { .. } => "charts".into(),
@@ -968,7 +1008,7 @@ impl TableView {
     /// may share a name).
     pub fn row_key(&self, r: &Row) -> (Option<String>, String) {
         match self.source {
-            Source::Workloads { .. } => {
+            Source::Workloads { .. } | Source::Gitops { .. } | Source::GitopsManaged { .. } => {
                 let kind = self.data.columns.iter().position(|c| c.name == "KIND").and_then(|i| r.cells.get(i));
                 (r.namespace.clone(), format!("{}/{}", kind.map_or("", String::as_str), r.name))
             }
@@ -1549,6 +1589,15 @@ pub enum Action {
     Drain {
         node: String,
     },
+    /// Sync, refresh, suspend or resume an Argo CD or Flux object.
+    Gitops {
+        kind: gitops::Kind,
+        ns: String,
+        name: String,
+        verb: gitops::Verb,
+        /// The cluster the question was about.
+        context: String,
+    },
     TriggerCronJob {
         ns: String,
         name: String,
@@ -1693,6 +1742,9 @@ impl Action {
                 "Not applied: kustomization {} was built for context {context}, now on {current}",
                 dir.display()
             )),
+            Action::Gitops { context, .. } if context != current => {
+                Some(format!("Not done: the question was about context {context}, now on {current}"))
+            }
             _ => None,
         }
     }
@@ -1833,6 +1885,8 @@ pub struct ResForm {
     /// `Deployment default/web`.
     pub target: String,
     pub kind: String,
+    /// Who manages it and what becomes of the change ([`gitops::managed_note`]).
+    pub managed: Option<String>,
     /// What the pod sets for all its containers together ([`containers::whole_pod`]).
     pub whole: Option<String>,
     pub rows: Vec<containers::ResRow>,
@@ -2055,6 +2109,12 @@ pub const PENDING_STATUS: [&str; 7] =
 /// running pod, READY=false, a workload short of replicas, or a doctor finding.
 pub fn is_fault(columns: &[Column], row: &Row) -> bool {
     let col = |name: &str| columns.iter().position(|c| c.name == name).and_then(|i| row.cells.get(i));
+    // An Argo CD or Flux object: a message is why it failed.
+    if let (Some(sync), Some(health)) = (col("SYNC"), col("HEALTH")) {
+        return matches!(health.as_str(), "Degraded" | "Missing" | "Progressing" | "Unknown")
+            || sync == "OutOfSync"
+            || (col("TOOL").is_some() && col("MESSAGE").is_some_and(|m| !m.is_empty()));
+    }
     if let Some(level) = col("LEVEL") {
         return level != "INFO";
     }
@@ -2651,7 +2711,9 @@ impl App {
         if !action.local() && self.denied() {
             return;
         }
-        self.mode = Mode::Confirm { message, action, since: Instant::now() };
+        let since = Instant::now();
+        self.look_for_manager(&action, since);
+        self.mode = Mode::Confirm { message, action, since };
     }
 }
 

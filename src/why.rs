@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 
 use crate::{
     explain::{Cmds, Item, note, q},
+    gitops,
     k8s::{Kube, encode, short_error},
     metrics::{fmt_mem, parse_quantity},
 };
@@ -59,6 +60,8 @@ pub enum Kind {
     DaemonSet,
     ReplicaSet,
     Job,
+    /// An Application, Kustomization or HelmRelease: why it does not sync.
+    Gitops(gitops::Kind),
 }
 
 impl Kind {
@@ -75,6 +78,14 @@ impl Kind {
         })
     }
 
+    /// From a resource: its group tells a Flux Kustomization from others of that name.
+    pub fn of_resource(group: &str, kind: &str) -> Option<Self> {
+        match group {
+            "" | "apps" | "batch" => Kind::of(kind),
+            _ => gitops::Kind::of(group, kind).map(Kind::Gitops),
+        }
+    }
+
     /// From a name kubectl takes: `pod`, `pods`, `po`, `deploy`, `sts`...
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.to_ascii_lowercase();
@@ -86,7 +97,7 @@ impl Kind {
             "daemonset" | "daemonsets" | "ds" => Kind::DaemonSet,
             "replicaset" | "replicasets" | "rs" => Kind::ReplicaSet,
             "job" | "jobs" => Kind::Job,
-            _ => return None,
+            _ => return gitops::Kind::parse(s).map(Kind::Gitops),
         })
     }
 
@@ -98,6 +109,7 @@ impl Kind {
             Kind::DaemonSet => "DaemonSet",
             Kind::ReplicaSet => "ReplicaSet",
             Kind::Job => "Job",
+            Kind::Gitops(k) => k.name(),
         }
     }
 
@@ -110,6 +122,9 @@ impl Kind {
             Kind::DaemonSet => "daemonset",
             Kind::ReplicaSet => "replicaset",
             Kind::Job => "job",
+            Kind::Gitops(gitops::Kind::Application) => "application",
+            Kind::Gitops(gitops::Kind::Kustomization) => "kustomization",
+            Kind::Gitops(gitops::Kind::HelmRelease) => "helmrelease",
         }
     }
 
@@ -121,6 +136,8 @@ impl Kind {
             Kind::DaemonSet => ("/apis/apps/v1", "daemonsets"),
             Kind::ReplicaSet => ("/apis/apps/v1", "replicasets"),
             Kind::Job => ("/apis/batch/v1", "jobs"),
+            // Read by `gitops`, which finds the version.
+            Kind::Gitops(k) => ("", k.plural()),
         };
         format!("{group}/namespaces/{}/{plural}/{}", encode(ns), encode(name))
     }
@@ -144,7 +161,7 @@ pub struct Next {
     pub mcp: String,
 }
 
-fn next(tui: impl Into<String>, web: impl Into<String>, mcp: impl Into<String>) -> Option<Next> {
+pub(crate) fn next(tui: impl Into<String>, web: impl Into<String>, mcp: impl Into<String>) -> Option<Next> {
     Some(Next { tui: tui.into(), web: web.into(), mcp: mcp.into() })
 }
 
@@ -1982,6 +1999,10 @@ pub async fn run(kube: &Kube, kind: Kind, ns: &str, name: &str) -> Result<Report
     if name.is_empty() || ns.is_empty() {
         return Err(anyhow!("a namespace and a name are needed"));
     }
+    if let Kind::Gitops(k) = kind {
+        let findings = gitops::findings(kube, k, ns, name).await?;
+        return Ok(Report { kind, namespace: ns.to_string(), name: name.to_string(), findings });
+    }
     let now = Timestamp::now();
     let text = kube.get_text(&kind.api_path(ns, name), "application/json").await?;
     let findings = if kind == Kind::Pod {
@@ -2046,6 +2067,9 @@ pub async fn run(kube: &Kube, kind: Kind, ns: &str, name: &str) -> Result<Report
 
 /// ctrl-k: the requests `why` makes, and the kubectl commands that show the same.
 pub fn explain(c: &Cmds, kind: Kind, ns: &str, name: &str) -> Vec<Item> {
+    if let Kind::Gitops(k) = kind {
+        return gitops::explain_one(c, k, ns, name);
+    }
     let nsf = format!("-n {}", q(ns));
     let mut out = Vec::new();
     if kind == Kind::Pod {

@@ -14,6 +14,7 @@ const TOOLS = [
   ['overview', 'Overview'],
   ['pulses', 'Pulses'],
   ['xray', 'Xray'],
+  ['gitops', 'GitOps'],
   ['events', 'Events'],
   ['doctor', 'Doctor'],
   ['cost', 'Cost'],
@@ -40,7 +41,9 @@ const DATA_KINDS = ['ConfigMap', 'Secret']; // the Data tab
 const EDITABLE = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'CronJob']; // images and resources
 const REVISION_KINDS = ['Deployment', 'StatefulSet', 'DaemonSet']; // the Revisions tab
 const WHY_KINDS = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Job']; // the Why tab
-const whyKind = (res) => WHY_KINDS.includes(res.kind) && ['', 'apps', 'batch'].includes(res.group);
+const GITOPS = { Application: 'argoproj.io', Kustomization: 'kustomize.toolkit.fluxcd.io', HelmRelease: 'helm.toolkit.fluxcd.io' };
+const gitopsKind = (res) => GITOPS[res.kind] === res.group;
+const whyKind = (res) => (WHY_KINDS.includes(res.kind) && ['', 'apps', 'batch'].includes(res.group)) || gitopsKind(res);
 const WITH_LOGS = ['Pod', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'Job', 'Service', 'ReplicationController'];
 const BAD = /CrashLoopBackOff|Error|Failed|ImagePull|ErrImage|OOMKilled|Evicted|NotReady|Unknown|Terminating|ContainerCannotRun|Pending|Lost/;
 const MAX_LOG_LINES = 20000;
@@ -282,8 +285,8 @@ function modal(title, body, buttons) {
   if (first) first.focus();
 }
 
-function confirmAction(message, label, run) {
-  modal('Confirm', el('p', { text: message }), [
+function confirmAction(message, label, run, note = null) {
+  modal('Confirm', el('div', {}, el('p', { text: message }), note), [
     { label: 'Cancel' },
     { label, class: 'danger', run },
   ]);
@@ -644,6 +647,10 @@ async function load(quiet) {
       const out = await api('/api/cost', { ns: nsParam(), by_namespace: state.extra.byNs, fresh: freshNow });
       table = out.table;
       summary.push(...costSummary(out));
+    } else if (v.tool === 'gitops') {
+      const out = await api('/api/gitops', { ns: nsParam(), quiet });
+      table = out.table;
+      for (const f of out.failed) summary.push(el('div', { class: 'note', text: `Not listed: ${f}` }));
     } else if (v.tool === 'deprecations') {
       const out = await api('/api/deprecations', { ns: nsParam(), target: state.extra.target || '' });
       table = out.table;
@@ -998,6 +1005,11 @@ function visibleRows(t) {
 function rowClass(t, r) {
   const v = state.view;
   if (v.type === 'tool' && v.tool === 'forwards') return r.cells[6] && r.cells[6] !== '0' ? 'warn' : '';
+  if (v.type === 'tool' && v.tool === 'gitops') {
+    const cell = (n) => r.cells[t.columns.findIndex((c) => c.name === n)];
+    if (['Degraded', 'Missing'].includes(cell('HEALTH')) || (cell('MESSAGE') && cell('HEALTH') !== 'Progressing')) return 'bad';
+    return cell('SYNC') === 'OutOfSync' || cell('HEALTH') !== 'Healthy' ? 'warn' : '';
+  }
   if (v.type === 'tool' && v.tool !== 'events') return '';
   if (v.type === 'tool' && v.tool === 'events') {
     const i = t.columns.findIndex((c) => c.name === 'TYPE');
@@ -1097,6 +1109,9 @@ function openRow(r) {
     openHelm({ ns: r.namespace, name: r.name, revision: Number(cell('REVISION')) });
   } else if (v.tool === 'helmrepos') {
     repoDialog(r.name, cell('URL'));
+  } else if (v.tool === 'gitops') {
+    const kind = cell('KIND');
+    openDetail({ res: `${kind.toLowerCase()}s.${GITOPS[kind]}`, ns: r.namespace || nsParam(), name: r.name, tab: 'why' });
   } else if (v.tool === 'rightsize') {
     if (r.line) rightsizeDialog(r.line);
   } else if (v.tool === 'deprecations') {
@@ -1141,7 +1156,7 @@ function openDetail(d) {
   const tabOk = { terminal: res.kind === 'Pod' && !state.info.readonly, files: res.kind === 'Pod' && !state.info.readonly,
     data: DATA_KINDS.includes(res.kind) && res.group === '', edit: res.verbs.includes('update') && !state.info.readonly,
     metrics: res.kind === 'Pod' || res.kind === 'Node', prom: PROM_KINDS.includes(res.kind),
-    rbac: !!RBAC_TABS[res.kind], vulns: EDITABLE.includes(res.kind), revisions: REVISION_KINDS.includes(res.kind), why: whyKind(res),
+    rbac: !!RBAC_TABS[res.kind], vulns: EDITABLE.includes(res.kind), revisions: REVISION_KINDS.includes(res.kind), why: whyKind(res), managed: gitopsKind(res),
     network: res.kind === 'Pod' && res.group === '' };
   if (state.drawer.tab in tabOk && !tabOk[state.drawer.tab]) state.drawer.tab = 'yaml';
   $('drawer').hidden = false;
@@ -1212,10 +1227,30 @@ async function verbCommands(d, verb) {
   }
 }
 
+// Who manages the object about to be changed (Argo CD or Flux) and what becomes
+// of the change: filled in when the answer comes, absent when nobody does.
+// Without `res`, a Helm release.
+function managedNote(d, verb = '') {
+  const p = el('p', { class: 'note warn', hidden: true });
+  api('/api/manager', { res: d.helm ? '' : d.res, ns: d.ns, name: d.name, verb, quiet: true })
+    .then((out) => { if (out.note) { p.textContent = out.note; p.hidden = false; } }).catch(() => {});
+  return p;
+}
+
+// Sync, refresh, suspend and resume: the server says what it will do.
+async function gitopsVerb(d, verb, label) {
+  try {
+    const out = await api('/api/gitops/ask', { kind: d.kind, ns: d.ns, name: d.name, verb });
+    confirmVerb(d, verb, out.message, label, {}, () => showTab());
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
 // Confirm an action, showing the kubectl command that does the same, then run it.
 async function confirmVerb(d, verb, message, label, body = {}, after) {
   const how = await verbCommands(d, verb);
-  modal('Confirm', el('div', {}, el('p', { text: message }), ...(how.length ? [el('p', { class: 'muted', text: 'Same as:' }), ...how] : [])), [
+  modal('Confirm', el('div', {}, el('p', { text: message }), managedNote(d, verb), ...(how.length ? [el('p', { class: 'muted', text: 'Same as:' }), ...how] : [])), [
     { label: 'Cancel' },
     { label, class: 'danger', run: async () => { const out = await act(d, { verb, ...body }); if (out && after) after(out); } },
   ]);
@@ -1241,6 +1276,12 @@ function moreActions(res) {
     out.push(['suspend', 'Suspend', 'stop scheduling new runs']);
     out.push(['resume', 'Resume', 'schedule runs again']);
   }
+  if (gitopsKind(res)) {
+    out.push(['sync', k === 'Application' ? 'Sync' : 'Reconcile', 'apply what Git says now']);
+    if (k === 'Application') out.push(['refresh', 'Refresh', 'compare with Git again']);
+    out.push(['suspend', 'Suspend', 'stop applying changes in Git']);
+    out.push(['resume', 'Resume', 'apply changes in Git again']);
+  }
   if (k === 'ServiceAccount') out.push(['kubeconfig', 'Kubeconfig…', 'download a kubeconfig that signs in as it, with a short-lived token']);
   if (k === 'Pod' && res.verbs.includes('delete')) out.push(['kill', 'Kill', 'delete at once (grace period 0), for a pod stuck terminating']);
   if (res.verbs.includes('patch')) out.push(['finalize', 'Force finalize', 'remove the finalizers of an object stuck deleting']);
@@ -1252,6 +1293,7 @@ function moreDialog(res, what) {
   const run = (verb, label) => {
     $('modal').close();
     if (verb === 'image' || verb === 'resources') containersDialog(d, verb, what);
+    else if (gitopsKind(res) && ['sync', 'refresh', 'suspend', 'resume'].includes(verb)) gitopsVerb(d, verb, label);
     else if (verb === 'kubeconfig') kubeconfigDialog(d, what);
     else if (verb === 'kill') {
       confirmVerb(d, verb, `Kill ${what}? It is deleted at once (grace period 0): its containers get no time to stop, and a StatefulSet may start a replacement while the old one still runs.`, label, {}, () => closeDetail());
@@ -1305,7 +1347,7 @@ async function scaleDialog(what) {
   const input = el('input', { type: 'number', min: '0', value: String(current) });
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') $('modal').querySelector('.foot button:last-child').click(); });
   const how = await verbCommands(d, 'scale');
-  modal(`Scale ${what}`, el('div', {}, el('p', {}, 'Replicas: ', input), ...how), [
+  modal(`Scale ${what}`, el('div', {}, el('p', {}, 'Replicas: ', input), managedNote(d), ...how), [
     { label: 'Cancel' },
     {
       label: 'Scale',
@@ -1338,7 +1380,7 @@ async function containersDialog(d, verb, what, prefill) {
   input.value = out.text.split(', ').join('\n');
   const how = await verbCommands(d, verb);
   modal(`Images: ${what}`, el('div', {},
-    el('p', { class: 'muted', text: 'One container per line: name=image.' }),
+    el('p', { class: 'muted', text: 'One container per line: name=image.' }), managedNote(d),
     input, ...how), [
     { label: 'Cancel' },
     {
@@ -1485,6 +1527,7 @@ function resourcesDialog(d, what, out, prefill) {
       ? 'The pod is resized in place, without a restart where the runtime allows it.'
       : 'The pods are replaced with the new values, as a rolling update.')
       + ' Leave a field empty to unset it. ↑ and ↓ in a field step through the common values.' }),
+    managedNote(d),
     out.whole ? el('p', { class: 'note', text: `The whole pod sets ${out.whole} (request/limit): its requests replace the sum of these, and its limits cap them all, under which each container's own limit still applies. Change it in YAML (Edit tab).` }) : null,
     ...cards,
     el('div', { class: 'res-foot' }, summary, reset),
@@ -1579,6 +1622,7 @@ function renderTabs(res) {
   if (PROM_KINDS.includes(res.kind)) tabs.push(['prom', 'History']);
   if (REVISION_KINDS.includes(res.kind)) tabs.push(['revisions', 'Revisions']);
   if (whyKind(res)) tabs.push(['why', 'Why']);
+  if (gitopsKind(res)) tabs.push(['managed', 'Managed']);
   if (res.kind === 'Pod' && res.group === '') tabs.push(['network', 'Network']);
   if (res.verbs.includes('update') && !state.info.readonly) tabs.push(['edit', 'Edit']);
   $('dtabs').replaceChildren(...tabs.map(([t, label]) => el('button', {
@@ -1641,6 +1685,8 @@ async function showTab() {
       await revisionsPane(body, d);
     } else if (d.tab === 'why') {
       await whyPane(body, d);
+    } else if (d.tab === 'managed') {
+      await managedPane(body, d);
     } else if (d.tab === 'network') {
       await networkPane(body, d);
     } else if (d.tab === 'relations') {
@@ -1651,6 +1697,24 @@ async function showTab() {
   } catch (e) {
     if (!left(body, d)) body.replaceChildren(el('div', { class: 'err', text: e.message }));
   }
+}
+
+// What an Argo CD or Flux object manages; a click opens the object.
+async function managedPane(body, d) {
+  const out = await api('/api/gitops/managed', { kind: d.kind, ns: d.ns, name: d.name });
+  if (left(body, d)) return;
+  const release = out.release && el('div', { class: 'tools' }, 'It installs the Helm release ',
+    el('button', { class: 'ghost small', text: `${out.release.ns}/${out.release.name}`, onclick: () => openHelm(out.release) }));
+  const rows = out.items.map((m) => {
+    const res = !out.remote && state.resources.find((r) => r.kind === m.kind && r.group === m.group);
+    const bad = ['Degraded', 'Missing'].includes(m.health);
+    return el('tr', { class: bad ? 'bad' : '', onclick: res ? () => openDetail({ res: res.name, ns: m.namespace, name: m.name }) : false },
+      ...[m.kind, m.namespace, m.name, m.sync || '-', m.health || '-', m.message].map((t) => el('td', { text: t })));
+  });
+  const remote = out.remote && el('p', { class: 'note warn', text: `These are in another cluster: ${out.remote}` });
+  body.replaceChildren(release || '', remote || '', rows.length ? el('div', { class: 'tablewrap' }, el('table', {},
+    el('thead', {}, el('tr', {}, ...['KIND', 'NAMESPACE', 'NAME', 'SYNC', 'HEALTH', 'MESSAGE'].map((t) => el('th', { text: t })))),
+    el('tbody', {}, ...rows))) : el('p', { class: 'muted', text: 'It manages nothing yet.' }));
 }
 
 // Why the pod or workload is not running: each finding's title in its
@@ -1826,7 +1890,7 @@ async function editPane(body, d) {
   const save = async () => {
     if (area.value === original) { toast('Nothing changed', 'info'); return; }
     const how = await verbCommands(d, 'apply');
-    modal('Save', el('div', {}, el('p', { text: `Save your edit of ${d.kind} ${d.name}?` }), ...how), [
+    modal('Save', el('div', {}, el('p', { text: `Save your edit of ${d.kind} ${d.name}?` }), managedNote(d), ...how), [
       { label: 'Cancel' },
       {
         label: 'Save',
@@ -1917,7 +1981,7 @@ async function dataPane(body, d, res) {
     const c = changes();
     if (!c.changed.length && !c.added.length && !c.removed.length) { toast('No change', 'info'); return; }
     const how = await verbCommands(d, 'edit-data');
-    modal('Save data', el('div', {}, el('p', { text: `Save to ${d.kind} ${d.name}: ${dataSummary(c)}?` }),
+    modal('Save data', el('div', {}, el('p', { text: `Save to ${d.kind} ${d.name}: ${dataSummary(c)}?` }), managedNote(d),
       ...(how.length ? [el('p', { class: 'muted', text: 'Same as:' }), ...how] : [])), [
       { label: 'Cancel' },
       { label: 'Save', class: 'danger', run: async () => {
@@ -2461,7 +2525,7 @@ function runCommand(input) {
   };
   const tools = {
     overview: 'overview', home: 'overview', o: 'overview', pulses: 'pulses', pulse: 'pulses', xray: 'xray',
-    events: 'events', event: 'events', ev: 'events', warnings: 'events', warn: 'events',
+    gitops: 'gitops', events: 'events', event: 'events', ev: 'events', warnings: 'events', warn: 'events',
     doctor: 'doctor', dr: 'doctor', cost: 'cost', costs: 'cost', deprecations: 'deprecations', deprecated: 'deprecations', rightsize: 'rightsize', 'rs-suggest': 'rightsize', history: 'history', hist: 'history', audit: 'history',
     pf: 'forwards', forwards: 'forwards', 'port-forwards': 'forwards', helm: 'helm', releases: 'helm', hr: 'helm',
     repos: 'helmrepos', repo: 'helmrepos',
@@ -2769,7 +2833,7 @@ async function helmAction(body, ok) {
 function helmRollback(d, revision) {
   confirmAction(`Roll back release ${d.name} in ${d.ns} to revision ${revision}? This runs helm rollback.`, 'Roll back', async () => {
     if (await helmAction({ verb: 'rollback', ns: d.ns, name: d.name, revision }) && state.drawer === d) showHelmTab();
-  });
+  }, managedNote(d));
 }
 
 function renderHelmActions() {
@@ -2784,7 +2848,7 @@ function renderHelmActions() {
   a.append(el('button', { class: 'danger small', text: 'Uninstall', onclick: () =>
     confirmAction(`Uninstall release ${d.name} from ${d.ns}? This deletes everything it installed.`, 'Uninstall', async () => {
       if (await helmAction({ verb: 'uninstall', ns: d.ns, name: d.name })) closeDetail();
-    }) }));
+    }, managedNote(d)) }));
 }
 
 function renderHelmTabs() {
@@ -2877,7 +2941,7 @@ async function helmChange(body, label) {
   confirmAction(`${command}${extra}`, label, async () => {
     toast(`${label === 'Install' ? 'Installing' : 'Upgrading'} ${body.name}…`);
     if (await helmAction(body) && state.drawer && state.drawer.helm && state.drawer.name === body.name) showHelmTab();
-  });
+  }, body.verb === 'upgrade' ? managedNote({ helm: true, ns: body.ns, name: body.name }) : null);
   return false;
 }
 

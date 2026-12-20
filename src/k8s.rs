@@ -264,6 +264,10 @@ pub struct Kube {
     pub(crate) node_alloc: crate::metrics::AllocCache,
     /// The metrics API version the cluster serves ([`crate::metrics::api`]).
     pub(crate) metrics_api: crate::metrics::VersionCache,
+    /// The versions of API groups that may not be installed ([`crate::gitops::served`]).
+    pub(crate) groups: crate::gitops::GroupCache,
+    /// Argo CD's names for other clusters ([`crate::gitops::elsewhere`]).
+    pub(crate) clusters: crate::gitops::GroupCache,
     /// Warning counts for pod lists ([`crate::events::pod_warnings`]).
     pub(crate) pod_warnings: crate::events::WarnCache,
     /// TLS Secrets' expiry for Secret lists ([`crate::doctor::tls_expiry`]).
@@ -324,6 +328,8 @@ impl Kube {
             kubeconfig: Arc::new(kc),
             node_alloc: Default::default(),
             metrics_api: Default::default(),
+            groups: Default::default(),
+            clusters: Default::default(),
             pod_warnings: Default::default(),
             tls_expiry: Default::default(),
         })
@@ -343,6 +349,8 @@ impl Kube {
             kubeconfig: Arc::new(Kubeconfig::default()),
             node_alloc: Default::default(),
             metrics_api: Default::default(),
+            groups: Default::default(),
+            clusters: Default::default(),
             pod_warnings: Default::default(),
             tls_expiry: Default::default(),
         })
@@ -853,6 +861,24 @@ impl Kube {
         }
         let skip = lines.len().saturating_sub(tail.max(0) as usize);
         Ok(lines.split_off(skip))
+    }
+
+    /// GET a path as JSON, with the error as the API server gave it.
+    pub async fn get_value(&self, path: &str) -> Result<Value, kube::Error> {
+        let req = http::Request::get(path)
+            .header(http::header::ACCEPT, "application/json")
+            .body(Vec::new())
+            .map_err(kube::Error::HttpError)?;
+        self.client.request(req).await
+    }
+
+    /// Merge-patch the object at `path`; gives it as it is after.
+    pub async fn patch_value(&self, path: &str, body: &Value) -> Result<Value, kube::Error> {
+        let req = http::Request::patch(path)
+            .header(http::header::CONTENT_TYPE, "application/merge-patch+json")
+            .body(body.to_string().into_bytes())
+            .map_err(kube::Error::HttpError)?;
+        self.client.request(req).await
     }
 
     /// Merge-patch any object.

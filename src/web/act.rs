@@ -10,6 +10,7 @@ use super::{ApiError, ApiResult, S, bad, find_resource, ns_param};
 use crate::{
     containers,
     explain::{self, Cmds, Item, note, q},
+    gitops,
     k8s::{Kube, Resource},
 };
 
@@ -55,6 +56,9 @@ pub struct ActionBody {
 /// Whether `verb` applies to `kind` (the page offers only these).
 pub fn applies(verb: &str, res: &Resource) -> bool {
     let kind = res.kind.as_str();
+    if gitops::Verb::parse(verb).is_some() && gitops::Kind::of(&res.group, kind).is_some() {
+        return true;
+    }
     match verb {
         "delete" => res.can("delete"),
         "kill" => kind == "Pod" && res.can("delete"),
@@ -78,6 +82,9 @@ pub fn kubectl(c: &Cmds, verb: &str, res: &Resource, ns: Option<&str>, name: &st
     let n = q(name);
     let nsf = explain::ns_flag(res.namespaced, ns);
     let single = &res.singular;
+    if let Some((verb, kind)) = gitops::Verb::parse(verb).zip(gitops::Kind::of(&res.group, &res.kind)) {
+        return gitops::explain_action(c, kind, ns.unwrap_or_default(), name, verb);
+    }
     match verb {
         "delete" => vec![c.kubectl(&format!("delete {r} {n}{nsf}"))],
         "kill" => vec![c.kubectl(&format!("delete {r} {n}{nsf} --force --grace-period=0"))],
@@ -159,6 +166,11 @@ pub async fn run(k: &Kube, res: &Resource, b: &ActionBody) -> Result<Value, ApiE
     }
     let what = format!("{} {}{name}", res.kind, ns.map(|n| format!("{n}/")).unwrap_or_default());
     let text = || b.text.as_deref().filter(|t| !t.trim().is_empty()).ok_or_else(|| bad("nothing given"));
+    if let Some((verb, kind)) = gitops::Verb::parse(&b.verb).zip(gitops::Kind::of(&res.group, &res.kind)) {
+        let message =
+            gitops::act(k, kind, ns.unwrap_or_default(), name, verb).await.map_err(|e| bad(format!("{e:#}")))?;
+        return Ok(json!({ "message": message }));
+    }
     let out = match b.verb.as_str() {
         "delete" => {
             k.delete(&res, ns, name).await?;
