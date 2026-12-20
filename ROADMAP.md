@@ -120,6 +120,8 @@ All features below are tested on a kind cluster and pushed to `main`.
 | Deprecated APIs | Before an upgrade, what the next Kubernetes (or a version given) removes that is still used: the deployed manifest of each Helm release, last-applied annotations (metadata-only lists) and `apiserver_requested_deprecated_apis` from `/metrics` with request counts, against a built-in table from the deprecation guide (checked through 1.37) with each replacement and what changes; enter opens the release or the object; web Deprecated APIs page, MCP `deprecated_apis` ([spec](docs/specs/60-deprecated-apis.md)) | `:deprecations` | `ba8f45e` |
 | NetworkPolicy map | The policies that select a pod, both ways, with their rules written out and deny-all warned; whether pod A may reach pod B on a port (A's egress and B's ingress), with what each policy allows and what is missing; enter on a policy lists the pods it selects; selectors, namespace and ipBlock peers, named ports, endPort and protocols worked out from the policies, not tried; web Network tab and Reach form, MCP `network_policies`, `can_reach` ([spec](docs/specs/62-netpol.md)) | `:policies` `:reach` | `9a7750d` |
 | Right-sizing | Each container's CPU and memory requests suggested from measured usage: Prometheus over a window (p95 of the CPU rate, memory maximum, pods joined by the highest), else metrics-server sampled every 15 s while open (`~`, nothing before 2 minutes); usage × 1.15 rounded, ok within 20%, a short memory limit raised; monthly saving priced as `:cost`, HPA on CPU noted; enter or `R` opens the CPU/memory form prefilled; web Right-size page with Apply…, MCP `rightsize` ([spec](docs/specs/61-rightsize.md)) | `:rightsize` `R` | `68af9ec` |
+| Kubernetes 1.38 | The `metrics.k8s.io/v1` API where the cluster serves it, else `v1beta1`; requests and limits set for the whole pod (`spec.resources`) count in cost, node room, the doctor, charts and right-sizing, and the CPU/memory form says what they are; deprecated APIs checked through 1.38 ([spec](docs/specs/65-kubernetes-1.38.md)) | automatic | `6890b3e` |
+| Drain check | What a drain would do, before it starts: pods a PodDisruptionBudget refuses (the API server's eviction rules) or lets go in turns, pods nothing recreates, volumes only this node can use, workloads that go down, temporary data, and replacements no other node has room for; web More… → Drain, MCP `drain_check` ([spec](docs/specs/66-drain-check.md)) | `n` on a node | `799bd9f` |
 | Infra | CI: fmt, clippy, test | GitHub Actions | `44e22c3` |
 
 ## Roadmap
@@ -138,12 +140,10 @@ Items 60–64 are done (in the table above).
 
 ### Next features (2026-12-20)
 
-From another comparison with other Kubernetes tools and with what Kubernetes 1.36 to 1.38 added, in the order they are planned.
+From another comparison with other Kubernetes tools and with what Kubernetes 1.36 to 1.38 added, in the order they are planned. Items 65 and 66 are done (in the table above).
 
 | # | Feature | Priority | Status |
 |---|---|---|---|
-| 65 | Kubernetes 1.38: the `metrics.k8s.io/v1` API where it is served, requests and limits of the whole pod in cost, right-sizing, doctor and why, deprecated APIs checked through 1.38 ([spec](docs/specs/65-kubernetes-1.38.md)) | P1 | todo |
-| 66 | What a drain would do, before it starts: budgets that refuse, pods nothing recreates, data lost, no room on the other nodes ([spec](docs/specs/66-drain-check.md)) | P1 | todo |
 | 67 | GitOps: Argo CD Applications and Flux Kustomizations and HelmReleases in one view, with sync, health and why one fails; sync, reconcile, suspend and resume; a warning before changing an object that GitOps manages | P1 | todo |
 | 68 | Gateway API: the path Gateway → route → Service → pods with the first broken step, and a doctor check for ingress-nginx, which is no longer maintained | P2 | todo |
 | 69 | Timeline: what changed before it broke, from events, rollouts and Helm revisions in order of time | P2 | todo |
