@@ -150,7 +150,7 @@ impl App {
         if self.denied() {
             return;
         }
-        let image = std::env::var("PODLIGHT_DEBUG_IMAGE").unwrap_or_else(|_| DEBUG_IMAGE.into());
+        let image = super::debug_image();
         let base = self.kube.kubectl_base();
         let k = self.kube.clone();
         self.spawn(async move {
@@ -177,7 +177,7 @@ impl App {
     /// A root shell on a node: a privileged pod pinned to the node enters the
     /// host's namespaces with nsenter, and `kubectl run --rm` deletes it on exit.
     pub(super) fn node_shell(&mut self, node: String) {
-        let image = std::env::var("PODLIGHT_DEBUG_IMAGE").unwrap_or_else(|_| DEBUG_IMAGE.into());
+        let image = super::debug_image();
         let ns = std::env::var("PODLIGHT_NODE_SHELL_NAMESPACE").unwrap_or_else(|_| "default".into());
         let name = node_shell_pod_name(&node, jiff::Timestamp::now().as_second());
         let overrides = serde_json::json!({

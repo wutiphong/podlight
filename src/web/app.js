@@ -3401,7 +3401,8 @@ async function termPane(body, d) {
   const sel = el('select', { onchange: (e) => { o.container = e.target.value; } },
     el('option', { value: '', text: 'default container' }),
     ...containers.map((c) => el('option', { value: c, text: c, selected: c === o.container })));
-  const image = el('input', { type: 'text', placeholder: 'debug image (busybox:1.37)', value: o.image, size: '22' });
+  const defaultImage = state.info?.debug_image || 'busybox:1.37';
+  const image = el('input', { type: 'text', placeholder: `debug image (${defaultImage})`, value: o.image, size: '22' });
   image.addEventListener('input', () => { o.image = image.value; });
   image.hidden = o.mode !== 'debug';
   const modes = el('span', { class: 'seg' }, ...[['shell', 'Shell'], ['attach', 'Attach'], ['debug', 'Debug']].map(([m, label]) =>
@@ -3414,7 +3415,7 @@ async function termPane(body, d) {
   const screen = el('div', { class: 'term' });
   const connect = el('button', { class: 'small', text: 'Connect', onclick: () => {
     if (o.mode === 'debug') {
-      confirmAction(`Add an ephemeral debug container (${o.image || 'busybox:1.37'}) to ${d.name}? It stays in the pod until the pod is replaced.`, 'Add and attach', () => open());
+      confirmAction(`Add an ephemeral debug container (${o.image.trim() || defaultImage}) to ${d.name}? It stays in the pod until the pod is replaced.`, 'Add and attach', () => open());
     } else {
       open();
     }

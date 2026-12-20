@@ -58,6 +58,16 @@ use crate::{
 const MAX_LOG_LINES: usize = 10_000;
 /// Image for ephemeral debug containers, unless PODLIGHT_DEBUG_IMAGE says otherwise.
 pub(crate) const DEBUG_IMAGE: &str = "busybox:1.37";
+
+/// The image for debug containers and node shells: `PODLIGHT_DEBUG_IMAGE`
+/// (set but empty counts as unset), else [`DEBUG_IMAGE`].
+pub(crate) fn debug_image() -> String {
+    std::env::var("PODLIGHT_DEBUG_IMAGE")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEBUG_IMAGE.into())
+}
 const FLASH_TTL: Duration = Duration::from_secs(5);
 /// The update's flash stays longer: it is said once a run.
 const UPDATE_FLASH_TTL: Duration = Duration::from_secs(15);

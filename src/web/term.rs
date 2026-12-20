@@ -35,7 +35,7 @@ pub struct TermQuery {
     pub ns: String,
     pub pod: String,
     pub container: Option<String>,
-    /// Debug image (default `PODLIGHT_DEBUG_IMAGE`, else busybox).
+    /// Debug image (default `PODLIGHT_DEBUG_IMAGE`, else busybox; `/api/info` gives it).
     pub image: Option<String>,
 }
 
@@ -55,11 +55,7 @@ impl TermQuery {
     }
 
     fn image(&self) -> String {
-        self.image
-            .clone()
-            .filter(|i| !i.is_empty())
-            .or_else(|| std::env::var("PODLIGHT_DEBUG_IMAGE").ok())
-            .unwrap_or_else(|| crate::app::DEBUG_IMAGE.into())
+        self.image.clone().filter(|i| !i.trim().is_empty()).unwrap_or_else(crate::app::debug_image)
     }
 
     /// The kubectl command that opens the same terminal.

@@ -676,6 +676,8 @@ async fn info(State(srv): S) -> Json<Value> {
         "readonly": srv.readonly,
         "contexts": contexts,
         "update": *srv.update.lock().unwrap(),
+        // What the Terminal tab's debug mode adds when no image is typed.
+        "debug_image": crate::app::debug_image(),
     }))
 }
 
