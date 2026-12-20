@@ -104,8 +104,24 @@ pub fn parse_grype(json: &str) -> Result<Vec<Vuln>> {
         .collect())
 }
 
+/// Source schemes with which the scanner reads this machine's files instead
+/// of an image (`grype dir:/home/me`). The image name comes from the cluster,
+/// where anyone who can create a pod chooses it and the API server does not
+/// check its form.
+const LOCAL_SCHEMES: [&str; 7] = ["dir", "file", "sbom", "docker-archive", "oci-archive", "oci-dir", "singularity"];
+
+/// Whether an image name would be read as a local source (see [`LOCAL_SCHEMES`]).
+fn local_source(image: &str) -> bool {
+    image
+        .split_once(':')
+        .is_some_and(|(scheme, _)| LOCAL_SCHEMES.contains(&scheme.trim().to_ascii_lowercase().as_str()))
+}
+
 /// Scan one image; slow (the scanner may pull the image and its database).
 pub async fn scan(scanner: Scanner, image: &str) -> Result<Vec<Vuln>> {
+    if local_source(image) {
+        bail!("not scanned: {} would read {image:?} as local files, not an image", scanner.name());
+    }
     let out = tokio::process::Command::new(scanner.name())
         .args(scanner.args(image))
         .output()
@@ -185,6 +201,16 @@ mod tests {
 
     const GRYPE: &str = r#"{"matches":[{"vulnerability":{"id":"GHSA-1","severity":"Medium","description":"meh",
         "fix":{"versions":["2.0"]}},"artifact":{"name":"lodash","version":"1.0"}}]}"#;
+
+    #[test]
+    fn local_sources_are_not_images() {
+        for image in ["dir:/home/me", "file:/etc/passwd", "sbom:./x.json", "Docker-Archive:/tmp/a.tar", "oci-dir:/x"] {
+            assert!(local_source(image), "{image}");
+        }
+        for image in ["nginx:1.27", "localhost:5000/app:1", "docker:24-dind", "registry.k8s.io/pause:3.9", "alpine"] {
+            assert!(!local_source(image), "{image}");
+        }
+    }
 
     #[test]
     fn parses_scanner_output() {
