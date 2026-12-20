@@ -125,77 +125,32 @@ fn dismantle(v: Val) {
     }
 }
 
-/// The code of a jq expression with string text and comments blanked out,
-/// so `"def"` and `# def` are not taken for code; the code of an
-/// interpolation (`"\(...)"`) is kept, and a `"` in a comment starts no
-/// string. Also how deeply `(`, `[`, `{` and interpolations nest.
-fn code_of(expr: &str) -> (String, usize) {
-    let mut code = String::new();
-    let (mut in_str, mut esc, mut comment) = (false, false, false);
+/// How deeply `(`, `[` and `{` nest in a jq expression, counted over its
+/// raw text: brackets inside strings and comments count too, so no string
+/// or comment form can hide a deep filter from the count.
+fn nesting(expr: &str) -> usize {
     let (mut depth, mut deepest) = (0usize, 0usize);
-    // For each interpolation open around this point, the `(` open inside it.
-    let mut interp: Vec<usize> = Vec::new();
     for c in expr.chars() {
-        if comment {
-            // jaq may continue a comment past a newline, never end it sooner.
-            comment = c != '\n';
-            code.push(' ');
-            continue;
-        }
-        if in_str {
-            match c {
-                '(' if esc => {
-                    esc = false;
-                    in_str = false;
-                    interp.push(0);
-                    depth += 1;
-                }
-                _ if esc => esc = false,
-                '\\' => esc = true,
-                '"' => in_str = false,
-                _ => {}
-            }
-            deepest = deepest.max(depth);
-            code.push(' ');
-            continue;
-        }
         match c {
-            '"' => in_str = true,
-            '#' => comment = true,
             '(' | '[' | '{' => {
                 depth += 1;
-                if c == '('
-                    && let Some(open) = interp.last_mut()
-                {
-                    *open += 1;
-                }
+                deepest = deepest.max(depth);
             }
-            ')' | ']' | '}' => {
-                depth = depth.saturating_sub(1);
-                if c == ')' {
-                    match interp.last_mut() {
-                        Some(0) => {
-                            // The end of the interpolation: back in its string.
-                            interp.pop();
-                            in_str = true;
-                        }
-                        Some(open) => *open -= 1,
-                        None => {}
-                    }
-                }
-            }
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
             _ => {}
         }
-        deepest = deepest.max(depth);
-        code.push(if comment { ' ' } else { c });
     }
-    (code, deepest)
+    deepest
 }
 
-/// Whether a jq expression defines its own filters: `def` is refused, as a
-/// filter that calls itself without end overflows the stack instead of failing.
-fn defines(code: &str) -> bool {
-    code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).any(|w| w == "def")
+/// Whether a jq expression may define its own filters: `def` is refused, as
+/// a filter that calls itself without end overflows the stack instead of
+/// failing. The word is looked for in the raw text, strings and comments
+/// included: jq has no eval, so a definition must spell `def` out, and no
+/// way of hiding it (an interpolation, a comment carried past its line) is
+/// left to read.
+fn defines(expr: &str) -> bool {
+    expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).any(|w| w == "def")
 }
 
 /// What a piece of a row is, for its color.
@@ -341,11 +296,10 @@ impl Jq {
         if expr.len() > MAX_EXPR {
             return Err(format!("the filter is {} bytes; the limit is {MAX_EXPR}", expr.len()));
         }
-        let (code, nesting) = code_of(expr);
-        if nesting > MAX_NESTING {
+        if nesting(expr) > MAX_NESTING {
             return Err(format!("the filter nests more than {MAX_NESTING} deep"));
         }
-        if defines(&code) {
+        if defines(expr) {
             return Err("def is not supported".into());
         }
         let extra = jaq_core::load::parse(EXTRA_DEFS, |p| p.defs()).expect("the extra definitions parse");
@@ -702,14 +656,14 @@ mod tests {
         assert!(jq.run(Val::utf8_str(deep.into_bytes())).is_err());
         assert!(jq.run(Val::utf8_str(b"[1]".to_vec())).is_ok());
         assert_eq!(Jq::compile("def f: [f]; f").err().unwrap(), "def is not supported");
-        assert!(Jq::compile(r#""def \(.a)""#).is_ok());
         assert!(Jq::compile(".define").is_ok());
-        // The code of an interpolation is code, a comment is not.
-        assert_eq!(Jq::compile(r#""\(def f: [f]; f)""#).err().unwrap(), "def is not supported");
-        assert_eq!(Jq::compile(r#""a\("b\(def f: [f]; f)")""#).err().unwrap(), "def is not supported");
-        assert!(Jq::compile(r#""\((.a)) def""#).is_ok());
-        assert_eq!(Jq::compile("# \"\ndef f: [f]; f").err().unwrap(), "def is not supported");
-        assert!(Jq::compile(".a # def").is_ok());
+        // The word is refused anywhere, so no string or comment form hides it.
+        for hidden in
+            [r#""\(def f: [f]; f)""#, r#""a\("b\(def f: [f]; f)")""#, "# \"\ndef f: [f]; f", "# \\\n\"\ndef f: [f]; f"]
+        {
+            assert_eq!(Jq::compile(hidden).err().unwrap(), "def is not supported", "{hidden}");
+        }
+        assert!(Jq::compile(r#""def \(.a)""#).is_err() && Jq::compile(".a # def").is_err());
         // Long or deep filters are refused before jaq recurses through them.
         assert!(Jq::compile(&format!(".{}", "|.".repeat(600))).err().unwrap().contains("the limit is 1000"));
         let deep = format!("{}.{}", "(".repeat(65), ")".repeat(65));
