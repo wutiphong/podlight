@@ -1318,10 +1318,12 @@ impl App {
                     return;
                 }
                 let mut cmd = self.kube.kubectl_base();
-                cmd.extend(["edit".into(), res.kubectl_name(), name]);
+                cmd.extend(["edit".into(), res.kubectl_name()]);
                 if let (Some(ns), true) = (ns, res.namespaced) {
                     cmd.extend(["-n".into(), ns]);
                 }
+                // `--` ends the flags: an RBAC object may be named like `--context=prod`.
+                cmd.extend(["--".into(), name]);
                 self.external = Some(cmd);
             }
             KeyCode::Char(c @ ('l' | 'p' | 'a')) if is_pod => self.open_logs(LogSpec {
