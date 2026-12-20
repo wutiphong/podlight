@@ -13,7 +13,7 @@ use k8s_openapi::{
     api::{
         apps::v1::{Deployment, ReplicaSet},
         batch::v1::{CronJob, Job},
-        core::v1::{Node, Pod, Secret, Service},
+        core::v1::{Container, Node, Pod, PodSpec, Secret, Service},
     },
     apimachinery::pkg::{
         apis::meta::v1::{ObjectMeta, OwnerReference},
@@ -573,7 +573,7 @@ impl Kube {
         if kind != "Service" {
             let pod = pods.get(name).await?;
             let annotation = auto(&pod.metadata);
-            let containers = pod.spec.map(|s| s.containers).unwrap_or_default();
+            let containers: Vec<_> = pod.spec.iter().flat_map(serving_containers).cloned().collect();
             let c = match container {
                 Some(n) => containers.iter().find(|c| c.name == n),
                 None => containers.iter().find(|c| c.ports.as_ref().is_some_and(|p| !p.is_empty())),
@@ -600,7 +600,7 @@ impl Kube {
             Some(IntOrString::String(named)) => pod
                 .spec
                 .iter()
-                .flat_map(|s| &s.containers)
+                .flat_map(serving_containers)
                 .flat_map(|c| c.ports.iter().flatten())
                 .find(|cp| cp.name.as_deref() == Some(named.as_str()))
                 .map(|cp| cp.container_port as u16),
@@ -1727,6 +1727,14 @@ pub fn selector_of(kind: &str, obj: &Value) -> Option<String> {
         }
     };
     (!query.is_empty()).then_some(query)
+}
+
+/// The containers that serve a pod's ports: its containers, then its native
+/// sidecars (init containers with `restartPolicy: Always`), whose named ports a
+/// Service's targetPort reaches as the API server resolves it.
+pub fn serving_containers(spec: &PodSpec) -> impl Iterator<Item = &Container> {
+    let sidecars = spec.init_containers.iter().flatten().filter(|c| c.restart_policy.as_deref() == Some("Always"));
+    spec.containers.iter().chain(sidecars)
 }
 
 /// Rows describing a pod's containers (init containers first).

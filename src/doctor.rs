@@ -778,7 +778,7 @@ fn check_service(s: &Service, ns: Option<&str>, pods: Option<&[Pod]>) -> Issues 
             let found = matching.iter().any(|p| {
                 p.spec
                     .iter()
-                    .flat_map(|s| &s.containers)
+                    .flat_map(crate::k8s::serving_containers)
                     .flat_map(|c| c.ports.iter().flatten())
                     .any(|cp| cp.name.as_deref() == Some(named.as_str()))
             });
@@ -1194,6 +1194,36 @@ mod tests {
             cn: Some("shop.example.com".into()),
             dns: None,
         }
+    }
+
+    #[test]
+    fn a_named_target_port_may_be_a_native_sidecars() {
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "web-1", "namespace": "shop", "labels": { "app": "web" } },
+            "spec": {
+                "containers": [{ "name": "app", "ports": [{ "name": "http", "containerPort": 8080 }] }],
+                "initContainers": [
+                    { "name": "proxy", "restartPolicy": "Always", "ports": [{ "name": "https", "containerPort": 8443 }] },
+                    { "name": "setup", "ports": [{ "name": "setup", "containerPort": 9000 }] }
+                ]
+            }
+        }))
+        .unwrap();
+        let svc = |port: &str| -> Service {
+            serde_json::from_value(serde_json::json!({
+                "metadata": { "name": "web", "namespace": "shop" },
+                "spec": { "selector": { "app": "web" }, "ports": [{ "port": 443, "targetPort": port }] }
+            }))
+            .unwrap()
+        };
+        let bad = |port: &str| {
+            check_service(&svc(port), Some("shop"), Some(std::slice::from_ref(&pod)))
+                .iter()
+                .any(|(_, check, _)| *check == "bad-target-port")
+        };
+        assert!(!bad("http"));
+        assert!(!bad("https"), "a native sidecar serves its ports");
+        assert!(bad("setup"), "an init container that ends serves nothing");
     }
 
     #[test]
