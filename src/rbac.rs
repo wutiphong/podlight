@@ -137,19 +137,26 @@ pub fn binding_table(b: &Value) -> TableData {
 
 /// Does `rule` allow `verb` on `resource` (`pods`, `pods/log`, `deployments.apps`)?
 pub fn allows(rule: &Value, verb: &str, resource: &str) -> bool {
-    let (res, group) = match resource.split_once('.') {
-        Some((r, g)) => (r, Some(g)),
+    // `deployments.apps/scale`: the subresource comes after the group, so
+    // take it off before splitting the group from the resource.
+    let (base, subresource) = match resource.split_once('/') {
+        Some((b, s)) => (b, Some(s)),
         None => (resource, None),
     };
+    let (plural, group) = match base.split_once('.') {
+        Some((r, g)) => (r, Some(g)),
+        None => (base, None),
+    };
+    let joined = subresource.map(|s| format!("{plural}/{s}"));
+    let res = joined.as_deref().unwrap_or(plural);
     let has = |list: &Value, x: &str| strs(list).iter().any(|v| v == "*" || v == x);
     let group_ok = match group {
         Some(g) => has(&rule["apiGroups"], g),
         None => rule["apiGroups"].is_array(),
     };
     // `*/scale` grants that subresource of every resource, as the API server reads it.
-    let sub = res.split_once('/').map(|(_, sub)| sub);
     let res_ok = has(&rule["resources"], res)
-        || sub.is_some_and(|sub| strs(&rule["resources"]).iter().any(|v| v.strip_prefix("*/") == Some(sub)));
+        || subresource.is_some_and(|sub| strs(&rule["resources"]).iter().any(|v| v.strip_prefix("*/") == Some(sub)));
     group_ok && has(&rule["verbs"], verb) && res_ok
 }
 
@@ -362,6 +369,14 @@ mod tests {
         assert!(allows(&scale, "update", "deployments/scale"));
         assert!(!allows(&scale, "update", "deployments"));
         assert!(!allows(&scale, "get", "pods/log"));
+        // A group and a subresource together: `deployments.apps/scale`.
+        let apps_scale = json!({"apiGroups": ["apps"], "resources": ["deployments/scale"], "verbs": ["update"]});
+        assert!(allows(&apps_scale, "update", "deployments.apps/scale"));
+        assert!(!allows(&apps_scale, "update", "deployments.apps"));
+        let any_deploys = json!({"apiGroups": ["*"], "resources": ["deployments"], "verbs": ["update"]});
+        assert!(!allows(&any_deploys, "update", "deployments.apps/scale"));
+        assert!(allows(&scale, "update", "deployments.apps/scale"));
+        assert!(!allows(&scale, "update", "deployments.extensions/status"));
     }
 
     #[test]
