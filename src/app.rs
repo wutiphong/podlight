@@ -1322,6 +1322,27 @@ impl TextView {
         self.shown().get(self.scroll).copied()
     }
 
+    /// The line to keep in place: the one on top or, with nothing on screen
+    /// until jq has run, the one that will be.
+    fn top(&self) -> Option<usize> {
+        self.anchor().or(self.jq_anchor)
+    }
+
+    /// Nothing is on screen yet, as jq is still running on the lines.
+    fn all_waiting(&self) -> bool {
+        self.jq.is_some() && self.json_mode() && {
+            let rows = self.json_rows();
+            rows.flat.is_empty() && rows.waiting > 0
+        }
+    }
+
+    /// Stop following. With nothing on screen yet, the end is still the place.
+    fn pause(&mut self) {
+        if std::mem::take(&mut self.follow) {
+            self.jq_anchor = if self.all_waiting() { self.lines.len().checked_sub(1) } else { None };
+        }
+    }
+
     /// Scroll back to `anchor` (or the first line after it) once the filter
     /// or what it matches changed. Without one (the filter matched nothing),
     /// the line on top when `/` was pressed.
@@ -1372,7 +1393,11 @@ impl TextView {
     }
 
     fn scroll_by(&mut self, delta: isize) {
-        self.follow = false;
+        self.pause();
+        if self.all_waiting() {
+            // No rows to scroll over: the place is kept for when they are there.
+            return;
+        }
         self.jq_anchor = None;
         self.scroll = (self.scroll as isize + delta).clamp(0, self.max_scroll() as isize) as usize;
     }
@@ -2334,6 +2359,11 @@ impl App {
 
     /// Copy text to the clipboard and say what was copied.
     fn copy(&mut self, text: String) {
+        self.copy_noting(text, "");
+    }
+
+    /// Copy, with `note` after what was copied in the message.
+    fn copy_noting(&mut self, text: String, note: &str) {
         match clipboard::copy(&text) {
             Ok(via) => {
                 let what = if text.contains('\n') {
@@ -2342,7 +2372,7 @@ impl App {
                     text.chars().take(60).collect()
                 };
                 let level = if matches!(via, clipboard::Via::Terminal(Some(_))) { Level::Warn } else { Level::Info };
-                self.flash(level, via.message(&what));
+                self.flash(level, via.message(&format!("{what}{note}")));
             }
             Err(e) => self.flash(Level::Error, format!("Copy failed: {e}")),
         }
@@ -3296,6 +3326,28 @@ mod tests {
         let (key, lines, shapes) = run(&mut t);
         t.take_shapes(key, lines, shapes);
         assert_eq!(top(&t), r#"{"n":4001}"#);
+        // Laid out again twice, then scrolled, before jq is done: nothing is
+        // on screen to scroll over, and an old `/` place does not count.
+        t.filter_anchor = Some(100);
+        for _ in 0..2 {
+            let anchor = t.top();
+            t.timestamps = !t.timestamps;
+            t.pretty = !t.pretty;
+            t.restore(anchor);
+        }
+        assert!(t.all_waiting() && t.anchor().is_none());
+        t.scroll_by(-1);
+        let (key, lines, shapes) = run(&mut t);
+        t.take_shapes(key, lines, shapes);
+        assert_eq!(top(&t), r#"{"n":4001}"#);
+        // Following, then scrolled or paused while nothing is there: still the end.
+        t.follow = true;
+        t.pretty = true;
+        t.scroll_by(-1);
+        assert!(!t.follow);
+        let (key, lines, shapes) = run(&mut t);
+        t.take_shapes(key, lines, shapes);
+        assert_eq!(t.shown()[t.scroll], MAX_LOG_LINES - 1);
     }
 
     #[test]

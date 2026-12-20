@@ -263,7 +263,7 @@ impl App {
             Ok(shapes) => t.take_shapes(key, lines, shapes),
             // Again for each new line would be no use.
             Err(e) if t.jq == key.jq => {
-                let anchor = t.anchor().or(t.jq_anchor);
+                let anchor = t.top();
                 t.jq = None;
                 if anchor.is_some() {
                     t.restore(anchor);
@@ -286,7 +286,7 @@ impl App {
         let Some(View::Text(t)) = self.views.iter_mut().find(|v| matches!(v, View::Text(t) if t.id == id)) else {
             return;
         };
-        let anchor = t.anchor().or(t.jq_anchor);
+        let anchor = t.top();
         let on = jq.is_some();
         t.jq = on.then(|| expr.clone());
         if let Some((key, lines, shapes)) = jq {
@@ -507,11 +507,11 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 if !t.search.is_empty() && key.code == KeyCode::Esc {
-                    let anchor = t.anchor();
+                    let anchor = t.top();
                     t.search.clear();
                     t.restore(anchor);
                 } else if t.jq.is_some() && key.code == KeyCode::Esc {
-                    let anchor = t.anchor().or(t.jq_anchor);
+                    let anchor = t.top();
                     t.jq = None;
                     if anchor.is_some() {
                         t.restore(anchor);
@@ -527,10 +527,7 @@ impl App {
                     return self.flash(Level::Warn, "The jq filter is still running; copy again in a moment");
                 };
                 let text = t.shown_text(false);
-                self.copy(text);
-                if !left_out.is_empty() {
-                    self.flash(Level::Info, format!("Copied{left_out}"));
-                }
+                self.copy_noting(text, &left_out);
             }
             KeyCode::Down | KeyCode::Char('j') => t.scroll_by(1),
             KeyCode::Up | KeyCode::Char('k') => t.scroll_by(-1),
@@ -540,15 +537,18 @@ impl App {
             KeyCode::Char('b') if ctrl => t.scroll_by(-page),
             KeyCode::Home | KeyCode::Char('g') => {
                 t.follow = false;
-                t.jq_anchor = None;
-                t.scroll = 0;
+                t.go_to(0, 0);
             }
             KeyCode::End | KeyCode::Char('G') => {
                 t.scroll = t.max_scroll();
                 t.follow = t.kind == TextKind::Logs;
             }
             KeyCode::Char('f') if t.kind == TextKind::Logs => {
-                t.follow = !t.follow;
+                if t.follow {
+                    t.pause();
+                } else {
+                    t.follow = true;
+                }
             }
             KeyCode::Char('s') if ctrl => self.save_text(),
             KeyCode::Char('r') if ctrl && t.kind == TextKind::Why => {
@@ -575,7 +575,7 @@ impl App {
             },
             KeyCode::Char('t') if t.kind == TextKind::Logs => {
                 // The filter sees timestamps when they are shown, so the lines shown may change.
-                let anchor = t.anchor();
+                let anchor = t.top();
                 t.timestamps = !t.timestamps;
                 t.restore(anchor);
             }
@@ -594,7 +594,7 @@ impl App {
             }
             KeyCode::Char('w') => t.wrap = !t.wrap,
             KeyCode::Char('J') if t.kind == TextKind::Logs => {
-                let anchor = t.anchor();
+                let anchor = t.top();
                 t.pretty = !t.pretty;
                 if anchor.is_some() {
                     t.restore(anchor);
@@ -608,7 +608,7 @@ impl App {
                 self.mode = Mode::Jq { buf, hist: None };
             }
             KeyCode::Char('/') => {
-                t.filter_anchor = t.anchor();
+                t.filter_anchor = t.top();
                 self.mode = Mode::Filter;
             }
             KeyCode::Char('n' | 'N') if t.kind == TextKind::Logs => {
